@@ -8,24 +8,26 @@
 //!   SkyuOS `MockUserSpace` (`copy_to_user`/`copy_from_user`) compute & memory
 //!   loops (numeric + JSON/AST-style scanner + strided walk).
 //! - **Row 2 (`it09a_row2_llm_tool_use_agent_loop`):** End-to-end tool loop over
-//!   `SnapFs` edits + syscall-style bursts + `net_core` ↔ `partition0_io`
-//!   (`VirtioNetBackend` + `L3Forwarder` egress filter), reporting P0 L3
-//!   forwarding µs vs simulated WAN RTTs (`10`, `50`, `200 ms`).
+//!   `SnapFs` file edits + `fsync` + read-back verify and `net_core` ↔
+//!   `partition0_io` (`VirtioNetBackend` + `L3Forwarder` egress filter) HTTP
+//!   round-trips, reporting outbound + inbound P0 L3 forwarding µs vs simulated
+//!   WAN RTTs (`10`, `50`, `200 ms`).
 //! - **Row 3 (`it09a_row3_build_fork_exec_mmu_batching`):** Real `MmuBatch`
-//!   (up to 64 ops) + 16-page fault-around (`LX03`/`LX07`/`LX08`) vs unbatched
-//!   single-page `MmuMap` transitions across multi-process `fork`/`exec` bursts
-//!   inside `linux-abi`, measuring exact hypercall transition reduction and wall
-//!   latency.
+//!   (up to 64 ops) + 16-page fault-around (`LX03`/`LX07`/`LX08`) vs like-for-like
+//!   unbatched single-page `MmuMap`/`MmuUnmap` transitions across dense
+//!   sequential `fork`/`exec` bursts inside `linux-abi`.
 //! - **Row 6 (`it09a_row6_intra_vpc_tcp_tso_on_vs_off`):** Sustained TCP bulk
 //!   transfer across `net_core` ↔ `partition0_io` over a 1,500-byte external
 //!   MTU path, running and reporting **Upstream TSO ON** and **Upstream TSO OFF**
-//!   separately with byte-identical payload verification.
+//!   separately (with P0 `fwd`, `submit_tx`, mock NIC, and end-to-end loopback
+//!   timings split) and verifying byte-identical delivery and clean FIN shutdown.
 //!
 //! Default debug-mode runs stay fast (`< 5s`); set `SKYUOS_BENCH_FULL=1` (used by
 //! `scripts/run-benchmarks-it09a.sh` in `--release`) for full-scale measurements.
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::time::Instant as WallInstant;
 
 use cvm_hv::partition_map::{
@@ -71,6 +73,28 @@ fn full_bench_mode() -> bool {
     std::env::var("SKYUOS_BENCH_FULL")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
+}
+
+fn sample_counts(full: bool) -> (usize, usize) {
+    if full {
+        (1, 9) // 1 warmup + 9 measured samples
+    } else {
+        (1, 3) // fast debug CI
+    }
+}
+
+fn median_p95(samples: &mut [f64]) -> (f64, f64) {
+    assert!(!samples.is_empty());
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let n = samples.len();
+    let median = if n % 2 == 1 {
+        samples[n / 2]
+    } else {
+        0.5 * (samples[n / 2 - 1] + samples[n / 2])
+    };
+    let p95_idx = ((n as f64) * 0.95).ceil() as usize;
+    let p95 = samples[p95_idx.saturating_sub(1).min(n - 1)];
+    (median, p95)
 }
 
 // ============================================================================
@@ -193,6 +217,7 @@ fn compute_kernel(data: &[u8]) -> u64 {
 fn it09a_row1_pure_userspace_compute() {
     let full = full_bench_mode();
     let iters = if full { 64usize } else { 8usize };
+    let (warmups, repeats) = sample_counts(full);
     let buf_len = 64 * 1024usize;
     let json_sample: Vec<u8> =
         br#"{"agent":"skyuos","step":42,"tool":"shell","args":["cargo","test"],"ok":true},"#
@@ -201,13 +226,6 @@ fn it09a_row1_pure_userspace_compute() {
             .cycle()
             .take(buf_len)
             .collect();
-
-    let t_native = WallInstant::now();
-    let mut native_acc = 0u64;
-    for i in 0..iters {
-        native_acc = native_acc.wrapping_add(compute_kernel(&json_sample) ^ (i as u64));
-    }
-    let native_dur = t_native.elapsed();
 
     let mut frame = MockFrame::new(MockConfig::default());
     let vm = frame.user_space_mut();
@@ -227,31 +245,49 @@ fn it09a_row1_pure_userspace_compute() {
     let prog = vm.map_batch(1, &ops).expect("map_batch");
     assert_eq!(prog.done as usize, pages);
 
-    let t_guest = WallInstant::now();
-    let mut guest_acc = 0u64;
     let mut scratch = vec![0u8; buf_len];
-    for i in 0..iters {
-        vm.copy_to_user(1, va_base, &json_sample)
-            .expect("copy_to_user");
-        vm.copy_from_user(1, va_base, &mut scratch)
-            .expect("copy_from_user");
-        guest_acc = guest_acc.wrapping_add(compute_kernel(&scratch) ^ (i as u64));
+    for _ in 0..warmups {
+        let _ = compute_kernel(&json_sample);
+        vm.copy_to_user(1, va_base, &json_sample).unwrap();
+        vm.copy_from_user(1, va_base, &mut scratch).unwrap();
     }
-    let guest_dur = t_guest.elapsed();
 
-    assert_eq!(native_acc, guest_acc);
+    let mut native_ms_samples = Vec::with_capacity(repeats);
+    let mut guest_ms_samples = Vec::with_capacity(repeats);
+    for _ in 0..repeats {
+        let t_native = WallInstant::now();
+        let mut native_acc = 0u64;
+        for i in 0..iters {
+            native_acc = native_acc.wrapping_add(compute_kernel(&json_sample) ^ (i as u64));
+        }
+        native_ms_samples.push(t_native.elapsed().as_secs_f64() * 1e3);
+
+        let t_guest = WallInstant::now();
+        let mut guest_acc = 0u64;
+        for i in 0..iters {
+            vm.copy_to_user(1, va_base, &json_sample)
+                .expect("copy_to_user");
+            vm.copy_from_user(1, va_base, &mut scratch)
+                .expect("copy_from_user");
+            guest_acc = guest_acc.wrapping_add(compute_kernel(&scratch) ^ (i as u64));
+        }
+        guest_ms_samples.push(t_guest.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(native_acc, guest_acc);
+    }
+
+    let (nat_med, nat_p95) = median_p95(&mut native_ms_samples);
+    let (gst_med, gst_p95) = median_p95(&mut guest_ms_samples);
     let total_mib = (iters * buf_len) as f64 / (1024.0 * 1024.0);
-    let native_mib_s = total_mib / native_dur.as_secs_f64();
-    let guest_mib_s = total_mib / guest_dur.as_secs_f64();
-    let overhead_ratio = guest_dur.as_secs_f64() / native_dur.as_secs_f64();
+    let native_mib_s = total_mib / (nat_med / 1e3);
+    let guest_mib_s = total_mib / (gst_med / 1e3);
+    let overhead_ratio = gst_med / nat_med;
 
     println!("=== IT09a Row 1: Pure Userspace Compute (numeric + JSON scan, host vs frame-mock copy boundary) ===");
     println!(
-        "iters={iters} buf={}KiB native={:.3}ms ({native_mib_s:.1} MiB/s) \
-         guest_via_frame_copy={:.3}ms ({guest_mib_s:.1} MiB/s) ratio={overhead_ratio:.2}x",
+        "samples={repeats} (warmup={warmups}) iters={iters} buf={}KiB \
+         native: med={nat_med:.3} p95={nat_p95:.3}ms ({native_mib_s:.1} MiB/s) | \
+         frame_copy: med={gst_med:.3} p95={gst_p95:.3}ms ({guest_mib_s:.1} MiB/s) | ratio={overhead_ratio:.2}x",
         buf_len / 1024,
-        native_dur.as_secs_f64() * 1e3,
-        guest_dur.as_secs_f64() * 1e3,
     );
 }
 
@@ -259,11 +295,12 @@ fn it09a_row1_pure_userspace_compute() {
 // CountingVmSpace wrapper (exact hypercall transition counter for Row 3)
 // ============================================================================
 
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Debug)]
 struct MmuCallStats {
     map_untyped_calls: u64,
     map_batch_calls: u64,
     map_batch_ops: u64,
+    batch_op_lens: Vec<usize>,
     unmap_calls: u64,
     protect_calls: u64,
 }
@@ -303,8 +340,10 @@ impl VmSpaceOps for CountingVmSpace {
         self.inner.map_untyped(asid, vaddr, gpa, prot)
     }
     fn map_batch(&mut self, asid: u16, ops: &[MmuOp]) -> Result<MmuProgress, FrameError> {
+        let len = ops.len().min(MMU_WORK_BUDGET as usize);
         self.stats.map_batch_calls += 1;
-        self.stats.map_batch_ops += ops.len().min(MMU_WORK_BUDGET as usize) as u64;
+        self.stats.map_batch_ops += len as u64;
+        self.stats.batch_op_lens.push(len);
         self.inner.map_batch(asid, ops)
     }
     fn unmap(&mut self, asid: u16, vaddr: u64, len: u64) -> Result<MmuProgress, FrameError> {
@@ -578,8 +617,12 @@ struct P0NetChain {
     tx_super_frames: usize,
     dropped_tx: Vec<NetDropReason>,
     dropped_fwd: Vec<DropReason>,
-    fwd_time_ns: u64,
-    fwd_calls: usize,
+    fwd_out_time_ns: u64,
+    fwd_out_calls: usize,
+    fwd_in_time_ns: u64,
+    fwd_in_calls: usize,
+    submit_tx_time_ns: u64,
+    nic_seg_time_ns: u64,
 }
 
 impl P0NetChain {
@@ -631,11 +674,28 @@ impl P0NetChain {
                 tx_super_frames: 0,
                 dropped_tx: Vec::new(),
                 dropped_fwd: Vec::new(),
-                fwd_time_ns: 0,
-                fwd_calls: 0,
+                fwd_out_time_ns: 0,
+                fwd_out_calls: 0,
+                fwd_in_time_ns: 0,
+                fwd_in_calls: 0,
+                submit_tx_time_ns: 0,
+                nic_seg_time_ns: 0,
             },
             guest_arena,
         )
+    }
+
+    fn reset_counters(&mut self) {
+        self.tx_tso_passthrough = 0;
+        self.tx_sw_gso = 0;
+        self.tx_wire_frames = 0;
+        self.tx_super_frames = 0;
+        self.fwd_out_time_ns = 0;
+        self.fwd_out_calls = 0;
+        self.fwd_in_time_ns = 0;
+        self.fwd_in_calls = 0;
+        self.submit_tx_time_ns = 0;
+        self.nic_seg_time_ns = 0;
     }
 
     fn pump_tx(&mut self) -> Vec<Vec<u8>> {
@@ -667,8 +727,8 @@ impl P0NetChain {
                         self.now_ns,
                         &mut self.arp,
                     );
-                    self.fwd_time_ns += tf.elapsed().as_nanos() as u64;
-                    self.fwd_calls += 1;
+                    self.fwd_out_time_ns += tf.elapsed().as_nanos() as u64;
+                    self.fwd_out_calls += 1;
                     match out {
                         OutboundArpOutcome::Dropped { reason, .. } => self.dropped_fwd.push(reason),
                         OutboundArpOutcome::Send {
@@ -677,6 +737,7 @@ impl P0NetChain {
                             hdr,
                             l3_payload,
                         } => {
+                            let ts = WallInstant::now();
                             let summary = self
                                 .driver
                                 .submit_tx_frame_with_macs(
@@ -688,6 +749,7 @@ impl P0NetChain {
                                     &l3_payload,
                                 )
                                 .unwrap();
+                            self.submit_tx_time_ns += ts.elapsed().as_nanos() as u64;
                             match summary.path {
                                 TxPath::Tso4PassThrough => self.tx_tso_passthrough += 1,
                                 TxPath::SwGsoTcp4 => self.tx_sw_gso += 1,
@@ -705,9 +767,11 @@ impl P0NetChain {
                                 let whdr = P0NetHdr::decode(&hdr_arr);
                                 let eth = &raw[VIRTIO_NET_HDR_LEN..];
                                 self.tx_wire_frames += 1;
+                                let tn = WallInstant::now();
                                 for seg in nic_segment_tso(whdr, eth, self.tso_on) {
                                     wire.push(seg);
                                 }
+                                self.nic_seg_time_ns += tn.elapsed().as_nanos() as u64;
                                 self.p0_frame.bounce_completions.push_back(BounceIoComp {
                                     req_id: op.req_id,
                                     status: HvStatus::Ok as u32,
@@ -765,18 +829,20 @@ impl P0NetChain {
             .driver
             .read_rx_completion_into(&self.p0_frame, &polled.completed[0], &mut l3_buf)
             .unwrap();
-        let (aid, in_hdr, in_l3) =
-            match self
-                .fwd
-                .forward_inbound(dec_hdr, &l3_buf[..dec_len], self.now_ns)
-            {
-                InboundOutcome::Deliver {
-                    agent_id,
-                    hdr,
-                    l3_payload,
-                } => (agent_id, hdr, l3_payload),
-                other => panic!("expected InboundOutcome::Deliver, got {other:?}"),
-            };
+        let tfi = WallInstant::now();
+        let out_in = self
+            .fwd
+            .forward_inbound(dec_hdr, &l3_buf[..dec_len], self.now_ns);
+        self.fwd_in_time_ns += tfi.elapsed().as_nanos() as u64;
+        self.fwd_in_calls += 1;
+        let (aid, in_hdr, in_l3) = match out_in {
+            InboundOutcome::Deliver {
+                agent_id,
+                hdr,
+                l3_payload,
+            } => (agent_id, hdr, l3_payload),
+            other => panic!("expected InboundOutcome::Deliver, got {other:?}"),
+        };
         assert_eq!(aid, AgentId(AGENT_ID));
         let pkts = self.gro.ingest(aid.0, in_hdr, &in_l3, self.now_ns);
         self.deliver_gro_packets(pkts);
@@ -811,11 +877,7 @@ fn make_guest_stack(guest_arena: MockArenaView) -> SocketStack<VirtioNetAdapter<
 // Row 2 — LLM / Tool-Use Agent Loop
 // ============================================================================
 
-#[test]
-fn it09a_row2_llm_tool_use_agent_loop() {
-    let full = full_bench_mode();
-    let turns = if full { 20usize } else { 4usize };
-
+fn run_row2_once(turns: usize) -> (f64, f64, f64, usize, usize) {
     let layout = PoolLayout::new(32 + DEFAULT_LOG_BLOCKS + 256 + 32, DEFAULT_LOG_BLOCKS).unwrap();
     let mut fs = SnapFs::format(
         MemIo::new(layout.total_blocks()),
@@ -897,7 +959,8 @@ fn it09a_row2_llm_tool_use_agent_loop() {
             } else if !body.is_empty() {
                 rx_body.extend_from_slice(body);
                 *peer_ack = seq.wrapping_add(body.len() as u32);
-                let resp = br#"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{"ok":true}"#;
+                // Real HTTP/1.1 CRLF framing (not escaped literal `\r\n`).
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
                 let pkt = build_tcp_l4(
                     REMOTE_IP,
                     P0_EXT_IP,
@@ -955,6 +1018,9 @@ fn it09a_row2_llm_tool_use_agent_loop() {
         "TCP must connect"
     );
 
+    // Zero handshake counters so L3 forwarding metrics measure HTTP turns only.
+    p0.reset_counters();
+
     let req = b"POST /v1/messages HTTP/1.1\r\nHost: api.example\r\nContent-Length: 22\r\n\r\n{\"prompt\":\"run tests\"}";
     let mut rx_buf = [0u8; 256];
     let mut edit_total_ns = 0u64;
@@ -979,9 +1045,12 @@ fn it09a_row2_llm_tool_use_agent_loop() {
             );
             if let Ok(n) = stack.recv(sock, &mut rx_buf, RecvFlags::default()) {
                 if n > 0 {
-                    assert!(std::str::from_utf8(&rx_buf[..n])
-                        .unwrap()
-                        .contains("200 OK"));
+                    let text = std::str::from_utf8(&rx_buf[..n]).unwrap();
+                    let (hdrs, body) = text
+                        .split_once("\r\n\r\n")
+                        .expect("HTTP response must contain real CRLF header terminator");
+                    assert!(hdrs.starts_with("HTTP/1.1 200 OK\r\n"));
+                    assert_eq!(body, "{\"ok\":true}");
                     total_responses += 1;
                     got_resp = true;
                     break;
@@ -1000,24 +1069,66 @@ fn it09a_row2_llm_tool_use_agent_loop() {
         assert_eq!(rb, edit.as_bytes());
         edit_total_ns += te.elapsed().as_nanos() as u64;
     }
-    let loop_dur = t_loop.elapsed();
+    let loop_ms = t_loop.elapsed().as_secs_f64() * 1e3;
     assert_eq!(total_responses, turns);
     assert!(p0.dropped_tx.is_empty() && p0.dropped_fwd.is_empty());
+    assert!(
+        p0.fwd_out_calls >= turns && p0.fwd_in_calls >= turns,
+        "must measure both outbound ({}) and inbound ({}) L3 forwarding",
+        p0.fwd_out_calls,
+        p0.fwd_in_calls
+    );
 
-    let p0_fwd_us = (p0.fwd_time_ns as f64 / 1e3) / p0.fwd_calls.max(1) as f64;
     let avg_edit_us = (edit_total_ns as f64 / 1e3) / turns as f64;
-    let avg_turn_us = (loop_dur.as_secs_f64() * 1e6) / turns as f64;
+    let rtt_fwd_us = ((p0.fwd_out_time_ns + p0.fwd_in_time_ns) as f64 / 1e3) / turns as f64;
+    (
+        loop_ms,
+        avg_edit_us,
+        rtt_fwd_us,
+        p0.fwd_out_calls,
+        p0.fwd_in_calls,
+    )
+}
 
-    println!("=== IT09a Row 2: LLM / Tool-Use Agent Loop ===");
+#[test]
+fn it09a_row2_llm_tool_use_agent_loop() {
+    let full = full_bench_mode();
+    let turns = if full { 20usize } else { 4usize };
+    let (warmups, repeats) = sample_counts(full);
+
+    for _ in 0..warmups {
+        let _ = run_row2_once(turns);
+    }
+
+    let mut loop_ms_samples = Vec::with_capacity(repeats);
+    let mut edit_us_samples = Vec::with_capacity(repeats);
+    let mut fwd_us_samples = Vec::with_capacity(repeats);
+    let mut last_calls = (0, 0);
+
+    for _ in 0..repeats {
+        let (loop_ms, edit_us, rtt_fwd_us, out_c, in_c) = run_row2_once(turns);
+        loop_ms_samples.push(loop_ms);
+        edit_us_samples.push(edit_us);
+        fwd_us_samples.push(rtt_fwd_us);
+        last_calls = (out_c, in_c);
+    }
+
+    let (loop_med, loop_p95) = median_p95(&mut loop_ms_samples);
+    let (edit_med, edit_p95) = median_p95(&mut edit_us_samples);
+    let (fwd_med, fwd_p95) = median_p95(&mut fwd_us_samples);
+    let avg_turn_us = (loop_med * 1e3) / turns as f64;
+
+    println!("=== IT09a Row 2: LLM / Tool-Use Agent Loop (HTTP CRLF round-trip + SnapFS edit/fsync/readback) ===");
     println!(
-        "turns={turns} total_ms={:.3} avg_turn_us={avg_turn_us:.2} avg_fs_edit_fsync_us={avg_edit_us:.2} \
-         p0_l3_fwd_us_per_pkt={p0_fwd_us:.2} (fwd_calls={})",
-        loop_dur.as_secs_f64() * 1e3,
-        p0.fwd_calls
+        "samples={repeats} (warmup={warmups}) turns={turns} \
+         loop: med={loop_med:.3} p95={loop_p95:.3}ms (avg_turn={avg_turn_us:.2}us) | \
+         fs_edit_fsync: med={edit_med:.2} p95={edit_p95:.2}us | \
+         p0_l3_fwd_rtt_per_turn: med={fwd_med:.2} p95={fwd_p95:.2}us (out_calls={}, in_calls={})",
+        last_calls.0, last_calls.1
     );
     for rtt_ms in [10.0_f64, 50.0, 200.0] {
-        let pct = (p0_fwd_us / (rtt_ms * 1e3)) * 100.0;
-        println!("  vs sim_wan_rtt={rtt_ms:.0}ms: p0_l3_fwd_overhead={pct:.4}%");
+        let pct = (fwd_med / (rtt_ms * 1e3)) * 100.0;
+        println!("  vs sim_wan_rtt={rtt_ms:.0}ms: p0_l3_fwd_rtt_overhead={pct:.4}%");
     }
 }
 
@@ -1025,15 +1136,164 @@ fn it09a_row2_llm_tool_use_agent_loop() {
 // Row 3 — Build & Package Storms (batched MmuBatch + 16p fault-around vs unbatched)
 // ============================================================================
 
+fn run_row3_once(
+    bursts: usize,
+    exec_pages: usize,
+    fault_file_pages: usize,
+    fs: &mut SnapFs<MemIo>,
+    fds: &FDTable,
+    so_fd: i32,
+) -> (f64, f64, MmuCallStats, MmuCallStats) {
+    let total_untyped_pages = 512usize;
+    let ram_base = 0x0200_0000u64;
+    let ram_len = (total_untyped_pages as u64) * PAGE_SIZE;
+    let rx = ProtFlags::READ.union(ProtFlags::EXEC);
+    let va_exec = 0x0040_0000u64;
+    let va_so = 0x0080_0000u64;
+
+    // --- Batched path: real VmMapSet / mmap_file / resolve_file_page_fault (16p) / share_cow_into / teardown ---
+    let mut vm_b = CountingVmSpace::new(MockUserSpace::new(ram_base, ram_len as usize, 2048));
+    let mut alloc_b = FrameAllocator::new(ram_base, ram_len).unwrap();
+    let mut fcache_b = FilePageCache::new(128);
+    let mut fault_around_batches = 0usize;
+
+    let t_batched = WallInstant::now();
+    for _ in 0..bursts {
+        let mut parent = VmMapSet::new();
+        let mut child = VmMapSet::new();
+        // 1. Exec-like batched population (64 pages -> 1 MmuBatch).
+        let frames: Vec<_> = (0..exec_pages)
+            .map(|_| alloc_b.alloc_zeroed(&mut vm_b).unwrap())
+            .collect();
+        let ops: Vec<MmuOp> = frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| MmuOp::map(va_exec + (i as u64) * PAGE_SIZE, f.gpa(), rx))
+            .collect();
+        let prog = vm_b.map_batch(1, &ops).unwrap();
+        assert_eq!(prog.done as usize, exec_pages);
+        drop(frames);
+        // 2. mmap_file + 16-page fault-around (exact 4 batches of 16 pages per burst).
+        let _ = mmap_file(
+            &mut vm_b,
+            &mut alloc_b,
+            &mut parent,
+            fds,
+            1,
+            &MmapArgs {
+                addr: va_so,
+                len: (fault_file_pages as u64) * PAGE_SIZE,
+                prot: ProtFlags::READ,
+                flags: MmapFlags::PRIVATE | MmapFlags::FIXED,
+                fd: so_fd,
+                offset: 0,
+            },
+        )
+        .unwrap();
+        for chunk in (0..fault_file_pages).step_by(FAULT_AROUND_PAGES) {
+            let before = vm_b.stats.batch_op_lens.len();
+            resolve_file_page_fault(
+                &mut vm_b,
+                &mut alloc_b,
+                &mut parent,
+                &mut fcache_b,
+                fs,
+                1,
+                va_so + (chunk as u64) * PAGE_SIZE,
+                0,
+            )
+            .unwrap();
+            let added = &vm_b.stats.batch_op_lens[before..];
+            assert_eq!(
+                added.len(),
+                1,
+                "expected 1 MmuBatch per fault-around window"
+            );
+            assert_eq!(
+                added[0], FAULT_AROUND_PAGES,
+                "fault-around must map exactly {FAULT_AROUND_PAGES} pages per batch"
+            );
+            fault_around_batches += 1;
+        }
+        // 3. fork CoW share (read-only .so mapping: maps into child in 1 MmuBatch, zero parent protect).
+        parent
+            .share_cow_into(&mut vm_b, &mut alloc_b, 1, 2, &mut child)
+            .unwrap();
+        // 4. Child & parent teardown (bounded 64-page unmap calls).
+        child.teardown(&mut vm_b, &mut alloc_b, 2).unwrap();
+        parent.teardown(&mut vm_b, &mut alloc_b, 1).unwrap();
+        let _ = vm_b
+            .unmap(1, va_exec, (exec_pages as u64) * PAGE_SIZE)
+            .unwrap();
+        fcache_b.evict_all(&mut vm_b, &mut alloc_b).unwrap();
+        alloc_b = FrameAllocator::new(ram_base, ram_len).unwrap();
+    }
+    let batched_ms = t_batched.elapsed().as_secs_f64() * 1e3;
+    let batched_stats = vm_b.stats;
+    assert_eq!(
+        fault_around_batches,
+        bursts * (fault_file_pages / FAULT_AROUND_PAGES)
+    );
+    assert_eq!(batched_stats.protect_calls, 0);
+
+    // --- Like-for-like unbatched baseline: exact same page operations one page at a time ---
+    // (64 exec maps + 64 read-only .so maps + 64 child maps + 192 unmaps = 384 ops/burst;
+    //  no spurious protect calls since the .so mapping is already PROT_READ.)
+    let mut vm_u = CountingVmSpace::new(MockUserSpace::new(ram_base, ram_len as usize, 2048));
+    let t_unbatched = WallInstant::now();
+    for _ in 0..bursts {
+        for i in 0..exec_pages {
+            vm_u.map_untyped(
+                1,
+                va_exec + (i as u64) * PAGE_SIZE,
+                ram_base + (i as u64) * PAGE_SIZE,
+                rx,
+            )
+            .unwrap();
+        }
+        for i in 0..fault_file_pages {
+            vm_u.map_untyped(
+                1,
+                va_so + (i as u64) * PAGE_SIZE,
+                ram_base + ((exec_pages + i) as u64) * PAGE_SIZE,
+                ProtFlags::READ,
+            )
+            .unwrap();
+        }
+        for i in 0..fault_file_pages {
+            let va = va_so + (i as u64) * PAGE_SIZE;
+            let gpa = ram_base + ((exec_pages + i) as u64) * PAGE_SIZE;
+            vm_u.map_untyped(2, va, gpa, ProtFlags::READ).unwrap();
+        }
+        for i in 0..fault_file_pages {
+            let va = va_so + (i as u64) * PAGE_SIZE;
+            vm_u.unmap(2, va, PAGE_SIZE).unwrap();
+            vm_u.unmap(1, va, PAGE_SIZE).unwrap();
+        }
+        for i in 0..exec_pages {
+            vm_u.unmap(1, va_exec + (i as u64) * PAGE_SIZE, PAGE_SIZE)
+                .unwrap();
+        }
+    }
+    let unbatched_ms = t_unbatched.elapsed().as_secs_f64() * 1e3;
+    let unbatched_stats = vm_u.stats;
+
+    assert_eq!(batched_stats.map_batch_calls, (bursts * 6) as u64);
+    assert_eq!(batched_stats.unmap_calls, (bursts * 3) as u64);
+    assert_eq!(batched_stats.total_hypercalls(), (bursts * 9) as u64);
+    assert_eq!(unbatched_stats.protect_calls, 0);
+    assert_eq!(unbatched_stats.total_hypercalls(), (bursts * 384) as u64);
+
+    (batched_ms, unbatched_ms, batched_stats, unbatched_stats)
+}
+
 #[test]
 fn it09a_row3_build_fork_exec_mmu_batching() {
     let full = full_bench_mode();
     let bursts = if full { 16usize } else { 4usize };
+    let (warmups, repeats) = sample_counts(full);
     let exec_pages = 64usize; // 256 KiB ELF segment
-    let fault_file_pages = 64usize; // 256 KiB .so fault-around demo
-    let total_untyped_pages = 512usize;
-    let ram_base = 0x0200_0000u64;
-    let ram_len = (total_untyped_pages as u64) * PAGE_SIZE;
+    let fault_file_pages = 64usize; // 256 KiB .so fault-around (dense sequential best case)
 
     let layout = PoolLayout::new(32 + DEFAULT_LOG_BLOCKS + 256 + 32, DEFAULT_LOG_BLOCKS).unwrap();
     let mut fs = SnapFs::format(
@@ -1066,146 +1326,52 @@ fn it09a_row3_build_fork_exec_mmu_batching() {
         )
         .unwrap();
 
-    let rx = ProtFlags::READ.union(ProtFlags::EXEC);
-    let rw = ProtFlags::READ.union(ProtFlags::WRITE);
-    let va_exec = 0x0040_0000u64;
-    let va_so = 0x0080_0000u64;
-
-    // --- Batched path: real VmMapSet / mmap_file / resolve_file_page_fault (16p) / share_cow_into / teardown ---
-    let mut vm_b = CountingVmSpace::new(MockUserSpace::new(ram_base, ram_len as usize, 2048));
-    let mut alloc_b = FrameAllocator::new(ram_base, ram_len).unwrap();
-    let mut fcache_b = FilePageCache::new(128);
-
-    let t_batched = WallInstant::now();
-    for _ in 0..bursts {
-        let mut parent = VmMapSet::new();
-        let mut child = VmMapSet::new();
-        // 1. Exec-like batched population (64 pages -> 1 MmuBatch).
-        let frames: Vec<_> = (0..exec_pages)
-            .map(|_| alloc_b.alloc_zeroed(&mut vm_b).unwrap())
-            .collect();
-        let ops: Vec<MmuOp> = frames
-            .iter()
-            .enumerate()
-            .map(|(i, f)| MmuOp::map(va_exec + (i as u64) * PAGE_SIZE, f.gpa(), rx))
-            .collect();
-        let prog = vm_b.map_batch(1, &ops).unwrap();
-        assert_eq!(prog.done as usize, exec_pages);
-        drop(frames);
-        // 2. mmap_file + 16-page fault-around (4 faults cover 64 pages!).
-        let _ = mmap_file(
-            &mut vm_b,
-            &mut alloc_b,
-            &mut parent,
-            &fds,
-            1,
-            &MmapArgs {
-                addr: va_so,
-                len: (fault_file_pages as u64) * PAGE_SIZE,
-                prot: ProtFlags::READ,
-                flags: MmapFlags::PRIVATE | MmapFlags::FIXED,
-                fd: so_fd,
-                offset: 0,
-            },
-        )
-        .unwrap();
-        for chunk in (0..fault_file_pages).step_by(FAULT_AROUND_PAGES) {
-            resolve_file_page_fault(
-                &mut vm_b,
-                &mut alloc_b,
-                &mut parent,
-                &mut fcache_b,
-                &mut fs,
-                1,
-                va_so + (chunk as u64) * PAGE_SIZE,
-                0,
-            )
-            .unwrap();
-        }
-        // 3. fork CoW share (1 batch per ASID inside share_cow_into).
-        parent
-            .share_cow_into(&mut vm_b, &mut alloc_b, 1, 2, &mut child)
-            .unwrap();
-        // 4. Child & parent teardown (bounded 64-page unmap calls).
-        child.teardown(&mut vm_b, &mut alloc_b, 2).unwrap();
-        parent.teardown(&mut vm_b, &mut alloc_b, 1).unwrap();
-        let _ = vm_b
-            .unmap(1, va_exec, (exec_pages as u64) * PAGE_SIZE)
-            .unwrap();
-        fcache_b.evict_all(&mut vm_b, &mut alloc_b).unwrap();
-        alloc_b = FrameAllocator::new(ram_base, ram_len).unwrap();
+    for _ in 0..warmups {
+        let _ = run_row3_once(bursts, exec_pages, fault_file_pages, &mut fs, &fds, so_fd);
     }
-    let batched_dur = t_batched.elapsed();
-    let batched_stats = vm_b.stats;
 
-    // --- Unbatched baseline: single-page MmuMap / MmuProtect / single-page unmap ---
-    let mut vm_u = CountingVmSpace::new(MockUserSpace::new(ram_base, ram_len as usize, 2048));
-    let t_unbatched = WallInstant::now();
-    for _ in 0..bursts {
-        for i in 0..exec_pages {
-            vm_u.map_untyped(
-                1,
-                va_exec + (i as u64) * PAGE_SIZE,
-                ram_base + (i as u64) * PAGE_SIZE,
-                rx,
-            )
-            .unwrap();
-        }
-        for i in 0..fault_file_pages {
-            vm_u.map_untyped(
-                1,
-                va_so + (i as u64) * PAGE_SIZE,
-                ram_base + ((exec_pages + i) as u64) * PAGE_SIZE,
-                rw,
-            )
-            .unwrap();
-        }
-        for i in 0..fault_file_pages {
-            let va = va_so + (i as u64) * PAGE_SIZE;
-            let gpa = ram_base + ((exec_pages + i) as u64) * PAGE_SIZE;
-            vm_u.protect(1, va, gpa, ProtFlags::READ).unwrap();
-            vm_u.map_untyped(2, va, gpa, ProtFlags::READ).unwrap();
-        }
-        for i in 0..fault_file_pages {
-            let va = va_so + (i as u64) * PAGE_SIZE;
-            vm_u.unmap(2, va, PAGE_SIZE).unwrap();
-            vm_u.unmap(1, va, PAGE_SIZE).unwrap();
-        }
-        for i in 0..exec_pages {
-            vm_u.unmap(1, va_exec + (i as u64) * PAGE_SIZE, PAGE_SIZE)
-                .unwrap();
-        }
+    let mut b_ms = Vec::with_capacity(repeats);
+    let mut u_ms = Vec::with_capacity(repeats);
+    let mut last_b = None;
+    let mut last_u = None;
+
+    for _ in 0..repeats {
+        let (bm, um, bs, us) =
+            run_row3_once(bursts, exec_pages, fault_file_pages, &mut fs, &fds, so_fd);
+        b_ms.push(bm);
+        u_ms.push(um);
+        last_b = Some(bs);
+        last_u = Some(us);
     }
-    let unbatched_dur = t_unbatched.elapsed();
-    let unbatched_stats = vm_u.stats;
 
-    let reduction =
-        unbatched_stats.total_hypercalls() as f64 / batched_stats.total_hypercalls() as f64;
-    let wall_speedup = unbatched_dur.as_secs_f64() / batched_dur.as_secs_f64();
-    assert!(
-        reduction >= 10.0,
-        "expected >= 10x hypercall reduction from MmuBatch + 16p fault-around, got {reduction:.2}x"
-    );
+    let bs = last_b.unwrap();
+    let us = last_u.unwrap();
+    let (bm_med, bm_p95) = median_p95(&mut b_ms);
+    let (um_med, um_p95) = median_p95(&mut u_ms);
+    let reduction = us.total_hypercalls() as f64 / bs.total_hypercalls() as f64;
+    let wall_speedup = um_med / bm_med;
+    assert!((reduction - (384.0 / 9.0)).abs() < 0.01);
 
-    println!("=== IT09a Row 3: Build & Package Storms (fork/exec + MmuBatch + 16p fault-around vs unbatched) ===");
     println!(
-        "bursts={bursts} exec_pages={exec_pages} so_pages={fault_file_pages} \
+        "=== IT09a Row 3: Build & Package Storms (dense sequential best case, like-for-like) ==="
+    );
+    println!(
+        "samples={repeats} (warmup={warmups}) bursts={bursts} exec_pages={exec_pages} so_pages={fault_file_pages} \
          batched_hypercalls={} (batch={} unmap={} map={} prot={}) | \
          unbatched_hypercalls={} (map={} prot={} unmap={}) | reduction={reduction:.2}x",
-        batched_stats.total_hypercalls(),
-        batched_stats.map_batch_calls,
-        batched_stats.unmap_calls,
-        batched_stats.map_untyped_calls,
-        batched_stats.protect_calls,
-        unbatched_stats.total_hypercalls(),
-        unbatched_stats.map_untyped_calls,
-        unbatched_stats.protect_calls,
-        unbatched_stats.unmap_calls,
+        bs.total_hypercalls(),
+        bs.map_batch_calls,
+        bs.unmap_calls,
+        bs.map_untyped_calls,
+        bs.protect_calls,
+        us.total_hypercalls(),
+        us.map_untyped_calls,
+        us.protect_calls,
+        us.unmap_calls,
     );
     println!(
-        "  batched_ms={:.3} unbatched_ms={:.3} wall_speedup={wall_speedup:.2}x",
-        batched_dur.as_secs_f64() * 1e3,
-        unbatched_dur.as_secs_f64() * 1e3,
+        "  in_process_time (zero VM-exit/INVPCID): batched med={bm_med:.3} p95={bm_p95:.3}ms | \
+         unbatched med={um_med:.3} p95={um_p95:.3}ms | wall_speedup={wall_speedup:.2}x"
     );
 }
 
@@ -1214,7 +1380,10 @@ fn it09a_row3_build_fork_exec_mmu_batching() {
 // ============================================================================
 
 struct TcpBenchResult {
-    elapsed_secs: f64,
+    elapsed_ms: f64,
+    fwd_out_ms: f64,
+    submit_tx_ms: f64,
+    nic_seg_ms: f64,
     super_frames: usize,
     upstream_frames: usize,
     wire_segments: usize,
@@ -1238,18 +1407,18 @@ fn run_tcp_bulk_bench(tso_on: bool, payload: &[u8]) -> TcpBenchResult {
     let mut connected = false;
     let mut fin_received = false;
     let mut rx_buf = vec![0u8; payload.len()];
-    let mut rx_seen = vec![false; payload.len()];
-    let mut rx_unique = 0usize;
-    let mut wire_segments = 0usize;
+    let mut rx_contig = 0usize;
+    let mut ooo: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
 
     let mut pump = |stack: &mut SocketStack<_>, p0: &mut P0NetChain| {
         now_ns += 10_000;
         let _ = stack.poll(now_ns);
         let wire = p0.pump_tx();
+        let mut call_segs = 0usize;
         let mut need_ack = false;
         for eth in wire {
             assert!(eth.len() <= MAX_ETH_FRAME_LEN);
-            wire_segments += 1;
+            call_segs += 1;
             let l3 = &eth[ETH_HDR_LEN..];
             if l3[9] != IP_PROTO_TCP {
                 continue;
@@ -1297,21 +1466,30 @@ fn run_tcp_bulk_bench(tso_on: bool, payload: &[u8]) -> TcpBenchResult {
             if !body.is_empty() {
                 let rel = seq.wrapping_sub(base_seq) as usize;
                 let end = (rel + body.len()).min(rx_buf.len());
-                if rel < end {
-                    let slice = &body[..end - rel];
-                    rx_buf[rel..end].copy_from_slice(slice);
-                    for seen in &mut rx_seen[rel..end] {
-                        if !*seen {
-                            *seen = true;
-                            rx_unique += 1;
+                if rel <= rx_contig && end > rx_contig {
+                    let skip = rx_contig - rel;
+                    let take = end - rx_contig;
+                    rx_buf[rx_contig..rx_contig + take].copy_from_slice(&body[skip..skip + take]);
+                    rx_contig += take;
+                    // Drain any buffered out-of-order segments now contiguous.
+                    while let Some((&k, _)) = ooo.first_key_value() {
+                        if k > rx_contig {
+                            break;
+                        }
+                        let seg = ooo.pop_first().unwrap().1;
+                        let seg_end = (k + seg.len()).min(rx_buf.len());
+                        if seg_end > rx_contig {
+                            let s_skip = rx_contig - k;
+                            let s_take = seg_end - rx_contig;
+                            rx_buf[rx_contig..rx_contig + s_take]
+                                .copy_from_slice(&seg[s_skip..s_skip + s_take]);
+                            rx_contig += s_take;
                         }
                     }
+                    expected_seq = base_seq.wrapping_add(rx_contig as u32);
+                } else if rel > rx_contig && rel < rx_buf.len() {
+                    ooo.entry(rel).or_insert_with(|| body[..end - rel].to_vec());
                 }
-                let mut cur = expected_seq.wrapping_sub(base_seq) as usize;
-                while cur < rx_seen.len() && rx_seen[cur] {
-                    cur += 1;
-                }
-                expected_seq = base_seq.wrapping_add(cur as u32);
                 need_ack = true;
             }
             if (flags & TCP_FLAG_FIN) != 0 && !fin_received {
@@ -1344,11 +1522,11 @@ fn run_tcp_bulk_bench(tso_on: bool, payload: &[u8]) -> TcpBenchResult {
             ip_id = ip_id.wrapping_add(1);
             p0.inject_rx(&frame);
         }
-        (connected, fin_received, rx_unique)
+        (connected, fin_received, rx_contig, call_segs)
     };
 
     for _ in 0..32 {
-        let (is_conn, _, _) = pump(&mut stack, &mut p0);
+        let (is_conn, _, _, _) = pump(&mut stack, &mut p0);
         if is_conn
             && stack
                 .poll_readiness(sock)
@@ -1363,9 +1541,15 @@ fn run_tcp_bulk_bench(tso_on: bool, payload: &[u8]) -> TcpBenchResult {
         .unwrap()
         .contains(SocketReadiness::OUT));
 
+    // Snapshot / zero handshake counters right at `t0` so SYN/ACK frames do not
+    // inflate payload upstream frame counts or FPS.
+    p0.reset_counters();
+    let mut wire_segments = 0usize;
+
     let t0 = WallInstant::now();
     let mut sent = 0usize;
     let mut closed = false;
+    let mut done_cleanly = false;
     for _ in 0..20_000 {
         if sent < payload.len() {
             let chunk = &payload[sent..(sent + 32 * 1024).min(payload.len())];
@@ -1376,15 +1560,32 @@ fn run_tcp_bulk_bench(tso_on: bool, payload: &[u8]) -> TcpBenchResult {
             stack.close(sock).unwrap();
             closed = true;
         }
-        let (_, is_fin, got_len) = pump(&mut stack, &mut p0);
+        let (_, is_fin, got_len, call_segs) = pump(&mut stack, &mut p0);
+        wire_segments += call_segs;
         if is_fin && got_len == payload.len() {
+            done_cleanly = true;
             break;
         }
     }
-    let elapsed = t0.elapsed();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
 
+    assert!(
+        done_cleanly,
+        "TCP bulk transfer did not complete cleanly with FIN within poll budget (sent={sent}/{}, rx_contig={rx_contig}/{})",
+        payload.len(),
+        payload.len()
+    );
+    assert!(
+        fin_received,
+        "receiver must observe TCP FIN before timing stops"
+    );
     assert_eq!(sent, payload.len());
-    assert_eq!(rx_unique, payload.len(), "all bytes must arrive");
+    assert_eq!(
+        rx_contig,
+        payload.len(),
+        "all bytes must arrive contiguously"
+    );
+    assert!(ooo.is_empty(), "all out-of-order segments must drain");
     assert_eq!(rx_buf, payload, "byte-identical payload required");
     assert!(p0.dropped_tx.is_empty() && p0.dropped_fwd.is_empty());
 
@@ -1393,7 +1594,10 @@ fn run_tcp_bulk_bench(tso_on: bool, payload: &[u8]) -> TcpBenchResult {
     digest[..8].copy_from_slice(&h.to_le_bytes());
 
     TcpBenchResult {
-        elapsed_secs: elapsed.as_secs_f64(),
+        elapsed_ms,
+        fwd_out_ms: p0.fwd_out_time_ns as f64 / 1e6,
+        submit_tx_ms: p0.submit_tx_time_ns as f64 / 1e6,
+        nic_seg_ms: p0.nic_seg_time_ns as f64 / 1e6,
         super_frames: p0.tx_super_frames,
         upstream_frames: p0.tx_wire_frames,
         wire_segments,
@@ -1406,45 +1610,84 @@ fn run_tcp_bulk_bench(tso_on: bool, payload: &[u8]) -> TcpBenchResult {
 #[test]
 fn it09a_row6_intra_vpc_tcp_tso_on_vs_off() {
     let full = full_bench_mode();
+    let (warmups, repeats) = sample_counts(full);
     let payload_bytes = if full { 4 * 1024 * 1024 } else { 256 * 1024 };
     let payload: Vec<u8> = (0usize..payload_bytes)
         .map(|i| (i.wrapping_mul(37) ^ (i >> 8) ^ 0xA5) as u8)
         .collect();
 
-    let on = run_tcp_bulk_bench(true, &payload);
-    let off = run_tcp_bulk_bench(false, &payload);
+    for _ in 0..warmups {
+        let _ = run_tcp_bulk_bench(true, &payload);
+        let _ = run_tcp_bulk_bench(false, &payload);
+    }
 
-    assert_eq!(
-        on.digest, off.digest,
-        "TSO ON and TSO OFF must match byte-for-byte"
-    );
-    assert!(on.tso_passthrough > 0, "TSO ON must use Tso4PassThrough");
-    assert_eq!(on.sw_gso, 0, "TSO ON must not software-segment");
-    assert!(off.sw_gso > 0, "TSO OFF must use SwGsoTcp4");
-    assert_eq!(off.tso_passthrough, 0, "TSO OFF must not pass through TSO");
-    assert!(
-        off.upstream_frames > on.upstream_frames,
-        "TSO OFF must emit more upstream frames than TSO ON ({} vs {})",
-        off.upstream_frames,
-        on.upstream_frames
-    );
+    let mut on_e2e = Vec::with_capacity(repeats);
+    let mut on_fwd = Vec::with_capacity(repeats);
+    let mut on_sub = Vec::with_capacity(repeats);
+    let mut on_nic = Vec::with_capacity(repeats);
+    let mut off_e2e = Vec::with_capacity(repeats);
+    let mut off_fwd = Vec::with_capacity(repeats);
+    let mut off_sub = Vec::with_capacity(repeats);
+    let mut off_nic = Vec::with_capacity(repeats);
+    let mut last_on = None;
+    let mut last_off = None;
+
+    for _ in 0..repeats {
+        let on = run_tcp_bulk_bench(true, &payload);
+        let off = run_tcp_bulk_bench(false, &payload);
+        assert_eq!(
+            on.digest, off.digest,
+            "TSO ON and TSO OFF must match byte-for-byte"
+        );
+        assert!(on.tso_passthrough > 0, "TSO ON must use Tso4PassThrough");
+        assert_eq!(on.sw_gso, 0, "TSO ON must not software-segment");
+        assert!(off.sw_gso > 0, "TSO OFF must use SwGsoTcp4");
+        assert_eq!(off.tso_passthrough, 0, "TSO OFF must not pass through TSO");
+        assert!(
+            off.upstream_frames > on.upstream_frames,
+            "TSO OFF must emit more upstream frames than TSO ON ({} vs {})",
+            off.upstream_frames,
+            on.upstream_frames
+        );
+        on_e2e.push(on.elapsed_ms);
+        on_fwd.push(on.fwd_out_ms);
+        on_sub.push(on.submit_tx_ms);
+        on_nic.push(on.nic_seg_ms);
+        off_e2e.push(off.elapsed_ms);
+        off_fwd.push(off.fwd_out_ms);
+        off_sub.push(off.submit_tx_ms);
+        off_nic.push(off.nic_seg_ms);
+        last_on = Some(on);
+        last_off = Some(off);
+    }
+
+    let on = last_on.unwrap();
+    let off = last_off.unwrap();
+    let (on_e2e_m, on_e2e_p) = median_p95(&mut on_e2e);
+    let (on_fwd_m, _) = median_p95(&mut on_fwd);
+    let (on_sub_m, on_sub_p) = median_p95(&mut on_sub);
+    let (on_nic_m, _) = median_p95(&mut on_nic);
+    let (off_e2e_m, off_e2e_p) = median_p95(&mut off_e2e);
+    let (off_fwd_m, _) = median_p95(&mut off_fwd);
+    let (off_sub_m, off_sub_p) = median_p95(&mut off_sub);
+    let (off_nic_m, _) = median_p95(&mut off_nic);
 
     let mib = payload_bytes as f64 / (1024.0 * 1024.0);
-    let on_mib_s = mib / on.elapsed_secs;
-    let on_gbps = (payload_bytes as f64 * 8.0 / 1e9) / on.elapsed_secs;
-    let on_fps = on.upstream_frames as f64 / on.elapsed_secs;
+    let on_mib_s = mib / (on_e2e_m / 1e3);
+    let on_gbps = (payload_bytes as f64 * 8.0 / 1e9) / (on_e2e_m / 1e3);
+    let on_fps = on.upstream_frames as f64 / (on_e2e_m / 1e3);
+    let off_mib_s = mib / (off_e2e_m / 1e3);
+    let off_gbps = (payload_bytes as f64 * 8.0 / 1e9) / (off_e2e_m / 1e3);
+    let off_fps = off.upstream_frames as f64 / (off_e2e_m / 1e3);
 
-    let off_mib_s = mib / off.elapsed_secs;
-    let off_gbps = (payload_bytes as f64 * 8.0 / 1e9) / off.elapsed_secs;
-    let off_fps = off.upstream_frames as f64 / off.elapsed_secs;
-    let overhead_ratio = off.elapsed_secs / on.elapsed_secs;
-
-    println!("=== IT09a Row 6: High-Rate Intra-VPC TCP Bulk Transfer (MTU=1500, MSS=1460) ===");
+    println!("=== IT09a Row 6: High-Rate Intra-VPC TCP Bulk Transfer (MTU=1500, MSS=1460, post-handshake counters) ===");
     println!(
-        "  TSO_ON  (VIRTIO_NET_F_HOST_TSO4): payload={mib:.2}MiB elapsed={:.3}ms \
-         throughput={on_mib_s:.2} MiB/s ({on_gbps:.3} Gbps) super_frames={} upstream_frames={} \
-         wire_segs={} upstream_fps={on_fps:.0} tso_pass={} sw_gso={}",
-        on.elapsed_secs * 1e3,
+        "  samples={repeats} (warmup={warmups}) payload={mib:.2}MiB fin_verified=true byte_identical=true"
+    );
+    println!(
+        "  TSO_ON  (HOST_TSO4): e2e med={on_e2e_m:.3} p95={on_e2e_p:.3}ms ({on_mib_s:.2} MiB/s, {on_gbps:.3} Gbps) | \
+         p0_fwd={on_fwd_m:.3}ms p0_submit_tx med={on_sub_m:.3} p95={on_sub_p:.3}ms mock_nic={on_nic_m:.3}ms | \
+         super={} upstream={} wire_segs={} fps={on_fps:.0} tso_pass={} sw_gso={}",
         on.super_frames,
         on.upstream_frames,
         on.wire_segments,
@@ -1452,10 +1695,9 @@ fn it09a_row6_intra_vpc_tcp_tso_on_vs_off() {
         on.sw_gso
     );
     println!(
-        "  TSO_OFF (sw segment <= 1460B):    payload={mib:.2}MiB elapsed={:.3}ms \
-         throughput={off_mib_s:.2} MiB/s ({off_gbps:.3} Gbps) super_frames={} upstream_frames={} \
-         wire_segs={} upstream_fps={off_fps:.0} tso_pass={} sw_gso={}",
-        off.elapsed_secs * 1e3,
+        "  TSO_OFF (SW seg):    e2e med={off_e2e_m:.3} p95={off_e2e_p:.3}ms ({off_mib_s:.2} MiB/s, {off_gbps:.3} Gbps) | \
+         p0_fwd={off_fwd_m:.3}ms p0_submit_tx med={off_sub_m:.3} p95={off_sub_p:.3}ms mock_nic={off_nic_m:.3}ms | \
+         super={} upstream={} wire_segs={} fps={off_fps:.0} tso_pass={} sw_gso={}",
         off.super_frames,
         off.upstream_frames,
         off.wire_segments,
@@ -1463,7 +1705,9 @@ fn it09a_row6_intra_vpc_tcp_tso_on_vs_off() {
         off.sw_gso
     );
     println!(
-        "  TSO_OFF / TSO_ON time ratio={overhead_ratio:.2}x | upstream frame ratio={:.2}x | byte_identical=true",
+        "  ratios (TSO_OFF / TSO_ON): e2e={:.2}x p0_submit_tx={:.2}x upstream_frames={:.2}x",
+        off_e2e_m / on_e2e_m,
+        off_sub_m / on_sub_m,
         off.upstream_frames as f64 / on.upstream_frames as f64
     );
 }

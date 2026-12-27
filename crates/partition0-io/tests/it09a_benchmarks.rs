@@ -27,7 +27,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::Instant as WallInstant;
 
 use ed25519_dalek::{Signer as _, SigningKey as Ed25519DalekSigningKey};
@@ -35,7 +36,7 @@ use frame_api::{P0Frame, UntypedSliceOps};
 use frame_mock::p0_mock::{MockArenaView, MockP0Frame};
 use hv_abi::{
     snap_ctrl_g2p_slot_offset, BounceIoComp, BounceIoOp, HvStatus, SnapAck, SnapCommitAckNotice,
-    EV_VIRTIO_BLK, STATIC_DMA_ARENA_SIZE, VIRTIO_BLK_DATA, VIRTIO_BLK_RING,
+    EV_VIRTIO_BLK, VIRTIO_BLK_DATA, VIRTIO_BLK_RING,
 };
 use partition0_io::{
     base64_encode, hex_encode, seeded_crypto_provider, sign_aws_sigv4, volume_crypto, AgentId,
@@ -77,6 +78,28 @@ fn full_bench_mode() -> bool {
     std::env::var("SKYUOS_BENCH_FULL")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
+}
+
+fn sample_counts(full: bool) -> (usize, usize) {
+    if full {
+        (1, 9) // 1 warmup + 9 measured samples
+    } else {
+        (1, 3) // fast debug CI
+    }
+}
+
+fn median_p95(samples: &mut [f64]) -> (f64, f64) {
+    assert!(!samples.is_empty());
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let n = samples.len();
+    let median = if n % 2 == 1 {
+        samples[n / 2]
+    } else {
+        0.5 * (samples[n / 2 - 1] + samples[n / 2])
+    };
+    let p95_idx = ((n as f64) * 0.95).ceil() as usize;
+    let p95 = samples[p95_idx.saturating_sub(1).min(n - 1)];
+    (median, p95)
 }
 
 // ============================================================================
@@ -258,108 +281,114 @@ impl GuestBlkRing {
     }
 }
 
-#[test]
-fn it09a_row4_cloud_block_fsync_group_commit() {
-    let full = full_bench_mode();
-    let rounds = if full { 8usize } else { 2usize };
-    let writes_per_agent_per_round = if full { 4usize } else { 2usize };
-    let total_sectors = (ROW4_AGENT_COUNT as u64) * ROW4_VOLUME_SECTORS;
+struct Row4Worker {
+    frame: MockP0Frame,
+    ctx: WorkerContext,
+    backends: Vec<BlkBackend>,
+    guests: Vec<GuestBlkRing>,
+    harvester: BlockHarvester<FixedKeyTestProvider>,
+    staging: MockArenaView,
+    staging_base: u64,
+    platter: Vec<u8>,
+    upstream_writes: usize,
+    upstream_flushes: usize,
+    guest_writes: usize,
+    guest_flushes: usize,
+    sweeps: usize,
+    completed_total: usize,
+}
 
-    let partition_ids: Vec<u16> = (1..=ROW4_AGENT_COUNT as u16).collect();
-    const {
-        assert!(ROW4_ARENA_LEN <= STATIC_DMA_ARENA_SIZE);
-    }
-    let mut frame = MockP0Frame::with_partition_ids(0, &partition_ids, ROW4_ARENA_LEN)
-        .expect("64-agent MockP0Frame");
-    let mut ctx = WorkerContext::new(0, partition_ids.clone()).expect("WorkerContext");
+impl Row4Worker {
+    fn new(worker_id: u16, partition_ids: Vec<u16>, upstream_dev_id: u16) -> Self {
+        let total_sectors = (partition_ids.len() as u64) * ROW4_VOLUME_SECTORS;
+        let frame = MockP0Frame::with_partition_ids(worker_id, &partition_ids, ROW4_ARENA_LEN)
+            .expect("worker MockP0Frame");
+        let ctx = WorkerContext::new(worker_id, partition_ids.clone()).expect("WorkerContext");
+        let mut dek = [0x5Au8; 32];
+        dek[0] = worker_id as u8;
+        let keys = FixedKeyTestProvider::new(dek).expect("FixedKeyTestProvider");
+        let mut extents = Vec::with_capacity(partition_ids.len());
+        let mut backends = Vec::with_capacity(partition_ids.len());
+        let mut guests = Vec::with_capacity(partition_ids.len());
 
-    let keys = FixedKeyTestProvider::new([0x5Au8; 32]).expect("FixedKeyTestProvider");
-    let mut extents = Vec::with_capacity(ROW4_AGENT_COUNT);
-    let mut backends = Vec::with_capacity(ROW4_AGENT_COUNT);
-    let mut guests = Vec::with_capacity(ROW4_AGENT_COUNT);
-
-    for (i, &pid) in partition_ids.iter().enumerate() {
-        let start_sector = (i as u64) * ROW4_VOLUME_SECTORS;
-        let extent = VolumeExtent::new(ROW4_UPSTREAM_DEV_ID, start_sector, ROW4_VOLUME_SECTORS)
-            .expect("extent");
-        extents.push((pid, extent));
-        let arena = frame.clone_agent_arena(pid).expect("agent arena");
-        let ring =
-            DeviceSplitRing::new(pid, EV_VIRTIO_BLK, VIRTIO_BLK_RING.offset, VIRTIO_BLK_DATA)
-                .expect("device ring");
-        backends.push(BlkBackend::new(ring, extent).expect("blk backend"));
-        guests.push(GuestBlkRing::new(arena));
-    }
-
-    let volume_table = VolumeTable::new(extents).expect("volume table");
-    let crypto = VolumeCrypto::new(keys);
-    let harv_cfg = HarvesterConfig {
-        per_agent_budget: 16,
-        ..Default::default()
-    };
-    let mut harvester = BlockHarvester::new(volume_table, crypto, harv_cfg).expect("harvester");
-    let mut up_cfg =
-        UpstreamBlkConfig::new(ROW4_UPSTREAM_DEV_ID, VIRTIO_BLK_F_FLUSH, total_sectors);
-    up_cfg.max_in_flight_descs = QUEUE_SIZE;
-    let upstream = UpstreamBlkDriver::attach(up_cfg).expect("upstream");
-    harvester.add_device(upstream).expect("add device");
-    for &pid in &partition_ids {
-        harvester.bind_volume(pid, pid as u64).expect("bind");
-    }
-
-    let payload = vec![0xA5u8; VIRTIO_BLK_BLOCK_SIZE];
-    let staging = frame.clone_staging_view();
-    let staging_base = frame.bounce_staging_range().base;
-    let mut platter = vec![0u8; (total_sectors as usize) * VIRTIO_BLK_SECTOR_SIZE];
-    let mut upstream_writes = 0usize;
-    let mut upstream_flushes = 0usize;
-    let mut guest_writes = 0usize;
-    let mut guest_flushes = 0usize;
-    let mut sweep_count = 0usize;
-    let mut completed_total = 0usize;
-
-    let t0 = WallInstant::now();
-    for r in 0..rounds {
-        // Phase A: all 64 agents submit their 4 KiB writes before flushing.
-        for (i, guest) in guests.iter_mut().enumerate() {
-            for w in 0..writes_per_agent_per_round {
-                let blk_lba = ((r * writes_per_agent_per_round + w) as u64) % ROW4_VOLUME_BLOCKS;
-                let mut blk = payload.clone();
-                blk[0] = (i as u8).wrapping_add(r as u8);
-                blk[1] = w as u8;
-                guest.submit_write_4k(blk_lba * 8, &blk);
-                guest_writes += 1;
-            }
+        for (i, &pid) in partition_ids.iter().enumerate() {
+            let start_sector = (i as u64) * ROW4_VOLUME_SECTORS;
+            let extent = VolumeExtent::new(upstream_dev_id, start_sector, ROW4_VOLUME_SECTORS)
+                .expect("extent");
+            extents.push((pid, extent));
+            let arena = frame.clone_agent_arena(pid).expect("agent arena");
+            let ring =
+                DeviceSplitRing::new(pid, EV_VIRTIO_BLK, VIRTIO_BLK_RING.offset, VIRTIO_BLK_DATA)
+                    .expect("device ring");
+            backends.push(BlkBackend::new(ring, extent).expect("blk backend"));
+            guests.push(GuestBlkRing::new(arena));
         }
-        // Harvest and complete all covered writes so the subsequent FLUSHes cover them.
+
+        let volume_table = VolumeTable::new(extents).expect("volume table");
+        let crypto = VolumeCrypto::new(keys);
+        let harv_cfg = HarvesterConfig {
+            per_agent_budget: 16,
+            ..Default::default()
+        };
+        let mut harvester = BlockHarvester::new(volume_table, crypto, harv_cfg).expect("harvester");
+        let mut up_cfg = UpstreamBlkConfig::new(upstream_dev_id, VIRTIO_BLK_F_FLUSH, total_sectors);
+        up_cfg.max_in_flight_descs = QUEUE_SIZE;
+        let upstream = UpstreamBlkDriver::attach(up_cfg).expect("upstream");
+        harvester.add_device(upstream).expect("add device");
+        for &pid in &partition_ids {
+            harvester.bind_volume(pid, pid as u64).expect("bind");
+        }
+        let staging = frame.clone_staging_view();
+        let staging_base = frame.bounce_staging_range().base;
+        let platter = vec![0u8; (total_sectors as usize) * VIRTIO_BLK_SECTOR_SIZE];
+
+        Self {
+            frame,
+            ctx,
+            backends,
+            guests,
+            harvester,
+            staging,
+            staging_base,
+            platter,
+            upstream_writes: 0,
+            upstream_flushes: 0,
+            guest_writes: 0,
+            guest_flushes: 0,
+            sweeps: 0,
+            completed_total: 0,
+        }
+    }
+
+    fn drain_writes(&mut self) {
         loop {
-            harvester
-                .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            self.harvester
+                .harvest_sweep(&mut self.ctx, &mut self.frame, &mut self.backends)
                 .expect("harvest writes");
-            sweep_count += 1;
-            let descs = std::mem::take(&mut frame.submitted_bounce_io);
+            self.sweeps += 1;
+            let descs = std::mem::take(&mut self.frame.submitted_bounce_io);
             let mut progressed = !descs.is_empty();
             for desc in descs {
                 match desc.op {
                     x if x == BounceIoOp::Write as u16 => {
-                        upstream_writes += 1;
+                        self.upstream_writes += 1;
                         let off = (desc.lba as usize) * VIRTIO_BLK_SECTOR_SIZE;
                         let len = desc.len as usize;
-                        staging
+                        self.staging
                             .read_bytes(
-                                (desc.buf_gpa - staging_base) as usize,
-                                &mut platter[off..off + len],
+                                (desc.buf_gpa - self.staging_base) as usize,
+                                &mut self.platter[off..off + len],
                             )
                             .unwrap();
-                        frame.bounce_completions.push_back(BounceIoComp {
+                        self.frame.bounce_completions.push_back(BounceIoComp {
                             req_id: desc.req_id,
                             status: HvStatus::Ok as u32,
                             bytes_done: desc.len,
                         });
                     }
                     x if x == BounceIoOp::Flush as u16 => {
-                        upstream_flushes += 1;
-                        frame.bounce_completions.push_back(BounceIoComp {
+                        self.upstream_flushes += 1;
+                        self.frame.bounce_completions.push_back(BounceIoComp {
                             req_id: desc.req_id,
                             status: HvStatus::Ok as u32,
                             bytes_done: 0,
@@ -368,173 +397,333 @@ fn it09a_row4_cloud_block_fsync_group_commit() {
                     other => panic!("unexpected bounce op {other}"),
                 }
             }
-            for guest in &mut guests {
+            for guest in &mut self.guests {
                 let d = guest.drain_completions();
                 if d > 0 {
                     progressed = true;
-                    completed_total += d;
+                    self.completed_total += d;
                 }
             }
-            if !progressed && guests.iter().all(|g| g.pending_heads.is_empty()) {
+            if !progressed && self.guests.iter().all(|g| g.pending_heads.is_empty()) {
                 break;
             }
         }
+    }
 
-        // Phase B: all 64 agents submit FLUSH simultaneously (group-commit coalescing!).
-        for guest in &mut guests {
-            guest.submit_flush();
-            guest_flushes += 1;
-        }
+    fn drain_flushes(&mut self) {
         loop {
-            harvester
-                .harvest_sweep(&mut ctx, &mut frame, &mut backends)
+            self.harvester
+                .harvest_sweep(&mut self.ctx, &mut self.frame, &mut self.backends)
                 .expect("harvest flushes");
-            sweep_count += 1;
-            let descs = std::mem::take(&mut frame.submitted_bounce_io);
+            self.sweeps += 1;
+            let descs = std::mem::take(&mut self.frame.submitted_bounce_io);
             let mut progressed = !descs.is_empty();
             for desc in descs {
                 assert_eq!(desc.op, BounceIoOp::Flush as u16);
-                upstream_flushes += 1;
-                frame.bounce_completions.push_back(BounceIoComp {
+                self.upstream_flushes += 1;
+                self.frame.bounce_completions.push_back(BounceIoComp {
                     req_id: desc.req_id,
                     status: HvStatus::Ok as u32,
                     bytes_done: 0,
                 });
             }
-            for guest in &mut guests {
+            for guest in &mut self.guests {
                 let d = guest.drain_completions();
                 if d > 0 {
                     progressed = true;
-                    completed_total += d;
+                    self.completed_total += d;
                 }
             }
-            if !progressed && guests.iter().all(|g| g.pending_heads.is_empty()) {
+            if !progressed && self.guests.iter().all(|g| g.pending_heads.is_empty()) {
                 break;
             }
         }
     }
-    let elapsed = t0.elapsed();
+}
 
-    assert_eq!(completed_total, guest_writes + guest_flushes);
-    assert_eq!(upstream_writes, guest_writes);
-    assert!(upstream_flushes > 0);
-    assert!(
-        upstream_flushes < guest_flushes,
-        "group-commit must coalesce 64 concurrent flushes ({upstream_flushes} < {guest_flushes})"
-    );
-    let coalescing_ratio = guest_flushes as f64 / upstream_flushes as f64;
-    let total_bytes = guest_writes * VIRTIO_BLK_BLOCK_SIZE;
-    let cpu_mib_s = (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
-    let cpu_us_per_write = (elapsed.as_secs_f64() * 1e6) / guest_writes as f64;
+fn run_row4_once(rounds: usize, writes_per_agent_per_round: usize) -> (f64, [Row4Worker; 2]) {
+    // Follow StaticPartitionMap::reference_64_agent_layout assignment:
+    // p0_worker_id = (partition_id - 1) % 2 (32 agents per independent worker, disjoint extents).
+    let w0_pids: Vec<u16> = (1..=ROW4_AGENT_COUNT as u16)
+        .filter(|pid| (pid - 1) % 2 == 0)
+        .collect();
+    let w1_pids: Vec<u16> = (1..=ROW4_AGENT_COUNT as u16)
+        .filter(|pid| (pid - 1) % 2 == 1)
+        .collect();
+    assert_eq!(w0_pids.len(), 32);
+    assert_eq!(w1_pids.len(), 32);
 
-    println!("=== IT09a Row 4: Cloud Networked Block I/O (64 agents, fsync group-commit) ===");
+    let mut workers = [
+        Row4Worker::new(0, w0_pids, ROW4_UPSTREAM_DEV_ID),
+        Row4Worker::new(1, w1_pids, ROW4_UPSTREAM_DEV_ID + 1),
+    ];
+    let payload = vec![0xA5u8; VIRTIO_BLK_BLOCK_SIZE];
+
+    let t0 = WallInstant::now();
+    for r in 0..rounds {
+        for (wi, worker) in workers.iter_mut().enumerate() {
+            for (i, guest) in worker.guests.iter_mut().enumerate() {
+                for w in 0..writes_per_agent_per_round {
+                    let blk_lba =
+                        ((r * writes_per_agent_per_round + w) as u64) % ROW4_VOLUME_BLOCKS;
+                    let mut blk = payload.clone();
+                    blk[0] = ((wi * 32 + i) as u8).wrapping_add(r as u8);
+                    blk[1] = w as u8;
+                    guest.submit_write_4k(blk_lba * 8, &blk);
+                    worker.guest_writes += 1;
+                }
+            }
+            worker.drain_writes();
+        }
+        for worker in &mut workers {
+            for guest in &mut worker.guests {
+                guest.submit_flush();
+                worker.guest_flushes += 1;
+            }
+            worker.drain_flushes();
+        }
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    (elapsed_ms, workers)
+}
+
+#[test]
+fn it09a_row4_cloud_block_fsync_group_commit() {
+    let full = full_bench_mode();
+    let rounds = if full { 8usize } else { 2usize };
+    let writes_per_agent_per_round = if full { 4usize } else { 2usize };
+    let (warmups, repeats) = sample_counts(full);
+    let expected_guest_writes_per_worker = 32 * rounds * writes_per_agent_per_round;
+    let expected_guest_flushes_per_worker = 32 * rounds;
+    let expected_upstream_flushes_per_worker = rounds;
+
+    for _ in 0..warmups {
+        let _ = run_row4_once(rounds, writes_per_agent_per_round);
+    }
+
+    let mut elapsed_samples = Vec::with_capacity(repeats);
+    let mut last_workers = None;
+    for _ in 0..repeats {
+        let (ms, workers) = run_row4_once(rounds, writes_per_agent_per_round);
+        for w in &workers {
+            assert_eq!(w.guest_writes, expected_guest_writes_per_worker);
+            assert_eq!(w.upstream_writes, expected_guest_writes_per_worker);
+            assert_eq!(w.guest_flushes, expected_guest_flushes_per_worker);
+            assert_eq!(
+                w.upstream_flushes, expected_upstream_flushes_per_worker,
+                "each independent worker must emit exactly 1 upstream flush per round"
+            );
+            assert_eq!(w.completed_total, w.guest_writes + w.guest_flushes);
+        }
+        elapsed_samples.push(ms);
+        last_workers = Some(workers);
+    }
+
+    let workers = last_workers.unwrap();
+    let (med_ms, p95_ms) = median_p95(&mut elapsed_samples);
+    let agg_guest_writes: usize = workers.iter().map(|w| w.guest_writes).sum();
+    let agg_guest_flushes: usize = workers.iter().map(|w| w.guest_flushes).sum();
+    let agg_upstream_flushes: usize = workers.iter().map(|w| w.upstream_flushes).sum();
+    let agg_sweeps: usize = workers.iter().map(|w| w.sweeps).sum();
+    let max_worker_flushes = workers.iter().map(|w| w.upstream_flushes).max().unwrap();
+
+    assert_eq!(agg_guest_writes, 64 * rounds * writes_per_agent_per_round);
+    assert_eq!(agg_guest_flushes, 64 * rounds);
+    assert_eq!(agg_upstream_flushes, 2 * rounds);
+
+    let per_worker_ratio =
+        expected_guest_flushes_per_worker as f64 / expected_upstream_flushes_per_worker as f64;
+    let agg_ratio = agg_guest_flushes as f64 / agg_upstream_flushes as f64;
+    assert!((per_worker_ratio - 32.0).abs() < f64::EPSILON);
+    assert!((agg_ratio - 32.0).abs() < f64::EPSILON);
+
+    let total_bytes = agg_guest_writes * VIRTIO_BLK_BLOCK_SIZE;
+    let cpu_mib_s = (total_bytes as f64 / (1024.0 * 1024.0)) / (med_ms / 1e3);
+    let cpu_us_per_write = (med_ms * 1e3) / agg_guest_writes as f64;
+
+    println!("=== IT09a Row 4: Cloud Networked Block I/O (64 agents, 2 independent P0 workers × 32, §7.3 map) ===");
     println!(
-        "agents={ROW4_AGENT_COUNT} rounds={rounds} guest_writes={guest_writes} guest_flushes={guest_flushes} \
-         upstream_writes={upstream_writes} upstream_flushes={upstream_flushes} sweeps={sweep_count} \
-         dual_check={}",
-        volume_crypto::dual_check_enabled()
+        "samples={repeats} (warmup={warmups}) rounds={rounds} dual_check={} \
+         per_worker: writes={} guest_flushes={} upstream_flushes={} ratio={per_worker_ratio:.2}x",
+        volume_crypto::dual_check_enabled(),
+        expected_guest_writes_per_worker,
+        expected_guest_flushes_per_worker,
+        expected_upstream_flushes_per_worker,
     );
     println!(
-        "coalescing_ratio={coalescing_ratio:.2}x (guest_flushes / upstream_flushes) \
-         elapsed_ms={:.3} cpu_mib_s={cpu_mib_s:.2} cpu_us_per_4k_write={cpu_us_per_write:.2}",
-        elapsed.as_secs_f64() * 1e3
+        "aggregate: guest_writes={agg_guest_writes} guest_flushes={agg_guest_flushes} \
+         upstream_flushes={agg_upstream_flushes} sweeps={agg_sweeps} coalescing_ratio={agg_ratio:.2}x"
+    );
+    println!(
+        "measured_cpu (no-op RAM backing): median_ms={med_ms:.3} p95_ms={p95_ms:.3} \
+         cpu_mib_s={cpu_mib_s:.2} cpu_us_per_4k_write={cpu_us_per_write:.2}"
+    );
+    println!(
+        "analytical_cloud_rtt_model (NOT measured; assumes sequential per-agent vs coalesced):"
     );
     for rtt_ms in [0.5_f64, 1.0, 2.0] {
-        let uncoalesced_ms = (guest_flushes as f64) * rtt_ms;
-        let coalesced_ms = (upstream_flushes as f64) * rtt_ms + elapsed.as_secs_f64() * 1e3;
+        let uncoalesced_ms = (agg_guest_flushes as f64) * rtt_ms;
+        let coalesced_overlapped_ms = (max_worker_flushes as f64) * rtt_ms + med_ms;
+        let coalesced_serial_ms = (agg_upstream_flushes as f64) * rtt_ms + med_ms;
         println!(
-            "  sim_flush_rtt={rtt_ms:.1}ms: uncoalesced_total={uncoalesced_ms:.1}ms \
-             coalesced_total={coalesced_ms:.1}ms speedup={:.2}x",
-            uncoalesced_ms / coalesced_ms
+            "  rtt={rtt_ms:.1}ms: uncoalesced={uncoalesced_ms:.1}ms \
+             coalesced_2w_overlapped={coalesced_overlapped_ms:.1}ms ({:.2}x) \
+             coalesced_2w_serial={coalesced_serial_ms:.1}ms ({:.2}x)",
+            uncoalesced_ms / coalesced_overlapped_ms,
+            uncoalesced_ms / coalesced_serial_ms
         );
     }
 }
 
 // ============================================================================
-// Row 5 — Local NVMe Bulk Writes (VolumeCrypto, 1 vs 2 P0 workers)
+// Row 5 — Cipher-Only Microbenchmark (VolumeCrypto, symmetric 1 vs 2 workers)
 // ============================================================================
 
-fn run_volume_crypto_worker(
-    worker_id: u64,
-    blocks: usize,
-    seed: u8,
-) -> (usize, std::time::Duration, u8) {
-    let mut dek = [0u8; 32];
-    dek[0] = seed;
-    dek[1] = 0x3C;
-    let vol_id = 100 + worker_id;
-    let keys = FixedKeyTestProvider::new(dek).expect("FixedKeyTestProvider");
-    let mut crypto = VolumeCrypto::new(keys);
-    let mut guard = crypto.open_volume(vol_id).expect("open_volume");
+/// Identical barrier-synchronized harness for both 1-worker and 2-worker runs.
+/// Setup happens before `start.wait()`; timing stops at `end.wait()` strictly
+/// after every worker completes its encryption loop. Every worker then decrypts
+/// its **entire** timed ciphertext buffer back to `original` outside the timer.
+fn run_volume_crypto_symmetric(
+    num_workers: usize,
+    blocks_per_worker: usize,
+) -> (usize, f64, usize) {
+    let chunk_blocks = 16usize.min(blocks_per_worker);
+    let buf_len = blocks_per_worker * VIRTIO_BLK_BLOCK_SIZE;
+    let start = Arc::new(Barrier::new(num_workers + 1));
+    let end = Arc::new(Barrier::new(num_workers + 1));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
 
-    // 64 KiB (16 × 4 KiB) chunk mirrors batched harvester sweeps.
-    let chunk_blocks = 16usize.min(blocks);
-    let mut buf = vec![0x5Au8; chunk_blocks * VIRTIO_BLK_BLOCK_SIZE];
-    for (i, b) in buf.iter_mut().enumerate() {
-        *b = (i as u8).wrapping_mul(31).wrapping_add(seed);
-    }
-    let original = buf.clone();
+    let (elapsed_ms, total_bytes) = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(num_workers);
+        for w in 0..num_workers {
+            let start = Arc::clone(&start);
+            let end = Arc::clone(&end);
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            handles.push(s.spawn(move || {
+                let seed = 0x11u8.wrapping_add((w as u8) * 0x11);
+                let mut dek = [0u8; 32];
+                dek[0] = seed;
+                dek[1] = 0x3C;
+                let vol_id = 100 + w as u64;
+                let keys = FixedKeyTestProvider::new(dek).expect("FixedKeyTestProvider");
+                let mut crypto = VolumeCrypto::new(keys);
+                let mut guard = crypto.open_volume(vol_id).expect("open_volume");
 
-    let t0 = WallInstant::now();
-    let mut done = 0usize;
-    let mut lba = 0u64;
-    while done < blocks {
-        let n = (blocks - done).min(chunk_blocks);
-        let slice = &mut buf[..n * VIRTIO_BLK_BLOCK_SIZE];
-        guard.encrypt_blocks(lba, slice).expect("encrypt_blocks");
-        lba += n as u64;
-        done += n;
-    }
-    let elapsed = t0.elapsed();
+                let mut timed_buf = vec![0x5Au8; buf_len];
+                for (i, b) in timed_buf.iter_mut().enumerate() {
+                    *b = (i as u8).wrapping_mul(31).wrapping_add(seed);
+                }
+                let original = timed_buf.clone();
 
-    // Verify correctness by decrypting the last chunk back through the full LBA chain.
-    let mut check = original.clone();
-    guard.encrypt_blocks(0, &mut check).expect("verify enc");
-    assert_ne!(check, original);
-    guard.decrypt_blocks(0, &mut check).expect("verify dec");
-    assert_eq!(check, original);
+                // Wait for all workers and main timer to release simultaneously.
+                start.wait();
+                let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                max_active.fetch_max(cur, Ordering::AcqRel);
 
-    (done * VIRTIO_BLK_BLOCK_SIZE, elapsed, buf[0])
+                let mut offset = 0usize;
+                let mut lba = 0u64;
+                while offset < blocks_per_worker {
+                    let n = (blocks_per_worker - offset).min(chunk_blocks);
+                    let byte_off = offset * VIRTIO_BLK_BLOCK_SIZE;
+                    let byte_len = n * VIRTIO_BLK_BLOCK_SIZE;
+                    guard
+                        .encrypt_blocks(lba, &mut timed_buf[byte_off..byte_off + byte_len])
+                        .expect("encrypt_blocks");
+                    lba += n as u64;
+                    offset += n;
+                }
+
+                active.fetch_sub(1, Ordering::AcqRel);
+                end.wait();
+
+                // Verify the **entire** timed ciphertext buffer outside the timer
+                // so any skipped chunk causes an immediate failure.
+                assert_ne!(timed_buf, original);
+                let mut check_off = 0usize;
+                let mut check_lba = 0u64;
+                while check_off < blocks_per_worker {
+                    let n = (blocks_per_worker - check_off).min(chunk_blocks);
+                    let byte_off = check_off * VIRTIO_BLK_BLOCK_SIZE;
+                    let byte_len = n * VIRTIO_BLK_BLOCK_SIZE;
+                    guard
+                        .decrypt_blocks(check_lba, &mut timed_buf[byte_off..byte_off + byte_len])
+                        .expect("decrypt_blocks");
+                    check_lba += n as u64;
+                    check_off += n;
+                }
+                assert_eq!(timed_buf, original, "full timed buffer decrypt mismatch");
+                buf_len
+            }));
+        }
+
+        start.wait();
+        let t0 = WallInstant::now();
+        end.wait();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let mut bytes = 0usize;
+        for h in handles {
+            bytes += h.join().unwrap();
+        }
+        (elapsed_ms, bytes)
+    });
+
+    (total_bytes, elapsed_ms, max_active.load(Ordering::Acquire))
 }
 
 #[test]
 fn it09a_row5_volume_crypto_1_vs_2_workers() {
     let full = full_bench_mode();
-    // Full: 16 MiB per worker (32 MiB total for 2 workers) — solid release measurement.
     let blocks_per_worker = if full { 4096usize } else { 128usize };
+    let (warmups, repeats) = sample_counts(full);
 
-    let (bytes_1w, dur_1w, sink1) = run_volume_crypto_worker(0, blocks_per_worker, 0x11);
-    let mib_s_1w = (bytes_1w as f64 / (1024.0 * 1024.0)) / dur_1w.as_secs_f64();
-    let us_per_blk_1w = (dur_1w.as_secs_f64() * 1e6) / blocks_per_worker as f64;
+    for _ in 0..warmups {
+        let _ = run_volume_crypto_symmetric(1, blocks_per_worker);
+        let _ = run_volume_crypto_symmetric(2, blocks_per_worker);
+    }
 
-    let t2 = WallInstant::now();
-    let (res0, res1) = std::thread::scope(|s| {
-        let h0 = s.spawn(|| run_volume_crypto_worker(0, blocks_per_worker, 0x11));
-        let h1 = s.spawn(|| run_volume_crypto_worker(1, blocks_per_worker, 0x22));
-        (h0.join().unwrap(), h1.join().unwrap())
-    });
-    let dur_2w = t2.elapsed();
-    let bytes_2w = res0.0 + res1.0;
-    let total_blocks_2w = 2 * blocks_per_worker;
-    let mib_s_2w = (bytes_2w as f64 / (1024.0 * 1024.0)) / dur_2w.as_secs_f64();
-    let us_per_blk_2w = (dur_2w.as_secs_f64() * 1e6) / total_blocks_2w as f64;
-    let scaling = mib_s_2w / mib_s_1w;
+    let mut mib_1w = Vec::with_capacity(repeats);
+    let mut ms_1w = Vec::with_capacity(repeats);
+    let mut mib_2w = Vec::with_capacity(repeats);
+    let mut ms_2w = Vec::with_capacity(repeats);
+    let mut peak_active_2w = 0usize;
 
-    assert_ne!(sink1, 0xFF); // keep optimizer honest
-    assert!(bytes_2w == 2 * bytes_1w);
+    for _ in 0..repeats {
+        let (b1, t1, max1) = run_volume_crypto_symmetric(1, blocks_per_worker);
+        assert_eq!(max1, 1);
+        mib_1w.push((b1 as f64 / (1024.0 * 1024.0)) / (t1 / 1e3));
+        ms_1w.push(t1);
+
+        let (b2, t2, max2) = run_volume_crypto_symmetric(2, blocks_per_worker);
+        assert_eq!(b2, 2 * b1);
+        peak_active_2w = peak_active_2w.max(max2);
+        mib_2w.push((b2 as f64 / (1024.0 * 1024.0)) / (t2 / 1e3));
+        ms_2w.push(t2);
+    }
+    assert_eq!(
+        peak_active_2w, 2,
+        "2-worker run must execute both workers concurrently"
+    );
+
+    let (med_mib_1w, p95_mib_1w) = median_p95(&mut mib_1w);
+    let (med_ms_1w, p95_ms_1w) = median_p95(&mut ms_1w);
+    let (med_mib_2w, p95_mib_2w) = median_p95(&mut mib_2w);
+    let (med_ms_2w, p95_ms_2w) = median_p95(&mut ms_2w);
+    let us_blk_1w = (med_ms_1w * 1e3) / blocks_per_worker as f64;
+    let us_blk_2w = (med_ms_2w * 1e3) / (2 * blocks_per_worker) as f64;
+    let scaling = med_mib_2w / med_mib_1w;
 
     println!(
-        "=== IT09a Row 5: VolumeCrypto XTS-AES-256 (dual_check={}) ===",
+        "=== IT09a Row 5: VolumeCrypto XTS-AES-256 cipher-only (dual_check={}, NOT NVMe I/O) ===",
         volume_crypto::dual_check_enabled()
     );
     println!(
-        "blocks_per_worker={blocks_per_worker} (4 KiB/blk, chunk=16 blks) \
-         1w: {:.2} MiB/s ({us_per_blk_1w:.2} us/blk, {:.2} ms) | \
-         2w: {:.2} MiB/s ({us_per_blk_2w:.2} us/blk, {:.2} ms) | scaling={scaling:.2}x",
-        mib_s_1w,
-        dur_1w.as_secs_f64() * 1e3,
-        mib_s_2w,
-        dur_2w.as_secs_f64() * 1e3,
+        "samples={repeats} (warmup={warmups}) blocks_per_worker={blocks_per_worker} (4 KiB/blk, chunk=16, symmetric Barrier) \
+         1w: med={med_mib_1w:.2} p95={p95_mib_1w:.2} MiB/s ({us_blk_1w:.2} us/blk, med={med_ms_1w:.2} p95={p95_ms_1w:.2} ms) | \
+         2w: med={med_mib_2w:.2} p95={p95_mib_2w:.2} MiB/s ({us_blk_2w:.2} us/blk, med={med_ms_2w:.2} p95={p95_ms_2w:.2} ms) | \
+         scaling={scaling:.2}x peak_active_2w={peak_active_2w}"
     );
 }
 
@@ -1347,15 +1536,46 @@ fn write_g2p_ack(arena: &MockArenaView, slot_idx: u32, ack: &SnapAck) -> u32 {
     off as u32
 }
 
-#[test]
-fn it09a_row7_checkpoint_s3_tls_and_pin() {
-    let full = full_bench_mode();
-    let full_payload_bytes = if full { 64 * 1024 } else { 12 * 1024 };
-    let inc_payload_bytes = if full { 8 * 1024 } else { 4 * 1024 };
+fn fill_incompressible(buf: &mut [u8], mut seed: u64) {
+    for b in buf {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        *b = (seed >> 32) as u8;
+    }
+}
 
-    let bundle = make_s3_cert_bundle();
+struct Row7Sample {
+    full_pause_ms: f64,
+    full_upload_ms: f64,
+    full_pin_tick_ms: f64,
+    full_enq_tick_confirm_ms: f64,
+    inc_pause_ms: f64,
+    inc_upload_ms: f64,
+    inc_pin_tick_ms: f64,
+    inc_enq_tick_confirm_ms: f64,
+    pin64_tick_ms: f64,
+    full_bytes_uploaded: usize,
+    inc_bytes_uploaded: usize,
+    puts: usize,
+    multipart_init: usize,
+    multipart_parts: usize,
+    multipart_complete: usize,
+    gets: usize,
+    heads: usize,
+    sigv4_verified: usize,
+    total_bytes_uploaded: usize,
+    multipart_threshold: usize,
+    multipart_part_size: usize,
+}
+
+fn run_row7_once(
+    bundle: &EdCertBundle,
+    full_payload_bytes: usize,
+    inc_payload_bytes: usize,
+) -> Row7Sample {
     let s3_state = Arc::new(Mutex::new(S3MockState::default()));
-    let server = TlsS3Server::new(&bundle, Arc::clone(&s3_state));
+    let server = TlsS3Server::new(bundle, Arc::clone(&s3_state));
     let mut roots = RootCertStore::empty();
     roots.add(bundle.ca_cert.clone()).unwrap();
     let seed = ck_seed(55);
@@ -1376,6 +1596,8 @@ fn it09a_row7_checkpoint_s3_tls_and_pin() {
     .unwrap();
     let tls_cfg = P0TlsConfig::new(roots, seeded_crypto_provider(&seed).unwrap()).unwrap();
     let creds = AwsCredentials::new(CK_S3_ACCESS, CK_S3_SECRET).unwrap();
+    // Production default S3Config (5 MiB multipart threshold & 5 MiB part size,
+    // allow_non_standard_part_sizes = false).
     let mut s3_cfg = S3Config::new(
         CK_S3_HOST,
         CK_SERVER_IP,
@@ -1385,15 +1607,20 @@ fn it09a_row7_checkpoint_s3_tls_and_pin() {
         CK_MIN_UNIX,
     )
     .unwrap();
-    // Force real multipart upload path on packfiles > 4 KiB.
-    s3_cfg.multipart_threshold = 4 * 1024;
-    s3_cfg.multipart_part_size = 2 * 1024;
-    s3_cfg.allow_non_standard_part_sizes = true;
     s3_cfg.max_retries = 2;
+    let multipart_threshold = s3_cfg.multipart_threshold;
+    let multipart_part_size = s3_cfg.multipart_part_size;
+    assert_eq!(
+        multipart_threshold,
+        partition0_io::DEFAULT_S3_MULTIPART_THRESHOLD
+    );
+    assert_eq!(multipart_part_size, partition0_io::DEFAULT_S3_PART_SIZE);
+    assert!(!s3_cfg.allow_non_standard_part_sizes);
+
     let mut s3_store =
         S3ObjectStore::new(s3_cfg, ep, tls_cfg, LoopbackS3Driver { server, now_ns: 0 }).unwrap();
 
-    // Shared SnapFS + Streamer + Publisher + MockCoordinator (explicitly mock!)
+    // Shared SnapFS (RAM disk with no-op flush) + Streamer + Publisher + MockCoordinator.
     let layout = PoolLayout::new(32 + DEFAULT_LOG_BLOCKS + 256 + 32, DEFAULT_LOG_BLOCKS).unwrap();
     let tenant = TenantId::new("tenant-it09a").unwrap();
     let prefix = "ckpt/it09a";
@@ -1417,15 +1644,8 @@ fn it09a_row7_checkpoint_s3_tls_and_pin() {
         now_ns: 2_000,
     };
     let h = fs.create(fs.root(), b"state.bin", attrs).unwrap();
-    // Incompressible deterministic bytes so LZ4 packfile reliably exceeds multipart_threshold.
     let mut payload = vec![0u8; full_payload_bytes];
-    let mut prng = 0x9E37_79B9_7F4A_7C15u64;
-    for b in &mut payload {
-        prng ^= prng << 13;
-        prng ^= prng >> 7;
-        prng ^= prng << 17;
-        *b = (prng >> 32) as u8;
-    }
+    fill_incompressible(&mut payload, 0x9E37_79B9_7F4A_7C15);
     fs.write(h, 0, &payload, 2_500).unwrap();
     let _ = fs.fsync(h, 3_000).unwrap();
 
@@ -1448,7 +1668,7 @@ fn it09a_row7_checkpoint_s3_tls_and_pin() {
     coord.seed_lineage(lineage, None, 1, inst_key).unwrap();
     let mut batcher = PinBatcher::with_config(PinBatcherConfig::default()).unwrap();
 
-    // --- 7a: Single-agent FULL checkpoint ---
+    // --- 7a: Single-agent FULL checkpoint (64 KiB incompressible) ---
     let t_pause_full = WallInstant::now();
     let CheckpointAck::Committed { ack: ack_full, .. } = fs
         .checkpoint_for_send_with_step(&mut step, 4_000, true)
@@ -1457,8 +1677,9 @@ fn it09a_row7_checkpoint_s3_tls_and_pin() {
         panic!("expected committed full ack");
     };
     let off_full = write_g2p_ack(frame.agent_arena(1).unwrap(), 0, &ack_full);
-    let full_pause = t_pause_full.elapsed();
+    let full_pause_ms = t_pause_full.elapsed().as_secs_f64() * 1e3;
 
+    let bytes_before_full = s3_state.lock().unwrap().bytes_uploaded;
     let t_upload_full = WallInstant::now();
     let arena = frame.agent_arena(1).unwrap().clone();
     let mut inj = P0FrameEventInjector(&mut frame);
@@ -1482,17 +1703,21 @@ fn it09a_row7_checkpoint_s3_tls_and_pin() {
     let pub_full = publisher
         .publish_staged(&mut s3_store, &staged_full, &meta_full)
         .unwrap();
-    let full_upload = t_upload_full.elapsed();
+    let full_upload_ms = t_upload_full.elapsed().as_secs_f64() * 1e3;
+    let full_bytes_uploaded = s3_state.lock().unwrap().bytes_uploaded - bytes_before_full;
 
-    let t_pin_full = WallInstant::now();
+    // Split pin stages cleanly: tick-only vs enqueue+tick+confirm.
+    let t_enq_full = WallInstant::now();
     batcher.enqueue(&pub_full).unwrap();
+    let t_tick_full = WallInstant::now();
     let tick_full = batcher.tick(&mut coord, &session, 100);
+    let full_pin_tick_ms = t_tick_full.elapsed().as_secs_f64() * 1e3;
     assert!(tick_full.rpc_error.is_none(), "{:?}", tick_full.rpc_error);
     assert_eq!(tick_full.confirmed.len(), 1);
     streamer
         .confirm_staged_pin(&staged_full, pub_full.manifest_id)
         .unwrap();
-    let full_pin = t_pin_full.elapsed();
+    let full_enq_tick_confirm_ms = t_enq_full.elapsed().as_secs_f64() * 1e3;
 
     // Verify S3 GET/HEAD integrity headers through live TLS 1.3 SigV4.
     let manifest_key = pub_full.manifest_ref.key.clone();
@@ -1501,10 +1726,9 @@ fn it09a_row7_checkpoint_s3_tls_and_pin() {
     let got = s3_store.get_object(&manifest_key).unwrap();
     assert!(!got.is_empty());
 
-    // --- 7b: Single-agent INCREMENTAL checkpoint ---
-    let delta: Vec<u8> = (0usize..inc_payload_bytes)
-        .map(|i| (i.wrapping_mul(29) ^ 0xC3) as u8)
-        .collect();
+    // --- 7b: Single-agent INCREMENTAL checkpoint (incompressible 8 KiB delta) ---
+    let mut delta = vec![0u8; inc_payload_bytes];
+    fill_incompressible(&mut delta, 0xD1B5_4A32_D192_ED03);
     fs.write(h, 0, &delta, 5_000).unwrap();
     let _ = fs.fsync(h, 5_500).unwrap();
 
@@ -1516,8 +1740,9 @@ fn it09a_row7_checkpoint_s3_tls_and_pin() {
         panic!("expected committed inc ack");
     };
     let off_inc = write_g2p_ack(frame.agent_arena(1).unwrap(), 1, &ack_inc);
-    let inc_pause = t_pause_inc.elapsed();
+    let inc_pause_ms = t_pause_inc.elapsed().as_secs_f64() * 1e3;
 
+    let bytes_before_inc = s3_state.lock().unwrap().bytes_uploaded;
     let t_upload_inc = WallInstant::now();
     let mut inj2 = P0FrameEventInjector(&mut frame);
     let staged_inc = streamer
@@ -1544,19 +1769,26 @@ fn it09a_row7_checkpoint_s3_tls_and_pin() {
     let pub_inc = publisher
         .publish_staged(&mut s3_store, &staged_inc, &meta_inc)
         .unwrap();
-    let inc_upload = t_upload_inc.elapsed();
+    let inc_upload_ms = t_upload_inc.elapsed().as_secs_f64() * 1e3;
+    let inc_bytes_uploaded = s3_state.lock().unwrap().bytes_uploaded - bytes_before_inc;
+    assert!(
+        inc_bytes_uploaded >= inc_payload_bytes,
+        "incompressible incremental upload ({inc_bytes_uploaded}B) must carry full {inc_payload_bytes}B delta"
+    );
 
-    let t_pin_inc = WallInstant::now();
+    let t_enq_inc = WallInstant::now();
     batcher.enqueue(&pub_inc).unwrap();
+    let t_tick_inc = WallInstant::now();
     let tick_inc = batcher.tick(&mut coord, &session, 200);
+    let inc_pin_tick_ms = t_tick_inc.elapsed().as_secs_f64() * 1e3;
     assert!(tick_inc.rpc_error.is_none(), "{:?}", tick_inc.rpc_error);
     assert_eq!(tick_inc.confirmed.len(), 1);
     streamer
         .confirm_staged_pin(&staged_inc, pub_inc.manifest_id)
         .unwrap();
-    let inc_pin = t_pin_inc.elapsed();
+    let inc_enq_tick_confirm_ms = t_enq_inc.elapsed().as_secs_f64() * 1e3;
 
-    // --- 7c: 64-agent batched PinRoots round (explicitly MockCoordinator) ---
+    // --- 7c: 64-agent batched PinRoots tick-only round (MockCoordinator) ---
     let mut coord64 = MockCoordinator::new();
     let mut batcher64 = PinBatcher::with_config(PinBatcherConfig::default()).unwrap();
     for i in 1..=64u16 {
@@ -1601,46 +1833,121 @@ fn it09a_row7_checkpoint_s3_tls_and_pin() {
     }
     let t_pin64 = WallInstant::now();
     let tick64 = batcher64.tick(&mut coord64, &session, 300);
-    let pin64_dur = t_pin64.elapsed();
+    let pin64_tick_ms = t_pin64.elapsed().as_secs_f64() * 1e3;
     assert!(tick64.rpc_error.is_none(), "{:?}", tick64.rpc_error);
     assert_eq!(tick64.confirmed.len(), 64);
 
     let s3_stats = s3_state.lock().unwrap();
     assert!(s3_stats.sigv4_verified >= 6);
-    assert!(
-        s3_stats.multipart_completes >= 1,
-        "expected multipart S3 upload"
-    );
     assert!(s3_stats.get_count >= 1 && s3_stats.head_count >= 1);
 
-    println!("=== IT09a Row 7: Sub-Minute Agent Checkpoint (SnapFS + CK10 S3 TLS 1.3 + MockCoordinator) ===");
+    Row7Sample {
+        full_pause_ms,
+        full_upload_ms,
+        full_pin_tick_ms,
+        full_enq_tick_confirm_ms,
+        inc_pause_ms,
+        inc_upload_ms,
+        inc_pin_tick_ms,
+        inc_enq_tick_confirm_ms,
+        pin64_tick_ms,
+        full_bytes_uploaded,
+        inc_bytes_uploaded,
+        puts: s3_stats.put_count,
+        multipart_init: s3_stats.multipart_initiates,
+        multipart_parts: s3_stats.multipart_parts,
+        multipart_complete: s3_stats.multipart_completes,
+        gets: s3_stats.get_count,
+        heads: s3_stats.head_count,
+        sigv4_verified: s3_stats.sigv4_verified,
+        total_bytes_uploaded: s3_stats.bytes_uploaded,
+        multipart_threshold,
+        multipart_part_size,
+    }
+}
+
+#[test]
+fn it09a_row7_checkpoint_s3_tls_and_pin() {
+    let full = full_bench_mode();
+    let full_payload_bytes = if full { 64 * 1024 } else { 12 * 1024 };
+    let inc_payload_bytes = if full { 8 * 1024 } else { 4 * 1024 };
+    let (warmups, repeats) = sample_counts(full);
+    let bundle = make_s3_cert_bundle();
+
+    for _ in 0..warmups {
+        let _ = run_row7_once(&bundle, full_payload_bytes, inc_payload_bytes);
+    }
+
+    let mut fp = Vec::with_capacity(repeats);
+    let mut fu = Vec::with_capacity(repeats);
+    let mut fpt = Vec::with_capacity(repeats);
+    let mut fetc = Vec::with_capacity(repeats);
+    let mut ip = Vec::with_capacity(repeats);
+    let mut iu = Vec::with_capacity(repeats);
+    let mut ipt = Vec::with_capacity(repeats);
+    let mut ietc = Vec::with_capacity(repeats);
+    let mut p64 = Vec::with_capacity(repeats);
+    let mut last = None;
+
+    for _ in 0..repeats {
+        let s = run_row7_once(&bundle, full_payload_bytes, inc_payload_bytes);
+        fp.push(s.full_pause_ms);
+        fu.push(s.full_upload_ms);
+        fpt.push(s.full_pin_tick_ms);
+        fetc.push(s.full_enq_tick_confirm_ms);
+        ip.push(s.inc_pause_ms);
+        iu.push(s.inc_upload_ms);
+        ipt.push(s.inc_pin_tick_ms);
+        ietc.push(s.inc_enq_tick_confirm_ms);
+        p64.push(s.pin64_tick_ms);
+        last = Some(s);
+    }
+
+    let last = last.unwrap();
+    let (fp_m, fp_p) = median_p95(&mut fp);
+    let (fu_m, fu_p) = median_p95(&mut fu);
+    let (fpt_m, fpt_p) = median_p95(&mut fpt);
+    let (fetc_m, fetc_p) = median_p95(&mut fetc);
+    let (ip_m, ip_p) = median_p95(&mut ip);
+    let (iu_m, iu_p) = median_p95(&mut iu);
+    let (ipt_m, ipt_p) = median_p95(&mut ipt);
+    let (ietc_m, ietc_p) = median_p95(&mut ietc);
+    let (p64_m, p64_p) = median_p95(&mut p64);
+
+    println!("=== IT09a Row 7: Sub-Minute Agent Checkpoint (RAM disk no-op flush + in-process mock S3 TLS 1.3 + MockCoordinator) ===");
     println!(
-        "s3_tls13: puts={} multipart_init={} multipart_parts={} multipart_complete={} \
-         gets={} heads={} sigv4_verified={} bytes_uploaded={}",
-        s3_stats.put_count,
-        s3_stats.multipart_initiates,
-        s3_stats.multipart_parts,
-        s3_stats.multipart_completes,
-        s3_stats.get_count,
-        s3_stats.head_count,
-        s3_stats.sigv4_verified,
-        s3_stats.bytes_uploaded
+        "samples={repeats} (warmup={warmups}) s3_defaults: multipart_threshold={}B part_size={}B \
+         puts={} multipart_init={} multipart_parts={} multipart_complete={} gets={} heads={} \
+         sigv4_verified={} bytes_uploaded={} (full={}B, inc={}B)",
+        last.multipart_threshold,
+        last.multipart_part_size,
+        last.puts,
+        last.multipart_init,
+        last.multipart_parts,
+        last.multipart_complete,
+        last.gets,
+        last.heads,
+        last.sigv4_verified,
+        last.total_bytes_uploaded,
+        last.full_bytes_uploaded,
+        last.inc_bytes_uploaded
     );
     println!(
-        "  full ({full_payload_bytes}B): guest_pause={:.3}ms s3_upload={:.3}ms pin_mock_coord={:.3}ms",
-        full_pause.as_secs_f64() * 1e3,
-        full_upload.as_secs_f64() * 1e3,
-        full_pin.as_secs_f64() * 1e3
+        "  full ({full_payload_bytes}B incompressible): \
+         guest_pause med={fp_m:.3} p95={fp_p:.3}ms | \
+         s3_upload_mock med={fu_m:.3} p95={fu_p:.3}ms | \
+         pin_tick_mock med={fpt_m:.3} p95={fpt_p:.3}ms | \
+         enqueue_tick_confirm_mock med={fetc_m:.3} p95={fetc_p:.3}ms"
     );
     println!(
-        "  incremental ({inc_payload_bytes}B): guest_pause={:.3}ms s3_upload={:.3}ms pin_mock_coord={:.3}ms",
-        inc_pause.as_secs_f64() * 1e3,
-        inc_upload.as_secs_f64() * 1e3,
-        inc_pin.as_secs_f64() * 1e3
+        "  incremental ({inc_payload_bytes}B incompressible delta): \
+         guest_pause med={ip_m:.3} p95={ip_p:.3}ms | \
+         s3_upload_mock med={iu_m:.3} p95={iu_p:.3}ms | \
+         pin_tick_mock med={ipt_m:.3} p95={ipt_p:.3}ms | \
+         enqueue_tick_confirm_mock med={ietc_m:.3} p95={ietc_p:.3}ms"
     );
     println!(
-        "  64-agent batched PinRoots (mock-coordinator): pin_mock_coord={:.3}ms (pinned={})",
-        pin64_dur.as_secs_f64() * 1e3,
-        tick64.confirmed.len()
+        "  64-agent batched PinRoots (mock-coordinator, tick-only): \
+         pin_tick_mock med={p64_m:.3} p95={p64_p:.3}ms (pinned=64)"
     );
 }
