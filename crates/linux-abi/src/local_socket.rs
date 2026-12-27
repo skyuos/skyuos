@@ -269,6 +269,13 @@ impl LocalSock {
     }
 }
 
+/// Maximum queued datagrams per local `SOCK_DGRAM` socket (prevents zero-length dgram OOM).
+pub const LOCAL_MAX_DGRAMS: usize = 64;
+/// Fixed per-datagram accounting charge (bytes) covering tuple/Vec metadata.
+pub const LOCAL_DGRAM_OVERHEAD: usize = 64;
+/// Global memory cap (bytes) across all queued local datagrams.
+pub const LOCAL_TOTAL_MEM_CAP: usize = 2 * 1024 * 1024;
+
 /// Pure in-kernel table for `AF_UNIX` `socketpair` and `127.0.0.1` loopback TCP/UDP sockets.
 #[derive(Debug)]
 pub struct LocalSocketState {
@@ -278,6 +285,7 @@ pub struct LocalSocketState {
     tcp_listeners: BTreeMap<u16, SocketHandleId>,
     udp_bindings: BTreeMap<u16, SocketHandleId>,
     dirty: Vec<SocketHandleId>,
+    total_dgram_mem: usize,
 }
 
 impl Default for LocalSocketState {
@@ -296,6 +304,7 @@ impl LocalSocketState {
             tcp_listeners: BTreeMap::new(),
             udp_bindings: BTreeMap::new(),
             dirty: Vec::new(),
+            total_dgram_mem: 0,
         }
     }
 
@@ -440,12 +449,12 @@ impl LocalSocketState {
             return Err(SocketError::AddressNotAvailable);
         }
         let key = LocalSock::key_of(handle);
-        let (domain, sock_type, already_bound) = {
+        let (domain, sock_type, already_bound, reuse_addr) = {
             let s = self
                 .sockets
                 .get(&key)
                 .ok_or(SocketError::BadFileDescriptor)?;
-            (s.domain, s.sock_type, s.local_addr.is_some())
+            (s.domain, s.sock_type, s.local_addr.is_some(), s.reuse_addr)
         };
         if domain != AF_INET {
             return Err(SocketError::InvalidArgument);
@@ -458,6 +467,18 @@ impl LocalSocketState {
         } else {
             let used = if sock_type == SOCK_STREAM {
                 self.tcp_listeners.contains_key(&addr.port)
+                    || self.sockets.iter().any(|(&k, other)| {
+                        k != key
+                            && other.domain == AF_INET
+                            && other.sock_type == SOCK_STREAM
+                            && other.local_addr.is_some_and(|la| {
+                                la.port == addr.port
+                                    && (la.ip == addr.ip
+                                        || la.ip == [0, 0, 0, 0]
+                                        || addr.ip == [0, 0, 0, 0])
+                                    && !(reuse_addr && other.reuse_addr && !other.listening)
+                            })
+                    })
             } else {
                 self.udp_bindings.contains_key(&addr.port)
             };
@@ -730,14 +751,19 @@ impl LocalSocketState {
                     .ok_or(SocketError::ConnectionRefused)?;
                 (target, src)
             };
+            let charge = data.len().saturating_add(LOCAL_DGRAM_OVERHEAD);
             let target = self
                 .sockets
                 .get_mut(&LocalSock::key_of(target_h))
                 .ok_or(SocketError::ConnectionRefused)?;
-            if target.rx_bytes.saturating_add(data.len()) > LOCAL_BUF_CAP {
+            if target.rx_dgram.len() >= LOCAL_MAX_DGRAMS
+                || target.rx_bytes.saturating_add(data.len()) > LOCAL_BUF_CAP
+                || self.total_dgram_mem.saturating_add(charge) > LOCAL_TOTAL_MEM_CAP
+            {
                 return Err(SocketError::WouldBlock);
             }
             target.rx_bytes = target.rx_bytes.saturating_add(data.len());
+            self.total_dgram_mem = self.total_dgram_mem.saturating_add(charge);
             target.rx_dgram.push_back((src_addr, data.to_vec()));
             self.mark_dirty(target_h);
             Ok(data.len())
@@ -796,6 +822,9 @@ impl LocalSocketState {
                     let popped = s.rx_dgram.pop_front();
                     if let Some((_, ref p)) = popped {
                         s.rx_bytes = s.rx_bytes.saturating_sub(p.len());
+                        self.total_dgram_mem = self
+                            .total_dgram_mem
+                            .saturating_sub(p.len().saturating_add(LOCAL_DGRAM_OVERHEAD));
                     }
                     popped
                 }) else {
@@ -859,6 +888,11 @@ impl LocalSocketState {
     /// Closes a local socket, unregisters any port binding, and notifies its peer with EOF/HUP.
     pub fn close(&mut self, handle: SocketHandleId) -> Option<SocketHandleId> {
         let s = self.sockets.remove(&LocalSock::key_of(handle))?;
+        for (_, p) in &s.rx_dgram {
+            self.total_dgram_mem = self
+                .total_dgram_mem
+                .saturating_sub(p.len().saturating_add(LOCAL_DGRAM_OVERHEAD));
+        }
         if let Some(la) = s.local_addr {
             if s.sock_type == SOCK_DGRAM {
                 if self.udp_bindings.get(&la.port) == Some(&handle) {

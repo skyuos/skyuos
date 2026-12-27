@@ -5080,7 +5080,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let fd = args.args[0] as i32;
                 let buf_va = args.args[1];
                 let len = usize::try_from(args.args[2]).map_err(|_| Errno::EINVAL)?;
-                self.ensure_readable(frame, as_id, asid, buf_va, len)?;
                 let kind = self
                     .procs
                     .fd_table(fd_id)
@@ -5088,6 +5087,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     .0
                     .get(fd)?
                     .kind;
+                self.ensure_readable(frame, as_id, asid, buf_va, len)?;
                 let n = match kind {
                     OfdKind::Stdout | OfdKind::Stderr => {
                         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -5423,6 +5423,20 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     .0
                     .get(fd)?
                     .kind;
+                if !(0..=1024).contains(&iovcnt) {
+                    return Err(Errno::EINVAL);
+                }
+                if iovcnt > 0 {
+                    let iov_bytes = (iovcnt as usize).saturating_mul(16);
+                    self.ensure_readable(frame, as_id, asid, iov_va, iov_bytes)?;
+                    let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                    for iov in &iovs {
+                        let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
+                        if l > 0 {
+                            self.ensure_readable(frame, as_id, asid, iov.iov_base, l)?;
+                        }
+                    }
+                }
                 let n = match kind {
                     OfdKind::Stdout | OfdKind::Stderr => {
                         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -5802,8 +5816,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let stx_flags = args.args[2] as u32;
                 crate::file_syscalls::validate_statx_flags(stx_flags)?;
                 if stx_dirfd == AT_FDCWD {
-                    let raw = copy_cstr_from_user(
-                        frame.user_space(),
+                    let raw = self.copy_cstr_faulting(
+                        frame,
+                        as_id,
                         asid,
                         args.args[1],
                         MAX_EXEC_PATH_LEN,
@@ -7046,6 +7061,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
 
             // --- Process lifecycle: fork / clone / clone3 / execve / wait4 ---
             SYS_FORK => {
+                if self.task_runtime.len() >= 64 {
+                    return Err(Errno::EAGAIN);
+                }
                 let clone_args = CloneArgs::fork();
                 let mut hook = KernelOfdHook {
                     fs_ctx: self.fs_ctx,
@@ -7079,14 +7097,21 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     rt.fs_info = child_fs;
                     rt.pending_sigmask_restore = None;
                     rt.user_cpu_ns = 0;
+                    let parent_ctx_id = rt.xsave_ctx_id;
                     rt.xsave_ctx_id = *self.next_xsave_ctx_id;
                     *self.next_xsave_ctx_id = self.next_xsave_ctx_id.wrapping_add(1).max(1);
+                    frame
+                        .user_space_mut()
+                        .clone_task_xsave(parent_ctx_id, rt.xsave_ctx_id);
                     self.task_runtime.insert(child_tid, rt);
                     self.sched.spawn(child_task)?;
                 }
                 Ok(SyscallOutcome::Return(u64::from(child_tid.get())))
             }
             SYS_CLONE => {
+                if self.task_runtime.len() >= 64 {
+                    return Err(Errno::EAGAIN);
+                }
                 let raw_flags = args.args[0];
                 let exit_signal = raw_flags & 0xFF;
                 let flags = raw_flags & !0xFF;
@@ -7151,8 +7176,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     }
                     rt.pending_sigmask_restore = None;
                     rt.user_cpu_ns = 0;
+                    let parent_ctx_id = rt.xsave_ctx_id;
                     rt.xsave_ctx_id = *self.next_xsave_ctx_id;
                     *self.next_xsave_ctx_id = self.next_xsave_ctx_id.wrapping_add(1).max(1);
+                    frame
+                        .user_space_mut()
+                        .clone_task_xsave(parent_ctx_id, rt.xsave_ctx_id);
                     self.task_runtime.insert(child_tid, rt);
                     if child_sighand != sighand_id {
                         self.signals.fork_sighand(sighand_id, child_sighand);
@@ -7162,6 +7191,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(u64::from(child_tid.get())))
             }
             SYS_CLONE3 => {
+                if self.task_runtime.len() >= 64 {
+                    return Err(Errno::EAGAIN);
+                }
                 let clone_args =
                     copy_clone_args_from_user(frame, asid, args.args[0], args.args[1], |_, _| {
                         Ok(())
@@ -7209,8 +7241,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     }
                     rt.pending_sigmask_restore = None;
                     rt.user_cpu_ns = 0;
+                    let parent_ctx_id = rt.xsave_ctx_id;
                     rt.xsave_ctx_id = *self.next_xsave_ctx_id;
                     *self.next_xsave_ctx_id = self.next_xsave_ctx_id.wrapping_add(1).max(1);
+                    frame
+                        .user_space_mut()
+                        .clone_task_xsave(parent_ctx_id, rt.xsave_ctx_id);
                     self.task_runtime.insert(child_tid, rt);
                     if child_sighand != sighand_id {
                         self.signals.fork_sighand(sighand_id, child_sighand);
@@ -7798,6 +7834,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     .get(&tid)
                     .map_or_else(|| b"init".to_vec(), |rt| rt.comm_bytes().to_vec());
                 validate_user_range(stat_va, crate::file_syscalls::STAT_SIZE_BYTES)?;
+                if path_va != 0 {
+                    let _ =
+                        self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_RUNTIME_PATH_LEN)?;
+                }
                 self.ensure_writable(
                     frame,
                     as_id,
@@ -7845,6 +7885,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(ret))
             }
             SYS_ACCESS => {
+                let _ = self.copy_cstr_faulting(
+                    frame,
+                    as_id,
+                    asid,
+                    args.args[0],
+                    MAX_RUNTIME_PATH_LEN,
+                )?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let ret = sys_faccessat(
                     frame,
@@ -7865,6 +7912,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(ret))
             }
             SYS_FACCESSAT => {
+                let _ = self.copy_cstr_faulting(
+                    frame,
+                    as_id,
+                    asid,
+                    args.args[1],
+                    MAX_RUNTIME_PATH_LEN,
+                )?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let ret = sys_faccessat(
                     frame,
@@ -7885,6 +7939,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(ret))
             }
             SYS_FACCESSAT2 => {
+                let _ = self.copy_cstr_faulting(
+                    frame,
+                    as_id,
+                    asid,
+                    args.args[1],
+                    MAX_RUNTIME_PATH_LEN,
+                )?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let ret = sys_faccessat(
                     frame,
@@ -7937,7 +7998,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     .get(&tid)
                     .map_or_else(|| b"init".to_vec(), |rt| rt.comm_bytes().to_vec());
                 let raw_rl_path =
-                    copy_cstr_from_user(frame.user_space(), asid, path_va, MAX_RUNTIME_PATH_LEN)?;
+                    self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_RUNTIME_PATH_LEN)?;
                 let ret = match classify_at_path(dirfd, &cwd_path, pseudo_cwd, &raw_rl_path)? {
                     ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
                     ResolvedPathKind::Pseudo(node, _) => {

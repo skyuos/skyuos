@@ -1186,7 +1186,7 @@ impl VmMapSet {
                     break;
                 }
                 if vma.file_backing.is_some() && vma.flags.contains(MmapFlags::SHARED) {
-                    return Err(Errno::ENOSYS);
+                    return Err(Errno::EACCES);
                 }
             }
         }
@@ -1448,20 +1448,22 @@ impl VmMapSet {
         let keys = self.overlapping_keys(addr, end);
         let mut first_err: Option<Errno> = None;
         for key in keys {
-            let (sub_start, sub_end, is_mapped, is_sparse) = match self.mappings.get(&key) {
-                Some(vma) => {
-                    let s = vma.start.max(addr);
-                    let e = vma.end.min(end);
-                    (
-                        s,
-                        e,
-                        vma.is_mapped() && vma.has_present_in_range(s, e),
-                        vma.is_sparse(),
-                    )
-                }
-                None => continue,
-            };
-            if is_sparse {
+            let (sub_start, sub_end, is_mapped, is_sparse, is_shared) =
+                match self.mappings.get(&key) {
+                    Some(vma) => {
+                        let s = vma.start.max(addr);
+                        let e = vma.end.min(end);
+                        (
+                            s,
+                            e,
+                            vma.is_mapped() && vma.has_present_in_range(s, e),
+                            vma.is_sparse(),
+                            vma.flags.contains(MmapFlags::SHARED),
+                        )
+                    }
+                    None => continue,
+                };
+            if is_sparse || is_shared {
                 continue;
             }
             let mut cleared_end = sub_end;
@@ -1546,7 +1548,7 @@ impl VmMapSet {
                 .pages
                 .iter()
                 .any(|s| matches!(s, PageSlot::Present { .. }));
-            if vma.is_sparse() || (vma.file_backing.is_none() && !has_present) {
+            if vma.is_sparse() || (vma.file_backing.is_none() && !is_shared && !has_present) {
                 child_mappings.insert(
                     start,
                     VmMapping {

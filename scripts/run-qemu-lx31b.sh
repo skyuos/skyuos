@@ -229,11 +229,14 @@ run_qemu_case() {
 }
 
 # 3. Python 3.12 unmodified glibc rootfs + QEMU run.
+PYTHON_BIN="${LX31B_PYTHON_BIN:-$(if [[ -x /usr/bin/python3.12 ]]; then echo /usr/bin/python3.12; else command -v python3.12 || command -v python3 || true; fi)}"
+NODE_BIN="${LX31B_NODE_BIN:-$(command -v node || echo /opt/nvm/current/bin/node)}"
 if [[ "${RUN_PYTHON}" -eq 1 ]]; then
+  echo "==> Python binary: ${PYTHON_BIN} ($("${PYTHON_BIN}" --version 2>&1))"
   PY_STAGE="${WORK_DIR}/py-root"
   mkdir -p "${PY_STAGE}/usr/bin" "${PY_STAGE}/usr/lib/python3.12" "${PY_STAGE}/smoke"
   cp "${WORK_DIR}/init" "${PY_STAGE}/init"
-  cp -a /usr/bin/python3.12 "${PY_STAGE}/usr/bin/python3.12"
+  cp -aL "${PYTHON_BIN}" "${PY_STAGE}/usr/bin/python3.12"
   cp "${REPO_ROOT}/tests/lx31b-runtime/py_smoke.py" "${PY_STAGE}/smoke/py_smoke.py"
   # Copy interpreter + glibc shared libraries (preserving real symlinks).
   for lib in \
@@ -257,10 +260,11 @@ fi
 
 # 4. Node.js 22 unmodified glibc rootfs + QEMU run.
 if [[ "${RUN_NODE}" -eq 1 ]]; then
+  echo "==> Node binary: ${NODE_BIN} ($("${NODE_BIN}" --version 2>&1))"
   NODE_STAGE="${WORK_DIR}/node-root"
-  mkdir -p "${NODE_STAGE}/opt/nvm/current/bin" "${NODE_STAGE}/smoke"
+  mkdir -p "${NODE_STAGE}/usr/bin" "${NODE_STAGE}/smoke"
   cp "${WORK_DIR}/init" "${NODE_STAGE}/init"
-  cp -aL /opt/nvm/current/bin/node "${NODE_STAGE}/opt/nvm/current/bin/node"
+  cp -aL "${NODE_BIN}" "${NODE_STAGE}/usr/bin/node"
   cp "${REPO_ROOT}/tests/lx31b-runtime/node_smoke.js" "${NODE_STAGE}/smoke/node_smoke.js"
   for lib in \
     /lib64/ld-linux-x86-64.so.2 \

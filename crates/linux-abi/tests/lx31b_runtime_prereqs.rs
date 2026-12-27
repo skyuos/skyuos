@@ -790,7 +790,7 @@ fn lx31b_child_first_unfaulted_file_fork_mprotect_shared_and_madvise_dontfork() 
                 }
                 // MADV_DONTFORK (10) -> EINVAL (kills PRRT_kwDOWXqvDs7JON6c).
                 5 => {
-                    assert_eq!(regs.rax, Errno::ENOSYS.to_linux_ret());
+                    assert_eq!(regs.rax, Errno::EACCES.to_linux_ret());
                     syscall_exit(SYS_MADVISE, SCRATCH_VA, PAGE_SIZE, 10, 0, 0, regs)
                 }
                 // MADV_DOFORK (11) -> EINVAL.
@@ -1276,5 +1276,642 @@ fn lx31b_wildcard_bind_uses_nic_and_failed_promotion_preserves_local() {
     assert_eq!(
         tbl3.sys_getsockopt(&fds3, s3, 1, 2).unwrap(),
         1i32.to_le_bytes()
+    );
+
+    // 4. Wildcard UDP mirror: send -> READABLE -> MSG_PEEK -> truncated recvfrom -> readiness
+    //    clears (EAGAIN) -> loopback reply preserves source 127.0.0.1:9091 (kills PRRT_kwDOWXqvDs7JOtP1).
+    let log4 = Rc::new(RefCell::new(Vec::new()));
+    let mut fds4 = FDTable::new(32);
+    let mut tbl4 = SocketTable::new(BoxedSocketStack::new(RecordingNic::new(false, false, log4)));
+    let ws = tbl4.sys_socket(&mut fds4, AF_INET, SOCK_DGRAM, 0).unwrap();
+    tbl4.sys_bind(&fds4, ws, SocketAddrV4::new([0, 0, 0, 0], 9091))
+        .unwrap();
+    let cl = tbl4.sys_socket(&mut fds4, AF_INET, SOCK_DGRAM, 0).unwrap();
+    tbl4.sys_bind(&fds4, cl, SocketAddrV4::new([127, 0, 0, 1], 0))
+        .unwrap();
+    let cl_addr = tbl4.sys_getsockname(&fds4, cl).unwrap();
+    assert!(matches!(
+        tbl4.sys_sendto_for_task(
+            &fds4,
+            cl,
+            b"hey",
+            0,
+            Some(SocketAddrV4::new([127, 0, 0, 1], 9091)),
+            None
+        )
+        .unwrap(),
+        SocketOpOutcome::Ready(3)
+    ));
+    assert!(tbl4
+        .readiness_for_fd(&fds4, ws)
+        .unwrap()
+        .contains(PollEvents::READABLE));
+    // MSG_PEEK (2) preserves datagram.
+    let mut peek_buf = [0u8; 8];
+    let pk = tbl4
+        .sys_recvfrom_for_task(&fds4, ws, &mut peek_buf, 2 | 0x40, None)
+        .unwrap();
+    match pk {
+        SocketOpOutcome::Ready((n, Some(from))) => {
+            assert_eq!(&peek_buf[..n], b"hey");
+            assert_eq!(from, cl_addr);
+        }
+        _ => panic!("expected MSG_PEEK Ready from wildcard UDP mirror"),
+    }
+    // Truncated nonblocking recvfrom (MSG_DONTWAIT=0x40) drains datagram and clears READABLE.
+    let mut short_buf = [0u8; 2];
+    let tr = tbl4
+        .sys_recvfrom_detailed_for_task(&fds4, ws, &mut short_buf, 0x40, None)
+        .unwrap();
+    match tr {
+        SocketOpOutcome::Ready(r) => {
+            assert_eq!(r.copy_len, 2);
+            assert_eq!(&short_buf[..2], b"he");
+            assert!(r.truncated);
+            assert_eq!(r.peer, Some(cl_addr));
+        }
+        _ => panic!("expected truncated Ready from wildcard UDP mirror"),
+    }
+    assert!(
+        !tbl4
+            .readiness_for_fd(&fds4, ws)
+            .unwrap()
+            .contains(PollEvents::READABLE),
+        "READABLE must clear after consuming datagram"
+    );
+    assert_eq!(
+        tbl4.sys_recvfrom_for_task(&fds4, ws, &mut peek_buf, 0x40, None),
+        Err(Errno::EAGAIN)
+    );
+    // Reply to loopback client routes via bound mirror (source stays 127.0.0.1:9091).
+    assert!(matches!(
+        tbl4.sys_sendto_for_task(&fds4, ws, b"yo", 0, Some(cl_addr), None)
+            .unwrap(),
+        SocketOpOutcome::Ready(2)
+    ));
+    let mut rep = [0u8; 8];
+    match tbl4
+        .sys_recvfrom_for_task(&fds4, cl, &mut rep, 0x40, None)
+        .unwrap()
+    {
+        SocketOpOutcome::Ready((n, Some(from))) => {
+            assert_eq!(&rep[..n], b"yo");
+            assert_eq!(from, SocketAddrV4::new([127, 0, 0, 1], 9091));
+        }
+        _ => panic!("expected loopback reply from 127.0.0.1:9091"),
+    }
+
+    // 5. Loopback conflict on 127.0.0.1:9092 fails wildcard 0.0.0.0:9092 with EADDRINUSE,
+    //    rolls back NIC handle, lets FD2 bind 0.0.0.0:9093, and keeps FD1 accepting (kills PRRT_kwDOWXqvDs7JOtP4).
+    let log5 = Rc::new(RefCell::new(Vec::new()));
+    let mut fds5 = FDTable::new(32);
+    let mut tbl5 = SocketTable::new(BoxedSocketStack::new(RecordingNic::new(
+        false,
+        false,
+        log5.clone(),
+    )));
+    let l1 = tbl5.sys_socket(&mut fds5, AF_INET, SOCK_STREAM, 0).unwrap();
+    tbl5.sys_bind(&fds5, l1, SocketAddrV4::new([127, 0, 0, 1], 9092))
+        .unwrap();
+    tbl5.sys_listen(&fds5, l1, 4).unwrap();
+    let l2 = tbl5.sys_socket(&mut fds5, AF_INET, SOCK_STREAM, 0).unwrap();
+    assert_eq!(
+        tbl5.sys_bind(&fds5, l2, SocketAddrV4::new([0, 0, 0, 0], 9092)),
+        Err(Errno::EADDRINUSE)
+    );
+    assert!(
+        log5.borrow().iter().any(|e| e == "close"),
+        "failed wildcard mirror must close replacement NIC handle"
+    );
+    // l2 can still bind a free port and listen.
+    tbl5.sys_bind(&fds5, l2, SocketAddrV4::new([0, 0, 0, 0], 9093))
+        .unwrap();
+    tbl5.sys_listen(&fds5, l2, 4).unwrap();
+    // l1 still accepts connections cleanly.
+    let c5 = tbl5.sys_socket(&mut fds5, AF_INET, SOCK_STREAM, 0).unwrap();
+    assert!(matches!(
+        tbl5.sys_connect_for_task(&fds5, c5, SocketAddrV4::new([127, 0, 0, 1], 9092), None)
+            .unwrap(),
+        SocketOpOutcome::Ready(())
+    ));
+    assert!(matches!(
+        tbl5.sys_accept4_for_task(&mut fds5, l1, 0, None).unwrap(),
+        SocketOpOutcome::Ready(_)
+    ));
+}
+
+#[test]
+fn lx31b_live_xsave_ctx_limit_refuses_65th_and_reuses_after_exit() {
+    use linux_abi::process::{CLONE_FILES, CLONE_FS, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM};
+    use linux_abi::syscall::{SYS_CLONE, SYS_EXIT};
+
+    let clone_attempts = Arc::new(AtomicUsize::new(0));
+    let saw_eagain = Arc::new(AtomicUsize::new(0));
+    let exited_one = Arc::new(AtomicUsize::new(0));
+    let phase = Arc::new(AtomicUsize::new(0));
+    let mmap_done = Arc::new(AtomicUsize::new(0));
+    let ca = clone_attempts.clone();
+    let eagain = saw_eagain.clone();
+    let ex = exited_one.clone();
+    let ph = phase.clone();
+    let md = mmap_done.clone();
+
+    let clone_flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+    let child_stack = SCRATCH_VA + PAGE_SIZE * 2 - 16;
+
+    run_kernel(
+        &[],
+        Box::new(move |_asid, regs, _mem| {
+            let p = ph.load(Ordering::SeqCst);
+            // Child threads run on `child_stack` while parent retains its initial stack.
+            if regs.rsp == child_stack {
+                if p == 1
+                    && ex
+                        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    return syscall_exit(SYS_EXIT, 0, 0, 0, 0, 0, regs);
+                }
+                if p >= 2 {
+                    return syscall_exit(SYS_EXIT, 0, 0, 0, 0, 0, regs);
+                }
+                return syscall_exit(24, 0, 0, 0, 0, 0, regs); // sched_yield
+            }
+            // Parent path.
+            if md
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE * 2,
+                    PROT_RW,
+                    MAP_PRIV_ANON_FIXED,
+                    0,
+                    regs,
+                );
+            }
+            match p {
+                0 => {
+                    let prev_attempts = ca.load(Ordering::SeqCst);
+                    if prev_attempts > 0 {
+                        if prev_attempts == 64 {
+                            // 64th clone (65th live context) MUST fail with EAGAIN.
+                            assert_eq!(regs.rax, Errno::EAGAIN.to_linux_ret());
+                            eagain.store(1, Ordering::SeqCst);
+                            ph.store(1, Ordering::SeqCst);
+                            return syscall_exit(24, 0, 0, 0, 0, 0, regs);
+                        }
+                        assert!(
+                            regs.rax > 0 && regs.rax < 0x8000_0000_0000,
+                            "expected clone #{prev_attempts} to succeed, got {}",
+                            regs.rax
+                        );
+                    }
+                    ca.fetch_add(1, Ordering::SeqCst);
+                    syscall_exit(SYS_CLONE, clone_flags, child_stack, 0, 0, 0, regs)
+                }
+                1 => {
+                    if ex.load(Ordering::SeqCst) == 0 {
+                        return syscall_exit(24, 0, 0, 0, 0, 0, regs);
+                    }
+                    ph.store(2, Ordering::SeqCst);
+                    // One child exited and freed a context slot; retry clone MUST succeed!
+                    syscall_exit(SYS_CLONE, clone_flags, child_stack, 0, 0, 0, regs)
+                }
+                _ => {
+                    assert_eq!(eagain.load(Ordering::SeqCst), 1);
+                    assert!(
+                        regs.rax > 0 && regs.rax < 0x8000_0000_0000,
+                        "expected clone reuse success after exit, got {}",
+                        regs.rax
+                    );
+                    syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs)
+                }
+            }
+        }),
+    );
+}
+
+#[test]
+fn lx31b_fable_dgram_caps_tcp_dup_bind_nofollow_dotdot_root_fault_ptrs_and_shared_madv() {
+    use linux_abi::local_socket::{LocalSocketState, LOCAL_MAX_DGRAMS, LOCAL_TOTAL_MEM_CAP};
+    use linux_abi::misc_syscalls::O_NOFOLLOW;
+    use linux_abi::syscall::{SYS_MADVISE, SYS_MPROTECT, SYS_WRITE, SYS_WRITEV};
+    use net_core::{RecvFlags, SendFlags, SocketError, SocketOption, SocketOptionValue};
+
+    // 1. P1-3: zero-length datagram count cap (64) + global memory cap (2 MiB) across sockets.
+    let mut ls = LocalSocketState::new();
+    let rx = ls.create_inet(SOCK_DGRAM).unwrap();
+    ls.bind(rx, SocketAddrV4::new([127, 0, 0, 1], 7001))
+        .unwrap();
+    let tx = ls.create_inet(SOCK_DGRAM).unwrap();
+    ls.bind(tx, SocketAddrV4::new([127, 0, 0, 1], 0)).unwrap();
+    let no_send = SendFlags {
+        dont_wait: true,
+        no_signal: false,
+    };
+    let no_recv = RecvFlags {
+        dont_wait: true,
+        peek: false,
+        trunc: false,
+    };
+    for _ in 0..LOCAL_MAX_DGRAMS {
+        assert_eq!(
+            ls.sendto(
+                tx,
+                b"",
+                no_send,
+                Some(SocketAddrV4::new([127, 0, 0, 1], 7001))
+            ),
+            Ok(0)
+        );
+    }
+    assert_eq!(
+        ls.sendto(
+            tx,
+            b"",
+            no_send,
+            Some(SocketAddrV4::new([127, 0, 0, 1], 7001))
+        ),
+        Err(SocketError::WouldBlock)
+    );
+    let mut dummy = [0u8; 4];
+    assert!(ls.recvfrom(rx, &mut dummy, no_recv).is_ok());
+    assert_eq!(
+        ls.sendto(
+            tx,
+            b"",
+            no_send,
+            Some(SocketAddrV4::new([127, 0, 0, 1], 7001))
+        ),
+        Ok(0)
+    );
+    let _ = ls.close(rx);
+    let _ = ls.close(tx);
+
+    // Fill global 2 MiB datagram budget across multiple sockets (each holds <= 64 KiB).
+    let mut receivers = Vec::new();
+    let chunk = vec![0x5Au8; 64 * 1024];
+    let sender = ls.create_inet(SOCK_DGRAM).unwrap();
+    ls.bind(sender, SocketAddrV4::new([127, 0, 0, 1], 0))
+        .unwrap();
+    let mut hit_global_cap = false;
+    for i in 0..40u16 {
+        let r = ls.create_inet(SOCK_DGRAM).unwrap();
+        ls.bind(r, SocketAddrV4::new([127, 0, 0, 1], 7100 + i))
+            .unwrap();
+        receivers.push(r);
+        match ls.sendto(
+            sender,
+            &chunk,
+            no_send,
+            Some(SocketAddrV4::new([127, 0, 0, 1], 7100 + i)),
+        ) {
+            Ok(_) => {}
+            Err(SocketError::WouldBlock) => {
+                hit_global_cap = true;
+                break;
+            }
+            Err(e) => panic!("unexpected global cap error: {e:?}"),
+        }
+    }
+    assert!(
+        hit_global_cap,
+        "expected LOCAL_TOTAL_MEM_CAP ({LOCAL_TOTAL_MEM_CAP}) to reject further datagrams"
+    );
+    for r in receivers {
+        let _ = ls.close(r);
+    }
+    // After closing receivers, memory charge is reclaimed and sends succeed again.
+    let r_after = ls.create_inet(SOCK_DGRAM).unwrap();
+    ls.bind(r_after, SocketAddrV4::new([127, 0, 0, 1], 7999))
+        .unwrap();
+    assert_eq!(
+        ls.sendto(
+            sender,
+            b"ok",
+            no_send,
+            Some(SocketAddrV4::new([127, 0, 0, 1], 7999))
+        ),
+        Ok(2)
+    );
+
+    // 2. Duplicate TCP bind returns AddressInUse unless SO_REUSEADDR allows on non-listening pair.
+    let t1 = ls.create_inet(SOCK_STREAM).unwrap();
+    ls.bind(t1, SocketAddrV4::new([127, 0, 0, 1], 8123))
+        .unwrap();
+    let t2 = ls.create_inet(SOCK_STREAM).unwrap();
+    assert_eq!(
+        ls.bind(t2, SocketAddrV4::new([127, 0, 0, 1], 8123)),
+        Err(SocketError::AddressInUse)
+    );
+    assert_eq!(
+        ls.bind(t2, SocketAddrV4::new([0, 0, 0, 0], 8123)),
+        Err(SocketError::AddressInUse)
+    );
+    ls.setsockopt(t1, SocketOption::ReuseAddr, SocketOptionValue::Bool(true))
+        .unwrap();
+    ls.setsockopt(t2, SocketOption::ReuseAddr, SocketOptionValue::Bool(true))
+        .unwrap();
+    assert!(ls.bind(t2, SocketAddrV4::new([127, 0, 0, 1], 8123)).is_ok());
+
+    // 2b. O_NOFOLLOW on a symlink returns ELOOP via sys_openat.
+    {
+        use linux_abi::fd_table::FDTable;
+        use linux_abi::file_syscalls::{sys_openat, FsContext};
+        use linux_abi::task::Task;
+        use snapfs_core::{
+            CreateAttrs, DirEntry, DirEntryKind, FileAttr, FsError, FsOps, ObjHandle, ObjectId,
+            ReaddirPage, SetAttr, TxgCommitResult,
+        };
+        struct SymStubFs(ObjHandle);
+        impl FsOps for SymStubFs {
+            fn root(&self) -> ObjHandle {
+                self.0
+            }
+            fn lookup_at(&mut self, _dir: ObjHandle, _name: &[u8]) -> Result<DirEntry, FsError> {
+                Ok(DirEntry {
+                    name: b"sym".to_vec(),
+                    handle: ObjHandle::new(ObjectId(2), 1),
+                    kind: DirEntryKind::Symlink,
+                })
+            }
+            fn lookup_path_at_nofollow(
+                &mut self,
+                _base: ObjHandle,
+                _path: &[u8],
+            ) -> Result<DirEntry, FsError> {
+                Ok(DirEntry {
+                    name: b"sym".to_vec(),
+                    handle: ObjHandle::new(ObjectId(2), 1),
+                    kind: DirEntryKind::Symlink,
+                })
+            }
+            fn getattr(&mut self, _h: ObjHandle) -> Result<FileAttr, FsError> {
+                Err(FsError::NotFound)
+            }
+            fn setattr(&mut self, _h: ObjHandle, _a: SetAttr) -> Result<FileAttr, FsError> {
+                Err(FsError::NotFound)
+            }
+            fn readlink(&mut self, _h: ObjHandle) -> Result<Vec<u8>, FsError> {
+                Ok(b"/target".to_vec())
+            }
+            fn readdir(
+                &mut self,
+                _d: ObjHandle,
+                _c: Option<&[u8]>,
+                _m: usize,
+            ) -> Result<ReaddirPage, FsError> {
+                Err(FsError::NotDirectory)
+            }
+            fn read(&mut self, _h: ObjHandle, _o: u64, _b: &mut [u8]) -> Result<usize, FsError> {
+                Err(FsError::InvalidArgument)
+            }
+            fn write(
+                &mut self,
+                _h: ObjHandle,
+                _o: u64,
+                _d: &[u8],
+                _n: u64,
+            ) -> Result<usize, FsError> {
+                Err(FsError::InvalidArgument)
+            }
+            fn truncate(&mut self, _h: ObjHandle, _s: u64, _n: u64) -> Result<(), FsError> {
+                Err(FsError::InvalidArgument)
+            }
+            fn create(
+                &mut self,
+                _d: ObjHandle,
+                _name: &[u8],
+                _m: CreateAttrs,
+            ) -> Result<ObjHandle, FsError> {
+                Err(FsError::InvalidArgument)
+            }
+            fn mkdir(
+                &mut self,
+                _d: ObjHandle,
+                _name: &[u8],
+                _m: CreateAttrs,
+            ) -> Result<ObjHandle, FsError> {
+                Err(FsError::InvalidArgument)
+            }
+            fn unlink(&mut self, _d: ObjHandle, _name: &[u8], _n: u64) -> Result<(), FsError> {
+                Err(FsError::InvalidArgument)
+            }
+            fn rmdir(&mut self, _d: ObjHandle, _name: &[u8], _n: u64) -> Result<(), FsError> {
+                Err(FsError::InvalidArgument)
+            }
+            fn rename(
+                &mut self,
+                _sd: ObjHandle,
+                _sn: &[u8],
+                _dd: ObjHandle,
+                _dn: &[u8],
+                _n: u64,
+            ) -> Result<(), FsError> {
+                Err(FsError::InvalidArgument)
+            }
+            fn fsync(&mut self, _h: ObjHandle, _n: u64) -> Result<TxgCommitResult, FsError> {
+                Err(FsError::InvalidArgument)
+            }
+            fn sync(&mut self, _n: u64) -> Result<TxgCommitResult, FsError> {
+                Err(FsError::InvalidArgument)
+            }
+        }
+        let mut mock = MockFrame::new(MockConfig::default());
+        let asid = 1u16;
+        let va = 0x1000_0000u64;
+        let (gpa, _) = mock.user_space().untyped_ram_range();
+        mock.user_space_mut()
+            .map_untyped(
+                asid,
+                va,
+                gpa,
+                hv_abi::ProtFlags::from_bits(PROT_RW as u32).unwrap(),
+            )
+            .unwrap();
+        mock.user_space_mut()
+            .copy_to_user(asid, va, b"/sym\0")
+            .unwrap();
+        let task = Task::new(
+            linux_abi::task::TaskId::new(1).unwrap(),
+            linux_abi::task::TaskId::new(1).unwrap(),
+            asid,
+            Default::default(),
+        )
+        .unwrap();
+        let root = ObjHandle::new(ObjectId(1), 1);
+        let mut fs = SymStubFs(root);
+        let mut fds = FDTable::new(16);
+        let mut ctx = FsContext::new(root);
+        let err = sys_openat(
+            &mut mock,
+            &task,
+            &mut fds,
+            &mut fs,
+            &mut ctx,
+            AT_FDCWD as i32,
+            va,
+            O_NOFOLLOW,
+            0,
+        );
+        assert_eq!(err, Err(Errno::ELOOP));
+    }
+
+    // 3. Kernel-level checks: write(-1, bad_ptr, 1)==EBADF, open("../init") & mkdir("../q") from /,
+    //    O_NOFOLLOW -> ELOOP, writev/newfstatat from unfaulted file mapping, and
+    //    MAP_SHARED|MAP_ANON PROT_NONE -> mprotect(RW) -> MADV_DONTNEED -> fork shares frame.
+    let step = Arc::new(AtomicUsize::new(0));
+    let s = step.clone();
+    let cstep = Arc::new(AtomicUsize::new(0));
+    let cs = cstep.clone();
+    let ro_fd = Arc::new(AtomicI32::new(-1));
+    let ro_va = Arc::new(AtomicU64::new(0));
+    let shm_va = Arc::new(AtomicU64::new(0));
+    let rf = ro_fd.clone();
+    let rv = ro_va.clone();
+    let sv = shm_va.clone();
+
+    run_kernel(
+        &[("/ro_path.txt", b"/init\0")],
+        Box::new(move |asid, regs, mem| {
+            if asid != 1 {
+                let va = sv.load(Ordering::SeqCst);
+                let mut b = [0u8; 4];
+                mem.copy_from_user(asid, va, &mut b).unwrap();
+                assert_eq!(u32::from_le_bytes(b), 0x1234_5678);
+                mem.copy_to_user(asid, va, &0x8765_4321u32.to_le_bytes())
+                    .unwrap();
+                let _ = cs.fetch_add(1, Ordering::SeqCst);
+                return syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs);
+            }
+            match s.fetch_add(1, Ordering::SeqCst) {
+                // write(-1, bad_ptr, 1) -> EBADF (not EFAULT).
+                0 => syscall_exit(SYS_WRITE, u64::MAX, 0xdead_beef, 1, 0, 0, regs),
+                1 => {
+                    assert_eq!(regs.rax, Errno::EBADF.to_linux_ret());
+                    syscall_exit(
+                        SYS_MMAP,
+                        SCRATCH_VA,
+                        PAGE_SIZE,
+                        PROT_RW,
+                        MAP_PRIV_ANON_FIXED,
+                        0,
+                        regs,
+                    )
+                }
+                // open("../init") from / -> succeeds!
+                2 => {
+                    mem.copy_to_user(asid, SCRATCH_VA + 64, b"../init\0")
+                        .unwrap();
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA + 64, 0, 0, 0, regs)
+                }
+                // mkdir("../q") from / -> succeeds!
+                3 => {
+                    assert!(regs.rax < 0x8000_0000_0000);
+                    mem.copy_to_user(asid, SCRATCH_VA + 96, b"../q\0").unwrap();
+                    syscall_exit(
+                        linux_abi::syscall::SYS_MKDIRAT,
+                        AT_FDCWD,
+                        SCRATCH_VA + 96,
+                        0o755,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                // Open /ro_path.txt (contains "/init\0") and map it untouched.
+                4 => {
+                    assert_eq!(regs.rax, 0);
+                    mem.copy_to_user(asid, SCRATCH_VA + 128, b"/ro_path.txt\0")
+                        .unwrap();
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA + 128, 0, 0, 0, regs)
+                }
+                5 => {
+                    let fd = regs.rax as i32;
+                    assert!(fd >= 0);
+                    rf.store(fd, Ordering::SeqCst);
+                    syscall_exit(SYS_MMAP, 0, PAGE_SIZE, PROT_READ, 0x02, fd as u64, regs)
+                }
+                // newfstatat with path pointer into untouched file mapping.
+                6 => {
+                    assert!(regs.rax < 0x8000_0000_0000);
+                    rv.store(regs.rax, Ordering::SeqCst);
+                    syscall_exit(
+                        linux_abi::syscall::SYS_NEWFSTATAT,
+                        AT_FDCWD,
+                        regs.rax,
+                        SCRATCH_VA + 256,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                // writev to stdout with iov_base pointing into untouched file mapping.
+                7 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut iov = [0u8; 16];
+                    iov[0..8].copy_from_slice(&rv.load(Ordering::SeqCst).to_le_bytes());
+                    iov[8..16].copy_from_slice(&5u64.to_le_bytes());
+                    mem.copy_to_user(asid, SCRATCH_VA + 512, &iov).unwrap();
+                    syscall_exit(SYS_WRITEV, 1, SCRATCH_VA + 512, 1, 0, 0, regs)
+                }
+                // P2-7: MAP_SHARED | MAP_ANON with PROT_NONE -> mprotect(RW) -> write -> MADV_DONTNEED -> fork.
+                8 => {
+                    assert_eq!(regs.rax, 5);
+                    syscall_exit(SYS_MMAP, 0, PAGE_SIZE, 0, MAP_SHARED_ANON, u64::MAX, regs)
+                }
+                9 => {
+                    assert!(regs.rax < 0x8000_0000_0000);
+                    sv.store(regs.rax, Ordering::SeqCst);
+                    syscall_exit(SYS_MPROTECT, regs.rax, PAGE_SIZE, PROT_RW, 0, 0, regs)
+                }
+                10 => {
+                    assert_eq!(regs.rax, 0);
+                    let va = sv.load(Ordering::SeqCst);
+                    // Fault in page before writing.
+                    UserExitInfo {
+                        reason: UserExitReason::PageFault as u32,
+                        fault_addr: va,
+                        error_code: 0x6, // user write not-present
+                        vector: 14,
+                    }
+                }
+                11 => {
+                    let va = sv.load(Ordering::SeqCst);
+                    mem.copy_to_user(asid, va, &0x1234_5678u32.to_le_bytes())
+                        .unwrap();
+                    syscall_exit(
+                        SYS_MADVISE,
+                        va,
+                        PAGE_SIZE,
+                        4, /* MADV_DONTNEED */
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                12 => {
+                    assert_eq!(regs.rax, 0);
+                    // MADV_DONTNEED on MAP_SHARED must NOT zero the page.
+                    let va = sv.load(Ordering::SeqCst);
+                    let mut b = [0u8; 4];
+                    mem.copy_from_user(asid, va, &mut b).unwrap();
+                    assert_eq!(u32::from_le_bytes(b), 0x1234_5678);
+                    syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, regs)
+                }
+                13 => syscall_exit(SYS_WAIT4, regs.rax, 0, 0, 0, 0, regs),
+                _ => {
+                    // Child's write MUST be visible to parent (shared frame after PROT_NONE->mprotect->fork).
+                    let va = sv.load(Ordering::SeqCst);
+                    let mut b = [0u8; 4];
+                    mem.copy_from_user(asid, va, &mut b).unwrap();
+                    assert_eq!(u32::from_le_bytes(b), 0x8765_4321);
+                    syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs)
+                }
+            }
+        }),
     );
 }

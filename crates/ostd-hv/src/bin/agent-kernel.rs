@@ -150,6 +150,7 @@ mod kernel_entry {
         shadow: BTreeMap<(u16, u64), (u64, ProtFlags)>,
         current_ctx_id: u64,
         pending_resets: Vec<u64>,
+        pending_clones: BTreeMap<u64, u64>,
         pending_frees: VecDeque<u64>,
     }
 
@@ -160,6 +161,7 @@ mod kernel_entry {
                 shadow: BTreeMap::new(),
                 current_ctx_id: 0,
                 pending_resets: Vec::new(),
+                pending_clones: BTreeMap::new(),
                 pending_frees: VecDeque::new(),
             }
         }
@@ -270,17 +272,33 @@ mod kernel_entry {
             let ctx_id = self.current_ctx_id & XSAVE_CTX_ID_MASK;
             let reset = if let Some(pos) = self.pending_resets.iter().position(|&id| id == ctx_id) {
                 self.pending_resets.swap_remove(pos);
+                self.pending_clones.remove(&ctx_id);
                 true
             } else {
                 false
+            };
+            let clone_from = if reset {
+                0
+            } else {
+                self.pending_clones.remove(&ctx_id).unwrap_or(0)
             };
             let ctx_tag = if reset {
                 ctx_id | XSAVE_CTX_RESET_BIT
             } else {
                 ctx_id
             };
-            let free_id = self.pending_frees.pop_front().unwrap_or(0);
-            ostd_hv::set_next_run_user_ctx(ctx_tag, free_id);
+            // Defer releasing any parent ID still needed by a not-yet-entered child clone.
+            let mut free_id = 0u64;
+            if let Some(pos) = self
+                .pending_frees
+                .iter()
+                .position(|&id| !self.pending_clones.values().any(|&p| p == id))
+            {
+                if let Some(id) = self.pending_frees.remove(pos) {
+                    free_id = id;
+                }
+            }
+            ostd_hv::set_next_run_user_ctx_with_clone(ctx_tag, free_id, clone_from);
             self.inner.run_user(asid, regs)
         }
 
@@ -290,8 +308,20 @@ mod kernel_entry {
 
         fn reset_task_xsave(&mut self, ctx_id: u64) {
             let id = ctx_id & XSAVE_CTX_ID_MASK;
-            if id != 0 && !self.pending_resets.contains(&id) {
-                self.pending_resets.push(id);
+            if id != 0 {
+                self.pending_clones.remove(&id);
+                if !self.pending_resets.contains(&id) {
+                    self.pending_resets.push(id);
+                }
+            }
+        }
+
+        fn clone_task_xsave(&mut self, parent_ctx_id: u64, child_ctx_id: u64) {
+            let parent = parent_ctx_id & XSAVE_CTX_ID_MASK;
+            let child = child_ctx_id & XSAVE_CTX_ID_MASK;
+            if parent != 0 && child != 0 && parent != child {
+                let effective_parent = self.pending_clones.get(&parent).copied().unwrap_or(parent);
+                self.pending_clones.insert(child, effective_parent);
             }
         }
 
@@ -299,6 +329,7 @@ mod kernel_entry {
             let id = ctx_id & XSAVE_CTX_ID_MASK;
             if id != 0 {
                 self.pending_resets.retain(|&x| x != id);
+                self.pending_clones.remove(&id);
                 self.pending_frees.push_back(id);
             }
         }

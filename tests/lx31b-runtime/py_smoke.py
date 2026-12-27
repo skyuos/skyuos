@@ -58,9 +58,9 @@ def main():
 
     # 4. time.sleep / clock_nanosleep + monotonic
     t0 = time.monotonic()
-    time.sleep(0.002)
+    time.sleep(0.05)
     t1 = time.monotonic()
-    assert t1 >= t0
+    assert (t1 - t0) >= 0.04, f"sleep returned too early: {t1 - t0:.4f}s"
     report("timers_sleep")
 
     # 5. AF_UNIX socketpair + 127.0.0.1 loopback TCP

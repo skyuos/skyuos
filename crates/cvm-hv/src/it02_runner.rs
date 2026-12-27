@@ -1158,19 +1158,44 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
                         let _ = user_xsave_table.release(regs.r8);
                     }
                     let raw_ctx = regs.r10;
+                    let clone_from = regs.r9;
                     regs.r10 = 0;
                     regs.r8 = 0;
+                    regs.r9 = 0;
                     let reset = (raw_ctx & XSAVE_CTX_RESET_BIT) != 0;
                     let ctx_id = raw_ctx & !XSAVE_CTX_RESET_BIT;
                     if ctx_id == 0 {
                         // Legacy caller without per-task ctx_id: dedicated slot 0.
                         init_clean_xsave(&IT02_USER_XSAVE_SLOTS[0])
                     } else {
-                        let (idx, needs_init) = user_xsave_table
-                            .select_or_alloc(ctx_id, reset)
-                            .expect("IT02: exhausted all 64 user XSAVE slots");
+                        let parent_slot = if !reset && clone_from != 0 {
+                            user_xsave_table.slot_of(clone_from)
+                        } else {
+                            None
+                        };
+                        let Some((idx, needs_init)) =
+                            user_xsave_table.select_or_alloc(ctx_id, reset)
+                        else {
+                            gprs.rax = HvStatus::Enomem.as_u64();
+                            gprs.rdi = 0;
+                            gprs.rsi = 0;
+                            gprs.rdx = 0;
+                            continue;
+                        };
                         if needs_init {
-                            init_clean_xsave(&IT02_USER_XSAVE_SLOTS[idx])
+                            if let Some(pidx) = parent_slot.filter(|&p| p != idx) {
+                                // SAFETY: single-core IT02 runner; `pidx != idx`, both slots are
+                                // distinct 64-byte-aligned `XsaveArea`s inside static BSS, and
+                                // `pidx` was initialized when allocated or reset.
+                                unsafe {
+                                    let src = (*IT02_USER_XSAVE_SLOTS[pidx].0.get()).as_ptr();
+                                    let dst = (*IT02_USER_XSAVE_SLOTS[idx].0.get()).as_mut_ptr();
+                                    core::ptr::copy_nonoverlapping(src, dst, 1);
+                                    (*IT02_USER_XSAVE_SLOTS[idx].0.get()).assume_init_mut()
+                                }
+                            } else {
+                                init_clean_xsave(&IT02_USER_XSAVE_SLOTS[idx])
+                            }
                         } else {
                             // SAFETY: single-core IT02 runner; slot initialized on alloc/reset.
                             unsafe { (*IT02_USER_XSAVE_SLOTS[idx].0.get()).assume_init_mut() }

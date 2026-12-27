@@ -386,6 +386,10 @@ pub trait VmSpaceOps {
     /// (called on successful `execve`).
     fn reset_task_xsave(&mut self, _ctx_id: u64) {}
 
+    /// Records that `child_ctx_id` should inherit `parent_ctx_id`'s saved SIMD/XSAVE state
+    /// (including `MXCSR`) on its first [`Self::run_user`] entry instead of clean defaults.
+    fn clone_task_xsave(&mut self, _parent_ctx_id: u64, _child_ctx_id: u64) {}
+
     /// Releases `ctx_id`'s saved SIMD/XSAVE slot after the task exits.
     fn release_task_xsave(&mut self, _ctx_id: u64) {}
 }

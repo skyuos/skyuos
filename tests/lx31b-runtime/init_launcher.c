@@ -1,7 +1,7 @@
 /*
  * Freestanding static x86-64 C /init launcher for LX31b QEMU smoke tests.
  *
- * Launches unmodified /usr/bin/python3.12 and/or /opt/nvm/current/bin/node
+ * Launches unmodified /usr/bin/python3.12 and/or /usr/bin/node
  * depending on which runtime(s) are present in the encrypted FS28 SnapFS rootfs.
  */
 
@@ -179,9 +179,9 @@ void _start(void) {
         }
     }
 
-    if (sys2(SYS_ACCESS, (i64)"/opt/nvm/current/bin/node", F_OK) == 0) {
+    if (sys2(SYS_ACCESS, (i64)"/usr/bin/node", F_OK) == 0) {
         char *node_argv[] = {
-            "/opt/nvm/current/bin/node",
+            "/usr/bin/node",
             "/smoke/node_smoke.js",
             (char *)0,
         };
@@ -192,7 +192,7 @@ void _start(void) {
             (char *)0,
         };
         ran++;
-        if (run_child("node22", "/opt/nvm/current/bin/node", node_argv, node_envp) != 0) {
+        if (run_child("node22", "/usr/bin/node", node_argv, node_envp) != 0) {
             failed++;
         }
     }

@@ -738,8 +738,8 @@ impl<S: SocketOps> SocketTable<S> {
             .ops
             .socket(domain, sock_type, protocol)
             .map_err(Errno::from)?;
-        for (opt, val) in opts {
-            if let Err(err) = self.ops.setsockopt(new_handle, opt, val) {
+        for (opt, val) in &opts {
+            if let Err(err) = self.ops.setsockopt(new_handle, *opt, *val) {
                 let _ = self.ops.close(new_handle);
                 return Err(Errno::from(err));
             }
@@ -750,10 +750,48 @@ impl<S: SocketOps> SocketTable<S> {
                 return Err(Errno::from(err));
             }
         }
-        // Socket creation, option replay, and bind succeeded; commit swap and retire local handle.
+        // When promoting a wildcard 0.0.0.0 bind to an external NIC, reserve and bind the
+        // 127.0.0.1 loopback mirror BEFORE committing the swap so EADDRINUSE rolls back cleanly.
+        let mirror_handle = if let Some(la) = override_bind.filter(|a| a.ip == [0, 0, 0, 0]) {
+            let actual_port = self
+                .ops
+                .getsockname(new_handle)
+                .map(|a| a.port)
+                .unwrap_or(la.port);
+            let mh = match self.local.create_inet(sock_type) {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = self.ops.close(new_handle);
+                    return Err(Errno::from(err));
+                }
+            };
+            for (opt, val) in &opts {
+                if matches!(opt, SocketOption::ReuseAddr | SocketOption::ReusePort) {
+                    if let Err(err) = self.local.setsockopt(mh, *opt, *val) {
+                        let _ = self.local.close(mh);
+                        let _ = self.ops.close(new_handle);
+                        return Err(Errno::from(err));
+                    }
+                }
+            }
+            let lo = SocketAddrV4::new([127, 0, 0, 1], actual_port);
+            if let Err(err) = self.local.bind(mh, lo) {
+                let _ = self.local.close(mh);
+                let _ = self.ops.close(new_handle);
+                return Err(Errno::from(err));
+            }
+            Some(mh)
+        } else {
+            None
+        };
+        // All steps succeeded; commit swap and retire old local handle.
         let _ = self.local.remove_for_promotion(old_handle);
         self.handle_to_obj.remove(&old_handle.to_u64());
         self.handle_to_obj.insert(new_handle.to_u64(), obj_id);
+        if let Some(mh) = mirror_handle {
+            self.handle_to_obj.insert(mh.to_u64(), obj_id);
+            self.wildcard_mirrors.insert(obj_id, mh);
+        }
         if let Some(entry) = self.entries.get_mut(&obj_id) {
             entry.handle = new_handle;
         }
@@ -1040,35 +1078,14 @@ impl<S: SocketOps> SocketTable<S> {
     /// Implements Linux `bind(fd, addr)`.
     pub fn sys_bind(&mut self, fds: &FDTable, fd: i32, addr: SocketAddrV4) -> Result<(), Errno> {
         let (obj_id, _) = self.lookup_fd(fds, fd)?;
-        let (handle, sock_type) = {
-            let e = self.entries.get(&obj_id).ok_or(Errno::EBADF)?;
-            (e.handle, e.sock_type)
-        };
+        let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
         if is_local_handle(handle) {
             let keep_local = addr.ip == [127, 0, 0, 1]
                 || (addr.ip == [0, 0, 0, 0] && self.ops.is_loopback_only());
             if keep_local {
                 self.local.bind(handle, addr).map_err(Errno::from)
             } else {
-                let net_h = self.promote_local_to_ops(obj_id, 0, Some(addr))?;
-                if addr.ip == [0, 0, 0, 0] {
-                    // Also mirror on 127.0.0.1:<actual_port> so local loopback clients reach
-                    // wildcard listeners bound on the external NIC.
-                    let actual_port = self
-                        .ops
-                        .getsockname(net_h)
-                        .map(|a| a.port)
-                        .unwrap_or(addr.port);
-                    if let Ok(mirror_h) = self.local.create_inet(sock_type) {
-                        let lo = SocketAddrV4::new([127, 0, 0, 1], actual_port);
-                        if self.local.bind(mirror_h, lo).is_ok() {
-                            self.handle_to_obj.insert(mirror_h.to_u64(), obj_id);
-                            self.wildcard_mirrors.insert(obj_id, mirror_h);
-                        } else {
-                            let _ = self.local.close(mirror_h);
-                        }
-                    }
-                }
+                let _ = self.promote_local_to_ops(obj_id, 0, Some(addr))?;
                 Ok(())
             }
         } else {
@@ -1090,7 +1107,7 @@ impl<S: SocketOps> SocketTable<S> {
         } else {
             self.ops.listen(handle, capped).map_err(Errno::from)?;
             if let Some(&mirror_h) = self.wildcard_mirrors.get(&obj_id) {
-                let _ = self.local.listen(mirror_h, capped);
+                self.local.listen(mirror_h, capped).map_err(Errno::from)?;
             }
             Ok(())
         }
@@ -1290,6 +1307,12 @@ impl<S: SocketOps> SocketTable<S> {
         };
         let res = if is_local_handle(handle) {
             self.local.sendto(handle, data, send_flags, dest)
+        } else if let Some(&mirror_h) = self
+            .wildcard_mirrors
+            .get(&obj_id)
+            .filter(|_| dest.is_some_and(|d| d.ip == [127, 0, 0, 1]))
+        {
+            self.local.sendto(mirror_h, data, send_flags, dest)
         } else {
             self.ops.sendto(handle, data, send_flags, dest)
         };
@@ -1337,6 +1360,11 @@ impl<S: SocketOps> SocketTable<S> {
         };
         let res = if is_local_handle(handle) {
             self.local.recvfrom(handle, buf, recv_flags)
+        } else if let Some(&mirror_h) = self.wildcard_mirrors.get(&obj_id) {
+            match self.local.recvfrom(mirror_h, buf, recv_flags) {
+                Err(SocketError::WouldBlock) => self.ops.recvfrom(handle, buf, recv_flags),
+                other => other,
+            }
         } else {
             self.ops.recvfrom(handle, buf, recv_flags)
         };

@@ -48,10 +48,13 @@ async function main() {
   report('worker_threads');
 
   // 4. Timers (setTimeout)
+  const t0 = process.hrtime.bigint();
   const fired = await new Promise((resolve) => {
-    setTimeout(() => resolve(true), 2);
+    setTimeout(() => resolve(true), 50);
   });
+  const dtMs = Number(process.hrtime.bigint() - t0) / 1e6;
   assert.strictEqual(fired, true);
+  assert.ok(dtMs >= 30, `setTimeout returned too early: ${dtMs.toFixed(2)}ms`);
   report('timers_settimeout');
 
   // 5. Loopback TCP (net 127.0.0.1)

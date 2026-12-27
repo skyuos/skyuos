@@ -1456,6 +1456,18 @@ impl<const N: usize> UserXsaveSlotTable<N> {
         }
     }
 
+    /// Returns the slot currently owned by `ctx_id`, if any.
+    #[must_use]
+    pub fn slot_of(&self, ctx_id: u64) -> Option<usize> {
+        if ctx_id == 0 {
+            return None;
+        }
+        self.used
+            .iter()
+            .zip(self.keys.iter())
+            .position(|(&u, &k)| u && k == ctx_id)
+    }
+
     /// Looks up or allocates a slot for `ctx_id`, returning `(slot_index, needs_clean_init)`.
     ///
     /// Returns `None` if all `N` slots are currently occupied by live tasks.
@@ -2351,6 +2363,42 @@ mod tests {
             assert!(tbl.release(ctx_id));
         }
         assert_eq!(tbl.live_count(), 0);
+
+        // Fork inheritance: non-default MXCSR (bytes 24..28) copied from parent to child,
+        // then parent and child evolve independently.
+        let mut areas = [[0u8; 64]; 64];
+        let mut f_tbl = UserXsaveSlotTable::<64>::new();
+        let (p_idx, p_init) = f_tbl.select_or_alloc(10, false).unwrap();
+        assert!(p_init);
+        areas[p_idx][24..28].copy_from_slice(&0x5f80u32.to_le_bytes()); // non-default rounding mode
+        let (c_idx, c_init) = f_tbl.select_or_alloc(11, false).unwrap();
+        assert!(c_init);
+        let parent_src = f_tbl.slot_of(10).unwrap();
+        assert_eq!(parent_src, p_idx);
+        areas[c_idx] = areas[parent_src];
+        assert_eq!(
+            u32::from_le_bytes(areas[c_idx][24..28].try_into().unwrap()),
+            0x5f80
+        );
+        // Independent updates after fork.
+        areas[p_idx][24..28].copy_from_slice(&0x3f80u32.to_le_bytes());
+        areas[c_idx][24..28].copy_from_slice(&0x7f80u32.to_le_bytes());
+        assert_eq!(
+            u32::from_le_bytes(
+                areas[f_tbl.slot_of(10).unwrap()][24..28]
+                    .try_into()
+                    .unwrap()
+            ),
+            0x3f80
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                areas[f_tbl.slot_of(11).unwrap()][24..28]
+                    .try_into()
+                    .unwrap()
+            ),
+            0x7f80
+        );
 
         // Exhaustion refuses to clobber live slots (returns None instead of round-robin evict).
         for ctx_id in 1000u64..1064 {
