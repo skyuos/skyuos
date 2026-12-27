@@ -371,6 +371,8 @@ struct LoopbackCoordServer {
     sent_close_notify: bool,
     last_raw_request: Option<Vec<u8>>,
     replay_last_request_once: bool,
+    override_server_exporter: Option<[u8; TLS_EXPORTER_LEN]>,
+    corrupt_pop_sig_once: bool,
 }
 
 impl LoopbackCoordServer {
@@ -452,6 +454,8 @@ impl LoopbackCoordServer {
             sent_close_notify: false,
             last_raw_request: None,
             replay_last_request_once: false,
+            override_server_exporter: None,
+            corrupt_pop_sig_once: false,
         }
     }
 
@@ -481,6 +485,9 @@ impl LoopbackCoordServer {
     }
 
     fn server_exporter(&self) -> [u8; TLS_EXPORTER_LEN] {
+        if let Some(forced) = self.override_server_exporter {
+            return forced;
+        }
         let (secret, len) = self
             .exporter_slot
             .read()
@@ -498,11 +505,17 @@ impl LoopbackCoordServer {
     }
 
     fn handle_plaintext_frame(&mut self, frame: &[u8]) {
-        self.last_raw_request = Some(frame.to_vec());
+        let mut owned = frame.to_vec();
+        if self.corrupt_pop_sig_once && owned.len() > 20 && owned[5] == 0x02 {
+            self.corrupt_pop_sig_once = false;
+            let last = owned.len() - 1;
+            owned[last] ^= 0xA5;
+        }
+        self.last_raw_request = Some(owned.clone());
         let exporter = self.server_exporter();
         let outcome = self.dispatcher.handle_frame(
             &mut self.conn,
-            frame,
+            &owned,
             &exporter,
             &mut self.rng,
             self.now_ns,
@@ -788,6 +801,48 @@ fn live_tls_coord_get_lineage_acquire_pin_fork_and_negative_checks() {
             "unexpected error for wrong-domain evidence: {err:?}"
         );
         bad_client.close();
+    }
+    server.lock().unwrap().reset_connection();
+
+    // 1b. Mismatched/tampered TLS exporter binding must be rejected over live TLS 1.3.
+    {
+        server.lock().unwrap().override_server_exporter = Some([0xEE; TLS_EXPORTER_LEN]);
+        let mut bad_exp_client = make_client(&certs, server.clone(), 0x05);
+        let mut valid_ev = TestEvidenceProvider {
+            signer: ev_signer.clone(),
+            domain_tag: AttestationProtocolTag::P0CoordV1,
+        };
+        let err = bad_exp_client
+            .connect_and_attest(&id_a, &mut valid_ev)
+            .expect_err("mismatched TLS exporter binding must fail closed");
+        assert!(
+            matches!(err, CoordClientError::ServerError { .. }),
+            "unexpected error for mismatched TLS exporter: {err:?}"
+        );
+        bad_exp_client.close();
+    }
+    {
+        let mut srv = server.lock().unwrap();
+        srv.override_server_exporter = None;
+        srv.reset_connection();
+    }
+
+    // 1c. Tampered Proof-of-Possession signature must be rejected over live TLS 1.3.
+    {
+        server.lock().unwrap().corrupt_pop_sig_once = true;
+        let mut bad_pop_client = make_client(&certs, server.clone(), 0x06);
+        let mut valid_ev = TestEvidenceProvider {
+            signer: ev_signer.clone(),
+            domain_tag: AttestationProtocolTag::P0CoordV1,
+        };
+        let err = bad_pop_client
+            .connect_and_attest(&id_a, &mut valid_ev)
+            .expect_err("tampered pop_signature must fail closed");
+        assert!(
+            matches!(err, CoordClientError::ServerError { .. }),
+            "unexpected error for tampered pop_signature: {err:?}"
+        );
+        bad_pop_client.close();
     }
     server.lock().unwrap().reset_connection();
 

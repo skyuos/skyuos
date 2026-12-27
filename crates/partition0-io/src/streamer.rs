@@ -1491,7 +1491,8 @@ impl CheckpointStreamer {
             }
         };
 
-        let (mode, fallback_reason) = self.choose_send_mode(agent_id, lineage_id, &root_bp)?;
+        let (mut mode, mut fallback_reason) =
+            self.choose_send_mode(agent_id, lineage_id, &root_bp)?;
         let (config, base_state, base_root_bp, epoch, base_gen) = {
             let state = self.agent(agent_id)?;
             if lineage_id != state.config.lineage_id {
@@ -1540,55 +1541,108 @@ impl CheckpointStreamer {
 
         // Run the streaming send against a strictly read-only BlockIo adapter.
         let mut ro_io = ReadOnlyBlockIo(volume);
-        let mut sink = PackfileStreamSink::new(
-            config.tenant_id.clone(),
-            tenant_dek,
-            rng,
-            &config.volume_prefix,
-            config.extent_target_bytes,
-            config.max_staged_bytes,
-            config.try_lz4,
-            || {
-                if let Some(sig) = cancel_poll() {
-                    return Some(sig);
-                }
-                poll_ring_for_revoke(arena, hold_id)
-            },
-        );
+        let outcome = {
+            let mut sink = PackfileStreamSink::new(
+                config.tenant_id.clone(),
+                tenant_dek,
+                rng,
+                &config.volume_prefix,
+                config.extent_target_bytes,
+                config.max_staged_bytes,
+                config.try_lz4,
+                || {
+                    if let Some(sig) = cancel_poll() {
+                        return Some(sig);
+                    }
+                    poll_ring_for_revoke(arena, hold_id)
+                },
+            );
 
-        let send_res = match mode {
-            SendMode::Full => send_full(
-                &mut ro_io,
-                &mut cache,
-                &config.layout,
-                &root_bp,
-                lineage_id,
-                &mut sink,
-            )
-            .map_err(map_send_error),
-            SendMode::Incremental { .. } => {
-                let base_bp = base_root_bp.unwrap_or_else(BlkPtr::hole);
-                send_incremental_with_base(
+            let send_res = match mode {
+                SendMode::Full => send_full(
                     &mut ro_io,
                     &mut cache,
                     &config.layout,
-                    &base_state,
-                    &base_bp,
                     &root_bp,
                     lineage_id,
                     &mut sink,
                 )
-                .map_err(|err| match err {
-                    BaseSendError::Base(b) => StreamerError::BaseRecord(b),
-                    BaseSendError::Send(s) => map_send_error(s),
-                })
+                .map_err(map_send_error),
+                SendMode::Incremental { .. } => {
+                    let base_bp = base_root_bp.unwrap_or_else(BlkPtr::hole);
+                    send_incremental_with_base(
+                        &mut ro_io,
+                        &mut cache,
+                        &config.layout,
+                        &base_state,
+                        &base_bp,
+                        &root_bp,
+                        lineage_id,
+                        &mut sink,
+                    )
+                    .map_err(|err| match err {
+                        BaseSendError::Base(b) => StreamerError::BaseRecord(b),
+                        BaseSendError::Send(s) => map_send_error(s),
+                    })
+                }
+            };
+
+            match send_res {
+                Ok(summary) => sink.finalize(summary),
+                Err(err) => Err(err),
             }
         };
 
-        // Finalize packfiles + sealed index only if the send completed cleanly.
-        let outcome = match send_res {
-            Ok(summary) => sink.finalize(summary),
-            Err(err) => Err(err),
+        // P2-1: If an incremental send fails strictly with `SendFailed` (e.g.,
+        // unheld base block reused/corrupted), keep `hold_id` active, clear the
+        // stale local base (preserving `base_gen` so queued pins still confirm),
+        // and retry `send_full` on a fresh cache and packfile sink.
+        let outcome = if matches!(mode, SendMode::Incremental { .. })
+            && matches!(outcome, Err(StreamerError::SendFailed))
+        {
+            if let Some(state) = self.agents.get_mut(&agent_id) {
+                state.base_state.clear_on_rollback();
+                state.base_root_bp = None;
+                state.base_invalidated_by_restart = false;
+                if let Some(inf) = state.in_flight.as_mut() {
+                    inf.mode = SendMode::Full;
+                }
+            }
+            mode = SendMode::Full;
+            fallback_reason = Some(FallbackReason::BaseDigestMismatch);
+            drop(cache);
+            let mut fallback_cache = BlockCache::new(config.cache_blocks)
+                .map_err(|_| StreamerError::InvalidCacheBlocks)?;
+            let mut fallback_sink = PackfileStreamSink::new(
+                config.tenant_id.clone(),
+                tenant_dek,
+                rng,
+                &config.volume_prefix,
+                config.extent_target_bytes,
+                config.max_staged_bytes,
+                config.try_lz4,
+                || {
+                    if let Some(sig) = cancel_poll() {
+                        return Some(sig);
+                    }
+                    poll_ring_for_revoke(arena, hold_id)
+                },
+            );
+            let full_res = send_full(
+                &mut ro_io,
+                &mut fallback_cache,
+                &config.layout,
+                &root_bp,
+                lineage_id,
+                &mut fallback_sink,
+            )
+            .map_err(map_send_error);
+            match full_res {
+                Ok(summary) => fallback_sink.finalize(summary),
+                Err(err) => Err(err),
+            }
+        } else {
+            outcome
         };
 
         // Clear `in_flight` on non-restart exits and drop `sink` before

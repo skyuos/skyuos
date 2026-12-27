@@ -42,14 +42,15 @@ use hv_abi::{
 use linux_abi::agent_kernel::{AgentKernel, AgentKernelConfig};
 use linux_abi::misc_syscalls::{EntropyError, EntropyMode, EntropySource as LinuxEntropySource};
 use partition0_io::{
-    build_coord_attest_request, execute_signed_acquire_writer, fork_from_checkpoint, open_readonly,
-    prepare_acquire_writer, prepare_coord_attestation_req, rebind_for_fork, restore_checkpoint,
-    AgentId, AttestationProtocolTag, BlkBackend, BlockHarvester, BootIdentity, CheckpointService,
-    CheckpointServiceConfig, CheckpointTickReport, Coordinator, CoordinatorError, CoordinatorFault,
-    CoordinatorGrantSigner, CoordinatorSession, DeviceSplitRing, EntropySource, EvidencePolicy,
-    FixedKeyTestProvider, HarvesterConfig, IdentityError, KmsClient, LaunchDigest, LineageId,
-    MockCoordAttestationVerifier, MockCoordinator, MockKms, MockObjectStore, ObjectStore,
-    PinRootEntry, PinRootOutcome, RestoreConfig, ServiceAgentConfig, TenantDekTable, TenantId,
+    build_coord_attest_request, execute_signed_acquire_writer, fetch_and_verify_chain,
+    fork_from_checkpoint, open_readonly, prepare_acquire_writer, prepare_coord_attestation_req,
+    restore_checkpoint, AgentId, AttestationProtocolTag, BlkBackend, BlockHarvester, BootIdentity,
+    CheckpointService, CheckpointServiceConfig, CheckpointTickReport, Coordinator,
+    CoordinatorError, CoordinatorFault, CoordinatorGrantSigner, CoordinatorSession,
+    DeviceSplitRing, EntropySource, EvidencePolicy, FixedKeyTestProvider, HarvesterConfig,
+    IdentityError, KmsClient, LaunchDigest, LineageId, MockCoordAttestationVerifier,
+    MockCoordinator, MockKms, MockObjectStore, ObjectStore, PinRootEntry, PinRootOutcome,
+    PinTerminalReason, RestoreConfig, RestoreError, ServiceAgentConfig, TenantDekTable, TenantId,
     TestEvidenceSigner, TestEvidenceVerifier, UpstreamBlkConfig, UpstreamBlkDriver, VolumeCrypto,
     VolumeExtent, VolumeTable, DEFAULT_HARVESTER_READ_MAX_POLLS, PACKFILE_DEK_LEN,
     VIRTIO_BLK_F_CONFIG_WCE, VIRTIO_BLK_F_FLUSH,
@@ -1007,17 +1008,8 @@ fn full_and_incremental_checkpoint_restore_resume_fence_and_readonly() {
     assert_eq!(res.chain_ids, vec![m0_id, m1_id]);
     assert_eq!(res.target_manifest_id, m1_id);
 
-    let mut restored_kernel = inst.boot_kernel(&restored_vol, lin, false, 0, 2);
-    assert_eq!(
-        read_guest_file(&mut restored_kernel, b"alpha.txt"),
-        Some(alpha_v2.clone())
-    );
-    assert_eq!(
-        read_guest_file(&mut restored_kernel, b"beta.txt"),
-        Some(beta_v1.clone())
-    );
-
-    // 4. AcquireWriter resume (epoch 1 -> 2) on a second LiveInstance; stale writer epoch 1 is fenced.
+    // 4. AcquireWriter resume (epoch 1 -> 2) on a second LiveInstance; boot restored_kernel
+    //    on inst2 so old `inst.upstream_disk` stays untouched for the live stale-writer fence check.
     let mut inst2 = LiveInstance::new(
         2,
         102,
@@ -1032,6 +1024,15 @@ fn full_and_incremental_checkpoint_restore_resume_fence_and_readonly() {
         &mut rng,
         0x22,
         Some(1),
+    );
+    let mut restored_kernel = inst2.boot_kernel(&restored_vol, lin, false, 0, 2);
+    assert_eq!(
+        read_guest_file(&mut restored_kernel, b"alpha.txt"),
+        Some(alpha_v2.clone())
+    );
+    assert_eq!(
+        read_guest_file(&mut restored_kernel, b"beta.txt"),
+        Some(beta_v1.clone())
     );
     let mut nonce = [0u8; 32];
     rng.fill_bytes(&mut nonce).unwrap();
@@ -1065,8 +1066,12 @@ fn full_and_incremental_checkpoint_restore_resume_fence_and_readonly() {
             .expect("reconcile resumed lineage"),
         Some((m1_id, 1))
     );
+    inst2
+        .service
+        .seed_base_from_restore(AgentId(2), &res)
+        .expect("seed resumed writer base from restore");
 
-    // Stale writer (epoch 1) MUST be rejected with FencedEpoch { current_epoch: 2 }.
+    // Stale writer (epoch 1) MUST be rejected on direct coordinator call AND on live publish.
     let fenced = coordinator
         .pin_roots(
             &inst.coord_session,
@@ -1082,6 +1087,25 @@ fn full_and_incremental_checkpoint_restore_resume_fence_and_readonly() {
         fenced,
         vec![PinRootOutcome::FencedEpoch { current_epoch: 2 }]
     );
+
+    write_guest_file(&mut kernel, b"stale_write.txt", b"must-be-fenced", 4_200);
+    let r_stale = kernel.service_snap_doorbell();
+    assert_eq!(r_stale.ack_status, Some(SnapAckStatus::Committed));
+    let rep_stale = inst.sweep_checkpoints(&mut store, &mut coordinator, &mut rng, 1_500);
+    assert!(
+        rep_stale.failed_pins.iter().any(|f| matches!(
+            f.reason,
+            PinTerminalReason::FencedEpoch { current_epoch: 2 }
+        )),
+        "expected FencedEpoch {{ current_epoch: 2 }} in failed_pins: failed={:?}, errors={:?}, published={}, skipped={:?}",
+        rep_stale.failed_pins,
+        rep_stale.agent_errors,
+        rep_stale.published.len(),
+        rep_stale.skipped_acks
+    );
+    assert!(inst.service.is_fenced(AgentId(1)));
+    assert!(inst.service.metrics().lineages_fenced >= 1);
+    assert_eq!(coordinator.get_lineage(lin).unwrap().head, Some(m1_id));
 
     // CheckpointService must refuse non-advancing epoch 1.
     assert!(inst.service.set_writer_epoch(AgentId(1), 1).is_err());
@@ -1109,9 +1133,9 @@ fn full_and_incremental_checkpoint_restore_resume_fence_and_readonly() {
     let ro_rep = ro_kernel.service_snap_doorbell();
     assert_eq!(ro_rep.ack_status, Some(SnapAckStatus::Skipped));
 
-    // 6. Boot the resumed writer instance from restored_vol, mutate, publish, pin (seq = 2, epoch = 2),
-    //    and restore from the coordinator's authoritative head.
-    let mut resumed_kernel = inst2.boot_kernel(&restored_vol, lin, false, 0, 4);
+    // 6. Boot the resumed writer instance from restored_vol, mutate, publish, pin incrementally
+    //    at (seq = 2, epoch = 2, base = Some(m1_id)), and restore from the coordinator head.
+    let mut resumed_kernel = restored_kernel;
     let resumed_marker = b"resumed-at-epoch-2-marker!".repeat(4);
     write_guest_file(&mut resumed_kernel, b"resumed.txt", &resumed_marker, 5_000);
     let r2 = resumed_kernel.service_snap_doorbell();
@@ -1121,6 +1145,7 @@ fn full_and_incremental_checkpoint_restore_resume_fence_and_readonly() {
     assert!(rep2.agent_errors.is_empty(), "{:?}", rep2.agent_errors);
     assert_eq!(rep2.published.len(), 1);
     assert_eq!(rep2.confirmed_pins.len(), 1);
+    assert_eq!(rep2.published[0].manifest.base, Some(m1_id));
     assert_eq!(rep2.published[0].manifest.seq, 2);
     assert_eq!(rep2.published[0].manifest.writer_epoch, 2);
     let m2_id = rep2.published[0].manifest_id;
@@ -1236,12 +1261,14 @@ fn fork_across_two_instances_divergent_mutations_and_isolated_restores() {
     )
     .unwrap();
 
-    // Fork m1 into L_fork_a (instance A) and L_fork_b (instance B).
+    // Fork m1 into L_fork_a (instance A) and L_fork_b (instance B), registering
+    // both live services initially on l_parent and rebinding in place via
+    // `CheckpointService::rebind_for_fork` (§6.5 incremental fork chain).
     let mut inst_a = LiveInstance::new(
         2,
         202,
         "tenant-f",
-        l_fork_a,
+        l_parent,
         "tenants/f/fork-a",
         manifest_prefix,
         dek,
@@ -1264,54 +1291,26 @@ fn fork_across_two_instances_divergent_mutations_and_isolated_restores() {
     )
     .unwrap();
     assert_eq!(fork_a.lease.writer_epoch(), 1);
-    // Validate rebind_for_fork (and idempotent Ok(0) retry) against the real restored Pool root_bp.
     let mut base_a = res_a.base_state;
     let pool_a = res_a.pool;
     let real_bp_a = pool_a.last_uberblock().unwrap().root_bp;
-    let mut rebind_batcher = partition0_io::PinBatcher::new();
-    let mut rebind_streamer = partition0_io::CheckpointStreamer::new();
-    rebind_streamer
-        .register_agent(
-            partition0_io::AgentStreamConfig::new(
-                AgentId(2),
-                TenantId::new("tenant-f").unwrap(),
-                l_parent,
-                layout,
-                "tenants/f/fork-a",
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    rebind_for_fork(
-        &fork_a.lease,
-        AgentId(2),
-        &mut base_a,
-        &mut rebind_batcher,
-        &mut rebind_streamer,
-        real_bp_a,
-    )
-    .unwrap();
-    assert_eq!(
-        rebind_for_fork(
-            &fork_a.lease,
-            AgentId(2),
-            &mut base_a,
-            &mut rebind_batcher,
-            &mut rebind_streamer,
-            real_bp_a,
-        )
-        .unwrap(),
-        0
-    );
     inst_a
         .service
-        .seed_lineage_head(l_fork_a, m1_id, m1_manifest.seq);
+        .rebind_for_fork(&fork_a.lease, AgentId(2), &mut base_a, real_bp_a)
+        .expect("rebind inst_a live CheckpointService for fork");
+    assert_eq!(
+        inst_a
+            .service
+            .rebind_for_fork(&fork_a.lease, AgentId(2), &mut base_a, real_bp_a)
+            .expect("idempotent rebind inst_a"),
+        0
+    );
 
     let mut inst_b = LiveInstance::new(
         3,
         203,
         "tenant-f",
-        l_fork_b,
+        l_parent,
         "tenants/f/fork-b",
         manifest_prefix,
         dek,
@@ -1337,34 +1336,19 @@ fn fork_across_two_instances_divergent_mutations_and_isolated_restores() {
     let mut base_b = res_b.base_state;
     let pool_b = res_b.pool;
     let real_bp_b = pool_b.last_uberblock().unwrap().root_bp;
-    let mut rebind_batcher_b = partition0_io::PinBatcher::new();
-    let mut rebind_streamer_b = partition0_io::CheckpointStreamer::new();
-    rebind_streamer_b
-        .register_agent(
-            partition0_io::AgentStreamConfig::new(
-                AgentId(3),
-                TenantId::new("tenant-f").unwrap(),
-                l_parent,
-                layout,
-                "tenants/f/fork-b",
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    rebind_for_fork(
-        &fork_b.lease,
-        AgentId(3),
-        &mut base_b,
-        &mut rebind_batcher_b,
-        &mut rebind_streamer_b,
-        real_bp_b,
-    )
-    .unwrap();
     inst_b
         .service
-        .seed_lineage_head(l_fork_b, m1_id, m1_manifest.seq);
+        .rebind_for_fork(&fork_b.lease, AgentId(3), &mut base_b, real_bp_b)
+        .expect("rebind inst_b live CheckpointService for fork");
+    assert_eq!(
+        inst_b
+            .service
+            .rebind_for_fork(&fork_b.lease, AgentId(3), &mut base_b, real_bp_b)
+            .expect("idempotent rebind inst_b"),
+        0
+    );
 
-    // Apply divergent mutations on each forked instance and checkpoint both.
+    // Apply divergent mutations on each forked instance and checkpoint both incrementally off m1.
     let mut kernel_a = inst_a.boot_kernel(&vol_a, l_fork_a, false, 0, 20);
     let shared_a = b"shared-mutated-by-FORK-A".repeat(6);
     let only_a = b"exclusive-to-fork-a".repeat(4);
@@ -1377,7 +1361,22 @@ fn fork_across_two_instances_divergent_mutations_and_isolated_restores() {
     assert_eq!(rep_a.confirmed_pins.len(), 1);
     let m_a_id = rep_a.published[0].manifest_id;
     assert_eq!(rep_a.published[0].manifest.lineage_id, l_fork_a);
+    assert_eq!(rep_a.published[0].manifest.base, Some(m1_id));
+    assert_eq!(rep_a.published[0].manifest.seq, m1_manifest.seq + 1);
     assert_eq!(rep_a.published[0].manifest.writer_epoch, 1);
+    let (chain_a, _) = fetch_and_verify_chain(
+        &mut store,
+        manifest_prefix,
+        m_a_id,
+        None,
+        l_fork_a,
+        partition0_io::DEFAULT_MAX_CHAIN_LEN,
+    )
+    .expect("verify fork A chain");
+    assert_eq!(
+        chain_a.iter().map(|m| m.manifest_id).collect::<Vec<_>>(),
+        vec![m0_id, m1_id, m_a_id]
+    );
 
     let mut kernel_b = inst_b.boot_kernel(&vol_b, l_fork_b, false, 0, 30);
     let shared_b = b"shared-mutated-by-FORK-B".repeat(6);
@@ -1391,7 +1390,22 @@ fn fork_across_two_instances_divergent_mutations_and_isolated_restores() {
     assert_eq!(rep_b.confirmed_pins.len(), 1);
     let m_b_id = rep_b.published[0].manifest_id;
     assert_eq!(rep_b.published[0].manifest.lineage_id, l_fork_b);
+    assert_eq!(rep_b.published[0].manifest.base, Some(m1_id));
+    assert_eq!(rep_b.published[0].manifest.seq, m1_manifest.seq + 1);
     assert_eq!(rep_b.published[0].manifest.writer_epoch, 1);
+    let (chain_b, _) = fetch_and_verify_chain(
+        &mut store,
+        manifest_prefix,
+        m_b_id,
+        None,
+        l_fork_b,
+        partition0_io::DEFAULT_MAX_CHAIN_LEN,
+    )
+    .expect("verify fork B chain");
+    assert_eq!(
+        chain_b.iter().map(|m| m.manifest_id).collect::<Vec<_>>(),
+        vec![m0_id, m1_id, m_b_id]
+    );
 
     // Restore parent, fork A, and fork B independently and assert zero cross-contamination.
     let mut check_parent = MemIo::new(layout.total_blocks());
@@ -1523,10 +1537,12 @@ fn adversarial_tamper_unpinned_and_snap_revoke_recovery() {
     assert!(rep0.agent_errors.is_empty(), "{:?}", rep0.agent_errors);
     let m0_id = rep0.published[0].manifest_id;
     let pack_key = rep0.published[0].pack_refs[0].key.clone();
+    let index_key = rep0.published[0].index_ref.key.clone();
     let manifest_key = rep0.published[0].manifest_ref.key.clone();
     // Keep h0 held across the overwrite so hold_reserve_blocks = 1 triggers SnapRevoke(ReserveExceeded).
 
-    // (a) Tampered packfile ciphertext & tampered manifest fail closed with clean target rings.
+    // (a) Tampered packfile ciphertext, tampered index, tampered manifest,
+    //     ManifestDigestMismatch, and LineageMismatch all fail closed with clean target rings.
     let mut tampered_pack = clone_store_with_tamper(&mut store, &pack_key, 128);
     let mut tgt_pack = MemIo::new(layout.total_blocks());
     let cfg = RestoreConfig::new(
@@ -1554,25 +1570,75 @@ fn adversarial_tamper_unpinned_and_snap_revoke_recovery() {
         "failed packfile restore must leave target volume empty"
     );
 
-    let mut tampered_man = clone_store_with_tamper(&mut store, &manifest_key, 8);
-    let mut tgt_man = MemIo::new(layout.total_blocks());
+    let mut tampered_idx = clone_store_with_tamper(&mut store, &index_key, 16);
+    let mut tgt_idx = MemIo::new(layout.total_blocks());
     assert!(
         restore_checkpoint(
-            &mut tampered_man,
+            &mut tampered_idx,
             manifest_prefix,
             m0_id,
             &dek,
             &cfg,
-            &mut tgt_man
+            &mut tgt_idx
         )
         .is_err(),
-        "tampered manifest must fail closed"
+        "tampered index object must fail closed"
     );
     assert!(
-        SnapFs::open(tgt_man, layout, None, 64, false)
+        SnapFs::open(tgt_idx, layout, None, 64, false)
             .unwrap()
             .is_none(),
-        "failed manifest restore must leave target volume empty"
+        "failed index restore must leave target volume empty"
+    );
+
+    let mut tampered_man = clone_store_with_tamper(&mut store, &manifest_key, 8);
+    let mut digest_err_tgt = MemIo::new(layout.total_blocks());
+    let digest_err = restore_checkpoint(
+        &mut tampered_man,
+        manifest_prefix,
+        m0_id,
+        &dek,
+        &cfg,
+        &mut digest_err_tgt,
+    )
+    .expect_err("digest mismatch must fail closed");
+    assert!(
+        matches!(digest_err, RestoreError::ManifestDigestMismatch { .. }),
+        "expected ManifestDigestMismatch, got {digest_err:?}"
+    );
+    assert!(
+        SnapFs::open(digest_err_tgt, layout, None, 64, false)
+            .unwrap()
+            .is_none(),
+        "ManifestDigestMismatch must leave target volume empty"
+    );
+
+    // Cross-lineage mismatch: requesting m0 under the wrong expected lineage must fail closed.
+    let wrong_lin_cfg = RestoreConfig::new(
+        TenantId::new("tenant-s").unwrap(),
+        [0x99u8; 16],
+        layout,
+        [0x77u8; 32],
+    );
+    let mut wrong_lin_tgt = MemIo::new(layout.total_blocks());
+    let lin_err = restore_checkpoint(
+        &mut store,
+        manifest_prefix,
+        m0_id,
+        &dek,
+        &wrong_lin_cfg,
+        &mut wrong_lin_tgt,
+    )
+    .expect_err("cross-lineage restore must fail closed");
+    assert!(
+        matches!(lin_err, RestoreError::LineageMismatch { .. }),
+        "expected LineageMismatch, got {lin_err:?}"
+    );
+    assert!(
+        SnapFs::open(wrong_lin_tgt, layout, None, 64, false)
+            .unwrap()
+            .is_none(),
+        "LineageMismatch must leave target volume empty"
     );
 
     // (b) Release h0, take hold h1, then overwrite 3 blocks BEFORE Partition 0 releases h1:
@@ -1618,23 +1684,41 @@ fn adversarial_tamper_unpinned_and_snap_revoke_recovery() {
         other => panic!("expected committed Ack h2 after SnapRevoke, got {other:?}"),
     }
 
-    // Cooperative cancellation in CheckpointStreamer peeks Revoke(h1) while
-    // streaming h1 and aborts h1 cleanly without publishing partial state.
+    // Cooperative cancellation rejects revoked hold h1 while P2-1 preserves the
+    // committed post-revoke checkpoint h2 cleanly (zero lost checkpoints).
     let rep1 = inst.sweep_checkpoints(&mut store, &mut coordinator, &mut rng, 1_025);
     assert!(
-        !rep1.revokes_handled.is_empty(),
-        "CheckpointService must observe and handle SnapRevoke(ReserveExceeded): {:?}",
+        rep1.revokes_handled.contains(&(AgentId(1), h1)),
+        "CheckpointService must observe SnapRevoke(ReserveExceeded) for h1: {:?}",
+        rep1.revokes_handled
+    );
+    assert!(
+        rep1.agent_errors.iter().all(|(_, e)| matches!(
+            e,
+            partition0_io::CheckpointServiceError::Streamer(
+                partition0_io::StreamerError::Revoked { hold_id, .. }
+                    | partition0_io::StreamerError::DuplicateOrRevokedHoldId(hold_id)
+            ) if *hold_id == h1
+        )),
+        "unexpected non-Revoked agent error during cooperative cancel: {:?}",
         rep1.agent_errors
     );
     assert_eq!(
+        rep1.published.len(),
+        1,
+        "committed post-revoke hold h2 must publish cleanly without loss"
+    );
+    assert_eq!(rep1.confirmed_pins.len(), 1);
+    let m1_pinned_id = rep1.published[0].manifest_id;
+    assert_ne!(m1_pinned_id, m0_id);
+    assert_eq!(
         coordinator.get_lineage(lin).unwrap().head,
-        Some(m0_id),
-        "revoked hold h1 must not advance coordinator head"
+        Some(m1_pinned_id)
     );
 
-    // Drain any queued P2G releases and commit a fresh post-revoke checkpoint h2
+    // Drain any queued P2G releases and commit a fresh post-revoke checkpoint
     // whose pin hits FailNextPin(TransportError) so it stays uploaded-but-unpinned
-    // and ambiguous (attempts > 0) while coordinator head stays strictly at m0_id.
+    // and ambiguous (attempts > 0) while coordinator head stays strictly at m1_pinned_id.
     let _ = inst.sweep_checkpoints(&mut store, &mut coordinator, &mut rng, 1_050);
     kernel.service_snap_doorbell();
     let post_rev = vec![0xBBu8; BLOCK_SIZE * 3];
@@ -1652,13 +1736,13 @@ fn adversarial_tamper_unpinned_and_snap_revoke_recovery() {
         rep_unpin.agent_errors
     );
     assert_eq!(rep_unpin.published.len(), 1);
-    let m1_unpinned_id = rep_unpin.published[0].manifest_id;
-    assert_ne!(m1_unpinned_id, m0_id);
+    let m2_unpinned_id = rep_unpin.published[0].manifest_id;
+    assert_ne!(m2_unpinned_id, m1_pinned_id);
 
-    // Coordinator authoritative head MUST still be m0_id; m1_unpinned is ignored on restore.
+    // Coordinator authoritative head MUST still be m1_pinned_id; m2_unpinned is ignored on restore.
     let auth_head = coordinator.get_lineage(lin).unwrap().head.unwrap();
-    assert_eq!(auth_head, m0_id);
-    assert!(open_readonly(&mut coordinator, lin, m1_unpinned_id).is_err());
+    assert_eq!(auth_head, m1_pinned_id);
+    assert!(open_readonly(&mut coordinator, lin, m2_unpinned_id).is_err());
     let mut auth_vol = MemIo::new(layout.total_blocks());
     restore_checkpoint(
         &mut store,
@@ -1674,8 +1758,10 @@ fn adversarial_tamper_unpinned_and_snap_revoke_recovery() {
         .unwrap();
     assert_eq!(
         read_snapfs_file(&mut fs_auth, b"big.bin"),
-        Some(initial_data)
+        Some(overwritten.clone())
     );
+    let _ = initial_data;
+    let m1_unpinned_id = m2_unpinned_id;
 
     // (c) Clear base keeping ambiguous/in-flight pin intact, verify ambiguous pin retries
     //     and advances coordinator head cleanly, and subsequent checkpoint falls back to Full.
@@ -1723,11 +1809,38 @@ fn adversarial_tamper_unpinned_and_snap_revoke_recovery() {
     );
     let m2_id = rep2.published[0].manifest_id;
 
+    // Extra commit between ticks: verify consecutive ticks lose zero checkpoints.
+    kernel.service_snap_doorbell();
+    let tick_a_data = b"tick-a-consecutive".repeat(4);
+    write_guest_file(&mut kernel, b"tick_a.txt", &tick_a_data, 3_100);
+    assert_eq!(
+        kernel.service_snap_doorbell().ack_status,
+        Some(SnapAckStatus::Committed)
+    );
+    let rep_a = inst.sweep_checkpoints(&mut store, &mut coordinator, &mut rng, 1_550);
+    assert!(rep_a.agent_errors.is_empty(), "{:?}", rep_a.agent_errors);
+    assert_eq!(rep_a.published.len(), 1);
+    assert_eq!(rep_a.confirmed_pins.len(), 1);
+    assert_eq!(rep_a.published[0].manifest.base, Some(m2_id));
+
+    kernel.service_snap_doorbell();
+    let tick_b_data = b"tick-b-consecutive".repeat(4);
+    write_guest_file(&mut kernel, b"tick_b.txt", &tick_b_data, 3_200);
+    assert_eq!(
+        kernel.service_snap_doorbell().ack_status,
+        Some(SnapAckStatus::Committed)
+    );
+    let rep_b = inst.sweep_checkpoints(&mut store, &mut coordinator, &mut rng, 1_575);
+    assert!(rep_b.agent_errors.is_empty(), "{:?}", rep_b.agent_errors);
+    assert_eq!(rep_b.published.len(), 1);
+    assert_eq!(rep_b.confirmed_pins.len(), 1);
+    let m_final_id = rep_b.published[0].manifest_id;
+
     let mut final_vol = MemIo::new(layout.total_blocks());
     restore_checkpoint(
         &mut store,
         manifest_prefix,
-        m2_id,
+        m_final_id,
         &dek,
         &cfg,
         &mut final_vol,
@@ -1743,5 +1856,13 @@ fn adversarial_tamper_unpinned_and_snap_revoke_recovery() {
     assert_eq!(
         read_snapfs_file(&mut fs_final, b"after_revoke.bin"),
         Some(final_data)
+    );
+    assert_eq!(
+        read_snapfs_file(&mut fs_final, b"tick_a.txt"),
+        Some(tick_a_data)
+    );
+    assert_eq!(
+        read_snapfs_file(&mut fs_final, b"tick_b.txt"),
+        Some(tick_b_data)
     );
 }

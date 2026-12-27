@@ -2143,50 +2143,23 @@ fn missed_pin_overwritten_base_falls_back_to_full_and_recovers() {
             1_025,
         )
         .unwrap();
-    assert_eq!(rep1.agent_errors.len(), 1);
+    // P2-1: corrupting the unheld base root block recovers on the SAME hold via
+    // send_full fallback with zero lost checkpoints.
+    assert!(rep1.agent_errors.is_empty(), "{:?}", rep1.agent_errors);
+    assert_eq!(rep1.published.len(), 1);
+    assert_eq!(rep1.published[0].manifest.base, None);
+    assert_eq!(rep1.published[0].manifest.seq, 1);
     assert_eq!(service.metrics().base_fallbacks_cleared, 1);
-    assert!(service
-        .streamer()
-        .base_record(AgentId(1))
-        .unwrap()
-        .is_none());
+    assert_eq!(rep1.confirmed_pins[0].expected_head, Some(m0));
     for r in drain_p2g_releases(&arena, &mut tail) {
-        assert_eq!(r.outcome, SnapReleaseOutcome::Error);
+        assert_eq!(r.outcome, SnapReleaseOutcome::Staged);
         step.apply_snap_release(r, fs.pool_mut()).unwrap();
     }
-
-    // Next checkpoint with healthy volume falls back automatically to FULL send
-    // and pins seq=1 against expected_head = Some(m0)!
-    let CheckpointAck::Committed { ack: a2, .. } = fs
-        .checkpoint_for_send_with_step(&mut step, 60, true)
-        .unwrap()
-    else {
-        panic!();
-    };
-    let clean_enc = fs.io().encrypt_snapshot_with(&mut crypto, 1);
-    push_g2p_ack(&arena, 2, &a2);
-    let rep2 = service
-        .worker_tick(
-            &mut ctx,
-            &mut frame,
-            &mut crypto,
-            |_| Ok(clean_enc.clone()),
-            &mut store,
-            &mut coordinator,
-            &coord_session,
-            &mut rng,
-            1_050,
-        )
-        .unwrap();
-    assert!(rep2.agent_errors.is_empty(), "{:?}", rep2.agent_errors);
-    assert_eq!(rep2.published[0].manifest.base, None);
-    assert_eq!(rep2.published[0].manifest.seq, 1);
-    assert_eq!(rep2.confirmed_pins[0].expected_head, Some(m0));
     assert_eq!(
         restore_and_read(
             &mut store,
             "tenants/a/manifests",
-            rep2.published[0].manifest_id,
+            rep1.published[0].manifest_id,
             "tenant-a",
             &dek,
             lin,
@@ -2195,6 +2168,45 @@ fn missed_pin_overwritten_base_falls_back_to_full_and_recovers() {
         ),
         b"v2-recovered"
     );
+
+    // Target-root corruption MUST still fail closed with SendFailed + SnapReleaseOutcome::Error.
+    write_file(&mut fs, b"file", b"v3-corrupt-target", 50);
+    let CheckpointAck::Committed { ack: a2, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 60, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let target_bp_offset = snapfs_core::BlkPtr::decode(&a2.root_blkptr)
+        .unwrap()
+        .offset_blocks
+        .get() as usize;
+    let mut bad_target_enc = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    bad_target_enc.blocks[target_bp_offset][0] ^= 0xFF;
+    push_g2p_ack(&arena, 2, &a2);
+    let rep2 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(bad_target_enc.clone()),
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_050,
+        )
+        .unwrap();
+    assert_eq!(rep2.agent_errors.len(), 1);
+    assert!(matches!(
+        rep2.agent_errors[0].1,
+        CheckpointServiceError::Streamer(partition0_io::StreamerError::SendFailed)
+    ));
+    assert!(rep2.published.is_empty());
+    for r in drain_p2g_releases(&arena, &mut tail) {
+        assert_eq!(r.outcome, SnapReleaseOutcome::Error);
+        step.apply_snap_release(r, fs.pool_mut()).unwrap();
+    }
 }
 
 /// Fable P1-2 + P2-6: out-of-order wake notices at G2P ring wrap (31 -> 0) must
