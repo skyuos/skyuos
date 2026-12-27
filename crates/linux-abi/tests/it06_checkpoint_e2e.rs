@@ -1152,7 +1152,7 @@ fn full_and_incremental_checkpoint_restore_resume_fence_and_readonly() {
     assert_eq!(coordinator.get_lineage(lin).unwrap().head, Some(m2_id));
 
     let mut final_vol = MemIo::new(layout.total_blocks());
-    restore_checkpoint(
+    let res2 = restore_checkpoint(
         &mut store,
         manifest_prefix,
         coordinator.get_lineage(lin).unwrap().head.unwrap(),
@@ -1161,7 +1161,7 @@ fn full_and_incremental_checkpoint_restore_resume_fence_and_readonly() {
         &mut final_vol,
     )
     .expect("restore resumed m2");
-    let mut fs_final = SnapFs::open(final_vol, layout, None, 64, false)
+    let mut fs_final = SnapFs::open(final_vol.clone(), layout, None, 64, false)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -1173,6 +1173,100 @@ fn full_and_incremental_checkpoint_restore_resume_fence_and_readonly() {
         read_snapfs_file(&mut fs_final, b"resumed.txt"),
         Some(resumed_marker)
     );
+
+    // 7. Reconcile a fresh instance to m2; stale m1 restore seed must fail closed
+    //    without mutating state, while matching m2 restore seeds incremental seq = 3.
+    let mut inst3 = LiveInstance::new(
+        3,
+        103,
+        "tenant-a",
+        lin,
+        "tenants/a/agent-3",
+        manifest_prefix,
+        dek,
+        layout,
+        &mut env,
+        &mut coordinator,
+        &mut rng,
+        0x24,
+        Some(2),
+    );
+    assert_eq!(
+        inst3
+            .service
+            .reconcile_lineage(AgentId(3), &mut coordinator, &mut store)
+            .expect("reconcile inst3 to m2"),
+        Some((m2_id, 2))
+    );
+    let stale_seed_err = inst3
+        .service
+        .seed_base_from_restore(AgentId(3), &res)
+        .expect_err("stale m1 restore seed must fail when lineage head is m2");
+    assert!(
+        matches!(
+            stale_seed_err,
+            partition0_io::CheckpointServiceError::PinBatcher(
+                partition0_io::PinBatcherError::ChainMismatch { .. }
+            )
+        ),
+        "expected ChainMismatch for stale seed, got {stale_seed_err:?}"
+    );
+    assert!(
+        inst3
+            .service
+            .streamer()
+            .base_record(AgentId(3))
+            .unwrap()
+            .is_none(),
+        "stale seed must leave streamer base unchanged"
+    );
+
+    let mut nonce3 = [0u8; 32];
+    rng.fill_bytes(&mut nonce3).unwrap();
+    let prep3 = prepare_acquire_writer(
+        &mut coordinator,
+        inst3.identity.signing_key(),
+        lin,
+        Some(&res2.target_manifest),
+        nonce3,
+    )
+    .unwrap();
+    let lease3 = execute_signed_acquire_writer(
+        &mut coordinator,
+        &prep3.signed_request,
+        inst3.coord_session.instance_key(),
+        &nonce3,
+        prep3.head_seq(),
+        prep3.origin(),
+    )
+    .unwrap();
+    assert_eq!(lease3.writer_epoch(), 3);
+    inst3
+        .service
+        .set_writer_epoch(AgentId(3), lease3.writer_epoch())
+        .expect("set inst3 writer epoch 3");
+    inst3
+        .service
+        .seed_base_from_restore(AgentId(3), &res2)
+        .expect("matching m2 restore seed succeeds");
+    let mut inst3_kernel = inst3.boot_kernel(&final_vol, lin, false, 0, 5);
+    write_guest_file(
+        &mut inst3_kernel,
+        b"after_m2.txt",
+        b"seq-3-incremental",
+        6_000,
+    );
+    assert_eq!(
+        inst3_kernel.service_snap_doorbell().ack_status,
+        Some(SnapAckStatus::Committed)
+    );
+    let rep3 = inst3.sweep_checkpoints(&mut store, &mut coordinator, &mut rng, 2_100);
+    assert!(rep3.agent_errors.is_empty(), "{:?}", rep3.agent_errors);
+    assert_eq!(rep3.published.len(), 1);
+    assert_eq!(rep3.confirmed_pins.len(), 1);
+    assert_eq!(rep3.published[0].manifest.base, Some(m2_id));
+    assert_eq!(rep3.published[0].manifest.seq, 3);
+    assert_eq!(rep3.published[0].manifest.writer_epoch, 3);
 }
 
 // ============================================================================
@@ -1349,21 +1443,44 @@ fn fork_across_two_instances_divergent_mutations_and_isolated_restores() {
     );
 
     // Apply divergent mutations on each forked instance and checkpoint both incrementally off m1.
+    // Inject a transient upload failure on fork A and verify an identical rebind retry
+    // preserves `pending_publish` and pins the original checkpoint exactly once.
     let mut kernel_a = inst_a.boot_kernel(&vol_a, l_fork_a, false, 0, 20);
     let shared_a = b"shared-mutated-by-FORK-A".repeat(6);
     let only_a = b"exclusive-to-fork-a".repeat(4);
     write_guest_file(&mut kernel_a, b"shared.txt", &shared_a, 3_000);
     write_guest_file(&mut kernel_a, b"only_a.txt", &only_a, 3_100);
     kernel_a.service_snap_doorbell();
-    let rep_a = inst_a.sweep_checkpoints(&mut store, &mut coordinator, &mut rng, 1_100);
+    store.fail_next_put(partition0_io::ObjectStoreError::IoError);
+    let rep_a_fail = inst_a.sweep_checkpoints(&mut store, &mut coordinator, &mut rng, 1_100);
+    assert!(rep_a_fail.published.is_empty());
+    assert!(inst_a.service.has_pending_publish(AgentId(2)));
+    assert_eq!(coordinator.get_lineage(l_fork_a).unwrap().head, Some(m1_id));
+    assert_eq!(
+        inst_a
+            .service
+            .rebind_for_fork(&fork_a.lease, AgentId(2), &mut base_a, real_bp_a)
+            .expect("idempotent retry while pending_publish exists"),
+        0
+    );
+    assert!(
+        inst_a.service.has_pending_publish(AgentId(2)),
+        "idempotent rebind_for_fork retry MUST preserve pending_publish"
+    );
+    let rep_a = inst_a.sweep_checkpoints(&mut store, &mut coordinator, &mut rng, 1_300);
     assert!(rep_a.agent_errors.is_empty(), "{:?}", rep_a.agent_errors);
     assert_eq!(rep_a.published.len(), 1);
     assert_eq!(rep_a.confirmed_pins.len(), 1);
+    assert!(!inst_a.service.has_pending_publish(AgentId(2)));
     let m_a_id = rep_a.published[0].manifest_id;
     assert_eq!(rep_a.published[0].manifest.lineage_id, l_fork_a);
     assert_eq!(rep_a.published[0].manifest.base, Some(m1_id));
     assert_eq!(rep_a.published[0].manifest.seq, m1_manifest.seq + 1);
     assert_eq!(rep_a.published[0].manifest.writer_epoch, 1);
+    assert_eq!(
+        coordinator.get_lineage(l_fork_a).unwrap().pinned_history,
+        vec![m1_id, m_a_id]
+    );
     let (chain_a, _) = fetch_and_verify_chain(
         &mut store,
         manifest_prefix,
@@ -1377,6 +1494,36 @@ fn fork_across_two_instances_divergent_mutations_and_isolated_restores() {
         chain_a.iter().map(|m| m.manifest_id).collect::<Vec<_>>(),
         vec![m0_id, m1_id, m_a_id]
     );
+
+    // Replaying the original epoch-1 fork lease after advancing fork A's service
+    // to epoch 2 MUST fail with StaleWriterEpoch without lowering the local guard.
+    inst_a.service.set_writer_epoch(AgentId(2), 2).unwrap();
+    assert!(matches!(
+        inst_a.service.set_writer_epoch(AgentId(2), 2),
+        Err(partition0_io::CheckpointServiceError::StaleWriterEpoch {
+            agent_id: AgentId(2),
+            current: 2,
+            requested: 2
+        })
+    ));
+    assert!(matches!(
+        inst_a
+            .service
+            .rebind_for_fork(&fork_a.lease, AgentId(2), &mut base_a, real_bp_a),
+        Err(partition0_io::CheckpointServiceError::StaleWriterEpoch {
+            agent_id: AgentId(2),
+            current: 2,
+            requested: 1
+        })
+    ));
+    assert!(matches!(
+        inst_a.service.set_writer_epoch(AgentId(2), 2),
+        Err(partition0_io::CheckpointServiceError::StaleWriterEpoch {
+            agent_id: AgentId(2),
+            current: 2,
+            requested: 2
+        })
+    ));
 
     let mut kernel_b = inst_b.boot_kernel(&vol_b, l_fork_b, false, 0, 30);
     let shared_b = b"shared-mutated-by-FORK-B".repeat(6);

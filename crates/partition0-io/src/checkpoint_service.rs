@@ -1166,9 +1166,50 @@ impl CheckpointService {
         base_state: &mut AgentBaseState,
         root_bp: BlkPtr,
     ) -> Result<usize, CheckpointServiceError> {
-        if !self.agents.contains_key(&agent_id) {
-            return Err(CheckpointServiceError::UnknownAgent(agent_id));
+        let (old_lineage, old_epoch, old_fenced) = {
+            let state = self
+                .agents
+                .get(&agent_id)
+                .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?;
+            (state.lineage_id, state.writer_epoch, state.fenced)
+        };
+        let lineage_id = lease.lineage_id();
+        let lease_epoch = lease.writer_epoch();
+        let same_lineage = old_lineage == lineage_id;
+
+        // Never allow replaying an older lease on the same lineage to lower
+        // `writer_epoch` or clear local fencing state.
+        if same_lineage && lease_epoch < old_epoch {
+            return Err(CheckpointServiceError::StaleWriterEpoch {
+                agent_id,
+                current: old_epoch,
+                requested: lease_epoch,
+            });
         }
+
+        // Distinguish an already-bound idempotent retry from an actual branch
+        // switch BEFORE calling `writer_epoch::rebind_for_fork` (both can return
+        // `Ok(0)`). An idempotent retry MUST preserve `pending_publish`,
+        // `pending_enqueue`, `last_enqueued_seq`, and (at equal epoch) `fenced`.
+        let already_bound = if same_lineage {
+            if let (Some(forked_manifest), Some(forked_seq)) = (lease.head(), lease.head_seq()) {
+                let base_bound = base_state.active_lineage() == Some(lineage_id)
+                    && base_state.manifest_id() == Some(forked_manifest);
+                let batcher_bound = self.pin_batcher.lineage_head(lineage_id)
+                    == Some((forked_manifest, forked_seq));
+                let streamer_bound = self.streamer.base_state(agent_id).ok().is_some_and(|s| {
+                    s.active_lineage() == Some(lineage_id)
+                        && s.manifest_id() == Some(forked_manifest)
+                }) && self.streamer.base_root_bp(agent_id).ok().flatten()
+                    == Some(root_bp);
+                base_bound && batcher_bound && streamer_bound
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         let purged = crate::writer_epoch::rebind_for_fork(
             lease,
             agent_id,
@@ -1178,15 +1219,34 @@ impl CheckpointService {
             root_bp,
         )
         .map_err(CheckpointServiceError::WriterEpoch)?;
-        let lineage_id = lease.lineage_id();
         let last_seq = self.pin_batcher.last_known_seq_for_lineage(lineage_id);
         if let Some(state) = self.agents.get_mut(&agent_id) {
-            state.lineage_id = lineage_id;
-            state.writer_epoch = lease.writer_epoch();
-            state.fenced = false;
-            state.pending_publish = None;
-            state.pending_enqueue = None;
-            state.last_enqueued_seq = last_seq;
+            if same_lineage && already_bound {
+                if lease_epoch > old_epoch {
+                    state.writer_epoch = lease_epoch;
+                    state.fenced = false;
+                } else {
+                    state.fenced = old_fenced;
+                }
+            } else if same_lineage {
+                state.writer_epoch = lease_epoch;
+                state.fenced = if lease_epoch > old_epoch {
+                    false
+                } else {
+                    old_fenced
+                };
+                state.pending_publish = None;
+                state.pending_enqueue = None;
+                state.last_enqueued_seq = last_seq;
+            } else {
+                // Genuinely new fork lineage: allowed to start at epoch 1.
+                state.lineage_id = lineage_id;
+                state.writer_epoch = lease_epoch;
+                state.fenced = false;
+                state.pending_publish = None;
+                state.pending_enqueue = None;
+                state.last_enqueued_seq = last_seq;
+            }
         }
         Ok(purged)
     }
@@ -1194,22 +1254,49 @@ impl CheckpointService {
     /// Seeds `agent_id`'s fast-path incremental [`BaseRecord`] and sender-local
     /// root [`BlkPtr`] from a verified `CK09` [`RestoreResult`] so the resumed
     /// writer immediately chains incremental checkpoints off the restored head.
+    ///
+    /// Fails closed without mutating state if the restore target does not match
+    /// the lineage's reconciled head in [`PinBatcher`] or if `agent_id` has
+    /// pending publish/enqueue/pin work.
     pub fn seed_base_from_restore(
         &mut self,
         agent_id: AgentId,
         restore: &RestoreResult,
     ) -> Result<(), CheckpointServiceError> {
-        let lineage_id = self
-            .agents
-            .get(&agent_id)
-            .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?
-            .lineage_id;
+        let (lineage_id, has_pending_local) = {
+            let state = self
+                .agents
+                .get(&agent_id)
+                .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?;
+            (
+                state.lineage_id,
+                state.pending_publish.is_some() || state.pending_enqueue.is_some(),
+            )
+        };
         if restore.base_record.lineage_id != lineage_id {
             return Err(CheckpointServiceError::Streamer(
                 StreamerError::LineageMismatch {
                     expected: lineage_id,
                     actual: restore.base_record.lineage_id,
                 },
+            ));
+        }
+        if let Some((head, head_seq)) = self.pin_batcher.lineage_head(lineage_id) {
+            if head != restore.target_manifest_id {
+                return Err(CheckpointServiceError::PinBatcher(
+                    PinBatcherError::ChainMismatch {
+                        lineage_id,
+                        expected_base: Some(head),
+                        actual_base: Some(restore.target_manifest_id),
+                        expected_seq: Some(head_seq),
+                        actual_seq: restore.target_manifest.seq,
+                    },
+                ));
+            }
+        }
+        if has_pending_local || self.pin_batcher.pending_for_agent(agent_id) > 0 {
+            return Err(CheckpointServiceError::InvalidConfig(
+                "pending checkpoint work must settle before seeding restore base",
             ));
         }
         let root_bp = restore
