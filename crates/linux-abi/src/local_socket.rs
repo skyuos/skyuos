@@ -174,6 +174,10 @@ impl SocketOps for NoNicSocketOps {
     fn max_udp_payload_len(&self) -> usize {
         LOCAL_BUF_CAP
     }
+
+    fn is_loopback_only(&self) -> bool {
+        true
+    }
 }
 
 impl SocketPollOps for NoNicSocketOps {
@@ -385,6 +389,16 @@ impl LocalSocketState {
             return false;
         };
         s.domain == AF_INET && !s.listening && s.peer_handle.is_none() && s.peer_addr.is_none()
+    }
+
+    /// Inspects `(domain, sock_type, local_addr)` without removing the local endpoint,
+    /// allowing atomic promotion to an external NIC backend.
+    pub fn peek_for_promotion(
+        &self,
+        handle: SocketHandleId,
+    ) -> Option<(i32, i32, Option<SocketAddrV4>)> {
+        let s = self.sockets.get(&LocalSock::key_of(handle))?;
+        Some((s.domain, s.sock_type, s.local_addr))
     }
 
     /// Removes and returns `(domain, sock_type, local_addr)` when promoting an `AF_INET` socket

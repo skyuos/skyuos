@@ -801,7 +801,11 @@ pub fn mmap_file<S: VmSpaceOps>(
     let backing = FileMmapBacking {
         handle,
         offset: args.offset,
-        flags: MmapFlags::PRIVATE,
+        flags: if is_shared {
+            MmapFlags::SHARED
+        } else {
+            MmapFlags::PRIVATE
+        },
     };
 
     vmas.mmap_file_reserved(

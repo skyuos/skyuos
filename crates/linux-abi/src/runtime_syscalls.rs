@@ -418,8 +418,6 @@ pub const fn classify_madvise(advice: i32) -> Result<bool, Errno> {
         | MADV_SEQUENTIAL
         | MADV_WILLNEED
         | MADV_FREE
-        | 10 // MADV_DONTFORK
-        | 11 // MADV_DOFORK
         | 12 // MADV_MERGEABLE
         | 13 // MADV_UNMERGEABLE
         | 14 // MADV_HUGEPAGE

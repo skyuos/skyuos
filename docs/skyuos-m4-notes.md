@@ -358,14 +358,29 @@ Shared implementation notes for Milestone M4 (*Agent workloads*). Each task owns
 
 ## LX31b
 
-_Pending (unmodified `glibc` / `musl` Python 3.12 and Node.js 22 execution in QEMU — see `docs/skyuos-task-pr-plan.md`). Remaining prerequisites:_
-1. **No `musl` toolchain or `musl` Python/Node binaries** on the VM or stock `ubuntu-latest` CI (only dynamically linked `glibc` builds exist: `/usr/bin/python3.12` 7.7 MiB + 25 MiB stdlib; `/opt/pyenv/.../python3.12` → 30 MiB `libpython3.12.so.1.0` + 693 MiB stdlib; `/opt/nvm/.../node` v22.23.5 120 MiB).
-2. **Guest RAM & rootfs budgets:** `crates/cvm-hv/src/it02_runner.rs` provisions `IT02_AGENT_USER_UNTYPED_LEN = 16 MiB` and `crates/snapfs-tools/src/fixture.rs` defaults to `16 MiB` total disk (8 MiB log ring), whereas `node` v22 peak RSS is `23.3 MiB` for `console.log('ok')` and stdlib/binaries span `25–120 MiB`.
-3. **Live `virtio-net-pci` & loopback:** `cvm-hv/src/it02_runner.rs` and `run-qemu-{it02,lx30,lx31}.sh` only attach `virtio-blk-pci` (`socket()` returns `-ENODEV` in QEMU), and `net-core` explicitly omits `127.0.0.1` loopback (`bind(127.0.0.1)` → `EADDRNOTAVAIL`).
-4. **Per-task FP/XSAVE & signal `fpstate`:** `crates/linux-abi/src/signals.rs` keeps `SigContext.fpstate = 0` (`LX11` hard prerequisite) and `cvm-hv/src/it02_runner.rs` holds a single shared `IT02_USER_XSAVE` buffer across user ASIDs.
-5. **Additional ABI items as needed by real interpreters:** `MAP_SHARED` (currently `ENOSYS`/`EINVAL`; used by `ld.so` for `/etc/ld.so.cache`), `AF_UNIX`/`socketpair`, `timerfd_*`, `select`/`pselect6`, and SnapFS symlink payload reading.
-6. **Minor follow-ups deferred from `LX31a`:** delivering multiple pending signals in sequence after a single `ppoll` wakeup (currently 1 handler per wakeup carries `uc_sigmask`), and faulting input pointers that reside in unfaulted `MAP_PRIVATE` file-backed mappings.
-7. **Shared parent-aware `..` resolution (`LX31b` follow-up):** unifying `..` traversal across `open`/`stat`/`rename`/`execve` (e.g. `execve("../prog")` from renamed directories) while continuing to route `execve` through `lookup_path_at(cwd_handle, raw)` so non-existent intermediate components (`nodir/..`) and trailing slashes on regular executables remain rejected.
+- Branch: `gemini/LX31b-runtime-python-node` (`LX31b-runtime-python-node`)
+- **Scope (glibc QEMU verification):** Runs **unmodified Ubuntu x86-64 glibc** `/usr/bin/python3.12` (7.7 MiB) and `/opt/nvm/current/bin/node` (Node.js 22, 124.9 MiB) on bare-metal SkyuOS in QEMU TCG (`-m 512M`) over encrypted `FS28` SnapFS root images via `./scripts/run-qemu-lx31b.sh --release`.
+- **Delivered prerequisites & `LX31a` follow-ups:**
+  - `snapfs-core` symlinks (`FsError::TooManySymlinks`/`ELOOP`, `FsOps::readlink`, `SnapFs::readlink`, `FsOps::lookup_path_at_nofollow`, bounded `lookup_path_at_mode` with `MAX_SYMLINK_DEPTH = 40`), real SnapFS `readlink` in `sys_readlinkat`, and `AT_SYMLINK_NOFOLLOW` in `statx`/`newfstatat`/`faccessat`.
+  - `LX31a` `#157` follow-ups: `AT_NO_AUTOMOUNT` (`0x800`) in `statx`/`newfstatat`; `preserve_escape_snapfs_path` fixing `rename("../dev/shm/x", "../dev/shm/y")` from `/dev` and `statx("../w7/nodir/../f")` from `/proc`; `walk_robust_list_on_exit_with_cow` wired in `handle_task_exit`; bare `SYS_MKDIR("/dev")` `EEXIST` regression test.
+  - In-kernel local sockets (`crates/linux-abi/src/local_socket.rs`, `#![no_std]`, `#![forbid(unsafe_code)]`): `AF_UNIX` `socketpair` (`SOCK_STREAM`/`SOCK_DGRAM`) and `127.0.0.1` loopback TCP/UDP integrated into `SocketTable` with immediate `wait_queue`/`epoll` wakeups, atomic promotion to external `net-core` NIC (keeping wildcard `0.0.0.0` on the external NIC when attached, preserving local endpoint on bind failure), and `NoNicSocketOps` (`is_loopback_only() == true`) fallback when no `virtio-net` device is present. Wired `SYS_SOCKETPAIR` (`53`).
+  - Timers: `SYS_CLOCK_NANOSLEEP` (`230`) supporting `CLOCK_REALTIME`, `CLOCK_MONOTONIC`, `TIMER_ABSTIME`, and `PendingSyscall::Sleep` remaining-time writeback on `EINTR` (shared with `SYS_NANOSLEEP`).
+  - Shared mappings: read-only file-backed `MAP_SHARED` (preserving `MmapFlags::SHARED` so `mprotect` rejects write upgrades with `ENOSYS`, matching `mmap`) and `MAP_SHARED | MAP_ANONYMOUS` shared writable across `fork`; sparse optimization on `fork` restricted strictly to anonymous VMAs (`vma.file_backing.is_none()`).
+  - Fixture & large-guest harness: `parse_size_bytes`, `build_encrypted_fixture_from_dir`, and `--size`/`--log-blocks`/`--root-dir` on `it02-fixture`. Zero-new-dep `lx31b-large-guest` feature on `cvm-hv` (`224 MiB` agent untyped RAM, `32 MiB` PT pool `2048`/`6144`, `MAX_TOTAL_STEPS = 2_000_000`, and 64 static-BSS per-`(asid, UserRegs::fs_base)` 64-byte-aligned 4 KiB XSAVE slots with inline `const` init and no round-robin eviction of live slots).
+- **Real-world QEMU bring-up fixes:**
+  - `FullShadowFrame` wrapping `OstdUserSpace` inside `crates/ostd-hv/src/bin/agent-kernel.rs` (via `OstdUserFrame::into_parts`; `ostd-hv/src/userspace.rs` Verus-pinned `USER_SHADOW_MAP_CAPACITY = 256` untouched; `protect` updates only the single targeted 4 KiB page). `AGENT_HEAP` stays `DEFAULT_AGENT_HEAP_SIZE` (`4 MiB`) by default for `IT02`/`LX30`/`LX31`, scaling to `8 MiB` only under the zero-dep `ostd-hv` `large-heap` feature in `scripts/run-qemu-lx31b.sh`.
+  - Faulting user pointers: `ensure_user_writable_any` handles already-present `file_backing` pages (`cow: false` no-op, `cow: true` passes `0x07`); `ensure_user_readable_any` / `copy_cstr_from_user_faulting` for `SYS_WRITE` / `SYS_OPENAT` on unfaulted `.rodata`.
+  - `glibc 2.39` `clone3`: ignores `clone_args.pidfd` when `CLONE_PIDFD` is unset (per Linux `clone3(2)` ABI); `SYS_FSTAT` supports stdio and `Pipe` FDs.
+  - Strict hardware W^X toggling for V8 JIT `RWX` VMAs (`effective_pte_prot` defaults `RWX` to `RW`; `resolve_page_fault` toggles `RW <-> RX`, preserving `cvm-hv`'s `HV08` W^X invariant). `MADV_DONTFORK` (`10`) and `MADV_DOFORK` (`11`) remain rejected with `EINVAL`; advisory hints `12..=17` accepted as no-ops.
+  - Per-task `/proc/self/exe` tracked on `SYS_EXECVE` / served in `SYS_READLINK`/`SYS_READLINKAT`; `AgentKernel::handle_exit_outcome` flushes queued `epoll` wakeups and delivers `SIGCHLD` (`SigInfo::for_child`) to `parent_tgid`.
+- **QEMU smoke results (`./scripts/run-qemu-lx31b.sh --release`, TCG, `-m 512M`):**
+  - **Python 3.12 (glibc, `64M` image, 568 files, 49 dirs, 6 symlinks):** `5/5 TPASS` (`files_and_symlinks`, `fork_waitpid`, `threading_lock`, `timers_sleep`, `sockets_unix_and_loopback`), exit `42` (QEMU `33`).
+  - **Node.js 22 (glibc, `256M` image):** `5/5 TPASS` (`files_fs`, `child_process`, `worker_threads`, `timers_settimeout`, `net_loopback_tcp`), exit `42` (QEMU `33`).
+- **Explicitly remaining follow-ups from `docs/skyuos-task-pr-plan.md`:**
+  1. **`musl` Python 3.12 / Node.js 22 builds:** not present on the VM or stock `ubuntu-latest` CI (only dynamically linked `glibc` builds are exercised here).
+  2. **Live QEMU `virtio-net-pci` networking:** `cvm-hv/src/it02_runner.rs` still attaches `virtio-blk-pci` only (QEMU smoke uses in-kernel `AF_UNIX` + `127.0.0.1` loopback; live external networking is verified host-side in `IT04`).
+  3. **Signal `fpstate` (`XSAVE`/`XRSTOR`) round-trip:** `SigContext.fpstate` remains `0` in `signals.rs` (normal context switches isolate per-`(asid, fs_base)` XSAVE buffers in `it02_runner.rs`).
+  4. **Additional optional syscalls / edge cases:** `timerfd_*`, `select`/`pselect6`, `MADV_DONTFORK`/`MADV_DOFORK`, multi-signal sequence delivery after a single `ppoll` wakeup, and shared parent-aware `..` traversal across `execve`.
 
 
 ## LX32
@@ -437,28 +452,3 @@ _Pending._
 - Honest note on `StaleTxg`: Fable's `intent_log_replay.rs:324` `StaleTxg` defence-in-depth mutant is not directly targeted here (covered by `snapfs-core` unit tests); all 8 other review mutants (TXG Barrier #1 drop, Barrier #1/#2 flush errors, uberblock write error, `zero_free_ring` write/flush errors, flush-group late-flush piggyback, and harvester flush deferral) are directly exercised.
 
 
-
-## LX31b-runtime-python-node
-
-Runs unmodified Ubuntu x86-64 glibc `/usr/bin/python3.12` (7.7 MiB) and `/opt/nvm/current/bin/node` (Node.js 22, 124.9 MiB) on bare-metal SkyuOS in QEMU TCG over encrypted `FS28` SnapFS root images via `./scripts/run-qemu-lx31b.sh --release`.
-
-### Phase 1 Prerequisites & `LX31a` Follow-ups
-- **`snapfs-core` symlinks:** Added `FsError::TooManySymlinks` (`ELOOP`), `FsOps::readlink`, `SnapFs::readlink`, `FsOps::lookup_path_at_nofollow`, and shared bounded `lookup_path_at_mode` (`MAX_SYMLINK_DEPTH = 40`). Wired real SnapFS `readlink` into `sys_readlinkat` and `AT_SYMLINK_NOFOLLOW` into `statx`, `newfstatat`, and `faccessat`.
-- **`LX31a` `#157` follow-ups:** Accepted `AT_NO_AUTOMOUNT` (`0x800`) in `statx` and `newfstatat`; added `preserve_escape_snapfs_path` fixing `rename("../dev/shm/x", "../dev/shm/y")` from `/dev` and `statx("../w7/nodir/../f")` from `/proc`; wired `walk_robust_list_on_exit_with_cow` in `handle_task_exit`; added bare `SYS_MKDIR("/dev")` `EEXIST` regression test.
-- **In-kernel local sockets (`crates/linux-abi/src/local_socket.rs`):** `#![no_std]`, `#![forbid(unsafe_code)]` `AF_UNIX` `socketpair` (`SOCK_STREAM`/`SOCK_DGRAM`) and `127.0.0.1` loopback TCP/UDP integrated into `SocketTable` with immediate `wait_queue`/`epoll` wakeups, lazy promotion to external `net-core` NIC for non-loopback addresses, and `NoNicSocketOps` fallback when no `virtio-net` device is present. Wired `SYS_SOCKETPAIR` (`53`).
-- **Timers:** Wired `SYS_CLOCK_NANOSLEEP` (`230`) supporting `CLOCK_REALTIME`, `CLOCK_MONOTONIC`, `TIMER_ABSTIME`, and `PendingSyscall::Sleep` remaining-time writeback on `EINTR` (shared with `SYS_NANOSLEEP`).
-- **Shared mappings:** Enabled read-only file-backed `MAP_SHARED` (writable file `MAP_SHARED` returns `ENOSYS`) and `MAP_SHARED | MAP_ANONYMOUS` shared writable across `fork`.
-- **Fixture & large-guest harness:** Added `parse_size_bytes`, `build_encrypted_fixture_from_dir`, and `--size`/`--log-blocks`/`--root-dir` flags to `it02-fixture`. Added zero-new-dep `lx31b-large-guest` feature to `cvm-hv` (`224 MiB` agent untyped RAM, `32 MiB` PT pool with `2048` P0 + `6144` agent quota, `MAX_TOTAL_STEPS = 2_000_000`, and 64 per-`(asid, regs_gpa)` 64-byte-aligned 4 KiB XSAVE slots).
-
-### Real-World Bugs Caught & Fixed During Phase 2 QEMU Bring-up
-- **`ostd-hv` 256-page shadow cap:** `OstdUserSpace::shadow` is Verus-pinned to `USER_SHADOW_MAP_CAPACITY = 256` pages (1 MiB). Added `OstdUserFrame::into_parts` and wrapped `OstdUserSpace` with a heap-backed `BTreeMap` `FullShadowFrame` inside `crates/ostd-hv/src/bin/agent-kernel.rs` (8 MiB binary heap; `ostd-hv/src/userspace.rs` and `DEFAULT_AGENT_HEAP_SIZE = 4 MiB` untouched).
-- **Faulting user pointers:** Fixed `ensure_user_writable_any` to handle already-present `file_backing` pages (`cow: false` no-op, `cow: true` passes `0x07`), and added `ensure_user_readable_any` / `copy_cstr_from_user_faulting` for `SYS_WRITE` and `SYS_OPENAT` on unfaulted `.rodata`.
-- **`glibc 2.39` `clone3` & stdio `fstat`:** Ignored `clone_args.pidfd` when `CLONE_PIDFD` is not set (per Linux `clone3(2)` ABI); added `SYS_FSTAT` support for stdio (`Stdin`/`Stdout`/`Stderr`) and `Pipe` FDs.
-- **V8 JIT strict hardware W^X:** `effective_pte_prot` defaults `RWX` VMAs to `RW` (NX), and `resolve_page_fault` transparently toggles `RW <-> RX` on instruction-fetch / write faults while preserving `cvm-hv`'s `HV08` hardware W^X invariant. Accepted harmless V8 `madvise` hints `10..=17`.
-- **Sparse `DemandZero` fork:** `share_cow_into` keeps pure-`DemandZero` VMAs sparse instead of allocating empty `PageSlot` arrays for V8's 512 MiB cages.
-- **Per-task `/proc/self/exe`:** Recorded normalized `exe_path` in `TaskRuntimeState` on `SYS_EXECVE` and served it in `SYS_READLINK`/`SYS_READLINKAT` so `process.execPath` resolves to `/opt/nvm/current/bin/node`.
-- **Child-exit wakeups:** `AgentKernel::handle_exit_outcome` now flushes queued `epoll` wakeups and delivers `SIGCHLD` (`SigInfo::for_child`) to `parent_tgid`, waking deliverable blocked parent threads (unblocking `libuv` `child_process.spawnSync`).
-
-### QEMU Smoke Results (`./scripts/run-qemu-lx31b.sh --release`, TCG, `-m 512M`)
-- **Python 3.12 (`64M` encrypted FS28 image, 568 files, 49 dirs, 6 symlinks):** `5/5 TPASS` (`files_and_symlinks`, `fork_waitpid`, `threading_lock`, `timers_sleep`, `sockets_unix_and_loopback`), exit `42` (QEMU `33`).
-- **Node.js 22 (`256M` encrypted FS28 image):** `5/5 TPASS` (`files_fs`, `child_process`, `worker_threads`, `timers_settimeout`, `net_loopback_tcp`), exit `42` (QEMU `33`).

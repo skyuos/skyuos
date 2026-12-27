@@ -265,6 +265,10 @@ impl SocketOps for BoxedSocketStack {
     fn max_udp_payload_len(&self) -> usize {
         self.0.max_udp_payload_len()
     }
+
+    fn is_loopback_only(&self) -> bool {
+        self.0.is_loopback_only()
+    }
 }
 
 impl SocketPollOps for BoxedSocketStack {
@@ -693,6 +697,7 @@ impl<S: SocketOps> SocketTable<S> {
         &mut self,
         obj_id: ObjectId,
         protocol: i32,
+        override_bind: Option<SocketAddrV4>,
     ) -> Result<SocketHandleId, Errno> {
         let old_handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
         if !is_local_handle(old_handle) {
@@ -701,33 +706,22 @@ impl<S: SocketOps> SocketTable<S> {
         if !self.local.is_promotable_inet(old_handle) {
             return Err(Errno::EINVAL);
         }
-        let Some((domain, sock_type, local_addr)) = self.local.remove_for_promotion(old_handle)
+        let Some((domain, sock_type, local_addr)) = self.local.peek_for_promotion(old_handle)
         else {
             return Err(Errno::EBADF);
         };
-        let new_handle = match self.ops.socket(domain, sock_type, protocol) {
-            Ok(h) => h,
-            Err(err) => {
-                // Re-insert so the FD remains valid on failure.
-                if let Ok(rebuilt) = self.local.create_inet(sock_type) {
-                    if let Some(la) = local_addr {
-                        let _ = self.local.bind(rebuilt, la);
-                    }
-                    self.handle_to_obj.remove(&old_handle.to_u64());
-                    self.handle_to_obj.insert(rebuilt.to_u64(), obj_id);
-                    if let Some(entry) = self.entries.get_mut(&obj_id) {
-                        entry.handle = rebuilt;
-                    }
-                }
-                return Err(Errno::from(err));
-            }
-        };
-        if let Some(la) = local_addr {
+        let new_handle = self
+            .ops
+            .socket(domain, sock_type, protocol)
+            .map_err(Errno::from)?;
+        if let Some(la) = override_bind.or(local_addr) {
             if let Err(err) = self.ops.bind(new_handle, la) {
                 let _ = self.ops.close(new_handle);
                 return Err(Errno::from(err));
             }
         }
+        // Both socket creation and bind succeeded; now commit the swap and retire old local handle.
+        let _ = self.local.remove_for_promotion(old_handle);
         self.handle_to_obj.remove(&old_handle.to_u64());
         self.handle_to_obj.insert(new_handle.to_u64(), obj_id);
         if let Some(entry) = self.entries.get_mut(&obj_id) {
@@ -1014,11 +1008,13 @@ impl<S: SocketOps> SocketTable<S> {
         let (obj_id, _) = self.lookup_fd(fds, fd)?;
         let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
         if is_local_handle(handle) {
-            if is_loopback_or_unspec(addr) {
+            let keep_local = addr.ip == [127, 0, 0, 1]
+                || (addr.ip == [0, 0, 0, 0] && self.ops.is_loopback_only());
+            if keep_local {
                 self.local.bind(handle, addr).map_err(Errno::from)
             } else {
-                let net_h = self.promote_local_to_ops(obj_id, 0)?;
-                self.ops.bind(net_h, addr).map_err(Errno::from)
+                let _ = self.promote_local_to_ops(obj_id, 0, Some(addr))?;
+                Ok(())
             }
         } else {
             self.ops.bind(handle, addr).map_err(Errno::from)
@@ -1124,7 +1120,7 @@ impl<S: SocketOps> SocketTable<S> {
         let nonblock = flags.contains(OpenFlags::NONBLOCK);
         let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
         let handle = if is_local_handle(handle) && !is_loopback_or_unspec(addr) {
-            self.promote_local_to_ops(obj_id, 0)?
+            self.promote_local_to_ops(obj_id, 0, None)?
         } else {
             handle
         };
@@ -1223,7 +1219,7 @@ impl<S: SocketOps> SocketTable<S> {
         };
         let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
         let handle = if is_local_handle(handle) && dest.is_some_and(|d| !is_loopback_or_unspec(d)) {
-            self.promote_local_to_ops(obj_id, 0)?
+            self.promote_local_to_ops(obj_id, 0, None)?
         } else {
             handle
         };

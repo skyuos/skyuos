@@ -1177,6 +1177,19 @@ impl VmMapSet {
 
         // Verify complete VMA coverage across `[addr, end)` before staging any MMU operations.
         self.verify_covered(addr, end)?;
+        if prot.contains(ProtFlags::WRITE) {
+            for vma in self.mappings.values() {
+                if vma.end <= addr {
+                    continue;
+                }
+                if vma.start >= end {
+                    break;
+                }
+                if vma.file_backing.is_some() && vma.flags.contains(MmapFlags::SHARED) {
+                    return Err(Errno::ENOSYS);
+                }
+            }
+        }
 
         let mut ops = Vec::new();
         let mut saved = Vec::new();
@@ -1533,7 +1546,7 @@ impl VmMapSet {
                 .pages
                 .iter()
                 .any(|s| matches!(s, PageSlot::Present { .. }));
-            if vma.is_sparse() || !has_present {
+            if vma.is_sparse() || (vma.file_backing.is_none() && !has_present) {
                 child_mappings.insert(
                     start,
                     VmMapping {

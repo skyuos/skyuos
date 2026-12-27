@@ -133,7 +133,7 @@ CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
     --manifest-path "${MANIFEST_PATH}" \
     -p ostd-hv \
     --target x86_64-unknown-none \
-    --features agent-kernel \
+    --features agent-kernel,large-heap \
     --bin agent-kernel \
     "${CARGO_PROFILE_ARGS[@]}" \
     -- \

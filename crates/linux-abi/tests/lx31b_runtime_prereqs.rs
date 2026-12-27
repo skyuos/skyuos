@@ -703,3 +703,495 @@ fn lx31b_socketpair_loopback_clock_nanosleep_and_map_shared() {
         }),
     );
 }
+
+#[test]
+fn lx31b_child_first_unfaulted_file_fork_mprotect_shared_and_madvise_dontfork() {
+    use linux_abi::syscall::{SYS_MADVISE, SYS_MPROTECT};
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let s = step.clone();
+    let ro_fd = Arc::new(AtomicI32::new(-1));
+    let priv_va = Arc::new(AtomicU64::new(0));
+    let shared_va = Arc::new(AtomicU64::new(0));
+    let child_step = Arc::new(AtomicUsize::new(0));
+    let saved_fd = ro_fd.clone();
+    let saved_priv = priv_va.clone();
+    let saved_shared = shared_va.clone();
+    let saved_cstep = child_step.clone();
+
+    run_kernel(
+        &[("/ro.txt", b"shared-ro-data!")],
+        Box::new(move |asid, regs, mem| {
+            // Child faults and reads BOTH unfaulted file mappings first (kills PRRT_kwDOWXqvDs7JON6F).
+            if asid != 1 {
+                return match saved_cstep.fetch_add(1, Ordering::SeqCst) {
+                    0 => UserExitInfo {
+                        reason: UserExitReason::PageFault as u32,
+                        fault_addr: saved_priv.load(Ordering::SeqCst),
+                        error_code: 0x4,
+                        vector: 14,
+                    },
+                    1 => {
+                        let mut got = [0u8; 15];
+                        mem.copy_from_user(asid, saved_priv.load(Ordering::SeqCst), &mut got)
+                            .unwrap();
+                        assert_eq!(&got, b"shared-ro-data!");
+                        UserExitInfo {
+                            reason: UserExitReason::PageFault as u32,
+                            fault_addr: saved_shared.load(Ordering::SeqCst),
+                            error_code: 0x4,
+                            vector: 14,
+                        }
+                    }
+                    _ => {
+                        let mut got = [0u8; 15];
+                        mem.copy_from_user(asid, saved_shared.load(Ordering::SeqCst), &mut got)
+                            .unwrap();
+                        assert_eq!(&got, b"shared-ro-data!");
+                        syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs)
+                    }
+                };
+            }
+            match s.fetch_add(1, Ordering::SeqCst) {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE,
+                    PROT_RW,
+                    MAP_PRIV_ANON_FIXED,
+                    0,
+                    regs,
+                ),
+                1 => {
+                    mem.copy_to_user(asid, SCRATCH_VA, b"/ro.txt\0").unwrap();
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA, 0, 0, 0, regs)
+                }
+                // Map /ro.txt MAP_PRIVATE (RO), untouched.
+                2 => {
+                    let fd = regs.rax as i32;
+                    assert!(fd >= 0);
+                    saved_fd.store(fd, Ordering::SeqCst);
+                    syscall_exit(SYS_MMAP, 0, PAGE_SIZE, PROT_READ, 0x02, fd as u64, regs)
+                }
+                // Map /ro.txt MAP_SHARED (RO), untouched.
+                3 => {
+                    assert!(regs.rax < 0x8000_0000_0000);
+                    saved_priv.store(regs.rax, Ordering::SeqCst);
+                    let fd = saved_fd.load(Ordering::SeqCst);
+                    syscall_exit(
+                        SYS_MMAP, 0, PAGE_SIZE, PROT_READ, MAP_SHARED, fd as u64, regs,
+                    )
+                }
+                // mprotect(PROT_READ | PROT_WRITE) on RO MAP_SHARED file VMA -> ENOSYS (kills PRRT_kwDOWXqvDs7JON6T).
+                4 => {
+                    assert!(regs.rax < 0x8000_0000_0000);
+                    saved_shared.store(regs.rax, Ordering::SeqCst);
+                    syscall_exit(SYS_MPROTECT, regs.rax, PAGE_SIZE, PROT_RW, 0, 0, regs)
+                }
+                // MADV_DONTFORK (10) -> EINVAL (kills PRRT_kwDOWXqvDs7JON6c).
+                5 => {
+                    assert_eq!(regs.rax, Errno::ENOSYS.to_linux_ret());
+                    syscall_exit(SYS_MADVISE, SCRATCH_VA, PAGE_SIZE, 10, 0, 0, regs)
+                }
+                // MADV_DOFORK (11) -> EINVAL.
+                6 => {
+                    assert_eq!(regs.rax, Errno::EINVAL.to_linux_ret());
+                    syscall_exit(SYS_MADVISE, SCRATCH_VA, PAGE_SIZE, 11, 0, 0, regs)
+                }
+                // Fork before parent touches either file mapping.
+                7 => {
+                    assert_eq!(regs.rax, Errno::EINVAL.to_linux_ret());
+                    syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, regs)
+                }
+                8 => syscall_exit(SYS_WAIT4, regs.rax, SCRATCH_VA + 64, 0, 0, 0, regs),
+                _ => {
+                    let mut st = [0u8; 4];
+                    mem.copy_from_user(asid, SCRATCH_VA + 64, &mut st).unwrap();
+                    assert_eq!(
+                        i32::from_le_bytes(st),
+                        0,
+                        "child must read both unfaulted file mappings without SIGSEGV"
+                    );
+                    syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs)
+                }
+            }
+        }),
+    );
+}
+
+#[test]
+fn lx31b_loopback_udp_and_clock_nanosleep_eintr_rem() {
+    use linux_abi::signals::{SigAction, SIGUSR1};
+    use linux_abi::syscall::{SYS_KILL, SYS_RT_SIGACTION};
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let s = step.clone();
+    let child_step = Arc::new(AtomicUsize::new(0));
+    let cstep = child_step.clone();
+    let udp_s = Arc::new(AtomicI32::new(-1));
+    let udp_c = Arc::new(AtomicI32::new(-1));
+    let udp_port = Arc::new(AtomicU64::new(0));
+    let child_tid = Arc::new(AtomicU64::new(0));
+    let us = udp_s.clone();
+    let uc = udp_c.clone();
+    let up = udp_port.clone();
+    let ct = child_tid.clone();
+
+    run_kernel(
+        &[],
+        Box::new(move |asid, regs, mem| {
+            if asid != 1 {
+                return match cstep.fetch_add(1, Ordering::SeqCst) {
+                    // Register SIGUSR1 handler with SA_RESTORER so EINTR returns with rem.
+                    0 => syscall_exit(
+                        SYS_RT_SIGACTION,
+                        u64::from(SIGUSR1),
+                        SCRATCH_VA + 512,
+                        0,
+                        8,
+                        0,
+                        regs,
+                    ),
+                    // Sleep 5 seconds (interrupted by parent SIGUSR1).
+                    1 => {
+                        assert_eq!(regs.rax, 0);
+                        syscall_exit(
+                            SYS_CLOCK_NANOSLEEP,
+                            CLOCK_MONOTONIC as u64,
+                            0,
+                            SCRATCH_VA + 560,
+                            SCRATCH_VA + 584,
+                            0,
+                            regs,
+                        )
+                    }
+                    // Handler returns immediately into rt_sigreturn / check rem_va in frame.
+                    _ => {
+                        let mut rem = [0u8; 16];
+                        mem.copy_from_user(asid, SCRATCH_VA + 584, &mut rem)
+                            .unwrap();
+                        let rem_sec = i64::from_le_bytes(rem[0..8].try_into().unwrap());
+                        let rem_ns = i64::from_le_bytes(rem[8..16].try_into().unwrap());
+                        assert!(
+                            rem_sec > 0 || rem_ns > 0,
+                            "expected nonzero remaining time after EINTR, got ({rem_sec}, {rem_ns})"
+                        );
+                        syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs)
+                    }
+                };
+            }
+            match s.fetch_add(1, Ordering::SeqCst) {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE * 2,
+                    PROT_RW,
+                    MAP_PRIV_ANON_FIXED,
+                    0,
+                    regs,
+                ),
+                // Create loopback UDP server.
+                1 => syscall_exit(SYS_SOCKET, AF_INET as u64, SOCK_DGRAM as u64, 0, 0, 0, regs),
+                2 => {
+                    let fd = regs.rax as i32;
+                    assert!(fd >= 0);
+                    us.store(fd, Ordering::SeqCst);
+                    let sa = SockAddrIn::from_v4(SocketAddrV4::new([127, 0, 0, 1], 0)).to_bytes();
+                    mem.copy_to_user(asid, SCRATCH_VA + 64, &sa).unwrap();
+                    syscall_exit(SYS_BIND, fd as u64, SCRATCH_VA + 64, 16, 0, 0, regs)
+                }
+                3 => {
+                    assert_eq!(regs.rax, 0);
+                    mem.copy_to_user(asid, SCRATCH_VA + 96, &16u32.to_le_bytes())
+                        .unwrap();
+                    syscall_exit(
+                        SYS_GETSOCKNAME,
+                        us.load(Ordering::SeqCst) as u64,
+                        SCRATCH_VA + 64,
+                        SCRATCH_VA + 96,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                4 => {
+                    assert_eq!(regs.rax, 0);
+                    let mut raw = [0u8; 16];
+                    mem.copy_from_user(asid, SCRATCH_VA + 64, &mut raw).unwrap();
+                    let addr = SockAddrIn::from_bytes(&raw).unwrap().to_v4().unwrap();
+                    assert_eq!(addr.ip, [127, 0, 0, 1]);
+                    up.store(u64::from(addr.port), Ordering::SeqCst);
+                    syscall_exit(SYS_SOCKET, AF_INET as u64, SOCK_DGRAM as u64, 0, 0, 0, regs)
+                }
+                5 => {
+                    let fd = regs.rax as i32;
+                    assert!(fd >= 0);
+                    uc.store(fd, Ordering::SeqCst);
+                    let port = up.load(Ordering::SeqCst) as u16;
+                    let sa =
+                        SockAddrIn::from_v4(SocketAddrV4::new([127, 0, 0, 1], port)).to_bytes();
+                    mem.copy_to_user(asid, SCRATCH_VA + 128, &sa).unwrap();
+                    mem.copy_to_user(asid, SCRATCH_VA + 160, b"udp-ok").unwrap();
+                    let info = syscall_exit(
+                        SYS_SENDTO,
+                        fd as u64,
+                        SCRATCH_VA + 160,
+                        6,
+                        0,
+                        SCRATCH_VA + 128,
+                        regs,
+                    );
+                    regs.r9 = 16;
+                    info
+                }
+                6 => {
+                    assert_eq!(regs.rax, 6);
+                    syscall_exit(
+                        SYS_RECVFROM,
+                        us.load(Ordering::SeqCst) as u64,
+                        SCRATCH_VA + 192,
+                        16,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                7 => {
+                    assert_eq!(regs.rax, 6);
+                    let mut got = [0u8; 6];
+                    mem.copy_from_user(asid, SCRATCH_VA + 192, &mut got)
+                        .unwrap();
+                    assert_eq!(&got, b"udp-ok");
+                    // Pre-populate SigAction + sleep timespecs before fork (CoW-safe).
+                    let act = SigAction {
+                        sa_handler: 0x0040_1000,
+                        sa_flags: linux_abi::signals::SigFlags::RESTORER.bits(),
+                        sa_restorer: 0x0040_1002,
+                        sa_mask: linux_abi::signals::SigSet::from_raw(0),
+                    };
+                    mem.copy_to_user(asid, SCRATCH_VA + 512, &act.to_le_bytes())
+                        .unwrap();
+                    let mut ts_child = [0u8; 16];
+                    ts_child[0..8].copy_from_slice(&5i64.to_le_bytes());
+                    mem.copy_to_user(asid, SCRATCH_VA + 560, &ts_child).unwrap();
+                    mem.copy_to_user(asid, SCRATCH_VA + 584, &[0u8; 16])
+                        .unwrap();
+                    let mut ts_parent = [0u8; 16];
+                    ts_parent[8..16].copy_from_slice(&1_000_000i64.to_le_bytes());
+                    mem.copy_to_user(asid, SCRATCH_VA + 224, &ts_parent)
+                        .unwrap();
+                    // Fork child for signal-interrupted clock_nanosleep.
+                    syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, regs)
+                }
+                8 => {
+                    ct.store(regs.rax, Ordering::SeqCst);
+                    // Wait one short sleep so child enters clock_nanosleep.
+                    syscall_exit(
+                        SYS_CLOCK_NANOSLEEP,
+                        CLOCK_MONOTONIC as u64,
+                        0,
+                        SCRATCH_VA + 224,
+                        0,
+                        0,
+                        regs,
+                    )
+                }
+                9 => syscall_exit(
+                    SYS_KILL,
+                    ct.load(Ordering::SeqCst),
+                    u64::from(SIGUSR1),
+                    0,
+                    0,
+                    0,
+                    regs,
+                ),
+                10 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(SYS_WAIT4, ct.load(Ordering::SeqCst), 0, 0, 0, 0, regs)
+                }
+                _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs),
+            }
+        }),
+    );
+}
+
+#[test]
+fn lx31b_wildcard_bind_uses_nic_and_failed_promotion_preserves_local() {
+    use linux_abi::fd_table::FDTable;
+    use linux_abi::socket_syscalls::{BoxedSocketStack, SocketPollOps, SocketTable};
+    use net_core::{
+        PollOutcome, RecvFlags, SendFlags, ShutdownHow, SocketError, SocketHandleId, SocketOps,
+        SocketOption, SocketOptionValue, SocketReadiness,
+    };
+
+    struct FakeNic {
+        next_slot: u16,
+        fail_bind: bool,
+        bound: Vec<(SocketHandleId, SocketAddrV4)>,
+        listened: Vec<SocketHandleId>,
+    }
+
+    impl FakeNic {
+        fn new(fail_bind: bool) -> Self {
+            Self {
+                next_slot: 1,
+                fail_bind,
+                bound: Vec::new(),
+                listened: Vec::new(),
+            }
+        }
+    }
+
+    impl SocketOps for FakeNic {
+        fn socket(&mut self, _d: i32, _t: i32, _p: i32) -> Result<SocketHandleId, SocketError> {
+            let h = SocketHandleId::new(u32::from(self.next_slot), 1);
+            self.next_slot += 1;
+            Ok(h)
+        }
+        fn bind(&mut self, id: SocketHandleId, addr: SocketAddrV4) -> Result<(), SocketError> {
+            if self.fail_bind {
+                return Err(SocketError::AddressNotAvailable);
+            }
+            self.bound.push((id, addr));
+            Ok(())
+        }
+        fn listen(&mut self, id: SocketHandleId, _b: usize) -> Result<(), SocketError> {
+            self.listened.push(id);
+            Ok(())
+        }
+        fn accept(
+            &mut self,
+            _id: SocketHandleId,
+        ) -> Result<(SocketHandleId, SocketAddrV4), SocketError> {
+            Err(SocketError::WouldBlock)
+        }
+        fn connect(&mut self, _id: SocketHandleId, _a: SocketAddrV4) -> Result<(), SocketError> {
+            Err(SocketError::WouldBlock)
+        }
+        fn send(
+            &mut self,
+            _id: SocketHandleId,
+            b: &[u8],
+            _f: SendFlags,
+        ) -> Result<usize, SocketError> {
+            Ok(b.len())
+        }
+        fn recv(
+            &mut self,
+            _id: SocketHandleId,
+            _b: &mut [u8],
+            _f: RecvFlags,
+        ) -> Result<usize, SocketError> {
+            Err(SocketError::WouldBlock)
+        }
+        fn sendto(
+            &mut self,
+            _id: SocketHandleId,
+            b: &[u8],
+            _f: SendFlags,
+            _d: Option<SocketAddrV4>,
+        ) -> Result<usize, SocketError> {
+            Ok(b.len())
+        }
+        fn recvfrom(
+            &mut self,
+            _id: SocketHandleId,
+            _b: &mut [u8],
+            _f: RecvFlags,
+        ) -> Result<(usize, Option<SocketAddrV4>), SocketError> {
+            Err(SocketError::WouldBlock)
+        }
+        fn shutdown(&mut self, _id: SocketHandleId, _h: ShutdownHow) -> Result<(), SocketError> {
+            Ok(())
+        }
+        fn close(&mut self, _id: SocketHandleId) -> Result<(), SocketError> {
+            Ok(())
+        }
+        fn getsockname(&self, _id: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+            Ok(SocketAddrV4::new([0, 0, 0, 0], 8080))
+        }
+        fn getpeername(&self, _id: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+            Err(SocketError::NotConnected)
+        }
+        fn setsockopt(
+            &mut self,
+            _id: SocketHandleId,
+            _o: SocketOption,
+            _v: SocketOptionValue,
+        ) -> Result<(), SocketError> {
+            Ok(())
+        }
+        fn getsockopt(
+            &mut self,
+            _id: SocketHandleId,
+            _o: SocketOption,
+        ) -> Result<SocketOptionValue, SocketError> {
+            Err(SocketError::NoProtocolOption)
+        }
+        fn poll_readiness(&self, _id: SocketHandleId) -> Result<SocketReadiness, SocketError> {
+            Ok(SocketReadiness::EMPTY)
+        }
+        fn max_udp_payload_len(&self) -> usize {
+            1472
+        }
+    }
+
+    impl SocketPollOps for FakeNic {
+        fn poll(&mut self, _now_ns: u64) -> PollOutcome {
+            PollOutcome::default()
+        }
+        fn open_socket_count(&self) -> usize {
+            self.bound.len()
+        }
+        fn pending_close_count(&self) -> usize {
+            0
+        }
+    }
+
+    // 1. Wildcard 0.0.0.0 bind with NIC present promotes to FakeNic (kills PRRT_kwDOWXqvDs7JON6W).
+    let mut fds = FDTable::new(32);
+    let mut tbl = SocketTable::new(BoxedSocketStack::new(FakeNic::new(false)));
+    let srv = tbl.sys_socket(&mut fds, AF_INET, SOCK_STREAM, 0).unwrap();
+    tbl.sys_bind(&fds, srv, SocketAddrV4::new([0, 0, 0, 0], 8080))
+        .unwrap();
+    tbl.sys_listen(&fds, srv, 4).unwrap();
+    assert_eq!(
+        tbl.sys_getsockname(&fds, srv).unwrap(),
+        SocketAddrV4::new([0, 0, 0, 0], 8080)
+    );
+
+    // 2. Failed promotion bind keeps local endpoint intact with address and local I/O (kills PRRT_kwDOWXqvDs7JON6Z).
+    let mut fds2 = FDTable::new(32);
+    let mut tbl2 = SocketTable::new(BoxedSocketStack::new(FakeNic::new(true)));
+    let u = tbl2.sys_socket(&mut fds2, AF_INET, SOCK_DGRAM, 0).unwrap();
+    tbl2.sys_bind(&fds2, u, SocketAddrV4::new([127, 0, 0, 1], 0))
+        .unwrap();
+    let local_addr = tbl2.sys_getsockname(&fds2, u).unwrap();
+    assert_eq!(local_addr.ip, [127, 0, 0, 1]);
+    assert!(local_addr.port >= 49152);
+    assert!(tbl2
+        .sys_bind(&fds2, u, SocketAddrV4::new([10, 0, 0, 5], 9000))
+        .is_err());
+    // Original local binding and local loopback I/O stay intact after failed promotion.
+    assert_eq!(tbl2.sys_getsockname(&fds2, u).unwrap(), local_addr);
+    let peer = tbl2.sys_socket(&mut fds2, AF_INET, SOCK_DGRAM, 0).unwrap();
+    tbl2.sys_bind(&fds2, peer, SocketAddrV4::new([127, 0, 0, 1], 0))
+        .unwrap();
+    let n = tbl2
+        .sys_sendto_for_task(&fds2, peer, b"kept", 0, Some(local_addr), None)
+        .unwrap();
+    assert!(matches!(
+        n,
+        linux_abi::socket_syscalls::SocketOpOutcome::Ready(4)
+    ));
+    let mut rx = [0u8; 8];
+    let got = tbl2
+        .sys_recvfrom_for_task(&fds2, u, &mut rx, 0, None)
+        .unwrap();
+    match got {
+        linux_abi::socket_syscalls::SocketOpOutcome::Ready((rn, _)) => {
+            assert_eq!(&rx[..rn], b"kept");
+        }
+        _ => panic!("expected Ready recvfrom on preserved local socket"),
+    }
+}

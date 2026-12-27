@@ -166,9 +166,12 @@ static IT02_P0_XSAVE: XsaveBuf = XsaveBuf(UnsafeCell::new(MaybeUninit::uninit())
 static IT02_P0_OUT_XSAVE: XsaveBuf = XsaveBuf(UnsafeCell::new(MaybeUninit::uninit()));
 static IT02_AGENT_XSAVE: XsaveBuf = XsaveBuf(UnsafeCell::new(MaybeUninit::uninit()));
 static IT02_AGENT_OUT_XSAVE: XsaveBuf = XsaveBuf(UnsafeCell::new(MaybeUninit::uninit()));
-const EMPTY_XSAVE_BUF: XsaveBuf = XsaveBuf(UnsafeCell::new(MaybeUninit::uninit()));
 static IT02_USER_XSAVE_SLOTS: [XsaveBuf; IT02_USER_XSAVE_SLOT_COUNT] =
-    [EMPTY_XSAVE_BUF; IT02_USER_XSAVE_SLOT_COUNT];
+    [const { XsaveBuf(UnsafeCell::new(MaybeUninit::uninit())) }; IT02_USER_XSAVE_SLOT_COUNT];
+static IT02_USER_XSAVE_KEYS: Slot<[(u16, u64); IT02_USER_XSAVE_SLOT_COUNT]> =
+    Slot(UnsafeCell::new([(0, 0); IT02_USER_XSAVE_SLOT_COUNT]));
+static IT02_USER_XSAVE_USED: Slot<[bool; IT02_USER_XSAVE_SLOT_COUNT]> =
+    Slot(UnsafeCell::new([false; IT02_USER_XSAVE_SLOT_COUNT]));
 static IT02_USER_OUT_XSAVE: XsaveBuf = XsaveBuf(UnsafeCell::new(MaybeUninit::uninit()));
 
 static IT02_DOORBELLS: WorkerDoorbellTable = WorkerDoorbellTable::new();
@@ -1039,11 +1042,10 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
     let mut p0_out_xsave = init_clean_xsave(&IT02_P0_OUT_XSAVE);
     let mut agent_xsave = init_clean_xsave(&IT02_AGENT_XSAVE);
     let mut agent_out_xsave = init_clean_xsave(&IT02_AGENT_OUT_XSAVE);
-    let mut user_xsave_keys: [(u16, u64); IT02_USER_XSAVE_SLOT_COUNT] =
-        [(0, 0); IT02_USER_XSAVE_SLOT_COUNT];
-    let mut user_xsave_used: [bool; IT02_USER_XSAVE_SLOT_COUNT] =
-        [false; IT02_USER_XSAVE_SLOT_COUNT];
-    let mut user_xsave_next: usize = 0;
+    let user_xsave_keys = unsafe { &mut *IT02_USER_XSAVE_KEYS.0.get() };
+    let user_xsave_used = unsafe { &mut *IT02_USER_XSAVE_USED.0.get() };
+    user_xsave_keys.fill((0, 0));
+    user_xsave_used.fill(false);
     let user_out_xsave = init_clean_xsave(&IT02_USER_OUT_XSAVE);
     let scrub_buf = unsafe { &mut *IT02_SCRUB_BUF.0.get() };
     scrub_buf.fill(0);
@@ -1151,7 +1153,22 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
                     r9: exit.gprs.r9,
                 };
                 let user_xsave_slot = if regs.rax == HvCallNumber::RunUserAsid.as_u64() {
-                    let key = (regs.rdi as u16, regs.rsi);
+                    let asid = regs.rdi as u16;
+                    let regs_gpa = regs.rsi;
+                    let fs_base = if regs_gpa.is_multiple_of(8)
+                        && regs_gpa
+                            .checked_add(core::mem::size_of::<hv_abi::UserRegs>() as u64)
+                            .is_some_and(|end| end <= IT02_AGENT_KERNEL_LEN)
+                    {
+                        // SAFETY: bounds-checked inside agent kernel typed RAM, 8-byte aligned.
+                        unsafe {
+                            let ur_ptr = (agent_hpa + regs_gpa) as *const hv_abi::UserRegs;
+                            core::ptr::read_unaligned(core::ptr::addr_of!((*ur_ptr).fs_base))
+                        }
+                    } else {
+                        0
+                    };
+                    let key = (asid, fs_base);
                     let mut chosen = None;
                     for i in 0..IT02_USER_XSAVE_SLOT_COUNT {
                         if user_xsave_used[i] && user_xsave_keys[i] == key {
@@ -1163,15 +1180,22 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
                         // SAFETY: single-core IT02 runner holds exclusive access to this slot.
                         unsafe { (*IT02_USER_XSAVE_SLOTS[idx].0.get()).assume_init_mut() }
                     } else {
-                        let idx = user_xsave_next;
-                        user_xsave_next = (user_xsave_next + 1) % IT02_USER_XSAVE_SLOT_COUNT;
-                        user_xsave_used[idx] = true;
-                        user_xsave_keys[idx] = key;
-                        init_clean_xsave(&IT02_USER_XSAVE_SLOTS[idx])
+                        let free_idx = user_xsave_used.iter().position(|&used| !used);
+                        if let Some(idx) = free_idx {
+                            user_xsave_used[idx] = true;
+                            user_xsave_keys[idx] = key;
+                            init_clean_xsave(&IT02_USER_XSAVE_SLOTS[idx])
+                        } else {
+                            // Never silently clobber a live thread's slot.
+                            panic!(
+                                "IT02: exhausted all {IT02_USER_XSAVE_SLOT_COUNT} user XSAVE slots"
+                            );
+                        }
                     }
                 } else {
                     if !user_xsave_used[0] {
                         user_xsave_used[0] = true;
+                        user_xsave_keys[0] = (0, 0);
                         let _ = init_clean_xsave(&IT02_USER_XSAVE_SLOTS[0]);
                     }
                     // SAFETY: single-core IT02 runner; slot 0 initialized above.

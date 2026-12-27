@@ -29,6 +29,11 @@ mod kernel_entry {
     // Track linker script as a build input so edits trigger a rebuild and relink.
     const _: &str = include_str!("../../agent-kernel.ld");
 
+    #[cfg(not(feature = "large-heap"))]
+    #[global_allocator]
+    static AGENT_HEAP: BumpFreeListAllocator<DEFAULT_AGENT_HEAP_SIZE> =
+        BumpFreeListAllocator::new();
+    #[cfg(feature = "large-heap")]
     #[global_allocator]
     static AGENT_HEAP: BumpFreeListAllocator<{ 8 * 1024 * 1024 }> = BumpFreeListAllocator::new();
 
@@ -175,19 +180,6 @@ mod kernel_entry {
             }
         }
 
-        fn protect_range(&mut self, asid: u16, start: u64, end: u64, prot: ProtFlags) {
-            let mut cur = start & !(PAGE_SIZE - 1);
-            while cur < end {
-                if let Some(entry) = self.shadow.get_mut(&(asid, cur)) {
-                    entry.1 = prot;
-                }
-                match cur.checked_add(PAGE_SIZE) {
-                    Some(next) => cur = next,
-                    None => break,
-                }
-            }
-        }
-
         fn validate_range(
             &self,
             asid: u16,
@@ -324,18 +316,16 @@ mod kernel_entry {
             &mut self,
             asid: u16,
             vaddr: u64,
-            len: u64,
+            gpa: u64,
             prot: ProtFlags,
         ) -> Result<MmuProgress, FrameError> {
-            let p = self.inner.protect(asid, vaddr, len, prot)?;
-            let end = if p.resume_vaddr > vaddr {
-                p.resume_vaddr
-            } else if p.done > 0 {
-                vaddr.saturating_add(len)
-            } else {
-                vaddr
-            };
-            self.protect_range(asid, vaddr, end, prot);
+            let p = self.inner.protect(asid, vaddr, gpa, prot)?;
+            if p.done > 0 {
+                let page_va = vaddr & !(PAGE_SIZE - 1);
+                if let Some(entry) = self.shadow.get_mut(&(asid, page_va)) {
+                    entry.1 = prot;
+                }
+            }
             Ok(p)
         }
 
