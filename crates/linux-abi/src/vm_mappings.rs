@@ -1648,7 +1648,9 @@ impl VmMapSet {
                 };
                 if vma_is_mapped {
                     let va = vma_start + (i as u64) * PAGE_SIZE;
-                    if let Err(err) = space.map_untyped(src_asid, va, frame.gpa(), src_eff) {
+                    if let Err(err) = crate::page_fault::check_single_mmu_progress(
+                        space.map_untyped(src_asid, va, frame.gpa(), src_eff),
+                    ) {
                         let _ = alloc.dec_ref(frame.gpa());
                         rollback_materialized(
                             &mut self.mappings,
@@ -3864,5 +3866,108 @@ mod tests {
         space.copy_to_user(3, addr2, &77u32.to_le_bytes()).unwrap();
         space.copy_from_user(1, addr2, &mut buf).unwrap();
         assert_eq!(u32::from_le_bytes(buf), 77);
+    }
+
+    #[test]
+    fn sparse_shared_anon_map_untyped_zero_progress_rolls_back() {
+        struct ZeroProgressMapUntyped {
+            inner: MockUserSpace,
+        }
+        impl VmSpaceOps for ZeroProgressMapUntyped {
+            fn untyped_ram_range(&self) -> (u64, u64) {
+                self.inner.untyped_ram_range()
+            }
+            fn map_untyped(
+                &mut self,
+                _asid: u16,
+                vaddr: u64,
+                _gpa: u64,
+                _prot: ProtFlags,
+            ) -> Result<MmuProgress, FrameError> {
+                Ok(MmuProgress {
+                    done: 0,
+                    resume_vaddr: vaddr,
+                    status: HvStatus::Enomem as u32,
+                })
+            }
+            fn map_batch(&mut self, asid: u16, ops: &[MmuOp]) -> Result<MmuProgress, FrameError> {
+                self.inner.map_batch(asid, ops)
+            }
+            fn unmap(
+                &mut self,
+                asid: u16,
+                vaddr: u64,
+                len: u64,
+            ) -> Result<MmuProgress, FrameError> {
+                self.inner.unmap(asid, vaddr, len)
+            }
+            fn protect(
+                &mut self,
+                asid: u16,
+                vaddr: u64,
+                len: u64,
+                prot: ProtFlags,
+            ) -> Result<MmuProgress, FrameError> {
+                self.inner.protect(asid, vaddr, len, prot)
+            }
+            fn run_user(
+                &mut self,
+                asid: u16,
+                regs: &mut UserRegs,
+            ) -> Result<UserExitInfo, FrameError> {
+                self.inner.run_user(asid, regs)
+            }
+            fn copy_from_user(&self, asid: u16, va: u64, dst: &mut [u8]) -> Result<(), FrameError> {
+                self.inner.copy_from_user(asid, va, dst)
+            }
+            fn copy_to_user(&mut self, asid: u16, va: u64, src: &[u8]) -> Result<(), FrameError> {
+                self.inner.copy_to_user(asid, va, src)
+            }
+            fn read_untyped(&self, gpa: u64, dst: &mut [u8]) -> Result<(), FrameError> {
+                self.inner.read_untyped(gpa, dst)
+            }
+            fn write_untyped(&mut self, gpa: u64, src: &[u8]) -> Result<(), FrameError> {
+                self.inner.write_untyped(gpa, src)
+            }
+            fn zero_untyped_page(&mut self, gpa: u64) -> Result<(), FrameError> {
+                self.inner.zero_untyped_page(gpa)
+            }
+            fn copy_untyped_page(&mut self, src: u64, dst: u64) -> Result<(), FrameError> {
+                self.inner.copy_untyped_page(src, dst)
+            }
+        }
+
+        let (base, len) = (0x2000_0000u64, 64 * PAGE_SIZE);
+        let mut alloc = FrameAllocator::new(base, len).unwrap();
+        let mut space = ZeroProgressMapUntyped {
+            inner: MockUserSpace::new(base, len as usize, 64),
+        };
+        let shared_anon =
+            MmapFlags::from_bits(MmapFlags::SHARED.bits() | MmapFlags::ANONYMOUS.bits()).unwrap();
+        let rw = ProtFlags::from_bits(ProtFlags::READ.bits() | ProtFlags::WRITE.bits()).unwrap();
+        let mut parent = VmMapSet::new();
+        let addr = parent
+            .mmap(
+                &mut space,
+                &mut alloc,
+                ASID,
+                0,
+                PAGE_SIZE,
+                ProtFlags::NONE,
+                shared_anon,
+            )
+            .unwrap();
+        parent
+            .mprotect(&mut space, ASID, addr, PAGE_SIZE, rw)
+            .unwrap();
+        let free_before = alloc.free_pages();
+        let mut child = VmMapSet::new();
+        assert_eq!(
+            parent.share_cow_into(&mut space, &mut alloc, ASID, 2, &mut child),
+            Err(Errno::ENOMEM)
+        );
+        assert!(child.is_empty());
+        assert_eq!(alloc.free_pages(), free_before);
+        assert!(parent.mappings.get(&addr).unwrap().is_sparse());
     }
 }

@@ -2917,4 +2917,219 @@ fn lx31b_round6_astra_and_fable_regressions() {
         let _ = ls.close(acc);
         let _ = ls.close(srv2);
     }
+
+    // 12. Astra PRRT_kwDOWXqvDs7JP1-0: fill streams to LOCAL_TOTAL_MEM_CAP - 32, attempt 1-byte
+    //     AF_UNIX datagram (needs 65 bytes), verify WouldBlock & !WRITABLE, drain 64 bytes from a
+    //     stream, verify sender is woken via take_dirty() and retry succeeds.
+    {
+        let mut ls = LocalSocketState::new();
+        let sf = SendFlags {
+            dont_wait: true,
+            no_signal: false,
+        };
+        let rf = RecvFlags {
+            dont_wait: true,
+            peek: false,
+            trunc: false,
+        };
+        let full_chunk = vec![0x33u8; 64 * 1024];
+        let mut streams = Vec::new();
+        for _ in 0..31 {
+            let (a, b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+            assert_eq!(ls.sendto(a, &full_chunk, sf, None), Ok(full_chunk.len()));
+            streams.push((a, b));
+        }
+        let (last_a, last_b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+        let tail = vec![0x44u8; 64 * 1024 - 32];
+        assert_eq!(ls.sendto(last_a, &tail, sf, None), Ok(tail.len()));
+        streams.push((last_a, last_b));
+
+        let (dg_tx, dg_rx) = ls.create_unix_pair(SOCK_DGRAM).unwrap();
+        let _ = ls.take_dirty();
+        assert_eq!(
+            ls.sendto(dg_tx, b"a", sf, None),
+            Err(SocketError::WouldBlock)
+        );
+        assert!(
+            !ls.poll_readiness(dg_tx)
+                .unwrap()
+                .contains(SocketReadiness::WRITABLE),
+            "AF_UNIX dgram sender must clear WRITABLE when its 65-byte charge exceeds remaining 32 bytes"
+        );
+        let mut drain64 = [0u8; 64];
+        assert_eq!(ls.recvfrom(streams[0].1, &mut drain64, rf), Ok((64, None)));
+        let dirty = ls.take_dirty();
+        assert!(
+            dirty.contains(&dg_tx),
+            "AF_UNIX dgram waiter must wake via take_dirty() after stream drains 64 bytes"
+        );
+        assert!(ls
+            .poll_readiness(dg_tx)
+            .unwrap()
+            .contains(SocketReadiness::WRITABLE));
+        assert_eq!(ls.sendto(dg_tx, b"a", sf, None), Ok(1));
+        let mut out = [0u8; 4];
+        assert_eq!(ls.recvfrom(dg_rx, &mut out, rf), Ok((1, None)));
+        assert_eq!(out[0], b'a');
+    }
+
+    // 13. Astra PRRT_kwDOWXqvDs7JP1-2: UDP normalizes nonzero 0.0.0.0:P -> 127.0.0.1:P BEFORE
+    //     backend dispatch (both connect and sendto), while preserving 0.0.0.0:0 disconnect.
+    {
+        use std::cell::RefCell;
+        let seen = Rc::new(RefCell::new(Vec::<(String, SocketAddrV4)>::new()));
+        struct RecordingUdpNic {
+            seen: Rc<RefCell<Vec<(String, SocketAddrV4)>>>,
+            next: u32,
+        }
+        impl SocketOps for RecordingUdpNic {
+            fn socket(&mut self, _d: i32, _t: i32, _p: i32) -> Result<SocketHandleId, SocketError> {
+                let h = SocketHandleId::new(self.next, 1);
+                self.next += 1;
+                Ok(h)
+            }
+            fn bind(&mut self, _id: SocketHandleId, _a: SocketAddrV4) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn listen(&mut self, _id: SocketHandleId, _b: usize) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn accept(
+                &mut self,
+                _id: SocketHandleId,
+            ) -> Result<(SocketHandleId, SocketAddrV4), SocketError> {
+                Err(SocketError::WouldBlock)
+            }
+            fn connect(&mut self, _id: SocketHandleId, a: SocketAddrV4) -> Result<(), SocketError> {
+                self.seen.borrow_mut().push(("connect".to_string(), a));
+                Ok(())
+            }
+            fn send(
+                &mut self,
+                _id: SocketHandleId,
+                b: &[u8],
+                _f: SendFlags,
+            ) -> Result<usize, SocketError> {
+                Ok(b.len())
+            }
+            fn recv(
+                &mut self,
+                _id: SocketHandleId,
+                _b: &mut [u8],
+                _f: RecvFlags,
+            ) -> Result<usize, SocketError> {
+                Err(SocketError::WouldBlock)
+            }
+            fn sendto(
+                &mut self,
+                _id: SocketHandleId,
+                b: &[u8],
+                _f: SendFlags,
+                d: Option<SocketAddrV4>,
+            ) -> Result<usize, SocketError> {
+                if let Some(a) = d {
+                    self.seen.borrow_mut().push(("sendto".to_string(), a));
+                }
+                Ok(b.len())
+            }
+            fn recvfrom(
+                &mut self,
+                _id: SocketHandleId,
+                _b: &mut [u8],
+                _f: RecvFlags,
+            ) -> Result<(usize, Option<SocketAddrV4>), SocketError> {
+                Err(SocketError::WouldBlock)
+            }
+            fn shutdown(
+                &mut self,
+                _id: SocketHandleId,
+                _h: ShutdownHow,
+            ) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn close(&mut self, _id: SocketHandleId) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn getsockname(&self, _id: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+                Ok(SocketAddrV4::new([0, 0, 0, 0], 9501))
+            }
+            fn getpeername(&self, _id: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
+                Err(SocketError::NotConnected)
+            }
+            fn setsockopt(
+                &mut self,
+                _id: SocketHandleId,
+                _o: SocketOption,
+                _v: SocketOptionValue,
+            ) -> Result<(), SocketError> {
+                Ok(())
+            }
+            fn getsockopt(
+                &mut self,
+                _id: SocketHandleId,
+                _o: SocketOption,
+            ) -> Result<SocketOptionValue, SocketError> {
+                Err(SocketError::NoProtocolOption)
+            }
+            fn poll_readiness(&self, _id: SocketHandleId) -> Result<SocketReadiness, SocketError> {
+                Ok(SocketReadiness::EMPTY)
+            }
+            fn max_udp_payload_len(&self) -> usize {
+                1472
+            }
+        }
+        impl SocketPollOps for RecordingUdpNic {
+            fn poll(&mut self, _now_ns: u64) -> PollOutcome {
+                PollOutcome::default()
+            }
+            fn open_socket_count(&self) -> usize {
+                1
+            }
+            fn pending_close_count(&self) -> usize {
+                0
+            }
+        }
+        let mut fds = FDTable::new(16);
+        let mut tbl = SocketTable::new(BoxedSocketStack::new(RecordingUdpNic {
+            seen: seen.clone(),
+            next: 1,
+        }));
+        let u = tbl.sys_socket(&mut fds, AF_INET, SOCK_DGRAM, 0).unwrap();
+        tbl.sys_bind(&fds, u, SocketAddrV4::new([0, 0, 0, 0], 9501))
+            .unwrap();
+        // connect(0.0.0.0:9500) must pass 127.0.0.1:9500 to backend.
+        let _ = tbl
+            .sys_connect_for_task(&fds, u, SocketAddrV4::new([0, 0, 0, 0], 9500), None)
+            .unwrap();
+        // connect(0.0.0.0:0) preserves disconnect semantics.
+        let _ = tbl
+            .sys_connect_for_task(&fds, u, SocketAddrV4::new([0, 0, 0, 0], 0), None)
+            .unwrap();
+        // sendto(..., 0.0.0.0:9502) passes 127.0.0.1:9502 through mirror (never 0.0.0.0).
+        let srv = tbl.sys_socket(&mut fds, AF_INET, SOCK_DGRAM, 0).unwrap();
+        tbl.sys_bind(&fds, srv, SocketAddrV4::new([127, 0, 0, 1], 9502))
+            .unwrap();
+        let _ = tbl
+            .sys_sendto_for_task(
+                &fds,
+                u,
+                b"ok",
+                0x40,
+                Some(SocketAddrV4::new([0, 0, 0, 0], 9502)),
+                None,
+            )
+            .unwrap();
+        let log = seen.borrow();
+        assert_eq!(
+            log[0],
+            (
+                "connect".to_string(),
+                SocketAddrV4::new([127, 0, 0, 1], 9500)
+            )
+        );
+        assert_eq!(
+            log[1],
+            ("connect".to_string(), SocketAddrV4::new([0, 0, 0, 0], 0))
+        );
+    }
 }

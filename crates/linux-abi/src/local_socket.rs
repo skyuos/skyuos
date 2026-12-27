@@ -286,6 +286,7 @@ pub struct LocalSocketState {
     udp_bindings: BTreeMap<u16, SocketHandleId>,
     dirty: Vec<SocketHandleId>,
     total_dgram_mem: usize,
+    global_mem_waiters: BTreeMap<u64, usize>,
 }
 
 impl Default for LocalSocketState {
@@ -305,6 +306,7 @@ impl LocalSocketState {
             udp_bindings: BTreeMap::new(),
             dirty: Vec::new(),
             total_dgram_mem: 0,
+            global_mem_waiters: BTreeMap::new(),
         }
     }
 
@@ -341,28 +343,70 @@ impl LocalSocketState {
         }
     }
 
-    fn notify_global_mem_available(&mut self) {
-        let to_wake: Vec<SocketHandleId> = self
-            .sockets
-            .iter()
-            .filter_map(|(&k, s)| {
-                if s.sock_type != SOCK_STREAM || s.shut_wr || s.peer_closed || s.listening {
-                    return None;
-                }
-                let ph = s.peer_handle?;
-                let has_peer_space = self
-                    .sockets
-                    .get(&LocalSock::key_of(ph))
-                    .is_some_and(|p| p.rx_stream.len() < LOCAL_BUF_CAP);
-                if has_peer_space {
-                    let slot = (k & 0xFFFF_FFFF) as u32;
-                    let gen = (k >> 32) as u32;
-                    Some(SocketHandleId::new(slot, gen))
-                } else {
-                    None
-                }
-            })
-            .collect();
+    fn notify_global_mem_available(&mut self, was_full: bool) {
+        let mut to_wake: Vec<SocketHandleId> = Vec::new();
+        let mut woken_waiter_keys: Vec<u64> = Vec::new();
+        for (&k, &needed) in &self.global_mem_waiters {
+            if self.total_dgram_mem.saturating_add(needed) > LOCAL_TOTAL_MEM_CAP {
+                continue;
+            }
+            let Some(s) = self.sockets.get(&k) else {
+                woken_waiter_keys.push(k);
+                continue;
+            };
+            if s.shut_wr || s.peer_closed || s.listening {
+                woken_waiter_keys.push(k);
+                continue;
+            }
+            let peer_has_space = if s.sock_type == SOCK_STREAM {
+                s.peer_handle
+                    .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
+                    .is_some_and(|p| p.rx_stream.len() < LOCAL_BUF_CAP)
+            } else if s.domain == AF_UNIX {
+                s.peer_handle
+                    .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
+                    .is_some_and(|p| {
+                        p.rx_dgram.len() < LOCAL_MAX_DGRAMS && p.rx_bytes < LOCAL_BUF_CAP
+                    })
+            } else {
+                true
+            };
+            if peer_has_space {
+                woken_waiter_keys.push(k);
+                to_wake.push(SocketHandleId::new(
+                    (k & 0xFFFF_FFFF) as u32,
+                    (k >> 32) as u32,
+                ));
+            }
+        }
+        for k in woken_waiter_keys {
+            self.global_mem_waiters.remove(&k);
+        }
+        if was_full && self.total_dgram_mem < LOCAL_TOTAL_MEM_CAP {
+            let stream_writers: Vec<SocketHandleId> = self
+                .sockets
+                .iter()
+                .filter_map(|(&k, s)| {
+                    if s.sock_type != SOCK_STREAM || s.shut_wr || s.peer_closed || s.listening {
+                        return None;
+                    }
+                    let ph = s.peer_handle?;
+                    let has_peer_space = self
+                        .sockets
+                        .get(&LocalSock::key_of(ph))
+                        .is_some_and(|p| p.rx_stream.len() < LOCAL_BUF_CAP);
+                    if has_peer_space {
+                        Some(SocketHandleId::new(
+                            (k & 0xFFFF_FFFF) as u32,
+                            (k >> 32) as u32,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            to_wake.extend(stream_writers);
+        }
         for h in to_wake {
             self.mark_dirty(h);
         }
@@ -775,11 +819,15 @@ impl LocalSocketState {
             let global_avail = LOCAL_TOTAL_MEM_CAP.saturating_sub(self.total_dgram_mem);
             let max_send = avail.min(global_avail);
             if max_send == 0 {
+                if avail > 0 {
+                    self.global_mem_waiters.insert(key, 1);
+                }
                 return Err(SocketError::WouldBlock);
             }
             let n = data.len().min(max_send);
             target.rx_stream.extend(&data[..n]);
             self.total_dgram_mem = self.total_dgram_mem.saturating_add(n);
+            self.global_mem_waiters.remove(&key);
             self.mark_dirty(target_h);
             self.mark_dirty(handle);
             Ok(n)
@@ -837,19 +885,24 @@ impl LocalSocketState {
                     }
                 }
             }
+            let global_full = self.total_dgram_mem.saturating_add(charge) > LOCAL_TOTAL_MEM_CAP;
             if target.rx_dgram.len() >= LOCAL_MAX_DGRAMS
                 || target.rx_bytes.saturating_add(data.len()) > LOCAL_BUF_CAP
-                || self.total_dgram_mem.saturating_add(charge) > LOCAL_TOTAL_MEM_CAP
+                || global_full
             {
                 // Linux SOCK_DGRAM semantics: blocking AF_INET UDP drops on full receive buffer
                 // rather than hanging forever; nonblocking returns WouldBlock.
                 if domain == AF_INET && !flags.dont_wait {
                     return Ok(data.len());
                 }
+                if global_full {
+                    self.global_mem_waiters.insert(key, charge);
+                }
                 return Err(SocketError::WouldBlock);
             }
             target.rx_bytes = target.rx_bytes.saturating_add(data.len());
             self.total_dgram_mem = self.total_dgram_mem.saturating_add(charge);
+            self.global_mem_waiters.remove(&key);
             target.rx_dgram.push_back((src_addr, data.to_vec()));
             self.mark_dirty(target_h);
             Ok(data.len())
@@ -884,7 +937,7 @@ impl LocalSocketState {
                     for (i, slot) in buf[..n].iter_mut().enumerate() {
                         *slot = s.rx_stream[i];
                     }
-                    false
+                    None
                 } else {
                     for slot in &mut buf[..n] {
                         *slot = s.rx_stream.pop_front().unwrap_or(0);
@@ -895,14 +948,20 @@ impl LocalSocketState {
                     {
                         s.rx_stream.shrink_to_fit();
                     }
-                    let was_full = self.total_dgram_mem >= LOCAL_TOTAL_MEM_CAP;
-                    self.total_dgram_mem = self.total_dgram_mem.saturating_sub(n);
-                    was_full && self.total_dgram_mem < LOCAL_TOTAL_MEM_CAP
+                    let before = self.total_dgram_mem;
+                    let was_full = before >= LOCAL_TOTAL_MEM_CAP;
+                    self.total_dgram_mem = before.saturating_sub(n);
+                    let decreased = self.total_dgram_mem < before;
+                    if decreased && (was_full || !self.global_mem_waiters.is_empty()) {
+                        Some(was_full)
+                    } else {
+                        None
+                    }
                 };
                 let peer = s.peer_handle;
                 let peer_addr = s.peer_addr;
-                if wake_global {
-                    self.notify_global_mem_available();
+                if let Some(wf) = wake_global {
+                    self.notify_global_mem_available(wf);
                 }
                 if !flags.peek {
                     self.mark_dirty(handle);
@@ -918,7 +977,8 @@ impl LocalSocketState {
                 // Drop any already-queued datagrams from unrelated senders when AF_INET UDP is
                 // connected (handles packets arriving before connect/reconnect on both MSG_PEEK
                 // and ordinary recvfrom).
-                let was_full = self.total_dgram_mem >= LOCAL_TOTAL_MEM_CAP;
+                let mem_before = self.total_dgram_mem;
+                let was_full = mem_before >= LOCAL_TOTAL_MEM_CAP;
                 if s.domain == AF_INET {
                     if let Some(expected_peer) = s.peer_addr {
                         while let Some((src, _)) = s.rx_dgram.front() {
@@ -952,15 +1012,16 @@ impl LocalSocketState {
                     None
                 };
                 let peer = s.peer_handle;
-                let wake_global = was_full && self.total_dgram_mem < LOCAL_TOTAL_MEM_CAP;
+                let decreased = self.total_dgram_mem < mem_before;
+                let wake_global = decreased && (was_full || !self.global_mem_waiters.is_empty());
                 let Some((_, payload)) = popped_opt else {
                     if wake_global {
-                        self.notify_global_mem_available();
+                        self.notify_global_mem_available(was_full);
                     }
                     return Err(SocketError::WouldBlock);
                 };
                 if wake_global {
-                    self.notify_global_mem_available();
+                    self.notify_global_mem_available(was_full);
                 }
                 let copy_len = buf.len().min(payload.len());
                 buf[..copy_len].copy_from_slice(&payload[..copy_len]);
@@ -1017,16 +1078,19 @@ impl LocalSocketState {
 
     /// Closes a local socket, unregisters any port binding, and notifies its peer with EOF/HUP.
     pub fn close(&mut self, handle: SocketHandleId) -> Option<SocketHandleId> {
-        let s = self.sockets.remove(&LocalSock::key_of(handle))?;
-        let was_full = self.total_dgram_mem >= LOCAL_TOTAL_MEM_CAP;
+        let key = LocalSock::key_of(handle);
+        self.global_mem_waiters.remove(&key);
+        let s = self.sockets.remove(&key)?;
+        let mem_before = self.total_dgram_mem;
+        let was_full = mem_before >= LOCAL_TOTAL_MEM_CAP;
         self.total_dgram_mem = self.total_dgram_mem.saturating_sub(s.rx_stream.len());
         for (_, p) in &s.rx_dgram {
             self.total_dgram_mem = self
                 .total_dgram_mem
                 .saturating_sub(p.len().saturating_add(LOCAL_DGRAM_OVERHEAD));
         }
-        if was_full && self.total_dgram_mem < LOCAL_TOTAL_MEM_CAP {
-            self.notify_global_mem_available();
+        if self.total_dgram_mem < mem_before && (was_full || !self.global_mem_waiters.is_empty()) {
+            self.notify_global_mem_available(was_full);
         }
         if let Some(la) = s.local_addr {
             if s.sock_type == SOCK_DGRAM {
@@ -1075,7 +1139,15 @@ impl LocalSocketState {
             if s.peer_closed {
                 r |= SocketReadiness::HUP;
             }
-            if !s.shut_wr && !s.peer_closed && self.total_dgram_mem < LOCAL_TOTAL_MEM_CAP {
+            let needed = self
+                .global_mem_waiters
+                .get(&LocalSock::key_of(handle))
+                .copied()
+                .unwrap_or(1);
+            if !s.shut_wr
+                && !s.peer_closed
+                && self.total_dgram_mem.saturating_add(needed) <= LOCAL_TOTAL_MEM_CAP
+            {
                 let peer_space = s
                     .peer_handle
                     .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
@@ -1097,7 +1169,25 @@ impl LocalSocketState {
             if has_readable_dgram || s.shut_rd {
                 r |= SocketReadiness::READABLE;
             }
-            if !s.shut_wr && !s.peer_closed {
+            let min_needed = self
+                .global_mem_waiters
+                .get(&LocalSock::key_of(handle))
+                .copied()
+                .unwrap_or(LOCAL_DGRAM_OVERHEAD);
+            let peer_dgram_space = if s.domain == AF_UNIX {
+                s.peer_handle
+                    .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
+                    .is_none_or(|p| {
+                        p.rx_dgram.len() < LOCAL_MAX_DGRAMS && p.rx_bytes < LOCAL_BUF_CAP
+                    })
+            } else {
+                true
+            };
+            if !s.shut_wr
+                && !s.peer_closed
+                && self.total_dgram_mem.saturating_add(min_needed) <= LOCAL_TOTAL_MEM_CAP
+                && peer_dgram_space
+            {
                 r |= SocketReadiness::WRITABLE;
             }
         }

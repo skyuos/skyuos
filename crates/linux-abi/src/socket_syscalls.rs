@@ -1223,6 +1223,15 @@ impl<S: SocketOps> SocketTable<S> {
     ) -> Result<SocketOpOutcome<()>, Errno> {
         let (obj_id, flags) = self.lookup_fd(fds, fd)?;
         let nonblock = flags.contains(OpenFlags::NONBLOCK);
+        let is_dgram = self
+            .entries
+            .get(&obj_id)
+            .is_some_and(|e| e.sock_type == SOCK_DGRAM);
+        let addr = if is_dgram && addr.ip == [0, 0, 0, 0] && addr.port != 0 {
+            SocketAddrV4::new([127, 0, 0, 1], addr.port)
+        } else {
+            addr
+        };
         let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
         let handle = if is_local_handle(handle) && !is_loopback_or_unspec(addr) {
             self.promote_local_to_ops(obj_id, 0, None)?
@@ -1235,19 +1244,17 @@ impl<S: SocketOps> SocketTable<S> {
             self.ops.connect(handle, addr)
         };
         if matches!(res, Ok(()) | Err(SocketError::InProgress)) {
-            let is_dgram = self
-                .entries
-                .get(&obj_id)
-                .is_some_and(|e| e.sock_type == SOCK_DGRAM);
-            let stored_peer = if is_dgram && addr.ip == [0, 0, 0, 0] {
-                SocketAddrV4::new([127, 0, 0, 1], addr.port)
+            if is_dgram && addr.ip == [0, 0, 0, 0] && addr.port == 0 {
+                self.connected_peers.remove(&obj_id);
+                if let Some(&mirror_h) = self.wildcard_mirrors.get(&obj_id) {
+                    self.local.set_connected_peer(mirror_h, None);
+                }
             } else {
-                addr
-            };
-            self.connected_peers.insert(obj_id, stored_peer);
-            if let Some(&mirror_h) = self.wildcard_mirrors.get(&obj_id) {
-                if is_dgram {
-                    self.local.set_connected_peer(mirror_h, Some(stored_peer));
+                self.connected_peers.insert(obj_id, addr);
+                if let Some(&mirror_h) = self.wildcard_mirrors.get(&obj_id) {
+                    if is_dgram {
+                        self.local.set_connected_peer(mirror_h, Some(addr));
+                    }
                 }
             }
         }
@@ -1339,7 +1346,17 @@ impl<S: SocketOps> SocketTable<S> {
             dont_wait: nonblock,
             no_signal: (msg_flags & MSG_NOSIGNAL) != 0,
         };
-        let handle = self.entries.get(&obj_id).ok_or(Errno::EBADF)?.handle;
+        let (handle, is_dgram) = {
+            let e = self.entries.get(&obj_id).ok_or(Errno::EBADF)?;
+            (e.handle, e.sock_type == SOCK_DGRAM)
+        };
+        let dest = dest.map(|d| {
+            if is_dgram && d.ip == [0, 0, 0, 0] && d.port != 0 {
+                SocketAddrV4::new([127, 0, 0, 1], d.port)
+            } else {
+                d
+            }
+        });
         let handle = if is_local_handle(handle) && dest.is_some_and(|d| !is_loopback_or_unspec(d)) {
             self.promote_local_to_ops(obj_id, 0, None)?
         } else {

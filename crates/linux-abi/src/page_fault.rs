@@ -93,7 +93,9 @@ pub enum PageFaultOutcome {
     },
 }
 
-fn check_single_mmu_progress(res: Result<MmuProgress, FrameError>) -> Result<(), FrameError> {
+pub(crate) fn check_single_mmu_progress(
+    res: Result<MmuProgress, FrameError>,
+) -> Result<(), FrameError> {
     let progress = res?;
     match progress.status_code() {
         Ok(HvStatus::Ok) if progress.done == 1 => Ok(()),
