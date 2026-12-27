@@ -10,7 +10,7 @@
 //!   bytes both inside and outside the declared payload. Evidence is carried as
 //!   `evidence_kind(1) || evidence_len(4) || payload` (`1 = TestEd25519`;
 //!   `2 = SevSnp` exact `1184`-byte ABI Table 22 report supported on wire in
-//!   `IT07a`; `3 = Tdx` DCAP Quote v4 bounded `700..=65536` bytes supported on
+//!   `IT07a`; `3 = Tdx` DCAP Quote v4 bounded `700..=64512` bytes supported on
 //!   wire in `IT08a`).
 //! - **Streaming [`KmsFrameDecoder`]:** validates the 20-byte header as soon as
 //!   it arrives so oversized payloads fail closed without buffering/allocating,
@@ -166,6 +166,14 @@ const ENCODED_SNP_EVIDENCE_ENVELOPE_LEN: usize = 1 + 4 + SNP_REPORT_LEN;
 
 // Minimum wire envelope length for `TdxQuote`: `evidence_kind(1) || evidence_len(4) || quote(>= 700)`.
 const ENCODED_TDX_MIN_EVIDENCE_ENVELOPE_LEN: usize = 1 + 4 + TDX_QUOTE_MIN_LEN;
+
+// Compile-time check that a maximum-size `TdxQuote` can actually be framed
+// inside `MAX_KMS_FRAME_PAYLOAD_LEN` alongside `ReleaseDeksWire` fixed fields.
+const _: () = {
+    let min_fixed_overhead =
+        1 + 4 + X25519_KEY_LEN + ED25519_PUBKEY_LEN + NONCE_LEN + 9 + ED25519_SIGNATURE_LEN + 1;
+    assert!(TDX_QUOTE_MAX_LEN + min_fixed_overhead + 512 <= MAX_KMS_FRAME_PAYLOAD_LEN);
+};
 
 // ============================================================================
 // Errors
@@ -508,14 +516,14 @@ impl From<KmsClientError> for KmsTransportError {
 /// - `2` ([`EVIDENCE_KIND_SEV_SNP`]): raw 1184-byte AMD SEV-SNP ABI Table 22
 ///   `ATTESTATION_REPORT` (`IT07a`).
 /// - `3` ([`EVIDENCE_KIND_TDX`]): raw Intel TDX DCAP Quote v4 bounded
-///   `700..=65536` bytes (`IT08a`).
+///   `700..=64512` bytes (`IT08a`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KmsWireEvidence {
     /// Test Ed25519 attestation evidence (`EVIDENCE_KIND_TEST_ED25519 = 1`).
     TestEd25519(AttestationEvidence),
     /// Raw 1184-byte AMD SEV-SNP ABI Table 22 attestation report (`EVIDENCE_KIND_SEV_SNP = 2`).
     SevSnpReport(Vec<u8>),
-    /// Raw Intel TDX DCAP Quote v4 (`EVIDENCE_KIND_TDX = 3`, `700..=65536` bytes).
+    /// Raw Intel TDX DCAP Quote v4 (`EVIDENCE_KIND_TDX = 3`, `700..=64512` bytes).
     TdxQuote(Vec<u8>),
 }
 
@@ -3212,7 +3220,7 @@ mod tests {
         assert_eq!(snp_frame[KMS_FRAME_HEADER_LEN], EVIDENCE_KIND_SEV_SNP);
         assert_eq!(decode_kms_request_frame(&snp_frame).unwrap(), (5, snp_req));
 
-        // TDX evidence kind enforces 700..=65536 byte length bounds on the wire.
+        // TDX evidence kind enforces 700..=64512 byte length bounds on the wire.
         let mut tdx_short = base.clone();
         tdx_short[KMS_FRAME_HEADER_LEN] = EVIDENCE_KIND_TDX;
         assert_eq!(
@@ -3714,12 +3722,12 @@ mod tests {
         let mrseam = [0xE4; TDX_MR_LEN];
         let min_svn = [2u8; TDX_TCB_SVN_LEN];
         let qe = TestTdxQeSigner::generate().unwrap();
-        let tdx_verifier = TdxEvidenceVerifier::new(TdxEvidencePolicy {
-            allowed_mrtd: mrtd,
-            allowed_mrseam: mrseam,
-            min_tee_tcb_svn: min_svn,
-            qe_public_key_sec1: qe.public_key_sec1().to_vec(),
-        })
+        let tdx_verifier = TdxEvidenceVerifier::new(TdxEvidencePolicy::new(
+            mrtd,
+            mrseam,
+            min_svn,
+            qe.public_key_sec1().to_vec(),
+        ))
         .unwrap();
 
         let vcek = TestVcekSigner::generate().unwrap();
@@ -3975,6 +3983,148 @@ mod tests {
                 }
                 other => panic!("expected ExpiredNonce, got {other:?}"),
             }
+        }
+    }
+
+    #[cfg(not(target_os = "none"))]
+    #[test]
+    fn fetch_deks_wire_rechecks_evidence_bounds_and_frame_payload_without_sending() {
+        use crate::tdx_evidence::{
+            TdxEvidencePolicy, TdxEvidenceVerifier, TdxKmsLoopback, TestTdxQeSigner, TDX_MR_LEN,
+            TDX_TCB_SVN_LEN,
+        };
+
+        struct StaticWireProvider(KmsWireEvidence);
+        impl KmsWireEvidenceProvider for StaticWireProvider {
+            fn attest_wire(
+                &mut self,
+                _req: &AttestationReq,
+            ) -> Result<KmsWireEvidence, KmsClientError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        struct TestClock(u64);
+        impl KmsClock for TestClock {
+            fn now_ns(&mut self) -> u64 {
+                self.0
+            }
+            fn now_unix_secs(&mut self) -> u64 {
+                TdxKmsLoopback::VALID_UNIX_SECS
+            }
+            fn wait_ns(&mut self, delay_ns: u64) {
+                self.0 = self.0.saturating_add(delay_ns.min(1_000_000));
+            }
+        }
+
+        let qe = TestTdxQeSigner::generate().unwrap();
+        let verifier = TdxEvidenceVerifier::new(TdxEvidencePolicy::new(
+            [0xD3; LAUNCH_DIGEST_LEN],
+            [0xE5; TDX_MR_LEN],
+            [1u8; TDX_TCB_SVN_LEN],
+            qe.public_key_sec1().to_vec(),
+        ))
+        .unwrap();
+        let mut rng = DummyRng(0xAB);
+        let grant_signer = CoordinatorGrantSigner::generate(&mut rng).unwrap();
+        let identity = BootIdentity::generate(&mut rng).unwrap();
+        let mut kms = MockKms::new_for_wire_verifier(*grant_signer.public_key()).unwrap();
+        kms.seed_dek("tenant-a", "dek-tdx-v1", [0x44; DEK_LEN])
+            .unwrap();
+        let dispatcher = KmsServerDispatcher::new_with_wire_verifier(kms, Box::new(verifier));
+        let server = TdxKmsLoopback::new(dispatcher, 0x5A);
+
+        // 1. Short TdxQuote (< TDX_QUOTE_MIN_LEN) fails closed without sending ReleaseDeks.
+        {
+            server.reset_listener();
+            let mut client = KmsTransportClient::new(
+                server.transport_config(),
+                server.new_client_endpoint(),
+                server.client_tls_config(),
+                TestClock(1_000_000),
+            )
+            .unwrap();
+            let mut prov =
+                StaticWireProvider(KmsWireEvidence::TdxQuote(vec![0u8; TDX_QUOTE_MIN_LEN - 1]));
+            let mut table = TenantDekTable::new();
+            let err = client
+                .fetch_and_install_deks_wire(
+                    &identity,
+                    &mut prov,
+                    vec!["tenant-a".to_string()],
+                    None,
+                    &mut table,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err,
+                KmsTransportError::Wire(KmsWireError::InvalidEvidenceLength {
+                    kind: EVIDENCE_KIND_TDX,
+                    len: TDX_QUOTE_MIN_LEN - 1,
+                    expected: TDX_QUOTE_MIN_LEN,
+                })
+            );
+            assert_eq!(server.release_deks_received(), 0);
+        }
+
+        // 2. Oversized TdxQuote (> TDX_QUOTE_MAX_LEN) fails closed without sending ReleaseDeks.
+        {
+            server.reset_listener();
+            let mut client = KmsTransportClient::new(
+                server.transport_config(),
+                server.new_client_endpoint(),
+                server.client_tls_config(),
+                TestClock(1_000_000),
+            )
+            .unwrap();
+            let mut prov =
+                StaticWireProvider(KmsWireEvidence::TdxQuote(vec![0u8; TDX_QUOTE_MAX_LEN + 1]));
+            let mut table = TenantDekTable::new();
+            let err = client
+                .fetch_and_install_deks_wire(
+                    &identity,
+                    &mut prov,
+                    vec!["tenant-a".to_string()],
+                    None,
+                    &mut table,
+                )
+                .unwrap_err();
+            assert_eq!(
+                err,
+                KmsTransportError::Wire(KmsWireError::InvalidEvidenceLength {
+                    kind: EVIDENCE_KIND_TDX,
+                    len: TDX_QUOTE_MAX_LEN + 1,
+                    expected: TDX_QUOTE_MAX_LEN,
+                })
+            );
+            assert_eq!(server.release_deks_received(), 0);
+        }
+
+        // 3. Valid-sized TdxQuote whose total ReleaseDeksWire payload with tenant list
+        //    exceeds MAX_KMS_FRAME_PAYLOAD_LEN fails closed before signing/sending.
+        {
+            server.reset_listener();
+            let mut client = KmsTransportClient::new(
+                server.transport_config(),
+                server.new_client_endpoint(),
+                server.client_tls_config(),
+                TestClock(1_000_000),
+            )
+            .unwrap();
+            let mut prov =
+                StaticWireProvider(KmsWireEvidence::TdxQuote(vec![0u8; TDX_QUOTE_MAX_LEN]));
+            let mut table = TenantDekTable::new();
+            let tenants: Vec<String> = (0..10)
+                .map(|i| alloc::format!("t{i}-{}", "x".repeat(200)))
+                .collect();
+            let err = client
+                .fetch_and_install_deks_wire(&identity, &mut prov, tenants, None, &mut table)
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                KmsTransportError::Wire(KmsWireError::PayloadTooLarge { .. })
+            ));
+            assert_eq!(server.release_deks_received(), 0);
         }
     }
 }

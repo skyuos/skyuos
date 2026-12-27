@@ -134,7 +134,7 @@ const SECRET_MARKER: &[u8] = b"IT08A_CONFIDENTIAL_MARKER_7C2E\n";
 const MAP_BASE_HPA: u64 = 0x0020_0000;
 const SHARED_GPA_BIT_48: u64 = 1u64 << 47;
 const QUOTE_SWIOTLB_OFFSET: usize = 0;
-const QUOTE_SWIOTLB_LEN: usize = 4096;
+const QUOTE_SWIOTLB_LEN: usize = 8192;
 
 const AGENT_ID: u16 = 1;
 const EXT_MTU: u16 = 1500;
@@ -1474,12 +1474,12 @@ fn make_tdx_kms_loopback(
     coord_signer: &CoordinatorGrantSigner,
     seed_tag: u8,
 ) -> TdxKmsLoopback {
-    let policy = TdxEvidencePolicy {
-        allowed_mrtd: ALLOWED_MRTD,
-        allowed_mrseam: ALLOWED_MRSEAM,
-        min_tee_tcb_svn: MIN_TEE_TCB_SVN,
-        qe_public_key_sec1: qe_signer.public_key_sec1().to_vec(),
-    };
+    let policy = TdxEvidencePolicy::new(
+        ALLOWED_MRTD,
+        ALLOWED_MRSEAM,
+        MIN_TEE_TCB_SVN,
+        qe_signer.public_key_sec1().to_vec(),
+    );
     let verifier = TdxEvidenceVerifier::new(policy).expect("TdxEvidenceVerifier");
     let mut kms = MockKms::new_for_wire_verifier(*coord_signer.public_key()).expect("MockKms");
     kms.seed_dek(TENANT_ID, "dek-tdx-v1", KMS_RELEASED_DEK)
@@ -1936,12 +1936,12 @@ fn tdx_e2e_replayed_nonce_rejected_explicitly() {
     let coord_signer = CoordinatorGrantSigner::generate(&mut rng).unwrap();
     let identity = BootIdentity::generate(&mut rng).unwrap();
 
-    let policy = TdxEvidencePolicy {
-        allowed_mrtd: ALLOWED_MRTD,
-        allowed_mrseam: ALLOWED_MRSEAM,
-        min_tee_tcb_svn: MIN_TEE_TCB_SVN,
-        qe_public_key_sec1: qe_signer.public_key_sec1().to_vec(),
-    };
+    let policy = TdxEvidencePolicy::new(
+        ALLOWED_MRTD,
+        ALLOWED_MRSEAM,
+        MIN_TEE_TCB_SVN,
+        qe_signer.public_key_sec1().to_vec(),
+    );
     let verifier = TdxEvidenceVerifier::new(policy).unwrap();
     let mut kms = MockKms::new_for_wire_verifier(*coord_signer.public_key()).unwrap();
     kms.seed_dek(TENANT_ID, "dek-tdx-v1", KMS_RELEASED_DEK)

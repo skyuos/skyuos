@@ -77,8 +77,12 @@ pub const TDX_OFF_SIG_DATA: usize = TDX_OFF_SIG_DATA_LEN + 4;
 /// Report Certification Data envelope (Intel DCAP API §§A.3.8–A.3.12).
 pub const TDX_QUOTE_MIN_LEN: usize = 700;
 
-/// Maximum wire length enforced for `EVIDENCE_KIND_TDX` (`65_536` bytes).
-pub const TDX_QUOTE_MAX_LEN: usize = 65_536;
+/// Maximum wire length enforced for `EVIDENCE_KIND_TDX` (`64_512` bytes).
+///
+/// Leaves `1024` bytes of headroom inside `MAX_KMS_FRAME_PAYLOAD_LEN`
+/// (`65_536` bytes) for the `ReleaseDeksWire` envelope, keys, nonce, tenant
+/// list, signature, and placement grant.
+pub const TDX_QUOTE_MAX_LEN: usize = 64 * 1024 - 1024;
 
 /// Supported Intel DCAP Quote format version (`4`).
 pub const TDX_QUOTE_VERSION_V4: u16 = 4;
@@ -209,6 +213,16 @@ pub const TDX_TD_ATTR_PERFMON_BIT: u64 = 1 << 63;
 /// Default valid production `TDATTRIBUTES` value (`SEPT_VE_DISABLE=1`, `DEBUG=0`, `MIGRATABLE=0`, `PERFMON=0`).
 pub const TDX_TD_ATTR_DEFAULT_VALID: u64 = TDX_TD_ATTR_SEPT_VE_DISABLE_BIT;
 
+/// Strict allow-list mask of permitted `TDATTRIBUTES` bits (`SEPT_VE_DISABLE` bit 28 only).
+///
+/// Every other bit — including `DEBUG` (0), the remaining TD-under-debug /
+/// profiling group (bits 1–7 such as `HGS_PLUS_PROF`, `PERF_PROF`, `PMT_PROF`),
+/// `MIGRATABLE` (29), `PERFMON` (63), and all reserved bits — fails closed.
+pub const TDX_TD_ATTR_ALLOWED_MASK: u64 = TDX_TD_ATTR_SEPT_VE_DISABLE_BIT;
+
+/// Default allowed `XFAM` bitmask (`x87` bit 0 + `SSE` bit 1 = `0x03`).
+pub const TDX_XFAM_DEFAULT_ALLOWED_MASK: u64 = 0x03;
+
 // Compile-time layout assertions against Intel TDX DCAP Quote v4 spec (§§A.3.1–A.3.12).
 const _: () = {
     assert!(TDX_OFF_VERSION == 0x000);
@@ -256,7 +270,7 @@ pub enum TdxEvidenceError {
         len: usize,
         /// Minimum allowed byte length (`700`).
         min: usize,
-        /// Maximum allowed byte length (`65_536`).
+        /// Maximum allowed byte length (`64_512`).
         max: usize,
     },
     /// Header `version` was not `4`.
@@ -267,7 +281,8 @@ pub enum TdxEvidenceError {
     UnsupportedTeeType(u32),
     /// Header reserved bytes `0x008..0x00C` were non-zero.
     NonZeroHeaderReserved,
-    /// `signature_data_len` did not match the exact remaining quote length.
+    /// `signature_data_len` did not fit cleanly inside the quote, or trailing
+    /// padding beyond `signature_data_len` contained non-zero bytes.
     InvalidSignatureDataLength {
         /// Declared `signature_data_len`.
         declared: u32,
@@ -314,6 +329,8 @@ pub enum TdxEvidenceError {
     AttestationPublicKeyMismatch,
     /// ECDSA P-256 SHA-256 signature over `quote[0x000..0x278]` failed verification.
     InvalidSignature,
+    /// Header `qe_vendor_id` did not match policy `allowed_qe_vendor_id`.
+    QeVendorIdMismatch,
     /// `SEAMATTRIBUTES` was non-zero.
     NonZeroSeamAttributes(u64),
     /// `TDATTRIBUTES.DEBUG` (bit 0) is set.
@@ -324,6 +341,20 @@ pub enum TdxEvidenceError {
     MigratableEnabled,
     /// `TDATTRIBUTES.PERFMON` (bit 63) is set.
     PerfmonEnabled,
+    /// One or more disallowed bits were set in `TDATTRIBUTES`.
+    DisallowedTdAttributes {
+        /// Raw `TDATTRIBUTES` value from the quote.
+        actual: u64,
+        /// Subset of bits violating `TDX_TD_ATTR_ALLOWED_MASK`.
+        disallowed_bits: u64,
+    },
+    /// One or more disallowed bits were set in `XFAM`.
+    DisallowedXfam {
+        /// Raw `XFAM` value from the quote.
+        actual: u64,
+        /// Subset of bits violating `policy.allowed_xfam_mask`.
+        disallowed_bits: u64,
+    },
     /// One byte component `index` of `TEE_TCB_SVN` was strictly below its minimum floor.
     TcbSvnTooLow {
         /// Component byte index in `0..16`.
@@ -335,8 +366,21 @@ pub enum TdxEvidenceError {
     },
     /// `MRSEAM` did not match policy `allowed_mrseam`.
     MrSeamMismatch,
+    /// `MRSIGNER_SEAM` did not match policy `allowed_mrsigner_seam`.
+    MrSignerSeamMismatch,
     /// `MRTD` did not match policy `allowed_mrtd`.
     MrTdMismatch,
+    /// `MRCONFIGID` did not match policy `allowed_mrconfigid`.
+    MrConfigIdMismatch,
+    /// `MROWNER` did not match policy `allowed_mrowner`.
+    MrOwnerMismatch,
+    /// `MROWNERCONFIG` did not match policy `allowed_mrownerconfig`.
+    MrOwnerConfigMismatch,
+    /// Runtime measurement register `RTMR[index]` did not match policy `allowed_rtmr[index]`.
+    RtmrMismatch {
+        /// RTMR register index in `0..4`.
+        index: usize,
+    },
     /// `REPORTDATA` did not match expected SHA-512 binding digest.
     ReportDataMismatch,
     /// Host test QE key generation or signing failed.
@@ -350,7 +394,13 @@ impl TdxEvidenceError {
     pub const fn to_verification_error(self) -> VerificationError {
         match self {
             Self::DebugEnabled => VerificationError::DebugEnabled,
-            Self::MrSeamMismatch | Self::MrTdMismatch => VerificationError::LaunchDigestMismatch,
+            Self::MrSeamMismatch
+            | Self::MrSignerSeamMismatch
+            | Self::MrTdMismatch
+            | Self::MrConfigIdMismatch
+            | Self::MrOwnerMismatch
+            | Self::MrOwnerConfigMismatch
+            | Self::RtmrMismatch { .. } => VerificationError::LaunchDigestMismatch,
             Self::TcbSvnTooLow {
                 min_required,
                 actual,
@@ -375,10 +425,13 @@ impl TdxEvidenceError {
             | Self::InvalidQePublicKey
             | Self::AttestationPublicKeyMismatch
             | Self::InvalidSignature
+            | Self::QeVendorIdMismatch
             | Self::NonZeroSeamAttributes(_)
             | Self::MissingSeptVeDisable
             | Self::MigratableEnabled
             | Self::PerfmonEnabled
+            | Self::DisallowedTdAttributes { .. }
+            | Self::DisallowedXfam { .. }
             | Self::SigningFailed => VerificationError::InvalidEvidenceSignature,
         }
     }
@@ -456,6 +509,9 @@ impl fmt::Display for TdxEvidenceError {
             Self::InvalidSignature => {
                 f.write_str("invalid TDX ECDSA P-256 SHA-256 quote signature")
             }
+            Self::QeVendorIdMismatch => {
+                f.write_str("TDX quote header qe_vendor_id does not match policy pin")
+            }
             Self::NonZeroSeamAttributes(attr) => {
                 write!(f, "non-zero TDX SEAMATTRIBUTES: {attr:#x}")
             }
@@ -467,6 +523,20 @@ impl fmt::Display for TdxEvidenceError {
                 f.write_str("TDX TDATTRIBUTES.MIGRATABLE (bit 29) is enabled")
             }
             Self::PerfmonEnabled => f.write_str("TDX TDATTRIBUTES.PERFMON (bit 63) is enabled"),
+            Self::DisallowedTdAttributes {
+                actual,
+                disallowed_bits,
+            } => write!(
+                f,
+                "TDX TDATTRIBUTES contains disallowed bits: actual={actual:#x}, disallowed={disallowed_bits:#x}"
+            ),
+            Self::DisallowedXfam {
+                actual,
+                disallowed_bits,
+            } => write!(
+                f,
+                "TDX XFAM contains disallowed bits: actual={actual:#x}, disallowed={disallowed_bits:#x}"
+            ),
             Self::TcbSvnTooLow {
                 index,
                 min_required,
@@ -476,7 +546,12 @@ impl fmt::Display for TdxEvidenceError {
                 "TDX TEE_TCB_SVN[{index}] too low (required >= {min_required}, got {actual})"
             ),
             Self::MrSeamMismatch => f.write_str("TDX MRSEAM mismatch"),
+            Self::MrSignerSeamMismatch => f.write_str("TDX MRSIGNER_SEAM mismatch"),
             Self::MrTdMismatch => f.write_str("TDX MRTD mismatch"),
+            Self::MrConfigIdMismatch => f.write_str("TDX MRCONFIGID mismatch"),
+            Self::MrOwnerMismatch => f.write_str("TDX MROWNER mismatch"),
+            Self::MrOwnerConfigMismatch => f.write_str("TDX MROWNERCONFIG mismatch"),
+            Self::RtmrMismatch { index } => write!(f, "TDX RTMR[{index}] mismatch"),
             Self::ReportDataMismatch => f.write_str("TDX REPORTDATA mismatch"),
             Self::SigningFailed => f.write_str("TDX test QE signing operation failed"),
         }
@@ -575,15 +650,26 @@ impl TdxQuoteV4 {
 
         let signature_data_len = read_u32_le(bytes, TDX_OFF_SIG_DATA_LEN);
         let available = bytes.len() - TDX_OFF_SIG_DATA;
-        if (signature_data_len as usize) != available {
+        let declared_len = signature_data_len as usize;
+        if declared_len > available {
             return Err(TdxEvidenceError::InvalidSignatureDataLength {
                 declared: signature_data_len,
                 available,
             });
         }
-        if available < TDX_MIN_SIG_DATA_LEN {
+        let declared_end = TDX_OFF_SIG_DATA + declared_len;
+        // Real Intel DCAP Quote v4 payloads may carry trailing zero padding
+        // bytes beyond `signature_data_len`; accept strictly all-zero padding
+        // and reject any non-zero trailing byte.
+        if !all_zero(&bytes[declared_end..]) {
+            return Err(TdxEvidenceError::InvalidSignatureDataLength {
+                declared: signature_data_len,
+                available,
+            });
+        }
+        if declared_len < TDX_MIN_SIG_DATA_LEN {
             return Err(TdxEvidenceError::SignatureDataTooShort {
-                len: available,
+                len: declared_len,
                 min: TDX_V4_MIN_SIG_DATA_LEN,
             });
         }
@@ -591,7 +677,7 @@ impl TdxQuoteV4 {
         // Intel DCAP Quote Library API §§A.3.8–A.3.12: outer certification data
         // envelope is mandatory for TD Quote v4 and must have type 6
         // (`QE Report Certification Data`).
-        let sig_data = &bytes[TDX_OFF_SIG_DATA..];
+        let sig_data = &bytes[TDX_OFF_SIG_DATA..declared_end];
         let tail = &sig_data[TDX_MIN_SIG_DATA_LEN..];
         if tail.is_empty() {
             return Err(TdxEvidenceError::MissingQeCertData);
@@ -623,7 +709,7 @@ impl TdxQuoteV4 {
             + TDX_QE_CERT_DATA_HDR_LEN;
         if cert_body.len() < min_cert_body {
             return Err(TdxEvidenceError::SignatureDataTooShort {
-                len: available,
+                len: declared_len,
                 min: TDX_V4_MIN_SIG_DATA_LEN,
             });
         }
@@ -830,8 +916,8 @@ mod host_verifier {
         TDX_OFF_SEAMATTRIBUTES, TDX_OFF_SIG_DATA, TDX_OFF_SIG_DATA_LEN, TDX_OFF_TDATTRIBUTES,
         TDX_OFF_TEE_TCB_SVN, TDX_OFF_TEE_TYPE, TDX_OFF_USER_DATA, TDX_OFF_VERSION, TDX_OFF_XFAM,
         TDX_P256_FIXED_SIG_LEN, TDX_P256_SEC1_UNCOMPRESSED_LEN, TDX_QUOTE_VERSION_V4,
-        TDX_RTMR_COUNT, TDX_SIGNED_BODY_LEN, TDX_TCB_SVN_LEN, TDX_TD_ATTR_DEFAULT_VALID,
-        TDX_TEE_TYPE_TDX,
+        TDX_RTMR_COUNT, TDX_SIGNED_BODY_LEN, TDX_TCB_SVN_LEN, TDX_TD_ATTR_ALLOWED_MASK,
+        TDX_TD_ATTR_DEFAULT_VALID, TDX_TEE_TYPE_TDX, TDX_XFAM_DEFAULT_ALLOWED_MASK,
     };
     use crate::identity::{LaunchDigest, LAUNCH_DIGEST_LEN, REPORT_DATA_LEN};
 
@@ -851,19 +937,61 @@ mod host_verifier {
     ///
     /// **Note (`IT08a` vs `IT08b`):** `IT08a` pins `qe_public_key_sec1` directly
     /// for host simulation tests. Full Intel PCS PCK/QE X.509 certificate-chain
-    /// verification against the Intel Root CA, CRLs, and TCB Info collateral
-    /// belongs to `IT08b-tdx-bringup-hw`.
+    /// verification against the Intel Root CA, CRLs, TCB Info collateral, and
+    /// real TDVF `RTMR0..RTMR3` measurement chain pins belong to
+    /// `IT08b-tdx-bringup-hw`.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct TdxEvidencePolicy {
         /// Exact expected 48-byte `MRTD` initial TD measurement.
         pub allowed_mrtd: LaunchDigest,
         /// Exact expected 48-byte `MRSEAM` TDX module measurement.
         pub allowed_mrseam: [u8; TDX_MR_LEN],
+        /// Exact expected 48-byte `MRSIGNER_SEAM` TDX module signer measurement.
+        pub allowed_mrsigner_seam: [u8; TDX_MR_LEN],
+        /// Exact expected 16-byte Quote header `qe_vendor_id`.
+        pub allowed_qe_vendor_id: [u8; 16],
+        /// Allowed `XFAM` bitmask (`(xfam & !allowed_xfam_mask) == 0`).
+        pub allowed_xfam_mask: u64,
+        /// Exact expected 48-byte `MRCONFIGID`.
+        pub allowed_mrconfigid: [u8; TDX_MR_LEN],
+        /// Exact expected 48-byte `MROWNER`.
+        pub allowed_mrowner: [u8; TDX_MR_LEN],
+        /// Exact expected 48-byte `MROWNERCONFIG`.
+        pub allowed_mrownerconfig: [u8; TDX_MR_LEN],
+        /// Exact expected 48-byte `RTMR0..RTMR3` registers.
+        pub allowed_rtmr: [[u8; TDX_MR_LEN]; TDX_RTMR_COUNT],
         /// Component-wise minimum `TEE_TCB_SVN[0..16]` floor (`actual[i] >= min[i]` for every `i`).
         pub min_tee_tcb_svn: [u8; TDX_TCB_SVN_LEN],
         /// Pinned QE attestation public key in uncompressed SEC1 P-256 format
         /// (`0x04 || X || Y`, `65` bytes).
         pub qe_public_key_sec1: Vec<u8>,
+    }
+
+    impl TdxEvidencePolicy {
+        /// Constructs a strict policy with Intel QE vendor ID, default `XFAM`
+        /// allow-mask (`0x03` = x87 + SSE), and zero pins for `MRSIGNER_SEAM`,
+        /// `MRCONFIGID`, `MROWNER`, `MROWNERCONFIG`, and `RTMR0..RTMR3`.
+        #[must_use]
+        pub fn new(
+            allowed_mrtd: LaunchDigest,
+            allowed_mrseam: [u8; TDX_MR_LEN],
+            min_tee_tcb_svn: [u8; TDX_TCB_SVN_LEN],
+            qe_public_key_sec1: Vec<u8>,
+        ) -> Self {
+            Self {
+                allowed_mrtd,
+                allowed_mrseam,
+                allowed_mrsigner_seam: [0u8; TDX_MR_LEN],
+                allowed_qe_vendor_id: TDX_INTEL_QE_VENDOR_ID,
+                allowed_xfam_mask: TDX_XFAM_DEFAULT_ALLOWED_MASK,
+                allowed_mrconfigid: [0u8; TDX_MR_LEN],
+                allowed_mrowner: [0u8; TDX_MR_LEN],
+                allowed_mrownerconfig: [0u8; TDX_MR_LEN],
+                allowed_rtmr: [[0u8; TDX_MR_LEN]; TDX_RTMR_COUNT],
+                min_tee_tcb_svn,
+                qe_public_key_sec1,
+            }
+        }
     }
 
     /// Host-side Intel TDX DCAP Quote v4 verifier backed by `aws-lc-rs`
@@ -901,14 +1029,16 @@ mod host_verifier {
         /// 1. Structural Quote v4 parsing ([`TdxQuoteV4::parse`]).
         /// 2. Constant-time `attestation_pub_key == policy.qe_public_key_sec1`.
         /// 3. ECDSA P-256 SHA-256 signature over `quote[0x000..0x278]`.
-        /// 4. `seamattributes == 0`.
-        /// 5. `tdattributes`: `DEBUG == 0`, `SEPT_VE_DISABLE == 1`,
-        ///    `MIGRATABLE == 0`, `PERFMON == 0`.
-        /// 6. Component-wise byte-by-byte `tee_tcb_svn[i] >= min_tee_tcb_svn[i]`
+        /// 4. Constant-time `qe_vendor_id == policy.allowed_qe_vendor_id`.
+        /// 5. `seamattributes == 0`.
+        /// 6. Strict `tdattributes` allow-list ([`TDX_TD_ATTR_ALLOWED_MASK`],
+        ///    requiring `SEPT_VE_DISABLE == 1` and rejecting all other 63 bits).
+        /// 7. `xfam` allow-list (`(xfam & !policy.allowed_xfam_mask) == 0`).
+        /// 8. Component-wise byte-by-byte `tee_tcb_svn[i] >= min_tee_tcb_svn[i]`
         ///    for all `i in 0..16`.
-        /// 7. Constant-time `mrseam == allowed_mrseam`.
-        /// 8. Constant-time `mrtd == allowed_mrtd`.
-        /// 9. Constant-time `report_data == expected_report_data`.
+        /// 9. Constant-time checks for `mrseam`, `mrsigner_seam`, `mrtd`,
+        ///    `mrconfigid`, `mrowner`, `mrownerconfig`, `rtmr[0..4]`, and
+        ///    `report_data`.
         pub fn verify(
             &self,
             quote_bytes: &[u8],
@@ -927,6 +1057,9 @@ mod host_verifier {
                 .verify(&quote_bytes[..TDX_SIGNED_BODY_LEN], &quote.quote_signature)
                 .map_err(|_| TdxEvidenceError::InvalidSignature)?;
 
+            if !ct_eq(&quote.qe_vendor_id, &self.policy.allowed_qe_vendor_id) {
+                return Err(TdxEvidenceError::QeVendorIdMismatch);
+            }
             if quote.seamattributes != 0 {
                 return Err(TdxEvidenceError::NonZeroSeamAttributes(
                     quote.seamattributes,
@@ -943,6 +1076,20 @@ mod host_verifier {
             }
             if quote.perfmon_enabled() {
                 return Err(TdxEvidenceError::PerfmonEnabled);
+            }
+            let disallowed_attrs = quote.tdattributes & !TDX_TD_ATTR_ALLOWED_MASK;
+            if disallowed_attrs != 0 {
+                return Err(TdxEvidenceError::DisallowedTdAttributes {
+                    actual: quote.tdattributes,
+                    disallowed_bits: disallowed_attrs,
+                });
+            }
+            let disallowed_xfam = quote.xfam & !self.policy.allowed_xfam_mask;
+            if disallowed_xfam != 0 {
+                return Err(TdxEvidenceError::DisallowedXfam {
+                    actual: quote.xfam,
+                    disallowed_bits: disallowed_xfam,
+                });
             }
 
             // Byte-by-byte floor comparison so a high byte can never mask a downgraded byte.
@@ -961,8 +1108,25 @@ mod host_verifier {
             if !ct_eq(&quote.mrseam, &self.policy.allowed_mrseam) {
                 return Err(TdxEvidenceError::MrSeamMismatch);
             }
+            if !ct_eq(&quote.mrsigner_seam, &self.policy.allowed_mrsigner_seam) {
+                return Err(TdxEvidenceError::MrSignerSeamMismatch);
+            }
             if !ct_eq(&quote.mrtd, &self.policy.allowed_mrtd) {
                 return Err(TdxEvidenceError::MrTdMismatch);
+            }
+            if !ct_eq(&quote.mrconfigid, &self.policy.allowed_mrconfigid) {
+                return Err(TdxEvidenceError::MrConfigIdMismatch);
+            }
+            if !ct_eq(&quote.mrowner, &self.policy.allowed_mrowner) {
+                return Err(TdxEvidenceError::MrOwnerMismatch);
+            }
+            if !ct_eq(&quote.mrownerconfig, &self.policy.allowed_mrownerconfig) {
+                return Err(TdxEvidenceError::MrOwnerConfigMismatch);
+            }
+            for idx in 0..TDX_RTMR_COUNT {
+                if !ct_eq(&quote.rtmr[idx], &self.policy.allowed_rtmr[idx]) {
+                    return Err(TdxEvidenceError::RtmrMismatch { index: idx });
+                }
             }
             if !ct_eq(&quote.report_data, expected_report_data) {
                 return Err(TdxEvidenceError::ReportDataMismatch);
@@ -1894,12 +2058,12 @@ mod tests {
     const MIN_TCB_SVN: [u8; TDX_TCB_SVN_LEN] = [4, 2, 1, 5, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 10, 20];
 
     fn make_verifier(signer: &TestTdxQeSigner) -> TdxEvidenceVerifier {
-        TdxEvidenceVerifier::new(TdxEvidencePolicy {
-            allowed_mrtd: TEST_MRTD,
-            allowed_mrseam: TEST_MRSEAM,
-            min_tee_tcb_svn: MIN_TCB_SVN,
-            qe_public_key_sec1: signer.public_key_sec1().to_vec(),
-        })
+        TdxEvidenceVerifier::new(TdxEvidencePolicy::new(
+            TEST_MRTD,
+            TEST_MRSEAM,
+            MIN_TCB_SVN,
+            signer.public_key_sec1().to_vec(),
+        ))
         .unwrap()
     }
 
@@ -2275,15 +2439,150 @@ mod tests {
 
         // Invalid pinned QE key length
         assert_eq!(
-            TdxEvidenceVerifier::new(TdxEvidencePolicy {
-                allowed_mrtd: TEST_MRTD,
-                allowed_mrseam: TEST_MRSEAM,
-                min_tee_tcb_svn: MIN_TCB_SVN,
-                qe_public_key_sec1: vec![0x04; 32],
-            })
+            TdxEvidenceVerifier::new(TdxEvidencePolicy::new(
+                TEST_MRTD,
+                TEST_MRSEAM,
+                MIN_TCB_SVN,
+                vec![0x04; 32],
+            ))
             .unwrap_err(),
             TdxEvidenceError::InvalidQePublicKey
         );
+    }
+
+    #[test]
+    fn tdattributes_allow_list_checks_all_64_bits() {
+        let signer = TestTdxQeSigner::generate().unwrap();
+        let verifier = make_verifier(&signer);
+        let base_params =
+            TdxQuoteParams::new(TEST_MRTD, TEST_MRSEAM, MIN_TCB_SVN, TEST_REPORT_DATA);
+
+        // Zero attributes (missing SEPT_VE_DISABLE) fails closed.
+        let mut p_zero = base_params.clone();
+        p_zero.tdattributes = 0;
+        assert_eq!(
+            verifier.verify(&signer.sign_quote(&p_zero).unwrap(), &TEST_REPORT_DATA),
+            Err(TdxEvidenceError::MissingSeptVeDisable)
+        );
+
+        // Loop over every single bit 0..64: only bit 28 (SEPT_VE_DISABLE) is permitted.
+        for bit in 0..64u32 {
+            let mask = 1u64 << bit;
+            let mut p = base_params.clone();
+            p.tdattributes = TDX_TD_ATTR_SEPT_VE_DISABLE_BIT | mask;
+            let res = verifier.verify(&signer.sign_quote(&p).unwrap(), &TEST_REPORT_DATA);
+            if mask == TDX_TD_ATTR_SEPT_VE_DISABLE_BIT {
+                assert!(res.is_ok(), "SEPT_VE_DISABLE alone must succeed");
+            } else {
+                assert!(
+                    res.is_err(),
+                    "TDATTRIBUTES bit {bit} must be rejected by strict allow-list"
+                );
+                if mask == TDX_TD_ATTR_DEBUG_BIT {
+                    assert_eq!(res.unwrap_err(), TdxEvidenceError::DebugEnabled);
+                } else if mask == TDX_TD_ATTR_MIGRATABLE_BIT {
+                    assert_eq!(res.unwrap_err(), TdxEvidenceError::MigratableEnabled);
+                } else if mask == TDX_TD_ATTR_PERFMON_BIT {
+                    assert_eq!(res.unwrap_err(), TdxEvidenceError::PerfmonEnabled);
+                } else {
+                    assert_eq!(
+                        res.unwrap_err(),
+                        TdxEvidenceError::DisallowedTdAttributes {
+                            actual: p.tdattributes,
+                            disallowed_bits: mask,
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trailing_zero_padding_accepted_and_nonzero_rejected() {
+        let signer = TestTdxQeSigner::generate().unwrap();
+        let verifier = make_verifier(&signer);
+        let params = TdxQuoteParams::new(TEST_MRTD, TEST_MRSEAM, MIN_TCB_SVN, TEST_REPORT_DATA);
+        let base = signer.sign_quote(&params).unwrap();
+
+        // 70 trailing zero bytes (matching real public DCAP Quote v4 samples) accepted.
+        let mut padded_ok = base.clone();
+        padded_ok.extend_from_slice(&[0u8; 70]);
+        let parsed = verifier.verify(&padded_ok, &TEST_REPORT_DATA).unwrap();
+        assert_eq!(parsed.signature_data_len as usize, TDX_V4_MIN_SIG_DATA_LEN);
+        assert_eq!(parsed.qe_cert_data_type, TDX_QE_CERT_DATA_TYPE_QE_REPORT);
+
+        // 69 zero bytes followed by a single non-zero byte rejected.
+        let mut padded_bad = base;
+        padded_bad.extend_from_slice(&[0u8; 69]);
+        padded_bad.push(0x01);
+        assert_eq!(
+            verifier.verify(&padded_bad, &TEST_REPORT_DATA),
+            Err(TdxEvidenceError::InvalidSignatureDataLength {
+                declared: TDX_V4_MIN_SIG_DATA_LEN as u32,
+                available: TDX_V4_MIN_SIG_DATA_LEN + 70,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_all_pinned_signed_field_mismatches() {
+        let signer = TestTdxQeSigner::generate().unwrap();
+        let verifier = make_verifier(&signer);
+        let base = TdxQuoteParams::new(TEST_MRTD, TEST_MRSEAM, MIN_TCB_SVN, TEST_REPORT_DATA);
+
+        let mut p_vendor = base.clone();
+        p_vendor.qe_vendor_id[0] ^= 0x01;
+        assert_eq!(
+            verifier.verify(&signer.sign_quote(&p_vendor).unwrap(), &TEST_REPORT_DATA),
+            Err(TdxEvidenceError::QeVendorIdMismatch)
+        );
+
+        let mut p_xfam = base.clone();
+        p_xfam.xfam = 0x07; // disallowed bit 2 (AVX)
+        assert_eq!(
+            verifier.verify(&signer.sign_quote(&p_xfam).unwrap(), &TEST_REPORT_DATA),
+            Err(TdxEvidenceError::DisallowedXfam {
+                actual: 0x07,
+                disallowed_bits: 0x04,
+            })
+        );
+
+        let mut p_signer = base.clone();
+        p_signer.mrsigner_seam[0] = 0x01;
+        assert_eq!(
+            verifier.verify(&signer.sign_quote(&p_signer).unwrap(), &TEST_REPORT_DATA),
+            Err(TdxEvidenceError::MrSignerSeamMismatch)
+        );
+
+        let mut p_cfg = base.clone();
+        p_cfg.mrconfigid[0] = 0x01;
+        assert_eq!(
+            verifier.verify(&signer.sign_quote(&p_cfg).unwrap(), &TEST_REPORT_DATA),
+            Err(TdxEvidenceError::MrConfigIdMismatch)
+        );
+
+        let mut p_owner = base.clone();
+        p_owner.mrowner[0] = 0x01;
+        assert_eq!(
+            verifier.verify(&signer.sign_quote(&p_owner).unwrap(), &TEST_REPORT_DATA),
+            Err(TdxEvidenceError::MrOwnerMismatch)
+        );
+
+        let mut p_owner_cfg = base.clone();
+        p_owner_cfg.mrownerconfig[0] = 0x01;
+        assert_eq!(
+            verifier.verify(&signer.sign_quote(&p_owner_cfg).unwrap(), &TEST_REPORT_DATA),
+            Err(TdxEvidenceError::MrOwnerConfigMismatch)
+        );
+
+        for idx in 0..TDX_RTMR_COUNT {
+            let mut p_rtmr = base.clone();
+            p_rtmr.rtmr[idx][0] = 0x42;
+            assert_eq!(
+                verifier.verify(&signer.sign_quote(&p_rtmr).unwrap(), &TEST_REPORT_DATA),
+                Err(TdxEvidenceError::RtmrMismatch { index: idx })
+            );
+        }
     }
 
     #[test]
