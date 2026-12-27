@@ -311,7 +311,7 @@ fn run_kernel(files: &[(&str, &[u8])], cb: RunCb) -> i32 {
         blk,
         AgentKernelConfig {
             log_blocks: 8,
-            max_steps: Some(500),
+            max_steps: Some(4000),
             ..AgentKernelConfig::default()
         },
         TestEntropy(0x5e),

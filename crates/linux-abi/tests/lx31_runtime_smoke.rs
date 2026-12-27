@@ -790,9 +790,37 @@ fn agent_kernel_5_domain_and_startup_syscalls_smoke() {
     let hv = huge_va.clone();
     let cp = child_pid.clone();
 
+    let child_step = AtomicUsize::new(0);
     let frame = make_test_frame(
         b"/init\0",
         Box::new(move |asid, regs, mem| {
+            if asid != 1 {
+                let ck = child_step.fetch_add(1, Ordering::SeqCst);
+                return match ck {
+                    0 => {
+                        assert_eq!(regs.rax, 0);
+                        syscall_exit(
+                            SYS_RSEQ,
+                            SCRATCH_VA + 1024,
+                            RSEQ_ABI_SIZE as u64,
+                            RSEQ_FLAG_UNREGISTER as u64,
+                            RSEQ_SIG,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    _ => {
+                        assert_eq!(regs.rax, 0);
+                        syscall_exit(SYS_EXIT_GROUP, 11, 0, 0, 0, 0, 0, regs)
+                    }
+                };
+            }
+            // Non-leader thread executes on stack [SCRATCH_VA+0x2000, SCRATCH_VA+0x3000].
+            if regs.rsp >= SCRATCH_VA + 0x2000 && regs.rsp <= SCRATCH_VA + 0x3000 {
+                assert_eq!(regs.rax, 0);
+                return syscall_exit(SYS_EXIT, 0, 0, 0, 0, 0, 0, regs);
+            }
             let k = s.fetch_add(1, Ordering::SeqCst);
             match k {
                 0 => syscall_exit(
