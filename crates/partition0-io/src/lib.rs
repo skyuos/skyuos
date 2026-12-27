@@ -34,6 +34,7 @@ pub mod runtime;
 pub mod s3_gcs_client;
 pub mod snp_evidence;
 pub mod streamer;
+pub mod tdx_evidence;
 pub mod upstream_blk;
 pub mod upstream_net;
 pub mod volume_crypto;
@@ -263,6 +264,25 @@ pub use streamer::{
     StagedCheckpoint, StagedPack, StreamerError, StreamerMetrics, ValidatedSnapAck,
     VolumeBlockReader, DEFAULT_MAX_STAGED_BYTES, DEFAULT_STREAM_CACHE_BLOCKS,
     DEFAULT_STREAM_EXTENT_TARGET_BYTES, MAX_PENDING_RELEASES_PER_AGENT,
+};
+pub use tdx_evidence::{
+    TdxEvidenceError, TdxQuoteV4, TDX_ATT_KEY_TYPE_ECDSA_P256, TDX_HEADER_USER_DATA_LEN,
+    TDX_INTEL_QE_VENDOR_ID, TDX_MIN_SIG_DATA_LEN, TDX_MR_LEN, TDX_OFF_ATT_KEY_TYPE,
+    TDX_OFF_HEADER_RESERVED, TDX_OFF_MRCONFIGID, TDX_OFF_MROWNER, TDX_OFF_MROWNERCONFIG,
+    TDX_OFF_MRSEAM, TDX_OFF_MRSIGNER_SEAM, TDX_OFF_MRTD, TDX_OFF_QE_VENDOR_ID, TDX_OFF_REPORTDATA,
+    TDX_OFF_RTMR0, TDX_OFF_SEAMATTRIBUTES, TDX_OFF_SIG_DATA, TDX_OFF_SIG_DATA_LEN,
+    TDX_OFF_TDATTRIBUTES, TDX_OFF_TEE_TCB_SVN, TDX_OFF_TEE_TYPE, TDX_OFF_USER_DATA,
+    TDX_OFF_VERSION, TDX_OFF_XFAM, TDX_P256_FIXED_SIG_LEN, TDX_P256_RAW_PUBKEY_LEN,
+    TDX_P256_SEC1_UNCOMPRESSED_LEN, TDX_QE_CERT_DATA_HDR_LEN, TDX_QUOTE_BODY_LEN,
+    TDX_QUOTE_HEADER_LEN, TDX_QUOTE_MAX_LEN, TDX_QUOTE_MIN_LEN, TDX_QUOTE_VERSION_V4,
+    TDX_RTMR_COUNT, TDX_SIGNED_BODY_LEN, TDX_TCB_SVN_LEN, TDX_TD_ATTR_DEBUG_BIT,
+    TDX_TD_ATTR_DEFAULT_VALID, TDX_TD_ATTR_MIGRATABLE_BIT, TDX_TD_ATTR_PERFMON_BIT,
+    TDX_TD_ATTR_SEPT_VE_DISABLE_BIT, TDX_TEE_TYPE_TDX,
+};
+#[cfg(not(target_os = "none"))]
+pub use tdx_evidence::{
+    TdxEvidencePolicy, TdxEvidenceVerifier, TdxKmsLoopback, TdxLoopbackTransport, TdxQuoteParams,
+    TestTdxQeSigner,
 };
 pub use upstream_blk::{
     desc_id_device, CompletionMatch, DeviceFailureReason, DeviceState, PollCompletions, SgSegment,

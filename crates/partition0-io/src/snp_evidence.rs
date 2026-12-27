@@ -98,8 +98,10 @@ pub const SNP_P384_SEC1_UNCOMPRESSED_LEN: usize = 97;
 
 // Compile-time layout assertions against AMD SEV-SNP ABI Table 22.
 const _: () = {
+    assert!(SNP_OFF_CURRENT_TCB == 0x038);
     assert!(SNP_OFF_REPORT_DATA + REPORT_DATA_LEN == SNP_OFF_MEASUREMENT);
     assert!(SNP_OFF_MEASUREMENT + LAUNCH_DIGEST_LEN == 0x0C0);
+    assert!(SNP_OFF_REPORTED_TCB == 0x180);
     assert!(SNP_OFF_REPORTED_TCB + 8 == 0x188);
     assert!(SNP_OFF_SIG_R == SNP_SIGNED_BODY_LEN);
     assert!(SNP_OFF_SIG_R + SNP_SIG_FIELD_LEN == SNP_OFF_SIG_S);
