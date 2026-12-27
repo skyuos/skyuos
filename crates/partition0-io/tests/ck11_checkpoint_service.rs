@@ -4033,3 +4033,553 @@ fn reconcile_lineage_reads_manifest_seq_on_forked_lineage() {
         .unwrap();
     assert_eq!(reconciled, Some((m2, 2)));
 }
+
+#[test]
+fn rebind_for_fork_preserves_fenced_at_equal_epoch_and_clears_at_higher_epoch() {
+    let mut rng = TestRng(0x1706_F001);
+    let mut env = AttestEnv::new(&mut rng);
+    let dek = [0xD1; PACKFILE_DEK_LEN];
+    env.kms.seed_dek("tenant-a", "dek-v1", dek).unwrap();
+    let layout = PoolLayout::new(4096, DEFAULT_LOG_BLOCKS).unwrap();
+    let parent_lin = [0x51; 16];
+    let fork_lin = [0x52; 16];
+
+    let mut store = MockObjectStore::new();
+    let mut coordinator = MockCoordinator::new();
+    let id_a = BootIdentity::generate(&mut rng).unwrap();
+    let id_b = BootIdentity::generate(&mut rng).unwrap();
+    let mut ctx = WorkerContext::new(0, vec![1]).unwrap();
+    let mut frame = MockP0Frame::with_partition_ids(0, &[1], 0x10_000).unwrap();
+    let arena = frame.clone_agent_arena(1).unwrap();
+    let mut crypto = VolumeCrypto::new(TenantDekTable::new());
+    let mut service = CheckpointService::from_identity(
+        CheckpointServiceConfig::with_tick_interval_ms(25).unwrap(),
+        &id_a,
+    )
+    .unwrap();
+    env.release_deks_into(
+        &id_a,
+        &mut service,
+        &mut crypto,
+        &["tenant-a"],
+        false,
+        &mut rng,
+        [1; 32],
+        1_000,
+    );
+    let sess_a = env.open_coord_session(&id_a, &mut rng, [2; 32], 1_000);
+    let sess_b = env.open_coord_session(&id_b, &mut rng, [3; 32], 1_000);
+    let ep_p = acquire_epoch_for(&mut coordinator, &id_a, &sess_a, parent_lin, &mut rng);
+    service
+        .register_agent(
+            &ctx,
+            &mut crypto,
+            ServiceAgentConfig::new(
+                AgentId(1),
+                TenantId::new("tenant-a").unwrap(),
+                parent_lin,
+                1,
+                layout,
+                "tenants/a/agent-1",
+                "tenants/a/manifests",
+                ep_p,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut fs = format_fs(layout, [0x22; 32]);
+    let mut step = new_step(parent_lin, fs.pool().curr_txg());
+    let mut tail = 0u32;
+    write_file(&mut fs, b"f", b"v0", 10);
+    let CheckpointAck::Committed { ack: a0, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 20, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc0 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 0, &a0);
+    let rep0 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc0.clone()),
+            &mut store,
+            &mut coordinator,
+            &sess_a,
+            &mut rng,
+            1_000,
+        )
+        .unwrap();
+    let m0 = rep0.published[0].manifest_id;
+    let m0_man = rep0.published[0].manifest.clone();
+    for r in drain_p2g_releases(&arena, &mut tail) {
+        step.apply_snap_release(r, fs.pool_mut()).unwrap();
+    }
+
+    let mut restore_vol = MemIo::new(layout.total_blocks());
+    let res = partition0_io::restore_checkpoint(
+        &mut store,
+        "tenants/a/manifests",
+        m0,
+        &dek,
+        &RestoreConfig::new(
+            TenantId::new("tenant-a").unwrap(),
+            parent_lin,
+            layout,
+            [0x77; 32],
+        ),
+        &mut restore_vol,
+    )
+    .unwrap();
+    let _ = res;
+    let mut base_state = *service.streamer().base_state(AgentId(1)).unwrap();
+    let root_bp = service
+        .streamer()
+        .base_root_bp(AgentId(1))
+        .unwrap()
+        .unwrap();
+
+    let mut fn_a = [0u8; 32];
+    rng.fill_bytes(&mut fn_a).unwrap();
+    let fork_lease = partition0_io::fork_from_checkpoint(
+        &mut coordinator,
+        id_a.signing_key(),
+        parent_lin,
+        &m0_man,
+        fork_lin,
+        fn_a,
+    )
+    .unwrap();
+    service
+        .rebind_for_fork(&fork_lease.lease, AgentId(1), &mut base_state, root_bp)
+        .unwrap();
+
+    // Advance coordinator epoch on fork_lin using id_b so id_a gets FencedEpoch and latches fenced=true.
+    let mut rn_b = [0u8; 32];
+    rng.fill_bytes(&mut rn_b).unwrap();
+    let prep_b = partition0_io::prepare_acquire_writer(
+        &mut coordinator,
+        id_b.signing_key(),
+        fork_lin,
+        Some(&m0_man),
+        rn_b,
+    )
+    .unwrap();
+    let _ = partition0_io::execute_signed_acquire_writer(
+        &mut coordinator,
+        &prep_b.signed_request,
+        sess_b.instance_key(),
+        &rn_b,
+        prep_b.head_seq(),
+        prep_b.origin(),
+    )
+    .unwrap();
+
+    let mut fork_step = new_step(fork_lin, fs.pool().curr_txg());
+    write_file(&mut fs, b"f", b"stale", 30);
+    let CheckpointAck::Committed { ack: af, .. } = fs
+        .checkpoint_for_send_with_step(&mut fork_step, 40, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc_f = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 1, &af);
+    let rep_f = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc_f.clone()),
+            &mut store,
+            &mut coordinator,
+            &sess_a,
+            &mut rng,
+            1_050,
+        )
+        .unwrap();
+    for r in drain_p2g_releases(&arena, &mut tail) {
+        let _ = fork_step.apply_snap_release(r, fs.pool_mut());
+    }
+    assert!(service.is_fenced(AgentId(1)), "rep_f={rep_f:?}");
+
+    // Equal-epoch retry MUST preserve fenced == true.
+    assert_eq!(
+        service
+            .rebind_for_fork(&fork_lease.lease, AgentId(1), &mut base_state, root_bp)
+            .unwrap(),
+        0
+    );
+    assert!(
+        service.is_fenced(AgentId(1)),
+        "equal-epoch rebind_for_fork must preserve fenced state"
+    );
+
+    // Higher-epoch rebind_for_fork MUST clear fenced == false.
+    let mut rn_a3 = [0u8; 32];
+    rng.fill_bytes(&mut rn_a3).unwrap();
+    let prep_a3 = partition0_io::prepare_acquire_writer(
+        &mut coordinator,
+        id_a.signing_key(),
+        fork_lin,
+        Some(&m0_man),
+        rn_a3,
+    )
+    .unwrap();
+    let lease_a3 = partition0_io::execute_signed_acquire_writer(
+        &mut coordinator,
+        &prep_a3.signed_request,
+        sess_a.instance_key(),
+        &rn_a3,
+        prep_a3.head_seq(),
+        prep_a3.origin(),
+    )
+    .unwrap();
+    assert_eq!(lease_a3.writer_epoch(), 3);
+    assert_eq!(
+        service
+            .rebind_for_fork(&lease_a3, AgentId(1), &mut base_state, root_bp)
+            .unwrap(),
+        0
+    );
+    assert!(
+        !service.is_fenced(AgentId(1)),
+        "higher-epoch rebind_for_fork must clear fenced state"
+    );
+}
+
+#[test]
+fn seed_base_from_restore_rejects_active_pending_work_without_mutating_state() {
+    let mut rng = TestRng(0x1706_F002);
+    let mut env = AttestEnv::new(&mut rng);
+    let dek = [0xD2; PACKFILE_DEK_LEN];
+    env.kms.seed_dek("tenant-a", "dek-v1", dek).unwrap();
+    let layout = PoolLayout::new(4096, DEFAULT_LOG_BLOCKS).unwrap();
+    let lin = [0x53; 16];
+
+    let mut store = MockObjectStore::new();
+    let mut coordinator = MockCoordinator::new();
+    let id = BootIdentity::generate(&mut rng).unwrap();
+    let mut ctx = WorkerContext::new(0, vec![1]).unwrap();
+    let mut frame = MockP0Frame::with_partition_ids(0, &[1], 0x10_000).unwrap();
+    let arena = frame.clone_agent_arena(1).unwrap();
+    let mut crypto = VolumeCrypto::new(TenantDekTable::new());
+    let mut service = CheckpointService::from_identity(
+        CheckpointServiceConfig::with_tick_interval_ms(25).unwrap(),
+        &id,
+    )
+    .unwrap();
+    env.release_deks_into(
+        &id,
+        &mut service,
+        &mut crypto,
+        &["tenant-a"],
+        false,
+        &mut rng,
+        [4; 32],
+        1_000,
+    );
+    let sess = env.open_coord_session(&id, &mut rng, [5; 32], 1_000);
+    let ep = acquire_epoch_for(&mut coordinator, &id, &sess, lin, &mut rng);
+    service
+        .register_agent(
+            &ctx,
+            &mut crypto,
+            ServiceAgentConfig::new(
+                AgentId(1),
+                TenantId::new("tenant-a").unwrap(),
+                lin,
+                1,
+                layout,
+                "tenants/a/agent-1",
+                "tenants/a/manifests",
+                ep,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut fs = format_fs(layout, [0x22; 32]);
+    let mut step = new_step(lin, fs.pool().curr_txg());
+    let mut tail = 0u32;
+    write_file(&mut fs, b"f", b"v0", 10);
+    let CheckpointAck::Committed { ack: a0, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 20, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc0 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 0, &a0);
+    let rep0 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc0.clone()),
+            &mut store,
+            &mut coordinator,
+            &sess,
+            &mut rng,
+            1_000,
+        )
+        .unwrap();
+    let m0 = rep0.published[0].manifest_id;
+    for r in drain_p2g_releases(&arena, &mut tail) {
+        step.apply_snap_release(r, fs.pool_mut()).unwrap();
+    }
+
+    let mut restore_vol = MemIo::new(layout.total_blocks());
+    let res = partition0_io::restore_checkpoint(
+        &mut store,
+        "tenants/a/manifests",
+        m0,
+        &dek,
+        &RestoreConfig::new(TenantId::new("tenant-a").unwrap(), lin, layout, [0x77; 32]),
+        &mut restore_vol,
+    )
+    .unwrap();
+
+    // Create a fresh service reconciled to m0 with an active pending_publish.
+    let mut fresh = CheckpointService::from_identity(
+        CheckpointServiceConfig::with_tick_interval_ms(25).unwrap(),
+        &id,
+    )
+    .unwrap();
+    env.release_deks_into(
+        &id,
+        &mut fresh,
+        &mut crypto,
+        &["tenant-a"],
+        false,
+        &mut rng,
+        [6; 32],
+        1_010,
+    );
+    fresh
+        .register_agent(
+            &ctx,
+            &mut crypto,
+            ServiceAgentConfig::new(
+                AgentId(1),
+                TenantId::new("tenant-a").unwrap(),
+                lin,
+                1,
+                layout,
+                "tenants/a/agent-1",
+                "tenants/a/manifests",
+                ep,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        fresh
+            .reconcile_lineage(AgentId(1), &mut coordinator, &mut store)
+            .unwrap(),
+        Some((m0, 0))
+    );
+
+    let mut fresh_frame = MockP0Frame::with_partition_ids(0, &[1], 0x10_000).unwrap();
+    let fresh_arena = fresh_frame.clone_agent_arena(1).unwrap();
+    write_file(&mut fs, b"f", b"v1-pending", 30);
+    let CheckpointAck::Committed { ack: a1, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 40, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc1 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&fresh_arena, 0, &a1);
+    store.fail_next_put(ObjectStoreError::IoError);
+    let _ = fresh
+        .worker_tick(
+            &mut ctx,
+            &mut fresh_frame,
+            &mut crypto,
+            |_| Ok(enc1.clone()),
+            &mut store,
+            &mut coordinator,
+            &sess,
+            &mut rng,
+            1_050,
+        )
+        .unwrap();
+    assert!(fresh.has_pending_publish(AgentId(1)));
+    assert!(fresh.streamer().base_record(AgentId(1)).unwrap().is_none());
+
+    let err = fresh.seed_base_from_restore(AgentId(1), &res).unwrap_err();
+    assert!(matches!(err, CheckpointServiceError::InvalidConfig(_)));
+    assert!(fresh.streamer().base_record(AgentId(1)).unwrap().is_none());
+    assert!(fresh.has_pending_publish(AgentId(1)));
+}
+
+#[test]
+fn live_snap_revoke_during_same_hold_send_full_retry_cancels_cleanly() {
+    struct RevokeOnRetryReader {
+        inner: MemIo,
+        arena: MockArenaView,
+        revoke_slot: u32,
+        hold_id: u64,
+        trigger_lba: u64,
+        trigger_hits: usize,
+    }
+    impl partition0_io::VolumeBlockReader for RevokeOnRetryReader {
+        fn num_blocks(&self) -> u64 {
+            partition0_io::VolumeBlockReader::num_blocks(&self.inner)
+        }
+        fn read_blocks(
+            &mut self,
+            start: snapfs_core::BlockId,
+            buf: &mut [u8],
+        ) -> Result<(), BlockIoError> {
+            if start.0 == self.trigger_lba {
+                self.trigger_hits += 1;
+                if self.trigger_hits == 1 {
+                    push_g2p_revoke(
+                        &self.arena,
+                        self.revoke_slot,
+                        &SnapRevoke {
+                            reason: SnapRevokeReason::ReserveExceeded,
+                            hold_id: self.hold_id,
+                        },
+                    );
+                }
+            }
+            partition0_io::VolumeBlockReader::read_blocks(&mut self.inner, start, buf)
+        }
+    }
+
+    let mut rng = TestRng(0x1706_F003);
+    let mut env = AttestEnv::new(&mut rng);
+    let dek = [0xD3; PACKFILE_DEK_LEN];
+    env.kms.seed_dek("tenant-a", "dek-v1", dek).unwrap();
+    let layout = PoolLayout::new(4096, DEFAULT_LOG_BLOCKS).unwrap();
+    let lin = [0x54; 16];
+
+    let mut store = MockObjectStore::new();
+    let mut coordinator = MockCoordinator::new();
+    let id = BootIdentity::generate(&mut rng).unwrap();
+    let mut ctx = WorkerContext::new(0, vec![1]).unwrap();
+    let mut frame = MockP0Frame::with_partition_ids(0, &[1], 0x10_000).unwrap();
+    let arena = frame.clone_agent_arena(1).unwrap();
+    let mut crypto = VolumeCrypto::new(TenantDekTable::new());
+    let mut service = CheckpointService::from_identity(
+        CheckpointServiceConfig::with_tick_interval_ms(25).unwrap(),
+        &id,
+    )
+    .unwrap();
+    env.release_deks_into(
+        &id,
+        &mut service,
+        &mut crypto,
+        &["tenant-a"],
+        false,
+        &mut rng,
+        [7; 32],
+        1_000,
+    );
+    let sess = env.open_coord_session(&id, &mut rng, [8; 32], 1_000);
+    let ep = acquire_epoch_for(&mut coordinator, &id, &sess, lin, &mut rng);
+    service
+        .register_agent(
+            &ctx,
+            &mut crypto,
+            ServiceAgentConfig::new(
+                AgentId(1),
+                TenantId::new("tenant-a").unwrap(),
+                lin,
+                1,
+                layout,
+                "tenants/a/agent-1",
+                "tenants/a/manifests",
+                ep,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut fs = format_fs(layout, [0x22; 32]);
+    let mut step = new_step(lin, fs.pool().curr_txg());
+    let mut tail = 0u32;
+    write_file(&mut fs, b"f", b"v0", 10);
+    let CheckpointAck::Committed { ack: a0, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 20, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc0 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 0, &a0);
+    let _ = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc0.clone()),
+            &mut store,
+            &mut coordinator,
+            &sess,
+            &mut rng,
+            1_000,
+        )
+        .unwrap();
+    for r in drain_p2g_releases(&arena, &mut tail) {
+        step.apply_snap_release(r, fs.pool_mut()).unwrap();
+    }
+
+    write_file(&mut fs, b"f", b"v1-revoke-during-retry", 30);
+    let CheckpointAck::Committed { ack: a1, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 40, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let base_bp_offset = service
+        .streamer()
+        .base_root_bp(AgentId(1))
+        .unwrap()
+        .unwrap()
+        .offset_blocks
+        .get() as usize;
+    let mut corrupted_enc = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    corrupted_enc.blocks[base_bp_offset][0] ^= 0xFF;
+
+    push_g2p_ack(&arena, 1, &a1);
+    let rep = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| {
+                Ok(RevokeOnRetryReader {
+                    inner: corrupted_enc.clone(),
+                    arena: arena.clone(),
+                    revoke_slot: 2,
+                    hold_id: a1.hold_id,
+                    trigger_lba: base_bp_offset as u64,
+                    trigger_hits: 0,
+                })
+            },
+            &mut store,
+            &mut coordinator,
+            &sess,
+            &mut rng,
+            1_050,
+        )
+        .unwrap();
+    assert_eq!(rep.agent_errors.len(), 1);
+    assert!(matches!(
+        rep.agent_errors[0].1,
+        CheckpointServiceError::Streamer(partition0_io::StreamerError::Revoked { hold_id, .. })
+            if hold_id == a1.hold_id
+    ));
+    assert!(rep.published.is_empty());
+    let rels = drain_p2g_releases(&arena, &mut tail);
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].outcome, SnapReleaseOutcome::Cancelled);
+    step.apply_snap_release(rels[0], fs.pool_mut()).unwrap();
+}

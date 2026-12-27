@@ -6,7 +6,7 @@
 
 **Source:** [skyuos design document](skyuos-design.md), Draft v6
 
-This plan breaks the Draft v6 design into 167 tasks. Each task is one pull request, sized to be reviewed in one sitting. The tasks are grouped into 11 tracks that can proceed in parallel, and every dependency between tasks is listed in the tables and drawn in the diagrams of §3.
+This plan breaks the Draft v6 design into 168 tasks. Each task is one pull request, sized to be reviewed in one sitting. The tasks are grouped into 11 tracks that can proceed in parallel, and every dependency between tasks is listed in the tables and drawn in the diagrams of §3.
 
 The design document remains the specification. This plan decides only the order of the work and where each pull request begins and ends.
 
@@ -63,7 +63,7 @@ In each track's diagram, an arrow points from a task to a task that depends on i
 | KM | Attestation and keys | `partition0-io` | 3 | 5 |
 | NET | Guest networking | `net-core` | 3 | 4 |
 | LX | Linux ABI and agent kernel | `linux-abi` | 3 | 24 |
-| IT | Integration and benchmarks | all | 2–3 | 12 |
+| IT | Integration and benchmarks | all | 2–3 | 13 |
 
 The diagram below shows how the tracks feed the milestones. It is a summary. An arrow between two tracks means that some task in the second depends on some task in the first, not that the first track must finish before the second starts. An arrow into a milestone means the milestone needs tasks from that track or milestone. Some cross-track dependencies are left out, and so are the proof tasks (band 40–49): FS40 and HV40 feed M1 and M2, and the rest feed M7. §3 has every dependency.
 
@@ -115,7 +115,7 @@ Proofs do not wait for M7. The two Verus model tasks, FS40 and HV40, are gates f
 | **M2: Hypervisor conformance** | The conformance guest passes on `cvm-hv` under QEMU, the guest virtio drivers work against the Partition 0 backends on a host, and the Verus partition model exists. | HV30, HV40, IT01 | 31 |
 | **M3: First agent boot** | `cvm-hv` boots Partition 0 and one agent on a plain VM, and the agent runs a binary from its encrypted SnapFS root, with its output on the host console. | IT02 | 19 |
 | **M4: Agent workloads** | 64 agents run together; networking and durability hold under injected faults; Python, Node.js, and build workloads run. | IT03, IT04, IT05, LX32 | 20 |
-| **M5: Checkpoint, restore, fork** | An agent is checkpointed, restored, resumed, and forked through the full publication protocol. | IT06, CK10, CK13, CK30 | 18 |
+| **M5: Checkpoint, restore, fork** | An agent is checkpointed, restored, resumed, and forked through the full publication protocol. | IT06a, IT06b, CK10, CK13, CK30 | 19 |
 | **M6: Confidential VMs** | The stack boots on SEV-SNP and TDX, DEKs are released only against attestation, and no agent output reaches the host. | IT07a, IT07b, IT08a, IT08b | 10 |
 | **M7: Verified and measured** | Every proof and model-checking task is complete, and the §7.2 workload matrix is measured on the 64-agent layout. | IT09a, IT09b and every other task in band 40–49 | 20 |
 | **M8: Bare metal** | `cvm-hv` boots on bare metal with a static IOMMU. | HV26 | 2 |
@@ -129,7 +129,7 @@ Two chains of similar length lead to the first agent boot (M3), so work on both 
 * **SnapFS and the kernel** (14 tasks): WS01 → FS01 → FS02 → FS04 → FS07 → FS08 → FS09 → FS11 → FS14 → LX06 → LX07 → LX08 → LX18 → IT02.
 * **The hypervisor** (13 tasks): WS01 → WS04 → WS05 → HV02 → HV04 → HV06 → HV07 → HV11 → HV15 → HV16 → HV17 → HV18 → IT02.
 
-The longest chain in the whole plan has 20 tasks and runs through the checkpoint pipeline: WS01 → FS01 → FS02 → FS04 → FS07 → FS08 → FS09 → FS11 → FS12 → FS20 → FS21 → FS22 → CK05 → CK06 → CK07 → CK08 → CK12 → CK11 → IT06 → IT09a (followed by silicon measurement in IT09b).
+The longest chain in the whole plan has 20 tasks and runs through the checkpoint pipeline: WS01 → FS01 → FS02 → FS04 → FS07 → FS08 → FS09 → FS11 → FS12 → FS20 → FS21 → FS22 → CK05 → CK06 → CK07 → CK08 → CK12 → CK11 → IT06a → IT09a (followed by silicon measurement in IT09b and bare-metal checkpoint integration in IT06b).
 
 ## 3. Task tracks
 
@@ -796,7 +796,8 @@ flowchart TD
     IT03["IT03<br/>64-agent packing"]
     IT04["IT04<br/>Network end to end"]
     IT05["IT05<br/>Durability end to end"]
-    IT06["IT06<br/>Checkpoint end to end"]
+    IT06a["IT06a<br/>Checkpoint end to end (host)"]
+    IT06b["IT06b<br/>Checkpoint bare-metal integration"]
     IT07a["IT07a<br/>SEV-SNP bring-up (sim)"]
     IT07b["IT07b<br/>SEV-SNP bring-up (hw)"]
     IT08a["IT08a<br/>TDX bring-up (sim)"]
@@ -808,12 +809,13 @@ flowchart TD
     IT02 & HV19 --> IT03
     IT02 & LX15 & NET02 & IO12 & IO13 --> IT04
     IT02 & FS19 --> IT05
-    IT02 & HV19 & LX17 & CK11 --> IT06
+    IT02 & HV19 & LX17 & CK11 --> IT06a
+    IT06a --> IT06b
     IT04 & HV21 & HV24 & KM04 --> IT07a
     IT07a --> IT07b
     IT04 & HV23 & HV24 & KM04 --> IT08a
     IT08a --> IT08b
-    IT03 & IT05 & IT06 & IT07a & LX32 & IO08 & CK10 --> IT09a
+    IT03 & IT05 & IT06a & IT07a & LX32 & IO08 & CK10 --> IT09a
     IT07b & IT09a --> IT09b
     classDef ext stroke-dasharray: 4 3
 ```
@@ -821,16 +823,17 @@ flowchart TD
 | Task | Scope and exit test | Depends on | Size | Milestone | Design |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `IT01-virtio-loopback` | Host test that joins the `virtio-guest` drivers to the Partition 0 block and net backends over one shared arena. | VG03, VG04, IO04, IO10 | M | M2 | §7.1 |
-| `IT02-first-boot` | On QEMU/KVM with `test-console`, `cvm-hv` boots Partition 0 and one agent, which runs a static binary from its SnapFS root. The binary prints a marker and exits with a known nonzero status, and both must appear on the host console. A fixture encrypts the FS28 image through the IO07 volume codec under a fixed test DEK and volume ID, and the agent mounts it through the normal read path. IT03, IT05, and IT06 reuse the fixture. | HV18, HV30, LX18, IO09, IO15, FS28 | M | M3 | §2.2 |
+| `IT02-first-boot` | On QEMU/KVM with `test-console`, `cvm-hv` boots Partition 0 and one agent, which runs a static binary from its SnapFS root. The binary prints a marker and exits with a known nonzero status, and both must appear on the host console. A fixture encrypts the FS28 image through the IO07 volume codec under a fixed test DEK and volume ID, and the agent mounts it through the normal read path. IT03, IT05, and IT06a reuse the fixture. | HV18, HV30, LX18, IO09, IO15, FS28 | M | M3 | §2.2 |
 | `IT03-multi-agent` | 64 agents on the §7.3 core and memory layout. Restarting one agent leaves the others running. | IT02, HV19 | M | M4 | §7.3 |
 | `IT04-network-e2e` | Identical TCP payloads arrive over a 1,500-byte path with upstream TSO on and off. UDP and QUIC datagrams never exceed `ext_mtu`. | IT02, LX15, NET02, IO12, IO13 | M | M4 | §7.1, §9 |
 | `IT05-durability-e2e` | Injected upstream write and flush errors, and a crash between write and flush completion. Every `fsync` acknowledged through the intent log survives. | IT02, FS19 | M | M4 | §7.1, §9 |
-| `IT06-checkpoint-e2e` | Checkpoint, restore, resume with `AcquireWriter`, and `Fork` across two instances, against the mock store and coordinator. | IT02, HV19, LX17, CK11 | L | M5 | §6.5, §9 |
+| `IT06a-checkpoint-e2e` | Host E2E checkpoint, restore, resume with `AcquireWriter`, and `Fork` across two instances, against the mock store and coordinator plus live `CK13` TLS 1.3 loopback (per owner approval A5, 2026-12-26). | IT02, HV19, LX17, CK11 | L | M5 | §6.5, §9 |
+| `IT06b-checkpoint-bare-metal` | Bare-metal checkpoint integration follow-up (per owner approval A5, 2026-12-26): `crates/p0-frame/src/bin/p0-kernel.rs:389` live `CheckpointService` + `harvest_sweep_with_checkpoints`/`WorkerContext::run_tick_hook` + `virtio-net` transport wiring; `crates/ostd-hv/src/bin/agent-kernel.rs` `BootInfo` real `lineage_id` plumbing; `crates/cvm-hv/src/bin/cvm-hv.rs` `P0Call::PartitionControl` (`0x0105`), physical HPA volatile-zeroing `PartitionSlotMemory`, synchronous remote-core `CoreTlbInvalidator` shootdown IPI, and bare-metal QEMU stop-scrub-reload-start self-test; PR `#159` open hardening items (destroyed-tenant pins and hung-device staging cap in `checkpoint_service.rs`); and eliminating full-send fallback cost on extra guest commits between ticks. | IT06a | L | M5 | §6.3, §6.5, §9 |
 | `IT07a-snp-bringup-sim` | Software/QEMU-verifiable SEV-SNP bring-up without `test-console` (per owner approval A3, 2026-12-25): SEV-SNP Table 22 report parser/verifier + `TestVcekSigner`, wire v1 `EVIDENCE_KIND_SEV_SNP` KMS transport, confidential bare-metal build gate (`p0-kernel` + `cvm-hv` without `test-console`), and joined E2E simulation verifying deny/allow DEK release (`!= IT02_FIXTURE_DEK`), encrypted SnapFS mount, network marker delivery, and zero marker leakage on host console. | IT04, HV21, HV24, KM04 | M | M6 | §2.2, §8, §8.1 |
 | `IT07b-snp-bringup-hw` | Silicon follow-up on real AMD EPYC SEV-SNP hardware without `test-console`: live `PVALIDATE`/`VMGEXIT`/`#VC`, hardware `VMPCK0` secrets page, AMD ARK/ASK/VCEK certificate-chain verification (plus Turin TCB layout), embedded `p0-kernel` attested KMS DEK release where the released key differs from the IT02 fixture key and the root volume stays unavailable when release is denied, encrypted root mount, network marker delivery, and zero marker leakage on host console. | IT07a | M | M6 | §2.2, §8, §8.1 |
 | `IT08a-tdx-bringup-sim` | Software/QEMU-verifiable TDX bring-up without `test-console` (per owner approval A3, 2026-12-25): TDX quote parser/verifier + test signer, wire v1 `EVIDENCE_KIND_TDX` KMS transport, confidential build checks, and joined E2E simulation verifying deny/allow DEK release (`!= IT02_FIXTURE_DEK`), encrypted SnapFS mount, network marker delivery, and zero marker leakage on host console. | IT04, HV23, HV24, KM04 | M | M6 | §2.2, §8, §8.1 |
 | `IT08b-tdx-bringup-hw` | Silicon follow-up on real Intel TDX hardware without `test-console`: live `TDG.MR.REPORT`/`GetQuote`, Intel DCAP collateral verification, embedded `p0-kernel` attested KMS DEK release where the released key differs from the IT02 fixture key and the root volume stays unavailable when release is denied, encrypted root mount, network marker delivery, and zero marker leakage on host console. | IT08a | M | M6 | §2.2, §8, §8.1 |
-| `IT09a-benchmarks-plain-vm` | Plain-VM portion of the §7.2 workload matrix on the 64-agent layout (per owner approval A3, 2026-12-25), reporting TSO and no-TSO paths separately. The checkpoint row uploads to S3 and reports guest pause, upload completion, and pin completion separately (pin labeled as mock-coordinator measurement). | IT03, IT05, IT06, IT07a, LX32, IO08, CK10 | M | M7 | §7.2 |
+| `IT09a-benchmarks-plain-vm` | Plain-VM portion of the §7.2 workload matrix on the 64-agent layout (per owner approval A3, 2026-12-25), reporting TSO and no-TSO paths separately. The checkpoint row uploads to S3 and reports guest pause, upload completion, and pin completion separately (pin labeled as mock-coordinator measurement). | IT03, IT05, IT06a, IT07a, LX32, IO08, CK10 | M | M7 | §7.2 |
 | `IT09b-benchmarks-snp` | Silicon follow-up measuring the §7.2 workload matrix on real AMD EPYC SEV-SNP hardware alongside plain-VM baselines from `IT09a`, with TSO and no-TSO paths reported separately. | IT07b, IT09a | M | M7 | §7.2 |
 
 ## 4. Points the design leaves open

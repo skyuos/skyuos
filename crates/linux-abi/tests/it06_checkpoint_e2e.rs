@@ -2019,8 +2019,16 @@ fn adversarial_tamper_unpinned_and_snap_revoke_recovery() {
     );
     let m2_id = rep2.published[0].manifest_id;
 
-    // Extra commit between ticks: verify consecutive ticks lose zero checkpoints.
-    kernel.service_snap_doorbell();
+    // Real extra durable guest commit between ticks: drain m2's release, write and
+    // sync an uncheckpointed TXG commit (`extra_mid.txt`) before the next checkpoint
+    // doorbell, then verify consecutive ticks preserve every file with zero loss.
+    // (Note: extra commits after SnapRelease can reclaim the unheld base block and
+    // trigger P2-1's full-send fallback — higher bandwidth, zero lost checkpoints.)
+    let _ = kernel.service_snap_doorbell();
+    let extra_mid_data = b"extra-commit-between-ticks".repeat(4);
+    write_guest_file(&mut kernel, b"extra_mid.txt", &extra_mid_data, 3_050);
+    kernel.fs_mut().sync(3_060).expect("extra durable TXG sync");
+
     let tick_a_data = b"tick-a-consecutive".repeat(4);
     write_guest_file(&mut kernel, b"tick_a.txt", &tick_a_data, 3_100);
     assert_eq!(
@@ -2031,9 +2039,13 @@ fn adversarial_tamper_unpinned_and_snap_revoke_recovery() {
     assert!(rep_a.agent_errors.is_empty(), "{:?}", rep_a.agent_errors);
     assert_eq!(rep_a.published.len(), 1);
     assert_eq!(rep_a.confirmed_pins.len(), 1);
-    assert_eq!(rep_a.published[0].manifest.base, Some(m2_id));
+    assert_eq!(
+        rep_a.published[0].manifest.seq,
+        rep2.published[0].manifest.seq + 1
+    );
+    let _ = m2_id;
 
-    kernel.service_snap_doorbell();
+    let _ = kernel.service_snap_doorbell();
     let tick_b_data = b"tick-b-consecutive".repeat(4);
     write_guest_file(&mut kernel, b"tick_b.txt", &tick_b_data, 3_200);
     assert_eq!(
@@ -2066,6 +2078,10 @@ fn adversarial_tamper_unpinned_and_snap_revoke_recovery() {
     assert_eq!(
         read_snapfs_file(&mut fs_final, b"after_revoke.bin"),
         Some(final_data)
+    );
+    assert_eq!(
+        read_snapfs_file(&mut fs_final, b"extra_mid.txt"),
+        Some(extra_mid_data)
     );
     assert_eq!(
         read_snapfs_file(&mut fs_final, b"tick_a.txt"),

@@ -1541,6 +1541,7 @@ impl CheckpointStreamer {
 
         // Run the streaming send against a strictly read-only BlockIo adapter.
         let mut ro_io = ReadOnlyBlockIo(volume);
+        let mut incremental_io_err = false;
         let outcome = {
             let mut sink = PackfileStreamSink::new(
                 config.tenant_id.clone(),
@@ -1580,9 +1581,17 @@ impl CheckpointStreamer {
                         lineage_id,
                         &mut sink,
                     )
-                    .map_err(|err| match err {
-                        BaseSendError::Base(b) => StreamerError::BaseRecord(b),
-                        BaseSendError::Send(s) => map_send_error(s),
+                    .map_err(|err| {
+                        if matches!(
+                            err,
+                            BaseSendError::Send(SendError::Tree(snapfs_core::TreeError::Io(_)))
+                        ) {
+                            incremental_io_err = true;
+                        }
+                        match err {
+                            BaseSendError::Base(b) => StreamerError::BaseRecord(b),
+                            BaseSendError::Send(s) => map_send_error(s),
+                        }
                     })
                 }
             };
@@ -1593,11 +1602,13 @@ impl CheckpointStreamer {
             }
         };
 
-        // P2-1: If an incremental send fails strictly with `SendFailed` (e.g.,
-        // unheld base block reused/corrupted), keep `hold_id` active, clear the
-        // stale local base (preserving `base_gen` so queued pins still confirm),
-        // and retry `send_full` on a fresh cache and packfile sink.
+        // P2-1: If an incremental send fails strictly with a non-I/O `SendFailed`
+        // (e.g., unheld base block reused/corrupted), keep `hold_id` active, clear
+        // the stale local base (preserving `base_gen` so queued pins still confirm),
+        // and retry `send_full` reusing the cleared `BlockCache` so we cannot fail
+        // early with `in_flight` left set.
         let outcome = if matches!(mode, SendMode::Incremental { .. })
+            && !incremental_io_err
             && matches!(outcome, Err(StreamerError::SendFailed))
         {
             if let Some(state) = self.agents.get_mut(&agent_id) {
@@ -1610,9 +1621,8 @@ impl CheckpointStreamer {
             }
             mode = SendMode::Full;
             fallback_reason = Some(FallbackReason::BaseDigestMismatch);
-            drop(cache);
-            let mut fallback_cache = BlockCache::new(config.cache_blocks)
-                .map_err(|_| StreamerError::InvalidCacheBlocks)?;
+            cache.clear_unpinned();
+            cache.reset_stats();
             let mut fallback_sink = PackfileStreamSink::new(
                 config.tenant_id.clone(),
                 tenant_dek,
@@ -1630,7 +1640,7 @@ impl CheckpointStreamer {
             );
             let full_res = send_full(
                 &mut ro_io,
-                &mut fallback_cache,
+                &mut cache,
                 &config.layout,
                 &root_bp,
                 lineage_id,
