@@ -1896,3 +1896,155 @@ fn agent_kernel_vfork_parent_terminated_by_sigkill_while_child_yields() {
     assert!(grandchild_sent_kill.load(Ordering::SeqCst));
     assert!(!mid_resumed.load(Ordering::SeqCst));
 }
+
+#[test]
+fn agent_kernel_closed_posix_f_setlkw_waiter_returns_ebadf_with_surviving_dup() {
+    use linux_abi::process::{CLONE_FILES, CLONE_SIGHAND, CLONE_THREAD};
+    use linux_abi::syscall::{SYS_CLONE, SYS_DUP};
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let worker_step = Arc::new(AtomicUsize::new(0));
+    let fd_p = Arc::new(AtomicUsize::new(0));
+    let fd_w = Arc::new(AtomicUsize::new(0));
+    let worker_blocked = Arc::new(AtomicBool::new(false));
+    let worker_got_ebadf = Arc::new(AtomicBool::new(false));
+    let s = step.clone();
+    let ws = worker_step.clone();
+    let fp = fd_p.clone();
+    let fw = fd_w.clone();
+    let wb = worker_blocked.clone();
+    let we = worker_got_ebadf.clone();
+    let worker_stack = SCRATCH_VA + 0x2000;
+
+    let code = run_kernel(
+        &[("/p", b"abcd")],
+        1_700_000_000_000_000_000,
+        Box::new(move |asid, regs, mem| {
+            // Worker thread runs on [SCRATCH_VA + 0x1000 ..= SCRATCH_VA + 0x2000].
+            if regs.rsp >= SCRATCH_VA + 0x1000 && regs.rsp <= worker_stack {
+                let wk = ws.fetch_add(1, Ordering::SeqCst);
+                return match wk {
+                    0 => {
+                        wb.store(true, Ordering::SeqCst);
+                        // Block in POSIX F_SETLKW write lock on bytes [0..4) using fd_w
+                        // (even though a dup keeps the OFD globally alive!).
+                        syscall_exit(
+                            SYS_FCNTL,
+                            fw.load(Ordering::SeqCst) as u64,
+                            7, // F_SETLKW
+                            SCRATCH_VA + 128,
+                            0,
+                            regs,
+                        )
+                    }
+                    1 => {
+                        assert_eq!(regs.rax, Errno::EBADF.to_linux_ret());
+                        we.store(true, Ordering::SeqCst);
+                        syscall_exit(SYS_EXIT, 0, 0, 0, 0, regs)
+                    }
+                    _ => syscall_exit(SYS_EXIT, 99, 0, 0, 0, regs),
+                };
+            }
+            let k = s.fetch_add(1, Ordering::SeqCst);
+            match k {
+                0 => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE * 2,
+                    3,
+                    MAP_PRIV_ANON_FIXED,
+                    regs,
+                ),
+                1 => {
+                    mem.copy_to_user(asid, SCRATCH_VA, b"/p\0").unwrap();
+                    let fl = FlockArg {
+                        l_type: 1, // F_WRLCK
+                        l_whence: 0,
+                        l_start: 0,
+                        l_len: 4,
+                        l_pid: 0,
+                    };
+                    mem.copy_to_user(asid, SCRATCH_VA + 128, &fl.to_le_bytes())
+                        .unwrap();
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA, O_RDWR, 0, regs)
+                }
+                2 => {
+                    let fd = regs.rax;
+                    fp.store(fd as usize, Ordering::SeqCst);
+                    // Holder takes F_OFD_SETLK write lock on [0..4).
+                    syscall_exit(SYS_FCNTL, fd, 37, SCRATCH_VA + 128, 0, regs)
+                }
+                3 => {
+                    assert_eq!(regs.rax, 0);
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA, O_RDWR, 0, regs)
+                }
+                4 => {
+                    let fd = regs.rax;
+                    fw.store(fd as usize, Ordering::SeqCst);
+                    // Dup fd_w so its OFD remains globally live after closing fd_w!
+                    syscall_exit(SYS_DUP, fd, 0, 0, 0, regs)
+                }
+                5 => {
+                    assert!(regs.rax >= 3);
+                    let flags = CLONE_VM | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+                    syscall_exit(SYS_CLONE, flags, worker_stack, 0, 0, regs)
+                }
+                6 => syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, regs),
+                _ => {
+                    if !wb.load(Ordering::SeqCst) {
+                        return syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, regs);
+                    }
+                    static POS_PHASE: AtomicUsize = AtomicUsize::new(0);
+                    match POS_PHASE.load(Ordering::SeqCst) {
+                        0 => {
+                            POS_PHASE.store(1, Ordering::SeqCst);
+                            // Close fd_w while surviving dup keeps its OFD alive globally.
+                            syscall_exit(SYS_CLOSE, fw.load(Ordering::SeqCst) as u64, 0, 0, 0, regs)
+                        }
+                        1 => {
+                            assert_eq!(regs.rax, 0);
+                            POS_PHASE.store(2, Ordering::SeqCst);
+                            let un = FlockArg {
+                                l_type: 2, // F_UNLCK
+                                l_whence: 0,
+                                l_start: 0,
+                                l_len: 4,
+                                l_pid: 0,
+                            };
+                            mem.copy_to_user(asid, SCRATCH_VA + 192, &un.to_le_bytes())
+                                .unwrap();
+                            // Unlock fd_p so worker resumes and MUST fail with -EBADF.
+                            syscall_exit(
+                                SYS_FCNTL,
+                                fp.load(Ordering::SeqCst) as u64,
+                                37,
+                                SCRATCH_VA + 192,
+                                0,
+                                regs,
+                            )
+                        }
+                        2 => {
+                            if !we.load(Ordering::SeqCst) {
+                                return syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, regs);
+                            }
+                            POS_PHASE.store(3, Ordering::SeqCst);
+                            // Fresh open must acquire F_OFD_SETLK write lock on [0..4) cleanly.
+                            syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA, O_RDWR, 0, regs)
+                        }
+                        3 => {
+                            let fresh_fd = regs.rax;
+                            POS_PHASE.store(4, Ordering::SeqCst);
+                            syscall_exit(SYS_FCNTL, fresh_fd, 37, SCRATCH_VA + 128, 0, regs)
+                        }
+                        _ => {
+                            assert_eq!(regs.rax, 0);
+                            syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, regs)
+                        }
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(code, 0);
+    assert!(worker_got_ebadf.load(Ordering::SeqCst));
+}

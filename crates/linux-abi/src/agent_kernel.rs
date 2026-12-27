@@ -587,6 +587,8 @@ enum PendingSyscall {
         child_tid: TaskId,
     },
     FileLock {
+        fd: i32,
+        ofd_lock_id: u64,
         handle: ObjHandle,
         owner: LockOwner,
         exclusive: bool,
@@ -1950,6 +1952,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 }
             }
             PendingSyscall::FileLock {
+                fd,
+                ofd_lock_id,
                 handle,
                 owner,
                 exclusive,
@@ -1957,7 +1961,17 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 end,
                 is_flock,
             } => {
-                if matches!(owner, LockOwner::Ofd(id) if !self.file_locks.is_ofd_live(id)) {
+                let fd_still_valid = match owner {
+                    LockOwner::Ofd(id) => self.file_locks.is_ofd_live(id),
+                    LockOwner::Pid(_) => self.procs.fd_table(fd_id).is_some_and(|(fds, _)| {
+                        fds.get(fd).is_ok_and(|o| {
+                            o.kind == OfdKind::File(handle)
+                                && ofd_lock_id != 0
+                                && o.lock_id == ofd_lock_id
+                        })
+                    }),
+                };
+                if !fd_still_valid {
                     self.file_locks.remove_waiter(tid);
                     return Err(Errno::EBADF);
                 }
@@ -2004,6 +2018,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         self.pending_syscall.insert(
                             tid,
                             PendingSyscall::FileLock {
+                                fd,
+                                ofd_lock_id,
                                 handle,
                                 owner,
                                 exclusive,
@@ -7036,7 +7052,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             let OfdKind::File(h) = ofd.kind else {
                                 return Err(Errno::EBADF);
                             };
-                            if is_ofd && ofd.lock_id == 0 {
+                            if ofd.lock_id == 0 {
                                 ofd.lock_id = self.file_locks.alloc_ofd_id();
                             }
                             (
@@ -7111,6 +7127,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                                     self.pending_syscall.insert(
                                         tid,
                                         PendingSyscall::FileLock {
+                                            fd,
+                                            ofd_lock_id: lock_id,
                                             handle,
                                             owner,
                                             exclusive: req.exclusive,
@@ -7188,6 +7206,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         self.pending_syscall.insert(
                             tid,
                             PendingSyscall::FileLock {
+                                fd,
+                                ofd_lock_id: lock_id,
                                 handle,
                                 owner,
                                 exclusive,
