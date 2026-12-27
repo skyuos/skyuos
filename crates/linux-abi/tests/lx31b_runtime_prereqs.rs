@@ -3187,14 +3187,28 @@ fn lx31b_round6_astra_and_fable_regressions() {
             .unwrap()
             .contains(SocketReadiness::WRITABLE));
         assert_eq!(ls.sendto(dg_tx, b"a", sf, None), Ok(1));
-        // Now 31 B free; re-register 65 B sleeper, succeed with a 0-byte send (64 B charge? No, 31 B free -> stream 1 B succeeds without erasing waiter).
+        let mut out = [0u8; 4];
+        assert_eq!(ls.recvfrom(dg_rx, &mut out, rf), Ok((1, None)));
+        // Tighten: with 128 B free, block a 1024 B send (1088 B charge), then succeed a 1 B send
+        // (65 B charge) on the same descriptor, drain 1100 B from a stream, and verify writer wakes.
         let (dg2_tx, _dg2_rx) = ls.create_unix_pair(SOCK_DGRAM).unwrap();
+        let mut drain32 = [0u8; 32];
+        assert_eq!(ls.recvfrom(streams[0].1, &mut drain32, rf), Ok((32, None))); // 128 B free
         assert_eq!(
             ls.sendto(dg2_tx, &big, sf, None),
             Err(SocketError::WouldBlock)
         );
-        let mut out = [0u8; 4];
-        assert_eq!(ls.recvfrom(dg_rx, &mut out, rf), Ok((1, None)));
+        assert_eq!(ls.sendto(dg2_tx, b"x", sf, None), Ok(1)); // 63 B free
+        let _ = ls.take_dirty();
+        let mut drain1100 = vec![0u8; 1100];
+        assert_eq!(
+            ls.recvfrom(streams[0].1, &mut drain1100, rf),
+            Ok((1100, None))
+        );
+        assert!(
+            ls.take_dirty().contains(&dg2_tx),
+            "smaller send succeeding must not erase larger waiter on the same socket"
+        );
     }
 
     // 15. Astra PRRT_kwDOWXqvDs7JQEN_: poll-only EPOLLOUT watcher with zero prior sends wakes when
@@ -3425,5 +3439,113 @@ fn lx31b_round6_astra_and_fable_regressions() {
             }
             _ => panic!("expected reply on disconnected wildcard UDP client"),
         }
+    }
+
+    // 17. Astra PRRT_kwDOWXqvDs7JQQCr: full AF_UNIX dgram pair -> block 2nd sender -> close receiver
+    //     with hook + poll_and_wake -> blocked sender wakes and retry observes ECONNRESET.
+    {
+        use linux_abi::local_socket::NoNicSocketOps;
+        use linux_abi::task::{Task, TaskId};
+        use linux_abi::wait_queue::NoopReadinessHook;
+        use linux_abi::Scheduler;
+        let mut frame = MockFrame::new(MockConfig::default());
+        let mut sched = Scheduler::new(10_000_000);
+        let tid = TaskId::new(1).unwrap();
+        let t = Task::new(tid, tid, 1, Default::default()).unwrap();
+        sched.spawn(t).unwrap();
+        let _ = sched.pick_next(&mut frame);
+
+        let mut fds = FDTable::new(16);
+        let mut tbl = SocketTable::new(BoxedSocketStack::new(NoNicSocketOps));
+        let (tx, rx) = tbl
+            .sys_socketpair(&mut fds, AF_UNIX, SOCK_DGRAM, 0)
+            .unwrap();
+        let full = vec![0x5Au8; 64 * 1024];
+        assert!(matches!(
+            tbl.sys_sendto_for_task(&fds, tx, &full, 0, None, Some(&mut sched))
+                .unwrap(),
+            SocketOpOutcome::Ready(65536)
+        ));
+        assert!(matches!(
+            tbl.sys_sendto_for_task(&fds, tx, b"z", 0, None, Some(&mut sched))
+                .unwrap(),
+            SocketOpOutcome::Blocked
+        ));
+        let mut hook = NoopReadinessHook;
+        tbl.close_fd_with_hook(&mut fds, rx, Some(&mut sched), &mut hook)
+            .unwrap();
+        let _ = tbl.poll_and_wake(1_000, &mut sched, &mut hook);
+        assert_eq!(
+            sched.pick_next(&mut frame),
+            Some(tid),
+            "blocked AF_UNIX dgram sender must wake on peer close"
+        );
+        assert_eq!(
+            tbl.sys_sendto_for_task(&fds, tx, b"z", 0, None, None),
+            Err(Errno::ECONNRESET)
+        );
+    }
+
+    // 18. Astra PRRT_kwDOWXqvDs7JQQCv: peer SHUT_RD / SHUT_RDWR wakes blocked AF_UNIX stream & dgram
+    //     writers (-> EPIPE) and rejects fresh sends on empty pairs (-> EPIPE, receiver reads EOF).
+    for (sock_type, shut_how) in [
+        (SOCK_STREAM, 0 /* SHUT_RD */),
+        (SOCK_STREAM, 2 /* SHUT_RDWR */),
+        (SOCK_DGRAM, 0 /* SHUT_RD */),
+        (SOCK_DGRAM, 2 /* SHUT_RDWR */),
+    ] {
+        use linux_abi::local_socket::NoNicSocketOps;
+        use linux_abi::task::{Task, TaskId};
+        use linux_abi::wait_queue::NoopReadinessHook;
+        use linux_abi::Scheduler;
+        let mut frame = MockFrame::new(MockConfig::default());
+        let mut sched = Scheduler::new(10_000_000);
+        let tid = TaskId::new(1).unwrap();
+        let t = Task::new(tid, tid, 1, Default::default()).unwrap();
+        sched.spawn(t).unwrap();
+        let _ = sched.pick_next(&mut frame);
+
+        let mut fds = FDTable::new(16);
+        let mut tbl = SocketTable::new(BoxedSocketStack::new(NoNicSocketOps));
+        let (tx, rx) = tbl.sys_socketpair(&mut fds, AF_UNIX, sock_type, 0).unwrap();
+        let full = vec![0x6Bu8; 64 * 1024];
+        assert!(matches!(
+            tbl.sys_sendto_for_task(&fds, tx, &full, 0, None, Some(&mut sched))
+                .unwrap(),
+            SocketOpOutcome::Ready(65536)
+        ));
+        assert!(matches!(
+            tbl.sys_sendto_for_task(&fds, tx, b"z", 0, None, Some(&mut sched))
+                .unwrap(),
+            SocketOpOutcome::Blocked
+        ));
+        let mut hook = NoopReadinessHook;
+        tbl.sys_shutdown_with_hook(&fds, rx, shut_how, Some(&mut sched), &mut hook)
+            .unwrap();
+        let _ = tbl.poll_and_wake(2_000, &mut sched, &mut hook);
+        assert_eq!(
+            sched.pick_next(&mut frame),
+            Some(tid),
+            "blocked AF_UNIX writer ({sock_type}) must wake on peer {shut_how:?}"
+        );
+        assert_eq!(
+            tbl.sys_sendto_for_task(&fds, tx, b"z", 0, None, None),
+            Err(Errno::EPIPE)
+        );
+
+        // Fresh empty pair: SHUT_RD immediately makes send return EPIPE and receiver read EOF.
+        let (tx2, rx2) = tbl.sys_socketpair(&mut fds, AF_UNIX, sock_type, 0).unwrap();
+        tbl.sys_shutdown_with_hook(&fds, rx2, shut_how, None, &mut hook)
+            .unwrap();
+        assert_eq!(
+            tbl.sys_sendto_for_task(&fds, tx2, b"nope", 0, None, None),
+            Err(Errno::EPIPE)
+        );
+        let mut eof_buf = [0u8; 8];
+        assert!(matches!(
+            tbl.sys_recvfrom_for_task(&fds, rx2, &mut eof_buf, 0, None)
+                .unwrap(),
+            SocketOpOutcome::Ready((0, None))
+        ));
     }
 }

@@ -922,6 +922,8 @@ impl LocalSocketState {
                         return Ok(data.len());
                     }
                 }
+            } else if target.shut_rd {
+                return Err(SocketError::BrokenPipe);
             }
             let global_full = self.total_dgram_mem.saturating_add(charge) > LOCAL_TOTAL_MEM_CAP;
             if target.rx_dgram.len() >= LOCAL_MAX_DGRAMS
@@ -1115,13 +1117,13 @@ impl LocalSocketState {
             }
             s.peer_handle
         };
-        if matches!(how, ShutdownHow::Write | ShutdownHow::ReadWrite) {
-            if let Some(ph) = peer_h {
+        if let Some(ph) = peer_h {
+            if matches!(how, ShutdownHow::Write | ShutdownHow::ReadWrite) {
                 if let Some(peer) = self.sockets.get_mut(&LocalSock::key_of(ph)) {
                     peer.peer_shut_wr = true;
                 }
-                self.mark_dirty(ph);
             }
+            self.mark_dirty(ph);
         }
         self.mark_dirty(handle);
         Ok(())
@@ -1196,6 +1198,13 @@ impl LocalSocketState {
             if s.peer_closed {
                 r |= SocketReadiness::HUP;
             }
+            let peer_shut_rd = s
+                .peer_handle
+                .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
+                .is_some_and(|p| p.shut_rd);
+            if peer_shut_rd {
+                r |= SocketReadiness::HUP | SocketReadiness::ERR;
+            }
             let needed = self
                 .global_mem_waiters
                 .get(&LocalSock::key_of(handle))
@@ -1203,6 +1212,7 @@ impl LocalSocketState {
                 .unwrap_or(1);
             if !s.shut_wr
                 && !s.peer_closed
+                && !peer_shut_rd
                 && self.total_dgram_mem.saturating_add(needed) <= LOCAL_TOTAL_MEM_CAP
             {
                 let peer_space = s
@@ -1226,6 +1236,13 @@ impl LocalSocketState {
             if has_readable_dgram || s.shut_rd {
                 r |= SocketReadiness::READABLE;
             }
+            let peer_shut_rd = s.domain == AF_UNIX
+                && s.peer_handle
+                    .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
+                    .is_some_and(|p| p.shut_rd);
+            if s.peer_closed || peer_shut_rd {
+                r |= SocketReadiness::HUP | SocketReadiness::ERR;
+            }
             let min_needed = self
                 .global_mem_waiters
                 .get(&LocalSock::key_of(handle))
@@ -1242,6 +1259,7 @@ impl LocalSocketState {
             };
             if !s.shut_wr
                 && !s.peer_closed
+                && !peer_shut_rd
                 && self.total_dgram_mem.saturating_add(min_needed) <= LOCAL_TOTAL_MEM_CAP
                 && peer_dgram_space
             {
