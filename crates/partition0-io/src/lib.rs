@@ -6,6 +6,7 @@
 extern crate alloc;
 
 pub mod blk_backend;
+pub mod checkpoint_service;
 pub mod console_drain;
 pub mod coord_attest;
 pub mod coord_client;
@@ -31,11 +32,14 @@ pub mod publisher;
 pub mod restore;
 pub mod runtime;
 pub mod s3_gcs_client;
+pub mod snp_evidence;
 pub mod streamer;
+pub mod tdx_evidence;
 pub mod upstream_blk;
 pub mod upstream_net;
 pub mod volume_crypto;
 pub mod writer_epoch;
+pub mod x25519_blinded;
 
 pub use blk_backend::{
     BlkBackend, BlkBackendError, BlkReqKind, BlkUpstreamOp, CompletionOutcome, PollOutcome,
@@ -44,6 +48,15 @@ pub use blk_backend::{
     VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_HDR_LEN, VIRTIO_BLK_SECTORS_PER_BLOCK, VIRTIO_BLK_SECTOR_SIZE,
     VIRTIO_BLK_STATUS_LEN, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP,
     VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+};
+pub use checkpoint_service::{
+    attested_instance_key, verify_coordinator_session_binding, CheckpointService,
+    CheckpointServiceConfig, CheckpointServiceError, CheckpointServiceHook,
+    CheckpointServiceMetrics, CheckpointTickReport, EncryptedVolumeReader, HarvesterVolumeReader,
+    ServiceAgentConfig, DEFAULT_HARVESTER_READ_MAX_POLLS, DEFAULT_MAX_ACK_NOTICES_PER_TICK,
+    DEFAULT_MAX_PUBLISHES_PER_TICK, DEFAULT_MAX_PUBLISH_RETRIES,
+    DEFAULT_MAX_TRACKED_PUBLISHER_KEYS, DEFAULT_PUBLISH_INITIAL_BACKOFF_MS,
+    DEFAULT_PUBLISH_MAX_BACKOFF_MS,
 };
 pub use console_drain::{
     read_agent_exit_status, ConsoleDrainError, ConsoleDrainSummary, ConsoleDrainer,
@@ -93,18 +106,19 @@ pub use harvester::{
     SweepReport, DEFAULT_MAX_COMPLETIONS_PER_SWEEP, DEFAULT_PER_AGENT_BUDGET,
 };
 pub use hpke::{
-    hpke_backend_name, hpke_open_base_with_handle, hpke_seal_base, HpkeBaseSealed, HpkeError,
-    HPKE_AEAD_ID_AES_256_GCM, HPKE_ENC_LEN, HPKE_KDF_ID_HKDF_SHA256,
-    HPKE_KEM_ID_X25519_HKDF_SHA256, HPKE_KEY_LEN, HPKE_MODE_BASE, HPKE_NONCE_LEN, HPKE_TAG_LEN,
+    hpke_backend_name, hpke_open_base_with_blinded_handle, hpke_open_base_with_handle,
+    hpke_seal_base, HpkeBaseSealed, HpkeError, HPKE_AEAD_ID_AES_256_GCM, HPKE_ENC_LEN,
+    HPKE_KDF_ID_HKDF_SHA256, HPKE_KEM_ID_X25519_HKDF_SHA256, HPKE_KEY_LEN, HPKE_MODE_BASE,
+    HPKE_NONCE_LEN, HPKE_TAG_LEN,
 };
 pub use identity::{
-    build_attestation_req, compute_report_data, report_data_for_req, verify_ed25519_signature,
-    AttestationEvidence, AttestationProtocolTag, AttestationReq, AttestationRespHeader,
-    BootIdentity, EntropySource, EvidencePolicy, HpkeRecipientHandle, IdentityError, LaunchDigest,
-    SharedSecretBytes, SigningKeyHandle, TestEvidenceSigner, TestEvidenceVerifier,
-    VerificationError, ATTESTATION_MAX_PUBKEY_LEN, ED25519_PUBKEY_LEN, ED25519_SIGNATURE_LEN,
-    EVIDENCE_SIGNING_PAYLOAD_LEN, LAUNCH_DIGEST_LEN, NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN,
-    X25519_KEY_LEN,
+    build_attestation_req, compute_report_data, hpke_handle_backend_name, report_data_for_req,
+    verify_ed25519_signature, AttestationEvidence, AttestationProtocolTag, AttestationReq,
+    AttestationRespHeader, BlindedHpkeRecipientHandle, BootIdentity, EntropySource, EvidencePolicy,
+    HpkeRecipientHandle, IdentityError, LaunchDigest, SharedSecretBytes, SigningKeyHandle,
+    TestEvidenceSigner, TestEvidenceVerifier, VerificationError, ATTESTATION_MAX_PUBKEY_LEN,
+    ED25519_PUBKEY_LEN, ED25519_SIGNATURE_LEN, EVIDENCE_SIGNING_PAYLOAD_LEN, LAUNCH_DIGEST_LEN,
+    NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN, X25519_KEY_LEN,
 };
 pub use kms_client::{
     KmsClient, KmsClientError, KmsSession, TenantDekTable, KMS_TLS_EXPORTER_CONTEXT,
@@ -115,12 +129,13 @@ pub use kms_transport::{
     encode_kms_request_frame, encode_kms_response_frame, KmsClock, KmsConnState,
     KmsDispatchOutcome, KmsEvidenceProvider, KmsFrameDecoder, KmsRpcRequest, KmsRpcResponse,
     KmsServerDispatcher, KmsServerErrorCode, KmsTransportClient, KmsTransportConfig,
-    KmsTransportError, KmsWireError, DEFAULT_KMS_MAX_POLL_STEPS, DEFAULT_KMS_NONCE_TTL_NS,
-    DEFAULT_KMS_POLL_STEP_NS, DEFAULT_KMS_RPC_TIMEOUT_NS, DEFAULT_MAX_KMS_NONCES_PER_CONN,
-    EVIDENCE_KIND_SEV_SNP, EVIDENCE_KIND_TDX, EVIDENCE_KIND_TEST_ED25519, KMS_FRAME_HEADER_LEN,
-    KMS_WIRE_MAGIC, KMS_WIRE_VERSION, MAX_KMS_CLOSE_POLL_STEPS, MAX_KMS_CLOSE_TIMEOUT_NS,
-    MAX_KMS_FRAME_LEN, MAX_KMS_FRAME_PAYLOAD_LEN, MAX_KMS_ID_LEN, MAX_KMS_LIST_LEN,
-    MAX_KMS_WAIT_SLICE_NS,
+    KmsTransportError, KmsWireError, KmsWireEvidence, KmsWireEvidenceProvider,
+    KmsWireEvidenceVerifier, WireReleaseDeksRequest, DEFAULT_KMS_MAX_POLL_STEPS,
+    DEFAULT_KMS_NONCE_TTL_NS, DEFAULT_KMS_POLL_STEP_NS, DEFAULT_KMS_RPC_TIMEOUT_NS,
+    DEFAULT_MAX_KMS_NONCES_PER_CONN, EVIDENCE_KIND_SEV_SNP, EVIDENCE_KIND_TDX,
+    EVIDENCE_KIND_TEST_ED25519, KMS_FRAME_HEADER_LEN, KMS_WIRE_MAGIC, KMS_WIRE_VERSION,
+    MAX_KMS_CLOSE_POLL_STEPS, MAX_KMS_CLOSE_TIMEOUT_NS, MAX_KMS_FRAME_LEN,
+    MAX_KMS_FRAME_PAYLOAD_LEN, MAX_KMS_ID_LEN, MAX_KMS_LIST_LEN, MAX_KMS_WAIT_SLICE_NS,
 };
 pub use l3_forwarder::{
     build_arp_reply_frame, build_arp_request_frame, rfc1624_update_ipv4_addr,
@@ -215,7 +230,7 @@ pub use restore::{
 };
 pub use runtime::{
     copy_bytes_bounded, copy_then_validate, read_snap_ack, read_snap_revoke, read_u16_array_copy,
-    CopyValidateError, P0Frame, RuntimeError, WorkerContext,
+    CopyValidateError, P0Frame, RuntimeError, WorkerContext, WorkerTickHook,
 };
 pub use s3_gcs_client::{
     base64_decode, base64_encode, crc32c_checksum, crc32c_update, format_amz_date, hex_encode,
@@ -229,12 +244,48 @@ pub use s3_gcs_client::{
     DEFAULT_REQUEST_TIMEOUT_NS, DEFAULT_S3_MULTIPART_THRESHOLD, DEFAULT_S3_PART_SIZE,
     EMPTY_SHA256_HEX, MAX_S3_MULTIPART_PARTS,
 };
+pub use snp_evidence::{
+    SnpAttestationReport, SnpEvidenceError, SNP_OFF_CURRENT_TCB, SNP_OFF_GUEST_SVN,
+    SNP_OFF_MEASUREMENT, SNP_OFF_POLICY, SNP_OFF_REPORTED_TCB, SNP_OFF_REPORT_DATA,
+    SNP_OFF_RESERVED_TAIL, SNP_OFF_SIG_ALGO, SNP_OFF_SIG_R, SNP_OFF_SIG_S, SNP_OFF_VERSION,
+    SNP_OFF_VMPL, SNP_P384_FIXED_SIG_LEN, SNP_P384_SEC1_UNCOMPRESSED_LEN, SNP_POLICY_DEBUG_BIT,
+    SNP_POLICY_DEFAULT_VALID, SNP_POLICY_MIGRATE_MA_BIT, SNP_POLICY_RESERVED_BIT_17,
+    SNP_POLICY_SMT_BIT, SNP_REPORT_LEN, SNP_REPORT_VERSION_MAX, SNP_REPORT_VERSION_MIN,
+    SNP_SIGNED_BODY_LEN, SNP_SIG_ALGO_ECDSA_P384_SHA384, SNP_SIG_COMPONENT_LEN, SNP_SIG_FIELD_LEN,
+};
+#[cfg(not(target_os = "none"))]
+pub use snp_evidence::{
+    SnpEvidencePolicy, SnpEvidenceVerifier, SnpKmsLoopback, SnpLoopbackTransport, SnpReportParams,
+    SnpTcbLayout, SnpTcbParts, TestVcekSigner,
+};
 pub use streamer::{
     is_g2p_ring_full, AgentStreamConfig, BlockIoReader, CancelSignal, CheckpointStreamer,
     FallbackReason, FlushReleasesReport, G2pEvent, ReadOnlyBlockIo, RestartReport, SendMode,
     StagedCheckpoint, StagedPack, StreamerError, StreamerMetrics, ValidatedSnapAck,
     VolumeBlockReader, DEFAULT_MAX_STAGED_BYTES, DEFAULT_STREAM_CACHE_BLOCKS,
     DEFAULT_STREAM_EXTENT_TARGET_BYTES, MAX_PENDING_RELEASES_PER_AGENT,
+};
+pub use tdx_evidence::{
+    TdxEvidenceError, TdxQuoteV4, TDX_ATT_KEY_TYPE_ECDSA_P256, TDX_CERT_DATA_TYPE_PCK_CERT_CHAIN,
+    TDX_HEADER_USER_DATA_LEN, TDX_INTEL_QE_VENDOR_ID, TDX_MIN_SIG_DATA_LEN, TDX_MR_LEN,
+    TDX_OFF_ATT_KEY_TYPE, TDX_OFF_HEADER_RESERVED, TDX_OFF_MRCONFIGID, TDX_OFF_MROWNER,
+    TDX_OFF_MROWNERCONFIG, TDX_OFF_MRSEAM, TDX_OFF_MRSIGNER_SEAM, TDX_OFF_MRTD,
+    TDX_OFF_QE_VENDOR_ID, TDX_OFF_REPORTDATA, TDX_OFF_RTMR0, TDX_OFF_SEAMATTRIBUTES,
+    TDX_OFF_SIG_DATA, TDX_OFF_SIG_DATA_LEN, TDX_OFF_TDATTRIBUTES, TDX_OFF_TEE_TCB_SVN,
+    TDX_OFF_TEE_TYPE, TDX_OFF_USER_DATA, TDX_OFF_VERSION, TDX_OFF_XFAM, TDX_P256_FIXED_SIG_LEN,
+    TDX_P256_RAW_PUBKEY_LEN, TDX_P256_SEC1_UNCOMPRESSED_LEN, TDX_QE_AUTH_DATA_LEN_FIELD_LEN,
+    TDX_QE_CERT_DATA_HDR_LEN, TDX_QE_CERT_DATA_TYPE_QE_REPORT, TDX_QE_REPORT_LEN,
+    TDX_QE_REPORT_SIG_LEN, TDX_QUOTE_BODY_LEN, TDX_QUOTE_HEADER_LEN, TDX_QUOTE_MAX_LEN,
+    TDX_QUOTE_MIN_LEN, TDX_QUOTE_V4_MIN_LEN, TDX_QUOTE_VERSION_V4, TDX_RTMR_COUNT,
+    TDX_SIGNED_BODY_LEN, TDX_TCB_SVN_LEN, TDX_TD_ATTR_ALLOWED_MASK, TDX_TD_ATTR_DEBUG_BIT,
+    TDX_TD_ATTR_DEFAULT_VALID, TDX_TD_ATTR_MIGRATABLE_BIT, TDX_TD_ATTR_PERFMON_BIT,
+    TDX_TD_ATTR_SEPT_VE_DISABLE_BIT, TDX_TEE_TYPE_TDX, TDX_V4_MIN_SIG_DATA_LEN,
+    TDX_XFAM_DEFAULT_ALLOWED_MASK,
+};
+#[cfg(not(target_os = "none"))]
+pub use tdx_evidence::{
+    TdxEvidencePolicy, TdxEvidenceVerifier, TdxKmsLoopback, TdxLoopbackTransport, TdxQuoteParams,
+    TestTdxQeSigner,
 };
 pub use upstream_blk::{
     desc_id_device, CompletionMatch, DeviceFailureReason, DeviceState, PollCompletions, SgSegment,

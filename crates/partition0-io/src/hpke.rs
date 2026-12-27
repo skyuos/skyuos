@@ -1,26 +1,20 @@
 //! RFC 9180 HPKE Base Mode (`DHKEM(X25519, HKDF-SHA256)`, `HKDF-SHA256`,
 //! `AES-256-GCM`) with dual host (`aws-lc-rs`) and bare-metal (`no_std`) backends.
 //!
-//! # Target Backend Split (Owner-Approved, 2026-12-25)
+//! # Target Backend Split (`KM05`)
 //!
-//! - **Host targets (`cfg(not(target_os = "none"))`):** Execute `HKDF-SHA256`
-//!   (`hmac::HMAC_SHA256` extract, `hkdf::HKDF_SHA256` expand), `AES-GCM`
-//!   (`aead::AES_256_GCM` / `AES_128_GCM`), and raw-key `X25519` agreement
-//!   (`agreement::X25519`) through `aws-lc-rs`. **Note:** When unwrapping via
-//!   [`HpkeRecipientHandle::diffie_hellman`] (used by `MockKms` / `KmsSession`
-//!   so the private scalar never leaves the opaque handle), the recipient
-//!   `X25519` Diffie-Hellman step executes inside `identity.rs` using
-//!   `x25519-dalek`; `aws-lc-rs` performs the subsequent `ExtractAndExpand`,
-//!   `KeyScheduleBase`, and `AES-256-GCM` open.
+//! - **Host targets (`cfg(not(target_os = "none"))`):** Execute the **entire**
+//!   HPKE pipeline — including [`HpkeRecipientHandle::diffie_hellman`],
+//!   `DeriveKeyPair`, `X25519` agreement (`agreement::X25519`), `HKDF-SHA256`
+//!   (`hmac::HMAC_SHA256` extract, `hkdf::HKDF_SHA256` expand), and `AES-GCM`
+//!   (`aead::AES_256_GCM` / `AES_128_GCM`) — 100% through `aws-lc-rs`.
 //! - **Bare-metal targets (`cfg(target_os = "none")`, `x86_64-unknown-none`):**
-//!   Execute the entire HPKE pipeline through pure-Rust `#![no_std]` crates
-//!   (`x25519-dalek`, `hkdf`, `sha2`, `aes-gcm`) without `aws-lc-sys` or a C
-//!   toolchain.
-//! - **Deviation status:** Using RustCrypto on `x86_64-unknown-none` and
-//!   `x25519-dalek` inside `HpkeRecipientHandle` on the host deviates from the
-//!   `KM03` plan row ("on `aws-lc-rs`") and design §4.3/§8. This split is
-//!   **owner-approved (2026-12-25); tracked in `KM05-bare-metal-crypto-parity`**
-//!   covering scalar blinding and bare-metal crypto backend parity.
+//!   Because `aws-lc-sys` requires C libc/`std` and cannot target
+//!   `x86_64-unknown-none`, bare-metal builds execute constant-time X25519 with
+//!   128-bit additive group-order scalar blinding (`8 * l` on `E(F_p)`,
+//!   `4 * l'` on `E'(F_p)`), randomized projective coordinates, and
+//!   dual-execution DFA checking ([`crate::x25519_blinded`]) paired with
+//!   pure-Rust `#![no_std]` `hkdf`, `sha2`, and `aes-gcm` without a C toolchain.
 //! - Under `cfg(test)` on the host, both backends are compiled and tested
 //!   against the official RFC 9180 Appendix A.1.1 (`AES-128-GCM`) and CFRG
 //!   `AES-256-GCM` test vectors as well as cross-backend seal/open interop.
@@ -30,7 +24,9 @@ use core::fmt;
 
 use zeroize::Zeroizing;
 
-use crate::identity::{EntropySource, HpkeRecipientHandle, IdentityError, X25519_KEY_LEN};
+use crate::identity::{
+    BlindedHpkeRecipientHandle, EntropySource, HpkeRecipientHandle, IdentityError, X25519_KEY_LEN,
+};
 
 /// RFC 9180 mode byte for Base mode (no PSK, no sender auth).
 pub const HPKE_MODE_BASE: u8 = 0x00;
@@ -115,7 +111,8 @@ impl From<IdentityError> for HpkeError {
             IdentityError::EntropyFailed => Self::EntropyFailed,
             IdentityError::DegenerateKey => Self::DegenerateKey,
             IdentityError::InvalidPublicKeyLength => Self::InvalidLength,
-            IdentityError::SigningVerificationFailed
+            IdentityError::FaultDetected
+            | IdentityError::SigningVerificationFailed
             | IdentityError::InvalidSignature
             | IdentityError::AbiValidation(_) => Self::CryptoError,
         }
@@ -278,6 +275,36 @@ pub fn hpke_open_base_with_handle(
             ciphertext,
         )
     }
+}
+
+/// Opens an RFC 9180 HPKE Base mode ciphertext using the always-compiled
+/// bare-metal [`BlindedHpkeRecipientHandle`] and [`BareCrypto`] pipeline.
+///
+/// Allows host integration tests to verify end-to-end interoperability between
+/// host `aws-lc-rs` sealing and the exact bare-metal handle + crypto path.
+pub fn hpke_open_base_with_blinded_handle(
+    recipient: &BlindedHpkeRecipientHandle,
+    enc: &[u8; HPKE_ENC_LEN],
+    info: &[u8],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, HpkeError> {
+    if is_all_zero(enc) || is_all_zero(recipient.public_key()) {
+        return Err(HpkeError::DegenerateKey);
+    }
+    if ciphertext.len() < HPKE_TAG_LEN {
+        return Err(HpkeError::InvalidLength);
+    }
+    let dh = recipient.diffie_hellman(enc)?;
+    open_base_with_dh_backend::<BareCrypto>(
+        AeadAlg::Aes256Gcm,
+        dh.as_bytes(),
+        enc,
+        recipient.public_key(),
+        info,
+        aad,
+        ciphertext,
+    )
 }
 
 // -----------------------------------------------------------------------------
@@ -650,13 +677,54 @@ impl HpkeCryptoBackend for HostCrypto {
 }
 
 // -----------------------------------------------------------------------------
-// Bare-metal no_std backend: x25519-dalek + hkdf + sha2 + aes-gcm
+// Bare-metal no_std backend: blinded dual-checked X25519 + hkdf + sha2 + aes-gcm
 // -----------------------------------------------------------------------------
 
-#[cfg(any(target_os = "none", test))]
 struct BareCrypto;
 
-#[cfg(any(target_os = "none", test))]
+/// Derives a pair of 64-byte blinding masks for `BareCrypto` X25519 operations.
+///
+/// **Note:** Because the internal `HpkeCryptoBackend` trait methods do not take
+/// an `EntropySource` (so RFC 9180 KAT vectors stay deterministic), these masks
+/// are deterministic per `(domain, sk, peer)` input. By contrast,
+/// [`BlindedHpkeRecipientHandle`] (and bare-metal [`HpkeRecipientHandle`])
+/// ratchet fresh counter-keyed masks on every call and mix caller entropy in
+/// `diffie_hellman_blinded`.
+#[cfg_attr(not(any(target_os = "none", test)), allow(dead_code))]
+fn derive_bare_x25519_masks(
+    domain: &[u8],
+    sk: &[u8; X25519_KEY_LEN],
+    peer: &[u8; X25519_KEY_LEN],
+) -> (
+    Zeroizing<[u8; crate::x25519_blinded::X25519_BLINDING_MASK_LEN]>,
+    Zeroizing<[u8; crate::x25519_blinded::X25519_BLINDING_MASK_LEN]>,
+) {
+    use sha2::Digest;
+    use zeroize::Zeroize;
+
+    let mut mask_a = Zeroizing::new([0u8; crate::x25519_blinded::X25519_BLINDING_MASK_LEN]);
+    let mut da = sha2::Sha512::new()
+        .chain_update(domain)
+        .chain_update(b"/a")
+        .chain_update(sk.as_slice())
+        .chain_update(peer.as_slice())
+        .finalize();
+    mask_a.copy_from_slice(&da);
+    da.zeroize();
+
+    let mut mask_b = Zeroizing::new([0u8; crate::x25519_blinded::X25519_BLINDING_MASK_LEN]);
+    let mut db = sha2::Sha512::new()
+        .chain_update(domain)
+        .chain_update(b"/b")
+        .chain_update(sk.as_slice())
+        .chain_update(peer.as_slice())
+        .finalize();
+    mask_b.copy_from_slice(&db);
+    db.zeroize();
+
+    (mask_a, mask_b)
+}
+
 impl HpkeCryptoBackend for BareCrypto {
     fn hkdf_extract(
         salt: &[u8],
@@ -681,12 +749,18 @@ impl HpkeCryptoBackend for BareCrypto {
     fn x25519_public_from_private(
         sk: &[u8; X25519_KEY_LEN],
     ) -> Result<[u8; X25519_KEY_LEN], HpkeError> {
-        let secret = x25519_dalek::StaticSecret::from(*sk);
-        let public = x25519_dalek::PublicKey::from(&secret);
-        let out = *public.as_bytes();
-        if is_all_zero(&out) {
-            return Err(HpkeError::DegenerateKey);
-        }
+        let (mask_a, mask_b) = derive_bare_x25519_masks(
+            b"skyuos/hpke-bare-x25519-pub/v1",
+            sk,
+            &crate::x25519_blinded::X25519_BASEPOINT,
+        );
+        let out = crate::x25519_blinded::x25519_basepoint_blinded_dual_check(sk, &mask_a, &mask_b)
+            .map_err(|err| match err {
+                crate::x25519_blinded::X25519BlindedError::DegenerateKey => {
+                    HpkeError::DegenerateKey
+                }
+                crate::x25519_blinded::X25519BlindedError::FaultDetected => HpkeError::CryptoError,
+            })?;
         Ok(out)
     }
 
@@ -697,13 +771,19 @@ impl HpkeCryptoBackend for BareCrypto {
         if is_all_zero(peer_pk) {
             return Err(HpkeError::DegenerateKey);
         }
-        let secret = x25519_dalek::StaticSecret::from(*sk);
-        let peer = x25519_dalek::PublicKey::from(*peer_pk);
-        let shared = secret.diffie_hellman(&peer);
-        if !shared.was_contributory() {
-            return Err(HpkeError::DegenerateKey);
-        }
-        Ok(Zeroizing::new(shared.to_bytes()))
+        let (mask_a, mask_b) =
+            derive_bare_x25519_masks(b"skyuos/hpke-bare-x25519-dh/v1", sk, peer_pk);
+        let shared =
+            crate::x25519_blinded::x25519_blinded_dual_check(sk, peer_pk, &mask_a, &mask_b)
+                .map_err(|err| match err {
+                    crate::x25519_blinded::X25519BlindedError::DegenerateKey => {
+                        HpkeError::DegenerateKey
+                    }
+                    crate::x25519_blinded::X25519BlindedError::FaultDetected => {
+                        HpkeError::CryptoError
+                    }
+                })?;
+        Ok(shared)
     }
 
     fn aead_seal_in_place_append_tag(

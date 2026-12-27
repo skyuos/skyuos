@@ -545,6 +545,8 @@ pub struct RetriedPin {
 pub struct FailedPin {
     /// Identity of the failed manifest.
     pub identity: ManifestIdentity,
+    /// Writer epoch carried by the failed pin entry.
+    pub writer_epoch: u64,
     /// Total RPC attempts performed (`0` for locally cascaded successors).
     pub attempts: u32,
     /// Terminal failure reason.
@@ -954,6 +956,115 @@ impl PinBatcher {
         let current_epoch = guard.epoch;
         let current_base_gen = guard.base_gen;
         self.cancel_stale(agent_id, current_epoch, current_base_gen)
+    }
+
+    /// Returns `true` if `agent_id` has any already-submitted (`attempts > 0`)
+    /// pending pin whose coordinator outcome is still ambiguous.
+    #[must_use]
+    pub fn has_ambiguous_pending(&self, agent_id: AgentId) -> bool {
+        self.pending
+            .iter()
+            .any(|p| p.identity.agent_id == agent_id && p.attempts > 0)
+    }
+
+    /// Returns the highest pending manifest sequence number queued for `lineage_id`.
+    #[must_use]
+    pub fn last_pending_seq_for_lineage(&self, lineage_id: LineageId) -> Option<u64> {
+        self.last_pending_for_lineage(lineage_id)
+            .map(|p| p.identity.seq)
+    }
+
+    /// Returns the highest confirmed or pending manifest sequence number known
+    /// for `lineage_id`.
+    #[must_use]
+    pub fn last_known_seq_for_lineage(&self, lineage_id: LineageId) -> Option<u64> {
+        match (
+            self.confirmed_heads.get(&lineage_id).map(|(_, seq)| *seq),
+            self.last_pending_seq_for_lineage(lineage_id),
+        ) {
+            (Some(c), Some(p)) => Some(c.max(p)),
+            (Some(c), None) => Some(c),
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
+        }
+    }
+
+    /// Like [`Self::handle_guest_restart`], but **preserves** already-submitted
+    /// (`attempts > 0`) ambiguous pins so retry-by-manifest-ID completes and
+    /// advances `confirmed_heads` without blocking the lineage on `HeadMismatch`.
+    ///
+    /// Because the agent's guard `(epoch, base_gen)` advances, preserved pins
+    /// will not overwrite the restarted guest's local [`BaseRecord`] when they
+    /// confirm. Returns the count of never-submitted entries dropped.
+    pub fn handle_guest_restart_keeping_ambiguous(
+        &mut self,
+        agent_id: AgentId,
+        invalidate_base: bool,
+    ) -> usize {
+        let guard = self.agent_guards.entry(agent_id).or_default();
+        guard.epoch = guard.epoch.wrapping_add(1);
+        if invalidate_base {
+            guard.base_gen = guard.base_gen.wrapping_add(1);
+            self.base_records
+                .entry_or_insert(u64::from(agent_id.0))
+                .clear_on_rollback();
+        }
+        let current_epoch = guard.epoch;
+        let current_base_gen = guard.base_gen;
+        let before = self.pending.len();
+        self.pending.retain(|entry| {
+            if entry.identity.agent_id != agent_id {
+                return true;
+            }
+            if entry.attempts > 0 {
+                return true;
+            }
+            entry.epoch == current_epoch && entry.base_gen == current_base_gen
+        });
+        let removed = before - self.pending.len();
+        self.metrics.cancelled = self.metrics.cancelled.saturating_add(removed as u64);
+        removed
+    }
+
+    /// Clears `agent_id`'s local [`BaseRecord`] and bumps `base_gen` while
+    /// **preserving** already-submitted (`attempts > 0`) ambiguous pins so a
+    /// DEK rotation mid-RPC still retries by manifest ID and avoids blocking
+    /// the lineage on `HeadMismatch`.
+    pub fn clear_base_keeping_ambiguous(&mut self, agent_id: AgentId) -> usize {
+        let guard = self.agent_guards.entry(agent_id).or_default();
+        guard.base_gen = guard.base_gen.wrapping_add(1);
+        let current_epoch = guard.epoch;
+        let current_base_gen = guard.base_gen;
+        self.base_records
+            .entry_or_insert(u64::from(agent_id.0))
+            .clear_on_rollback();
+        let before = self.pending.len();
+        self.pending.retain(|entry| {
+            if entry.identity.agent_id != agent_id {
+                return true;
+            }
+            if entry.attempts > 0 {
+                return true;
+            }
+            entry.epoch == current_epoch && entry.base_gen == current_base_gen
+        });
+        let removed = before - self.pending.len();
+        self.metrics.cancelled = self.metrics.cancelled.saturating_add(removed as u64);
+        removed
+    }
+
+    /// Cancels never-submitted (`attempts == 0`) pending pins for `agent_id`
+    /// carrying a writer epoch strictly older than `new_writer_epoch`.
+    pub fn cancel_stale_writer_epoch(&mut self, agent_id: AgentId, new_writer_epoch: u64) -> usize {
+        let before = self.pending.len();
+        self.pending.retain(|entry| {
+            !(entry.identity.agent_id == agent_id
+                && entry.attempts == 0
+                && entry.writer_epoch < new_writer_epoch)
+        });
+        let removed = before - self.pending.len();
+        self.metrics.cancelled = self.metrics.cancelled.saturating_add(removed as u64);
+        removed
     }
 
     /// Validates and enqueues a [`PublishedCheckpoint`] for the next tick.
@@ -1448,6 +1559,7 @@ impl PinBatcher {
             self.metrics.terminal_conflicts = self.metrics.terminal_conflicts.saturating_add(1);
             report.failed.push(FailedPin {
                 identity: entry.identity.clone(),
+                writer_epoch: entry.writer_epoch,
                 attempts: entry.attempts,
                 reason,
             });
@@ -1477,6 +1589,7 @@ impl PinBatcher {
                     self.metrics.max_retries_exceeded.saturating_add(1);
                 report.failed.push(FailedPin {
                     identity: entry.identity.clone(),
+                    writer_epoch: entry.writer_epoch,
                     attempts: entry.attempts,
                     reason: PinTerminalReason::MaxRetriesExceeded {
                         attempts: entry.attempts,
@@ -1527,6 +1640,7 @@ impl PinBatcher {
             self.metrics.cascaded_failures = self.metrics.cascaded_failures.saturating_add(1);
             report.failed.push(FailedPin {
                 identity: succ.identity.clone(),
+                writer_epoch: succ.writer_epoch,
                 attempts: succ.attempts,
                 reason: PinTerminalReason::PredecessorFailed {
                     head_manifest_id,

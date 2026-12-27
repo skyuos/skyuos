@@ -45,6 +45,7 @@ pub struct WorkerContext {
     poll_active: bool,
     sweeps: u64,
     doorbells_handled: u64,
+    checkpoint_ticks: u64,
 }
 
 impl WorkerContext {
@@ -71,6 +72,7 @@ impl WorkerContext {
             poll_active: false,
             sweeps: 0,
             doorbells_handled: 0,
+            checkpoint_ticks: 0,
         })
     }
 
@@ -118,6 +120,34 @@ impl WorkerContext {
     pub fn record_doorbell(&mut self) {
         self.doorbells_handled = self.doorbells_handled.saturating_add(1);
     }
+
+    /// Returns the number of periodic checkpoint service ticks completed by this worker.
+    pub fn checkpoint_ticks(&self) -> u64 {
+        self.checkpoint_ticks
+    }
+
+    /// Increments the checkpoint tick counter (saturating on overflow).
+    pub fn record_checkpoint_tick(&mut self) {
+        self.checkpoint_ticks = self.checkpoint_ticks.saturating_add(1);
+    }
+
+    /// Invokes a periodic [`WorkerTickHook`] (e.g., `CK11` checkpoint service)
+    /// for this worker at monotonic timestamp `now_ms`.
+    ///
+    /// Existing `IO15`/`IT02` callers that do not attach a hook are unaffected.
+    pub fn run_tick_hook(&mut self, hook: &mut impl WorkerTickHook, now_ms: u64) {
+        hook.on_tick(self, now_ms);
+    }
+}
+
+/// Optional periodic per-worker tick hook invoked from [`WorkerContext::run_tick_hook`].
+///
+/// Decouples `runtime.rs` from checkpoint service generics so Partition 0
+/// worker loops can attach `CK11` cleanly without pulling object-store, KMS,
+/// or coordinator dependencies into existing `IO15`/`IT02` paths.
+pub trait WorkerTickHook {
+    /// Drives one non-blocking tick at monotonic millisecond timestamp `now_ms`.
+    fn on_tick(&mut self, ctx: &mut WorkerContext, now_ms: u64);
 }
 
 /// Error returned by copy-then-validate helpers reading from an agent arena.

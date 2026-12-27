@@ -27,7 +27,7 @@
 //!   `CK07-pin-batcher` can build [`PinRootEntry`] batches and confirm pins
 //!   directly.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -749,6 +749,8 @@ pub struct CheckpointPublisher {
     seen_objects: BTreeMap<String, (u64, [u8; DIGEST_256_LEN])>,
     /// Keys confirmed via `put_object` (and `head_object` when configured).
     confirmed_objects: BTreeSet<String>,
+    /// FIFO confirmation order enabling bounded pruning via [`Self::prune_confirmed_keys`].
+    confirmed_order: VecDeque<String>,
     /// Per-tenant packfile accumulators (never mixing tenants in one packfile).
     tenants: BTreeMap<TenantId, TenantPackState>,
 }
@@ -798,6 +800,7 @@ impl CheckpointPublisher {
             },
             seen_objects: BTreeMap::new(),
             confirmed_objects: BTreeSet::new(),
+            confirmed_order: VecDeque::new(),
             tenants: BTreeMap::new(),
         }
     }
@@ -836,6 +839,62 @@ impl CheckpointPublisher {
     #[must_use]
     pub fn confirmed_key_count(&self) -> usize {
         self.confirmed_objects.len()
+    }
+
+    /// Prunes the oldest confirmed object keys from both `confirmed_objects` and
+    /// `seen_objects` so tracking memory remains bounded at `max_retained`.
+    ///
+    /// Unconfirmed keys in `seen_objects` (e.g., pending retries after partial
+    /// uploads) are never removed by this call. Returns the number of keys pruned.
+    pub fn prune_confirmed_keys(&mut self, max_retained: usize) -> usize {
+        let mut pruned = 0usize;
+        while self.confirmed_objects.len() > max_retained {
+            let Some(oldest) = self.confirmed_order.pop_front() else {
+                break;
+            };
+            if self.confirmed_objects.remove(&oldest) {
+                self.seen_objects.remove(&oldest);
+                pruned = pruned.saturating_add(1);
+            }
+        }
+        pruned
+    }
+
+    /// Removes the specified confirmed object keys from both `confirmed_objects`
+    /// and `seen_objects` (leaving any unconfirmed retry keys untouched).
+    pub fn forget_confirmed_keys(&mut self, keys: &[String]) -> usize {
+        let mut removed = 0usize;
+        for key in keys {
+            if self.confirmed_objects.remove(key) {
+                self.seen_objects.remove(key);
+                removed = removed.saturating_add(1);
+            }
+        }
+        if removed > 0 {
+            self.confirmed_order
+                .retain(|k| self.confirmed_objects.contains(k));
+        }
+        removed
+    }
+
+    /// Removes abandoned (exhausted or terminal) object keys from both
+    /// `seen_objects` and `confirmed_objects` so long-running workers do not
+    /// accumulate dead keys. Callers must only pass keys that will never be
+    /// retried.
+    pub fn forget_abandoned_keys(&mut self, keys: &[String]) -> usize {
+        let mut removed = 0usize;
+        for key in keys {
+            let had_seen = self.seen_objects.remove(key).is_some();
+            let had_conf = self.confirmed_objects.remove(key);
+            if had_seen || had_conf {
+                removed = removed.saturating_add(1);
+            }
+        }
+        if removed > 0 {
+            self.confirmed_order
+                .retain(|k| self.confirmed_objects.contains(k));
+        }
+        removed
     }
 
     /// Registers a tenant and its DEK for multi-agent tick packfile batching.
@@ -1121,6 +1180,7 @@ impl CheckpointPublisher {
                     &mut self.metrics,
                     &mut self.seen_objects,
                     &mut self.confirmed_objects,
+                    &mut self.confirmed_order,
                     store,
                     PublishPhase::Packfile,
                     &pack.index_pack.object_ref,
@@ -1142,6 +1202,7 @@ impl CheckpointPublisher {
                     &mut self.metrics,
                     &mut self.seen_objects,
                     &mut self.confirmed_objects,
+                    &mut self.confirmed_order,
                     store,
                     PublishPhase::Index,
                     &prep.index_ref,
@@ -1163,6 +1224,7 @@ impl CheckpointPublisher {
                     &mut self.metrics,
                     &mut self.seen_objects,
                     &mut self.confirmed_objects,
+                    &mut self.confirmed_order,
                     store,
                     PublishPhase::Manifest,
                     &prep.manifest_ref,
@@ -1331,6 +1393,7 @@ impl CheckpointPublisher {
                 &mut self.metrics,
                 &mut self.seen_objects,
                 &mut self.confirmed_objects,
+                &mut self.confirmed_order,
                 store,
                 PublishPhase::Packfile,
                 &pack.object_ref,
@@ -1345,6 +1408,7 @@ impl CheckpointPublisher {
             &mut self.metrics,
             &mut self.seen_objects,
             &mut self.confirmed_objects,
+            &mut self.confirmed_order,
             store,
             PublishPhase::Index,
             &staged.index_ref,
@@ -1357,6 +1421,7 @@ impl CheckpointPublisher {
             &mut self.metrics,
             &mut self.seen_objects,
             &mut self.confirmed_objects,
+            &mut self.confirmed_order,
             store,
             PublishPhase::Manifest,
             &manifest_ref,
@@ -1436,6 +1501,7 @@ fn upload_and_confirm(
     metrics: &mut PublisherMetrics,
     seen_objects: &mut BTreeMap<String, (u64, [u8; DIGEST_256_LEN])>,
     confirmed_objects: &mut BTreeSet<String>,
+    confirmed_order: &mut VecDeque<String>,
     store: &mut dyn ObjectStore,
     phase: PublishPhase,
     expected_ref: &ObjectRef,
@@ -1471,6 +1537,7 @@ fn upload_and_confirm(
             }
             Err(ObjectStoreError::NotFound) => {
                 confirmed_objects.remove(&expected_ref.key);
+                confirmed_order.retain(|k| k != &expected_ref.key);
             }
             Err(err) => {
                 metrics.upload_failures = metrics.upload_failures.saturating_add(1);
@@ -1508,7 +1575,9 @@ fn upload_and_confirm(
         metrics.head_confirmations = metrics.head_confirmations.saturating_add(1);
     }
 
-    confirmed_objects.insert(expected_ref.key.clone());
+    if confirmed_objects.insert(expected_ref.key.clone()) {
+        confirmed_order.push_back(expected_ref.key.clone());
+    }
     match phase {
         PublishPhase::Packfile => {
             metrics.packs_uploaded = metrics.packs_uploaded.saturating_add(1);

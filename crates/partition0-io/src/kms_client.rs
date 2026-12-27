@@ -31,7 +31,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::identity::{
     AttestationEvidence, AttestationProtocolTag, AttestationReq, BootIdentity, IdentityError,
-    NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN,
+    ED25519_PUBKEY_LEN, NONCE_LEN, REPORT_DATA_LEN, TLS_EXPORTER_LEN,
 };
 use crate::mock_kms::{
     build_pop_transcript, unwrap_dek_hpke_with_handle, HpkeDekEnvelope, KmsError, PlacementGrant,
@@ -271,6 +271,26 @@ impl TenantDekTable {
             return None;
         }
         self.tenant_deks.get(tenant_id).map(|s| s.key_id.as_str())
+    }
+
+    /// Returns the live or evicted (non-retired) key identifier for `tenant_id`
+    /// without exposing key material.
+    ///
+    /// Used by `CK11` to detect a key rotation even if the previous key was
+    /// evicted via [`Self::evict_tenant_dek`] before the new key was installed.
+    #[must_use]
+    pub fn last_key_id(&self, tenant_id: &str) -> Option<&str> {
+        if self.halted {
+            return None;
+        }
+        self.tenant_deks
+            .get(tenant_id)
+            .map(|s| s.key_id.as_str())
+            .or_else(|| {
+                self.evicted_records
+                    .get(tenant_id)
+                    .map(|e| e.key_id.as_str())
+            })
     }
 
     /// Binds `volume_id` to `tenant_id` for `IO07` [`VolumeKeyTable`] lookups.
@@ -595,6 +615,14 @@ impl fmt::Debug for KmsClient<'_> {
     }
 }
 
+/// `(hpke_pubkey, signing_pubkey, pop_signature)` produced by
+/// [`KmsSession::sign_release_for_report_data`].
+pub type ReleasePopMaterial = (
+    [u8; crate::identity::X25519_KEY_LEN],
+    [u8; crate::identity::ED25519_PUBKEY_LEN],
+    [u8; crate::identity::ED25519_SIGNATURE_LEN],
+);
+
 /// Session-scoped KMS attestation and DEK unwrap context bound to
 /// `(P0KmsV1, hpke_pubkey, signing_pubkey, nonce, tls_exporter)`.
 pub struct KmsSession<'id> {
@@ -611,6 +639,14 @@ impl KmsSession<'_> {
     #[must_use]
     pub const fn nonce(&self) -> &[u8; NONCE_LEN] {
         &self.nonce
+    }
+
+    /// Returns the Ed25519 signing public key bound to this session's
+    /// [`BootIdentity`] (public key only; zero secret material).
+    #[inline]
+    #[must_use]
+    pub fn signing_pubkey(&self) -> &[u8; ED25519_PUBKEY_LEN] {
+        self.identity.signing_key().public_key()
     }
 
     /// Returns `true` if a single-use pending release is currently recorded on
@@ -649,21 +685,16 @@ impl KmsSession<'_> {
         )?)
     }
 
-    /// Validates inputs, signs the §8.1 proof-of-possession transcript with
-    /// verify-after-sign, records a single-use pending release on this session,
-    /// and returns a [`ReleaseDeksRequest`].
+    /// Validates `evidence_report_data` and `requested_tenant_ids`, signs the
+    /// §8.1 proof-of-possession transcript with verify-after-sign, marks the
+    /// nonce used, and records a single-use pending release on this session.
     ///
-    /// Rejects empty/duplicate tenant lists and mismatched `evidence.report_data`
-    /// locally **before** returning a request (so a bad request never spends
-    /// the KMS challenge nonce). Once a request is built, this session's nonce
-    /// is marked used and cannot be reused even after the pending release is
-    /// consumed.
-    pub fn build_release_request(
+    /// Returns `(hpke_pubkey, signing_pubkey, pop_signature)`.
+    pub fn sign_release_for_report_data(
         &mut self,
-        evidence: AttestationEvidence,
+        evidence_report_data: &[u8; REPORT_DATA_LEN],
         requested_tenant_ids: Vec<String>,
-        placement_grant: Option<PlacementGrant>,
-    ) -> Result<ReleaseDeksRequest, KmsClientError> {
+    ) -> Result<ReleasePopMaterial, KmsClientError> {
         if self.pending_release.is_some() {
             return Err(KmsClientError::ReleaseAlreadyPending);
         }
@@ -683,7 +714,7 @@ impl KmsSession<'_> {
             }
         }
         let expected_report_data = self.report_data()?;
-        if !ct_eq(&evidence.report_data, &expected_report_data) {
+        if !ct_eq(evidence_report_data, &expected_report_data) {
             return Err(KmsClientError::ReportDataMismatch);
         }
 
@@ -699,7 +730,27 @@ impl KmsSession<'_> {
         );
         let pop_signature = self.identity.signing_key().sign(&transcript)?;
         self.nonce_used = true;
-        self.pending_release = Some(requested_tenant_ids.clone());
+        self.pending_release = Some(requested_tenant_ids);
+        Ok((hpke_pubkey, signing_pubkey, pop_signature))
+    }
+
+    /// Validates inputs, signs the §8.1 proof-of-possession transcript with
+    /// verify-after-sign, records a single-use pending release on this session,
+    /// and returns a [`ReleaseDeksRequest`].
+    ///
+    /// Rejects empty/duplicate tenant lists and mismatched `evidence.report_data`
+    /// locally **before** returning a request (so a bad request never spends
+    /// the KMS challenge nonce). Once a request is built, this session's nonce
+    /// is marked used and cannot be reused even after the pending release is
+    /// consumed.
+    pub fn build_release_request(
+        &mut self,
+        evidence: AttestationEvidence,
+        requested_tenant_ids: Vec<String>,
+        placement_grant: Option<PlacementGrant>,
+    ) -> Result<ReleaseDeksRequest, KmsClientError> {
+        let (hpke_pubkey, signing_pubkey, pop_signature) =
+            self.sign_release_for_report_data(&evidence.report_data, requested_tenant_ids.clone())?;
         Ok(ReleaseDeksRequest {
             evidence,
             hpke_pubkey,
