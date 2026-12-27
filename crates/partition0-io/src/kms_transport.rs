@@ -9,8 +9,8 @@
 //!   `payload_len <= 64 KiB`, valid discriminants/UTF-8, and zero trailing
 //!   bytes both inside and outside the declared payload. Evidence is carried as
 //!   `evidence_kind(1) || evidence_len(4) || payload` (`1 = TestEd25519`;
-//!   `2 = SevSnp` and `3 = Tdx` reserved for `IT07`/`IT08` and rejected cleanly
-//!   until implemented).
+//!   `2 = SevSnp` exact `1184`-byte ABI Table 22 report supported on wire in
+//!   `IT07a`; `3 = Tdx` reserved for `IT08a` and rejected cleanly until implemented).
 //! - **Streaming [`KmsFrameDecoder`]:** validates the 20-byte header as soon as
 //!   it arrives so oversized payloads fail closed without buffering/allocating,
 //!   and zeroizes consumed/cleared buffers and on `Drop`.
@@ -24,7 +24,8 @@
 //!   [`MockKms`] over `UnbufferedServerConnection`, enforces per-connection
 //!   challenge nonce binding, challenge rate limiting, strictly monotonic
 //!   `request_id`, and forwards `ReleaseDeks` with the server's **live** TLS 1.3
-//!   exporter to [`MockKms::release_deks_hpke`].
+//!   exporter to [`MockKms::release_deks_hpke`] (or via a pluggable
+//!   [`KmsWireEvidenceVerifier`] such as [`crate::SnpEvidenceVerifier`]).
 //! - **[`KmsTransportClient`]:** runs over [`P0NetEndpoint`], drives
 //!   `GetNonce` -> [`KmsClient::start_session_from_endpoint`] ->
 //!   `build_release_request` -> `ReleaseDeks` -> atomic
@@ -34,17 +35,18 @@
 //!
 //! # Security boundaries & honest scope
 //!
-//! - **Mock server & test evidence verifier only:** [`KmsServerDispatcher`]
-//!   wraps [`MockKms`] (test Ed25519 evidence signatures via
-//!   `TestEvidenceVerifier`). Real hardware SEV-SNP/TDX report verification
-//!   arrives in `IT07` / `IT08`.
+//! - **Mock server & simulated evidence:** [`KmsServerDispatcher`]
+//!   wraps [`MockKms`] with either test Ed25519 evidence (`TestEvidenceVerifier`)
+//!   or pinned-VCEK SEV-SNP report verification (`SnpEvidenceVerifier` in `IT07a`).
+//!   Full AMD ARK -> ASK -> VCEK certificate-chain verification and live PSP
+//!   reports arrive in `IT07b`; TDX quote verification arrives in `IT08a`/`IT08b`.
 //! - **WebPKI-only server auth:** the KMS endpoint itself is authenticated via
 //!   TLS 1.3 WebPKI certificates (Ed25519 / ECDSA-P256-SHA256 in `IO14`).
 //! - **Trusted timestamp floor:** callers performing security-sensitive TLS
 //!   **must** configure a trusted build/image or persisted/attested timestamp
 //!   floor via [`crate::P0NetConfig::with_min_unix_secs`].
-//! - **Library-only until `IT07`/`IT08`:** no Partition 0 runtime loop invokes
-//!   [`KmsTransportClient`] yet.
+//! - **Library-only until `IT07b`/`IT08b`:** no bare-metal Partition 0 runtime
+//!   loop invokes [`KmsTransportClient`] yet.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
@@ -73,6 +75,7 @@ use crate::p0_net_tls::{
     P0TlsConfig,
 };
 use crate::p0_tls_crypto::{derive_tls13_exporter, Tls13HashSuite};
+use crate::snp_evidence::SNP_REPORT_LEN;
 use crate::volume_crypto::VolumeKeyTable;
 
 // ============================================================================
@@ -130,10 +133,10 @@ pub const MAX_KMS_CLOSE_POLL_STEPS: usize = 64;
 /// Wire v1 `evidence_kind` tag for test Ed25519 [`AttestationEvidence`].
 pub const EVIDENCE_KIND_TEST_ED25519: u8 = 1;
 
-/// Reserved wire v1 `evidence_kind` tag for AMD SEV-SNP attestation reports (`IT07`).
+/// Wire v1 `evidence_kind` tag for AMD SEV-SNP ABI Table 22 attestation reports (`IT07a`).
 pub const EVIDENCE_KIND_SEV_SNP: u8 = 2;
 
-/// Reserved wire v1 `evidence_kind` tag for Intel TDX attestation quotes (`IT08`).
+/// Reserved wire v1 `evidence_kind` tag for Intel TDX attestation quotes (`IT08a`).
 pub const EVIDENCE_KIND_TDX: u8 = 3;
 
 // Request opcodes.
@@ -152,6 +155,9 @@ const ENCODED_EVIDENCE_LEN: usize =
 
 // Fixed header overhead for `evidence_kind(1) || evidence_len(4)`.
 const ENCODED_EVIDENCE_ENVELOPE_LEN: usize = 1 + 4 + ENCODED_EVIDENCE_LEN;
+
+// Fixed wire envelope length for `SevSnpReport`: `evidence_kind(1) || evidence_len(4) || report(1184)`.
+const ENCODED_SNP_EVIDENCE_ENVELOPE_LEN: usize = 1 + 4 + SNP_REPORT_LEN;
 
 // ============================================================================
 // Errors
@@ -197,7 +203,7 @@ pub enum KmsWireError {
     },
     /// Decoded `AttestationProtocolTag` value was unknown.
     InvalidProtocolTag(u32),
-    /// Reserved hardware evidence kind (`SevSnp`/`Tdx`) is not yet implemented on this build.
+    /// Reserved hardware evidence kind (e.g. `Tdx`) is not yet implemented on this build.
     UnsupportedEvidenceKind(u8),
     /// Evidence payload length did not match the declared `evidence_kind`.
     InvalidEvidenceLength {
@@ -486,13 +492,105 @@ impl From<KmsClientError> for KmsTransportError {
 // Wire message types
 // ============================================================================
 
+/// Typed wire v1 attestation evidence envelope carried inside
+/// `OP_REQ_RELEASE_DEKS` (`0x02`).
+///
+/// - `1` ([`EVIDENCE_KIND_TEST_ED25519`]): canonical 190-byte [`AttestationEvidence`]
+///   (`KM04`).
+/// - `2` ([`EVIDENCE_KIND_SEV_SNP`]): raw 1184-byte AMD SEV-SNP ABI Table 22
+///   `ATTESTATION_REPORT` (`IT07a`).
+/// - `3` ([`EVIDENCE_KIND_TDX`]): reserved for `IT08a` and rejected with
+///   [`KmsWireError::UnsupportedEvidenceKind`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KmsWireEvidence {
+    /// Test Ed25519 attestation evidence (`EVIDENCE_KIND_TEST_ED25519 = 1`).
+    TestEd25519(AttestationEvidence),
+    /// Raw 1184-byte AMD SEV-SNP ABI Table 22 attestation report (`EVIDENCE_KIND_SEV_SNP = 2`).
+    SevSnpReport(Vec<u8>),
+}
+
+impl KmsWireEvidence {
+    /// Returns the wire `evidence_kind` discriminant tag.
+    #[inline]
+    #[must_use]
+    pub const fn kind(&self) -> u8 {
+        match self {
+            Self::TestEd25519(_) => EVIDENCE_KIND_TEST_ED25519,
+            Self::SevSnpReport(_) => EVIDENCE_KIND_SEV_SNP,
+        }
+    }
+
+    /// Returns the exact encoded envelope byte length (`kind(1) || len(4) || body`).
+    pub fn wire_len(&self) -> Result<usize, KmsWireError> {
+        match self {
+            Self::TestEd25519(_) => Ok(ENCODED_EVIDENCE_ENVELOPE_LEN),
+            Self::SevSnpReport(bytes) => {
+                if bytes.len() != SNP_REPORT_LEN {
+                    return Err(KmsWireError::InvalidEvidenceLength {
+                        kind: EVIDENCE_KIND_SEV_SNP,
+                        len: bytes.len(),
+                        expected: SNP_REPORT_LEN,
+                    });
+                }
+                Ok(ENCODED_SNP_EVIDENCE_ENVELOPE_LEN)
+            }
+        }
+    }
+
+    /// Extracts the 64-byte `REPORT_DATA` field after checking exact envelope length.
+    ///
+    /// Full structural, signature, VMPL, TCB, SMT/DEBUG, and measurement
+    /// verification runs on the KMS server via [`KmsWireEvidenceVerifier`].
+    pub fn report_data(&self) -> Result<[u8; REPORT_DATA_LEN], KmsWireError> {
+        match self {
+            Self::TestEd25519(ev) => Ok(ev.report_data),
+            Self::SevSnpReport(bytes) => {
+                if bytes.len() != SNP_REPORT_LEN {
+                    return Err(KmsWireError::InvalidEvidenceLength {
+                        kind: EVIDENCE_KIND_SEV_SNP,
+                        len: bytes.len(),
+                        expected: SNP_REPORT_LEN,
+                    });
+                }
+                let off = crate::snp_evidence::SNP_OFF_REPORT_DATA;
+                let mut rd = [0u8; REPORT_DATA_LEN];
+                rd.copy_from_slice(&bytes[off..off + REPORT_DATA_LEN]);
+                Ok(rd)
+            }
+        }
+    }
+}
+
+/// Wire-level `ReleaseDeks` request carrying a typed [`KmsWireEvidence`] envelope
+/// (e.g. a 1184-byte AMD SEV-SNP report).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireReleaseDeksRequest {
+    /// Attestation evidence envelope (`TestEd25519` or `SevSnpReport`).
+    pub evidence: KmsWireEvidence,
+    /// Partition 0 boot X25519 HPKE recipient public key.
+    pub hpke_pubkey: [u8; X25519_KEY_LEN],
+    /// Partition 0 boot Ed25519 signing public key.
+    pub signing_pubkey: [u8; ED25519_PUBKEY_LEN],
+    /// Challenge nonce previously issued by the KMS.
+    pub nonce: [u8; NONCE_LEN],
+    /// Tenant identifiers whose DEKs are requested.
+    pub requested_tenant_ids: Vec<String>,
+    /// Ed25519 signature by `signing_pubkey` over the §8.1 PoP transcript.
+    pub pop_signature: [u8; ED25519_SIGNATURE_LEN],
+    /// Coordinator-issued placement grant authorizing this identity for the tenants.
+    pub placement_grant: Option<PlacementGrant>,
+}
+
 /// Decoded KMS client RPC request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KmsRpcRequest {
     /// Request a fresh challenge nonce bound to this TLS connection.
     GetNonce,
-    /// Submit attested `P0KmsV1` request to release HPKE-sealed tenant DEKs.
+    /// Submit attested `P0KmsV1` request carrying `TestEd25519` evidence (`KM04`).
     ReleaseDeks(Box<ReleaseDeksRequest>),
+    /// Submit attested `P0KmsV1` request carrying a typed [`KmsWireEvidence`]
+    /// envelope (e.g. `EVIDENCE_KIND_SEV_SNP = 2`, `IT07a`).
+    ReleaseDeksWire(Box<WireReleaseDeksRequest>),
 }
 
 /// Decoded KMS server RPC response.
@@ -672,7 +770,29 @@ fn encode_evidence(buf: &mut Vec<u8>, ev: &AttestationEvidence) {
     buf.extend_from_slice(&ev.signature);
 }
 
-fn decode_evidence(cur: &mut ByteCursor<'_>) -> Result<AttestationEvidence, KmsWireError> {
+fn encode_wire_evidence(buf: &mut Vec<u8>, ev: &KmsWireEvidence) -> Result<(), KmsWireError> {
+    match ev {
+        KmsWireEvidence::TestEd25519(inner) => {
+            encode_evidence(buf, inner);
+            Ok(())
+        }
+        KmsWireEvidence::SevSnpReport(report) => {
+            if report.len() != SNP_REPORT_LEN {
+                return Err(KmsWireError::InvalidEvidenceLength {
+                    kind: EVIDENCE_KIND_SEV_SNP,
+                    len: report.len(),
+                    expected: SNP_REPORT_LEN,
+                });
+            }
+            buf.push(EVIDENCE_KIND_SEV_SNP);
+            buf.extend_from_slice(&(SNP_REPORT_LEN as u32).to_le_bytes());
+            buf.extend_from_slice(report);
+            Ok(())
+        }
+    }
+}
+
+fn decode_wire_evidence(cur: &mut ByteCursor<'_>) -> Result<KmsWireEvidence, KmsWireError> {
     let kind = cur.read_u8()?;
     let len = cur.read_u32_le()? as usize;
     let payload = cur.read_slice(len)?;
@@ -696,7 +816,7 @@ fn decode_evidence(cur: &mut ByteCursor<'_>) -> Result<AttestationEvidence, KmsW
             let report_data = inner.read_exact::<REPORT_DATA_LEN>()?;
             let signature = inner.read_exact::<ED25519_SIGNATURE_LEN>()?;
             inner.finish()?;
-            Ok(AttestationEvidence {
+            Ok(KmsWireEvidence::TestEd25519(AttestationEvidence {
                 domain_tag,
                 launch_digest,
                 tcb_version,
@@ -704,11 +824,19 @@ fn decode_evidence(cur: &mut ByteCursor<'_>) -> Result<AttestationEvidence, KmsW
                 debug_enabled,
                 report_data,
                 signature,
-            })
+            }))
         }
-        EVIDENCE_KIND_SEV_SNP | EVIDENCE_KIND_TDX => {
-            Err(KmsWireError::UnsupportedEvidenceKind(kind))
+        EVIDENCE_KIND_SEV_SNP => {
+            if len != SNP_REPORT_LEN {
+                return Err(KmsWireError::InvalidEvidenceLength {
+                    kind,
+                    len,
+                    expected: SNP_REPORT_LEN,
+                });
+            }
+            Ok(KmsWireEvidence::SevSnpReport(payload.to_vec()))
         }
+        EVIDENCE_KIND_TDX => Err(KmsWireError::UnsupportedEvidenceKind(kind)),
         other => Err(KmsWireError::InvalidTag {
             field: "evidence_kind",
             tag: other,
@@ -852,6 +980,24 @@ pub fn encode_kms_request_frame(
             }
             OP_REQ_RELEASE_DEKS
         }
+        KmsRpcRequest::ReleaseDeksWire(inner) => {
+            let ev_len = inner.evidence.wire_len()?;
+            payload.reserve(ev_len + X25519_KEY_LEN + ED25519_PUBKEY_LEN + NONCE_LEN);
+            encode_wire_evidence(&mut payload, &inner.evidence)?;
+            payload.extend_from_slice(&inner.hpke_pubkey);
+            payload.extend_from_slice(&inner.signing_pubkey);
+            payload.extend_from_slice(&inner.nonce);
+            push_string_list(&mut payload, &inner.requested_tenant_ids)?;
+            payload.extend_from_slice(&inner.pop_signature);
+            match &inner.placement_grant {
+                None => payload.push(0),
+                Some(grant) => {
+                    payload.push(1);
+                    encode_placement_grant(&mut payload, grant)?;
+                }
+            }
+            OP_REQ_RELEASE_DEKS
+        }
     };
     finalize_frame(opcode, request_id, &payload)
 }
@@ -863,7 +1009,7 @@ pub fn decode_kms_request_frame(bytes: &[u8]) -> Result<(u64, KmsRpcRequest), Km
     let req = match opcode {
         OP_REQ_GET_NONCE => KmsRpcRequest::GetNonce,
         OP_REQ_RELEASE_DEKS => {
-            let evidence = decode_evidence(&mut cur)?;
+            let wire_ev = decode_wire_evidence(&mut cur)?;
             let hpke_pubkey = cur.read_exact::<X25519_KEY_LEN>()?;
             let signing_pubkey = cur.read_exact::<ED25519_PUBKEY_LEN>()?;
             let nonce = cur.read_exact::<NONCE_LEN>()?;
@@ -874,15 +1020,30 @@ pub fn decode_kms_request_frame(bytes: &[u8]) -> Result<(u64, KmsRpcRequest), Km
                 1 => Some(decode_placement_grant(&mut cur)?),
                 tag => return Err(KmsWireError::InvalidOptionTag(tag)),
             };
-            KmsRpcRequest::ReleaseDeks(Box::new(ReleaseDeksRequest {
-                evidence,
-                hpke_pubkey,
-                signing_pubkey,
-                nonce,
-                requested_tenant_ids,
-                pop_signature,
-                placement_grant,
-            }))
+            match wire_ev {
+                KmsWireEvidence::TestEd25519(evidence) => {
+                    KmsRpcRequest::ReleaseDeks(Box::new(ReleaseDeksRequest {
+                        evidence,
+                        hpke_pubkey,
+                        signing_pubkey,
+                        nonce,
+                        requested_tenant_ids,
+                        pop_signature,
+                        placement_grant,
+                    }))
+                }
+                ev @ KmsWireEvidence::SevSnpReport(_) => {
+                    KmsRpcRequest::ReleaseDeksWire(Box::new(WireReleaseDeksRequest {
+                        evidence: ev,
+                        hpke_pubkey,
+                        signing_pubkey,
+                        nonce,
+                        requested_tenant_ids,
+                        pop_signature,
+                        placement_grant,
+                    }))
+                }
+            }
         }
         other => return Err(KmsWireError::UnknownOpcode(other)),
     };
@@ -1172,16 +1333,35 @@ pub enum KmsDispatchOutcome {
 ///   immediately fails closed.
 pub struct KmsServerDispatcher {
     kms: MockKms,
+    wire_verifier: Option<Box<dyn KmsWireEvidenceVerifier + Send + Sync>>,
     nonce_ttl_ns: u64,
     max_nonces_per_conn: u32,
 }
 
 impl KmsServerDispatcher {
-    /// Creates a new mock dispatcher wrapping `kms`.
+    /// Creates a new mock dispatcher wrapping `kms` (`TestEd25519` verifier path).
     #[must_use]
     pub fn new(kms: MockKms) -> Self {
         Self {
             kms,
+            wire_verifier: None,
+            nonce_ttl_ns: DEFAULT_KMS_NONCE_TTL_NS,
+            max_nonces_per_conn: DEFAULT_MAX_KMS_NONCES_PER_CONN,
+        }
+    }
+
+    /// Creates a dispatcher that validates every `ReleaseDeks` / `ReleaseDeksWire`
+    /// evidence envelope through `verifier` (e.g. [`crate::snp_evidence::SnpEvidenceVerifier`])
+    /// before delegating nonce freshness, `REPORT_DATA` binding, PoP, placement
+    /// grant checks, and RFC 9180 HPKE DEK sealing to `kms`.
+    #[must_use]
+    pub fn new_with_wire_verifier(
+        kms: MockKms,
+        verifier: Box<dyn KmsWireEvidenceVerifier + Send + Sync>,
+    ) -> Self {
+        Self {
+            kms,
+            wire_verifier: Some(verifier),
             nonce_ttl_ns: DEFAULT_KMS_NONCE_TTL_NS,
             max_nonces_per_conn: DEFAULT_MAX_KMS_NONCES_PER_CONN,
         }
@@ -1291,6 +1471,25 @@ impl KmsServerDispatcher {
                 }
             }
             KmsRpcRequest::ReleaseDeks(release_req) => {
+                if self.wire_verifier.is_some() {
+                    let wire_req = WireReleaseDeksRequest {
+                        evidence: KmsWireEvidence::TestEd25519(release_req.evidence),
+                        hpke_pubkey: release_req.hpke_pubkey,
+                        signing_pubkey: release_req.signing_pubkey,
+                        nonce: release_req.nonce,
+                        requested_tenant_ids: release_req.requested_tenant_ids,
+                        pop_signature: release_req.pop_signature,
+                        placement_grant: release_req.placement_grant,
+                    };
+                    return self.handle_wire_release(
+                        conn,
+                        request_id,
+                        &wire_req,
+                        server_tls_exporter,
+                        entropy,
+                        now_ns,
+                    );
+                }
                 let Some(expected) = conn.pending_nonce.take() else {
                     let code = if conn.last_consumed_nonce == Some(release_req.nonce) {
                         KmsServerErrorCode::ReplayedNonce
@@ -1305,7 +1504,9 @@ impl KmsServerDispatcher {
                 if now_ns >= expected.expires_at_ns {
                     return Self::fail_close(conn, request_id, KmsServerErrorCode::ExpiredNonce);
                 }
-                if let Err(code) = validate_response_bounds(&self.kms, &release_req) {
+                if let Err(code) =
+                    validate_response_bounds(&self.kms, &release_req.requested_tenant_ids)
+                {
                     return Self::fail_close(conn, request_id, code);
                 }
                 match self
@@ -1324,6 +1525,76 @@ impl KmsServerDispatcher {
                         Self::fail_close(conn, request_id, KmsServerErrorCode::from_kms_error(&err))
                     }
                 }
+            }
+            KmsRpcRequest::ReleaseDeksWire(wire_req) => self.handle_wire_release(
+                conn,
+                request_id,
+                &wire_req,
+                server_tls_exporter,
+                entropy,
+                now_ns,
+            ),
+        }
+    }
+
+    fn handle_wire_release<E: EntropySource + ?Sized>(
+        &mut self,
+        conn: &mut KmsConnState,
+        request_id: u64,
+        wire_req: &WireReleaseDeksRequest,
+        server_tls_exporter: &[u8; TLS_EXPORTER_LEN],
+        entropy: &mut E,
+        now_ns: u64,
+    ) -> KmsDispatchOutcome {
+        let Some(verifier) = self.wire_verifier.as_ref() else {
+            return Self::fail_close(conn, request_id, KmsServerErrorCode::EvidenceRejected);
+        };
+        let Some(expected) = conn.pending_nonce.take() else {
+            let code = if conn.last_consumed_nonce == Some(wire_req.nonce) {
+                KmsServerErrorCode::ReplayedNonce
+            } else {
+                KmsServerErrorCode::UnknownNonce
+            };
+            return Self::fail_close(conn, request_id, code);
+        };
+        if expected.nonce != wire_req.nonce {
+            return Self::fail_close(conn, request_id, KmsServerErrorCode::UnknownNonce);
+        }
+        if now_ns >= expected.expires_at_ns {
+            return Self::fail_close(conn, request_id, KmsServerErrorCode::ExpiredNonce);
+        }
+        if let Err(code) = validate_response_bounds(&self.kms, &wire_req.requested_tenant_ids) {
+            return Self::fail_close(conn, request_id, code);
+        }
+        let attested_report_data = match verifier.verify_evidence(&wire_req.evidence) {
+            Ok(rd) => rd,
+            Err(err) => {
+                let code = KmsServerErrorCode::from_kms_error(&KmsError::EvidenceRejected(err));
+                return Self::fail_close(conn, request_id, code);
+            }
+        };
+        match self.kms.release_deks_hpke_with_verified_report_data(
+            &attested_report_data,
+            &wire_req.hpke_pubkey,
+            &wire_req.signing_pubkey,
+            &wire_req.nonce,
+            &wire_req.requested_tenant_ids,
+            &wire_req.pop_signature,
+            wire_req.placement_grant.as_ref(),
+            server_tls_exporter,
+            now_ns,
+            entropy,
+        ) {
+            Ok(envelopes) => {
+                conn.last_consumed_nonce = Some(expected.nonce);
+                Self::ok_reply(
+                    conn,
+                    request_id,
+                    &KmsRpcResponse::DeksReleased { envelopes },
+                )
+            }
+            Err(err) => {
+                Self::fail_close(conn, request_id, KmsServerErrorCode::from_kms_error(&err))
             }
         }
     }
@@ -1374,6 +1645,51 @@ pub trait KmsClock {
 pub trait KmsEvidenceProvider {
     /// Requests attestation evidence covering `req`'s `REPORT_DATA`.
     fn attest(&mut self, req: &AttestationReq) -> Result<AttestationEvidence, KmsClientError>;
+}
+
+/// Wire-level evidence provider producing a typed [`KmsWireEvidence`] envelope
+/// (`TestEd25519` or 1184-byte AMD SEV-SNP `ATTESTATION_REPORT`) for a
+/// validated [`AttestationReq`].
+pub trait KmsWireEvidenceProvider {
+    /// Requests typed wire attestation evidence covering `req`'s `REPORT_DATA`.
+    fn attest_wire(&mut self, req: &AttestationReq) -> Result<KmsWireEvidence, KmsClientError>;
+}
+
+/// Pluggable wire-level evidence verifier invoked by [`KmsServerDispatcher`].
+///
+/// Implementations verify authenticity, launch measurement, TCB floor, and
+/// SMT/debug policy before `MockKms` checks nonce freshness, recomputes and
+/// compares `REPORT_DATA`, verifies PoP and placement grant, and seals DEKs
+/// under RFC 9180 HPKE.
+pub trait KmsWireEvidenceVerifier {
+    /// Verifies `evidence` and returns its attested 64-byte `REPORT_DATA`.
+    ///
+    /// Implementations must reject unexpected evidence kinds (e.g. an SEV-SNP
+    /// verifier rejects `KmsWireEvidence::TestEd25519` to prevent downgrade).
+    fn verify_evidence(
+        &self,
+        evidence: &KmsWireEvidence,
+    ) -> Result<[u8; REPORT_DATA_LEN], VerificationError>;
+}
+
+#[cfg(not(target_os = "none"))]
+impl KmsWireEvidenceVerifier for crate::snp_evidence::SnpEvidenceVerifier {
+    fn verify_evidence(
+        &self,
+        evidence: &KmsWireEvidence,
+    ) -> Result<[u8; REPORT_DATA_LEN], VerificationError> {
+        match evidence {
+            KmsWireEvidence::SevSnpReport(report_bytes) => {
+                let parsed = crate::snp_evidence::SnpAttestationReport::parse(report_bytes)
+                    .map_err(|e| e.to_verification_error())?;
+                self.verify(report_bytes, &parsed.report_data)
+                    .map_err(|e| e.to_verification_error())?;
+                Ok(parsed.report_data)
+            }
+            // Reject non-SNP evidence to prevent downgrade from hardware reports.
+            KmsWireEvidence::TestEd25519(_) => Err(VerificationError::InvalidEvidenceSignature),
+        }
+    }
 }
 
 /// Validated configuration for [`KmsTransportClient`].
@@ -1910,9 +2226,17 @@ impl<T: P0NetTransport, C: KmsClock> KmsTransportClient<T, C> {
         request: ReleaseDeksRequest,
         start_ns: u64,
     ) -> Result<Vec<HpkeDekEnvelope>, KmsTransportError> {
+        self.send_rpc_release_with_deadline(KmsRpcRequest::ReleaseDeks(Box::new(request)), start_ns)
+    }
+
+    fn send_rpc_release_with_deadline(
+        &mut self,
+        request: KmsRpcRequest,
+        start_ns: u64,
+    ) -> Result<Vec<HpkeDekEnvelope>, KmsTransportError> {
         let (net_session_id, req_id) = self.take_next_request_id()?;
         let frame = Zeroizing::new(
-            encode_kms_request_frame(req_id, &KmsRpcRequest::ReleaseDeks(Box::new(request)))
+            encode_kms_request_frame(req_id, &request)
                 .inspect_err(|_| self.close_session(net_session_id))?,
         );
         let resp = self.send_all_and_recv_frame(net_session_id, req_id, &frame, start_ns)?;
@@ -1976,6 +2300,45 @@ impl<T: P0NetTransport, C: KmsClock> KmsTransportClient<T, C> {
         )
     }
 
+    /// Runs the full attested DEK release flow over TLS 1.3 using a wire-level
+    /// [`KmsWireEvidenceProvider`] (e.g. AMD SEV-SNP 1184-byte reports).
+    pub fn fetch_and_install_deks_wire<P: KmsWireEvidenceProvider + ?Sized>(
+        &mut self,
+        identity: &BootIdentity,
+        evidence_provider: &mut P,
+        requested_tenant_ids: Vec<String>,
+        placement_grant: Option<PlacementGrant>,
+        table: &mut TenantDekTable,
+    ) -> Result<usize, KmsTransportError> {
+        self.fetch_deks_wire_inner(
+            identity,
+            evidence_provider,
+            requested_tenant_ids,
+            placement_grant,
+            table,
+            false,
+        )
+    }
+
+    /// Same as [`Self::fetch_and_install_deks_wire`], rotating active tenant DEKs.
+    pub fn fetch_and_rotate_deks_wire<P: KmsWireEvidenceProvider + ?Sized>(
+        &mut self,
+        identity: &BootIdentity,
+        evidence_provider: &mut P,
+        requested_tenant_ids: Vec<String>,
+        placement_grant: Option<PlacementGrant>,
+        table: &mut TenantDekTable,
+    ) -> Result<usize, KmsTransportError> {
+        self.fetch_deks_wire_inner(
+            identity,
+            evidence_provider,
+            requested_tenant_ids,
+            placement_grant,
+            table,
+            true,
+        )
+    }
+
     fn fetch_deks_inner<P: KmsEvidenceProvider + ?Sized>(
         &mut self,
         identity: &BootIdentity,
@@ -1988,7 +2351,11 @@ impl<T: P0NetTransport, C: KmsClock> KmsTransportClient<T, C> {
         if table.is_halted() {
             return Err(KmsTransportError::Client(KmsClientError::TableHalted));
         }
-        validate_release_request_bounds(&requested_tenant_ids, placement_grant.as_ref())?;
+        validate_release_request_bounds_with_evidence_len(
+            ENCODED_EVIDENCE_ENVELOPE_LEN,
+            &requested_tenant_ids,
+            placement_grant.as_ref(),
+        )?;
 
         let start_ns = self.monotonic_now_ns();
         let net_session_id = self.connect_tls_deadline(start_ns)?;
@@ -2056,6 +2423,116 @@ impl<T: P0NetTransport, C: KmsClock> KmsTransportClient<T, C> {
         };
         Ok(installed)
     }
+
+    fn fetch_deks_wire_inner<P: KmsWireEvidenceProvider + ?Sized>(
+        &mut self,
+        identity: &BootIdentity,
+        evidence_provider: &mut P,
+        requested_tenant_ids: Vec<String>,
+        placement_grant: Option<PlacementGrant>,
+        table: &mut TenantDekTable,
+        allow_rotation: bool,
+    ) -> Result<usize, KmsTransportError> {
+        if table.is_halted() {
+            return Err(KmsTransportError::Client(KmsClientError::TableHalted));
+        }
+        validate_release_request_bounds_with_evidence_len(
+            ENCODED_SNP_EVIDENCE_ENVELOPE_LEN,
+            &requested_tenant_ids,
+            placement_grant.as_ref(),
+        )?;
+
+        let start_ns = self.monotonic_now_ns();
+        let net_session_id = self.connect_tls_deadline(start_ns)?;
+        let (_, issued) = self.request_nonce_with_deadline(start_ns)?;
+
+        let mut kms_session = match KmsClient::new(identity).start_session_from_endpoint(
+            &self.endpoint,
+            net_session_id,
+            issued.nonce,
+        ) {
+            Ok(session) => session,
+            Err(err) => {
+                self.close_session(net_session_id);
+                return Err(KmsTransportError::Client(err));
+            }
+        };
+
+        let mut attest_req = match kms_session.build_attestation_req() {
+            Ok(req) => req,
+            Err(err) => {
+                self.close_session(net_session_id);
+                return Err(KmsTransportError::Client(err));
+            }
+        };
+        let evidence_res = evidence_provider.attest_wire(&attest_req);
+        attest_req.tls_exporter.zeroize();
+        let evidence = match evidence_res {
+            Ok(ev) => ev,
+            Err(err) => {
+                self.close_session(net_session_id);
+                return Err(KmsTransportError::Client(err));
+            }
+        };
+
+        if self.monotonic_now_ns().saturating_sub(start_ns) >= self.config.rpc_timeout_ns {
+            self.close_session(net_session_id);
+            return Err(KmsTransportError::RpcTimeout);
+        }
+
+        let report_data = match evidence.report_data() {
+            Ok(rd) => rd,
+            Err(err) => {
+                self.close_session(net_session_id);
+                return Err(KmsTransportError::Wire(err));
+            }
+        };
+
+        let (hpke_pubkey, signing_pubkey, pop_signature) = match kms_session
+            .sign_release_for_report_data(&report_data, requested_tenant_ids.clone())
+        {
+            Ok(triple) => triple,
+            Err(err) => {
+                self.close_session(net_session_id);
+                return Err(KmsTransportError::Client(err));
+            }
+        };
+
+        let rpc_req = match evidence {
+            KmsWireEvidence::TestEd25519(ev) => {
+                KmsRpcRequest::ReleaseDeks(Box::new(ReleaseDeksRequest {
+                    evidence: ev,
+                    hpke_pubkey,
+                    signing_pubkey,
+                    nonce: issued.nonce,
+                    requested_tenant_ids,
+                    pop_signature,
+                    placement_grant,
+                }))
+            }
+            ev @ KmsWireEvidence::SevSnpReport(_) => {
+                KmsRpcRequest::ReleaseDeksWire(Box::new(WireReleaseDeksRequest {
+                    evidence: ev,
+                    hpke_pubkey,
+                    signing_pubkey,
+                    nonce: issued.nonce,
+                    requested_tenant_ids,
+                    pop_signature,
+                    placement_grant,
+                }))
+            }
+        };
+
+        let envelopes = self.send_rpc_release_with_deadline(rpc_req, start_ns)?;
+        self.close_session(net_session_id);
+
+        let installed = if allow_rotation {
+            kms_session.rotate_into_table(&envelopes, table)?
+        } else {
+            kms_session.unwrap_into_table(&envelopes, table)?
+        };
+        Ok(installed)
+    }
 }
 
 impl<T: P0NetTransport, C: KmsClock> Drop for KmsTransportClient<T, C> {
@@ -2090,7 +2567,8 @@ fn string_list_wire_len(items: &[String]) -> Result<usize, KmsWireError> {
     Ok(total)
 }
 
-fn validate_release_request_bounds(
+fn validate_release_request_bounds_with_evidence_len(
+    evidence_envelope_len: usize,
     tenants: &[String],
     placement_grant: Option<&PlacementGrant>,
 ) -> Result<(), KmsTransportError> {
@@ -2110,9 +2588,9 @@ fn validate_release_request_bounds(
         }
     }
 
-    // Exact encoded payload size for KmsRpcRequest::ReleaseDeks so oversized
-    // requests fail closed before opening TCP/TLS or consuming a KMS nonce.
-    let mut payload_len = ENCODED_EVIDENCE_ENVELOPE_LEN
+    // Exact encoded payload size for KmsRpcRequest::ReleaseDeks / ReleaseDeksWire
+    // so oversized requests fail closed before opening TCP/TLS or consuming a KMS nonce.
+    let mut payload_len = evidence_envelope_len
         .checked_add(X25519_KEY_LEN)
         .and_then(|n| n.checked_add(ED25519_PUBKEY_LEN))
         .and_then(|n| n.checked_add(NONCE_LEN))
@@ -2159,13 +2637,13 @@ fn validate_release_request_bounds(
 /// **before** `MockKms` seals any DEK with HPKE.
 fn validate_response_bounds(
     kms: &MockKms,
-    req: &ReleaseDeksRequest,
+    requested_tenant_ids: &[String],
 ) -> Result<(), KmsServerErrorCode> {
-    if req.requested_tenant_ids.len() > MAX_KMS_LIST_LEN {
+    if requested_tenant_ids.len() > MAX_KMS_LIST_LEN {
         return Err(KmsServerErrorCode::InternalError);
     }
     let mut total = 4usize; // envelope count
-    for tenant_id in &req.requested_tenant_ids {
+    for tenant_id in requested_tenant_ids {
         if tenant_id.len() > MAX_KMS_ID_LEN {
             return Err(KmsServerErrorCode::InvalidRequest);
         }
@@ -2571,15 +3049,39 @@ mod tests {
             ENCODED_EVIDENCE_LEN
         );
 
-        // Reserved hardware evidence kinds fail closed cleanly.
-        for reserved in [EVIDENCE_KIND_SEV_SNP, EVIDENCE_KIND_TDX] {
-            let mut f = base.clone();
-            f[KMS_FRAME_HEADER_LEN] = reserved;
-            assert_eq!(
-                decode_kms_request_frame(&f),
-                Err(KmsWireError::UnsupportedEvidenceKind(reserved))
-            );
-        }
+        // SEV-SNP evidence kind enforces exact 1184-byte length on the wire.
+        let mut snp_bad_len = base.clone();
+        snp_bad_len[KMS_FRAME_HEADER_LEN] = EVIDENCE_KIND_SEV_SNP;
+        assert_eq!(
+            decode_kms_request_frame(&snp_bad_len),
+            Err(KmsWireError::InvalidEvidenceLength {
+                kind: EVIDENCE_KIND_SEV_SNP,
+                len: ENCODED_EVIDENCE_LEN,
+                expected: SNP_REPORT_LEN,
+            })
+        );
+
+        // Exact 1184-byte SEV-SNP envelope round-trips as ReleaseDeksWire.
+        let snp_req = KmsRpcRequest::ReleaseDeksWire(Box::new(WireReleaseDeksRequest {
+            evidence: KmsWireEvidence::SevSnpReport(vec![0x5Au8; SNP_REPORT_LEN]),
+            hpke_pubkey: [0x34; X25519_KEY_LEN],
+            signing_pubkey: [0x56; ED25519_PUBKEY_LEN],
+            nonce: [0x78; NONCE_LEN],
+            requested_tenant_ids: vec!["tenant-a".to_string()],
+            pop_signature: [0x9A; ED25519_SIGNATURE_LEN],
+            placement_grant: None,
+        }));
+        let snp_frame = encode_kms_request_frame(5, &snp_req).unwrap();
+        assert_eq!(snp_frame[KMS_FRAME_HEADER_LEN], EVIDENCE_KIND_SEV_SNP);
+        assert_eq!(decode_kms_request_frame(&snp_frame).unwrap(), (5, snp_req));
+
+        // Reserved TDX evidence kind still fails closed cleanly until IT08a.
+        let mut tdx = base.clone();
+        tdx[KMS_FRAME_HEADER_LEN] = EVIDENCE_KIND_TDX;
+        assert_eq!(
+            decode_kms_request_frame(&tdx),
+            Err(KmsWireError::UnsupportedEvidenceKind(EVIDENCE_KIND_TDX))
+        );
 
         // Unknown evidence kind fails with InvalidTag.
         let mut unknown = base.clone();
@@ -2809,5 +3311,225 @@ mod tests {
             other => panic!("expected InternalError before seal, got {other:?}"),
         }
         assert!(conn.is_failed_closed());
+    }
+
+    #[cfg(not(target_os = "none"))]
+    #[test]
+    fn wire_verifier_rejects_downgrade_report_data_wrong_and_expired_nonce() {
+        use crate::snp_evidence::{
+            SnpEvidencePolicy, SnpEvidenceVerifier, SnpReportParams, SnpTcbLayout, SnpTcbParts,
+            TestVcekSigner,
+        };
+
+        let measurement = [0xD1; LAUNCH_DIGEST_LEN];
+        let min_tcb = SnpTcbParts::new(2, 1, 8, 50).encode(SnpTcbLayout::MilanGenoaV1);
+        let vcek = TestVcekSigner::generate().unwrap();
+        let verifier = SnpEvidenceVerifier::new(SnpEvidencePolicy {
+            allowed_launch_digest: measurement,
+            tcb_layout: SnpTcbLayout::MilanGenoaV1,
+            min_tcb,
+            vcek_public_key_sec1: vcek.public_key_sec1().to_vec(),
+        })
+        .unwrap();
+
+        let mut rng = DummyRng(0x88);
+        let ev_signer = TestEvidenceSigner::generate(&mut rng).unwrap();
+        let grant_signer = CoordinatorGrantSigner::generate(&mut rng).unwrap();
+        let identity = BootIdentity::generate(&mut rng).unwrap();
+        let exp = [0x55; TLS_EXPORTER_LEN];
+
+        let make_dispatcher = || {
+            let mut kms = MockKms::new_for_wire_verifier(*grant_signer.public_key()).unwrap();
+            kms.seed_dek("tenant-a", "dek-v1", [0x44; DEK_LEN]).unwrap();
+            KmsServerDispatcher::new_with_wire_verifier(kms, Box::new(verifier.clone()))
+                .with_nonce_ttl_ns(1_000)
+        };
+
+        let get_issued = |dispatcher: &mut KmsServerDispatcher,
+                          conn: &mut KmsConnState,
+                          rng: &mut DummyRng,
+                          now_ns: u64| {
+            let get_n = encode_kms_request_frame(1, &KmsRpcRequest::GetNonce).unwrap();
+            let KmsDispatchOutcome::Reply(bytes) =
+                dispatcher.handle_frame(conn, &get_n, &exp, rng, now_ns)
+            else {
+                panic!("expected NonceIssued");
+            };
+            let (_, KmsRpcResponse::NonceIssued(issued)) =
+                decode_kms_response_frame(&bytes).unwrap()
+            else {
+                panic!("expected NonceIssued");
+            };
+            issued
+        };
+
+        let sign_grant = |identity: &BootIdentity| {
+            grant_signer
+                .sign_grant(
+                    [0x22; GRANT_ID_LEN],
+                    vec!["tenant-a".to_string()],
+                    vec!["agent-1".to_string()],
+                    *identity.hpke_recipient().public_key(),
+                    *identity.signing_key().public_key(),
+                    10,
+                    10_000,
+                )
+                .unwrap()
+        };
+
+        // 1. TestEd25519 downgrade attempt rejected with EvidenceRejected.
+        {
+            let mut dispatcher = make_dispatcher();
+            let mut conn = dispatcher.new_conn_state();
+            let issued = get_issued(&mut dispatcher, &mut conn, &mut rng, 100);
+            let mut session = KmsClient::new(&identity).start_session(issued.nonce, exp);
+            let rd = session.report_data().unwrap();
+            let ev = ev_signer
+                .sign_evidence(
+                    AttestationProtocolTag::P0KmsV1,
+                    measurement,
+                    min_tcb,
+                    false,
+                    false,
+                    rd,
+                )
+                .unwrap();
+            let req = session
+                .build_release_request(
+                    ev,
+                    vec!["tenant-a".to_string()],
+                    Some(sign_grant(&identity)),
+                )
+                .unwrap();
+            let frame =
+                encode_kms_request_frame(2, &KmsRpcRequest::ReleaseDeks(Box::new(req))).unwrap();
+            match dispatcher.handle_frame(&mut conn, &frame, &exp, &mut rng, 200) {
+                KmsDispatchOutcome::CloseWithReply(bytes) => {
+                    let (_, resp) = decode_kms_response_frame(&bytes).unwrap();
+                    assert_eq!(
+                        resp,
+                        KmsRpcResponse::Error {
+                            code: KmsServerErrorCode::EvidenceRejected
+                        }
+                    );
+                }
+                other => panic!("expected EvidenceRejected for downgrade, got {other:?}"),
+            }
+        }
+
+        // 2. Mismatched attested REPORT_DATA rejected with ReportDataMismatch.
+        {
+            let mut dispatcher = make_dispatcher();
+            let mut conn = dispatcher.new_conn_state();
+            let issued = get_issued(&mut dispatcher, &mut conn, &mut rng, 100);
+            let mut session = KmsClient::new(&identity).start_session(issued.nonce, exp);
+            let rd = session.report_data().unwrap();
+            let mut wrong_rd = rd;
+            wrong_rd[0] ^= 0xFF;
+            let report = vcek
+                .sign_report(&SnpReportParams::new(measurement, min_tcb, wrong_rd))
+                .unwrap();
+            let (hpke_pk, sign_pk, pop_sig) = session
+                .sign_release_for_report_data(&rd, vec!["tenant-a".to_string()])
+                .unwrap();
+            let req = KmsRpcRequest::ReleaseDeksWire(Box::new(WireReleaseDeksRequest {
+                evidence: KmsWireEvidence::SevSnpReport(report),
+                hpke_pubkey: hpke_pk,
+                signing_pubkey: sign_pk,
+                nonce: issued.nonce,
+                requested_tenant_ids: vec!["tenant-a".to_string()],
+                pop_signature: pop_sig,
+                placement_grant: Some(sign_grant(&identity)),
+            }));
+            let frame = encode_kms_request_frame(2, &req).unwrap();
+            match dispatcher.handle_frame(&mut conn, &frame, &exp, &mut rng, 200) {
+                KmsDispatchOutcome::CloseWithReply(bytes) => {
+                    let (_, resp) = decode_kms_response_frame(&bytes).unwrap();
+                    assert_eq!(
+                        resp,
+                        KmsRpcResponse::Error {
+                            code: KmsServerErrorCode::ReportDataMismatch
+                        }
+                    );
+                }
+                other => panic!("expected ReportDataMismatch, got {other:?}"),
+            }
+        }
+
+        // 3. Nonce mismatch rejected with UnknownNonce.
+        {
+            let mut dispatcher = make_dispatcher();
+            let mut conn = dispatcher.new_conn_state();
+            let issued = get_issued(&mut dispatcher, &mut conn, &mut rng, 100);
+            let mut wrong_nonce = issued.nonce;
+            wrong_nonce[0] ^= 0x01;
+            let mut session = KmsClient::new(&identity).start_session(wrong_nonce, exp);
+            let rd = session.report_data().unwrap();
+            let report = vcek
+                .sign_report(&SnpReportParams::new(measurement, min_tcb, rd))
+                .unwrap();
+            let (hpke_pk, sign_pk, pop_sig) = session
+                .sign_release_for_report_data(&rd, vec!["tenant-a".to_string()])
+                .unwrap();
+            let req = KmsRpcRequest::ReleaseDeksWire(Box::new(WireReleaseDeksRequest {
+                evidence: KmsWireEvidence::SevSnpReport(report),
+                hpke_pubkey: hpke_pk,
+                signing_pubkey: sign_pk,
+                nonce: wrong_nonce,
+                requested_tenant_ids: vec!["tenant-a".to_string()],
+                pop_signature: pop_sig,
+                placement_grant: Some(sign_grant(&identity)),
+            }));
+            let frame = encode_kms_request_frame(2, &req).unwrap();
+            match dispatcher.handle_frame(&mut conn, &frame, &exp, &mut rng, 200) {
+                KmsDispatchOutcome::CloseWithReply(bytes) => {
+                    let (_, resp) = decode_kms_response_frame(&bytes).unwrap();
+                    assert_eq!(
+                        resp,
+                        KmsRpcResponse::Error {
+                            code: KmsServerErrorCode::UnknownNonce
+                        }
+                    );
+                }
+                other => panic!("expected UnknownNonce, got {other:?}"),
+            }
+        }
+
+        // 4. Expired nonce rejected with ExpiredNonce.
+        {
+            let mut dispatcher = make_dispatcher();
+            let mut conn = dispatcher.new_conn_state();
+            let issued = get_issued(&mut dispatcher, &mut conn, &mut rng, 100);
+            let mut session = KmsClient::new(&identity).start_session(issued.nonce, exp);
+            let rd = session.report_data().unwrap();
+            let report = vcek
+                .sign_report(&SnpReportParams::new(measurement, min_tcb, rd))
+                .unwrap();
+            let (hpke_pk, sign_pk, pop_sig) = session
+                .sign_release_for_report_data(&rd, vec!["tenant-a".to_string()])
+                .unwrap();
+            let req = KmsRpcRequest::ReleaseDeksWire(Box::new(WireReleaseDeksRequest {
+                evidence: KmsWireEvidence::SevSnpReport(report),
+                hpke_pubkey: hpke_pk,
+                signing_pubkey: sign_pk,
+                nonce: issued.nonce,
+                requested_tenant_ids: vec!["tenant-a".to_string()],
+                pop_signature: pop_sig,
+                placement_grant: Some(sign_grant(&identity)),
+            }));
+            let frame = encode_kms_request_frame(2, &req).unwrap();
+            match dispatcher.handle_frame(&mut conn, &frame, &exp, &mut rng, issued.expires_at_ns) {
+                KmsDispatchOutcome::CloseWithReply(bytes) => {
+                    let (_, resp) = decode_kms_response_frame(&bytes).unwrap();
+                    assert_eq!(
+                        resp,
+                        KmsRpcResponse::Error {
+                            code: KmsServerErrorCode::ExpiredNonce
+                        }
+                    );
+                }
+                other => panic!("expected ExpiredNonce, got {other:?}"),
+            }
+        }
     }
 }
