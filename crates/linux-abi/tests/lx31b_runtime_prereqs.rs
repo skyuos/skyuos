@@ -3711,8 +3711,8 @@ fn lx31b_round6_astra_and_fable_regressions() {
         }
     }
 
-    // 22. Fable #1048 P2-2: loopback TCP peer SHUT_RD accepts and discards writes (Ok(len))
-    //     without filling buffer or returning BrokenPipe (AF_UNIX keeps EPIPE per check #18).
+    // 22. Astra PRRT_kwDOWXqvDs7JQ8Nv: loopback TCP peer SHUT_RD keeps normal enqueue, delivery,
+    //     capacity accounting, backpressure, and wakeups (AF_UNIX keeps EPIPE per check #18).
     {
         let mut ls = LocalSocketState::new();
         let srv = ls.create_inet(SOCK_STREAM).unwrap();
@@ -3728,14 +3728,34 @@ fn lx31b_round6_astra_and_fable_regressions() {
             dont_wait: true,
             no_signal: false,
         };
-        assert_eq!(ls.sendto(cli, b"discarded", sf, None), Ok(9));
-        let mut buf = [0u8; 16];
         let rf = RecvFlags {
             dont_wait: true,
             peek: false,
             trunc: false,
         };
+        let mut buf = [0u8; 16];
+        // Empty read right after SHUT_RD returns EOF (0).
         assert_eq!(ls.recvfrom(acc, &mut buf, rf), Ok((0, None)));
+        // Subsequent send enqueues normally and recv delivers all 9 bytes.
+        assert_eq!(ls.sendto(cli, b"delivered", sf, None), Ok(9));
+        let (n, _) = ls.recvfrom(acc, &mut buf, rf).unwrap();
+        assert_eq!(&buf[..n], b"delivered");
+
+        // Full-queue backpressure after peer SHUT_RD: fresh nonblocking send returns WouldBlock,
+        // and draining wakes the writer so retrying succeeds.
+        let full = vec![0x7Au8; 64 * 1024];
+        assert_eq!(ls.sendto(cli, &full, sf, None), Ok(65536));
+        let _ = ls.take_dirty();
+        assert_eq!(ls.sendto(cli, b"z", sf, None), Err(SocketError::WouldBlock));
+        assert!(!ls
+            .poll_readiness(cli)
+            .unwrap()
+            .contains(SocketReadiness::WRITABLE));
+        let mut drain = [0u8; 4];
+        assert_eq!(ls.recvfrom(acc, &mut drain, rf).unwrap().0, 4);
+        assert!(ls.take_dirty().contains(&cli));
+        assert_eq!(ls.sendto(cli, b"z", sf, None), Ok(1));
+
         let _ = ls.close(acc);
         let _ = ls.close(cli);
         let _ = ls.close(srv);

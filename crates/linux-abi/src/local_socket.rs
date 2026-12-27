@@ -224,35 +224,67 @@ impl StreamBuf {
         self.chunks.iter().map(Vec::capacity).sum()
     }
 
-    fn try_extend_from_slice(&mut self, mut data: &[u8]) -> Result<(), SocketError> {
+    fn try_extend_from_slice(&mut self, data: &[u8]) -> Result<usize, SocketError> {
+        self.try_extend_inner(data, None)
+    }
+
+    fn try_extend_inner(
+        &mut self,
+        mut data: &[u8],
+        #[allow(unused_variables)] mut fail_after_allocs: Option<&mut usize>,
+    ) -> Result<usize, SocketError> {
+        let mut written = 0usize;
+        let finish_oom = |w: usize| {
+            if w > 0 {
+                Ok(w)
+            } else {
+                Err(SocketError::NoBufferSpace)
+            }
+        };
         while !data.is_empty() {
             let need_new = self
                 .chunks
                 .back()
                 .is_none_or(|c| c.len() >= STREAM_CHUNK_MAX);
             if need_new {
+                if let Some(rem) = fail_after_allocs.as_deref_mut() {
+                    if *rem == 0 {
+                        return finish_oom(written);
+                    }
+                    *rem -= 1;
+                }
                 let take = data.len().min(STREAM_CHUNK_MAX);
                 let mut v = Vec::new();
-                v.try_reserve_exact(take)
-                    .map_err(|_| SocketError::WouldBlock)?;
+                if v.try_reserve_exact(take).is_err() {
+                    return finish_oom(written);
+                }
                 v.extend_from_slice(&data[..take]);
-                self.chunks
-                    .try_reserve(1)
-                    .map_err(|_| SocketError::WouldBlock)?;
+                if self.chunks.try_reserve(1).is_err() {
+                    return finish_oom(written);
+                }
                 self.chunks.push_back(v);
                 self.len = self.len.saturating_add(take);
+                written = written.saturating_add(take);
                 data = &data[take..];
             } else if let Some(back) = self.chunks.back_mut() {
+                if let Some(rem) = fail_after_allocs.as_deref_mut() {
+                    if *rem == 0 {
+                        return finish_oom(written);
+                    }
+                    *rem -= 1;
+                }
                 let room = STREAM_CHUNK_MAX - back.len();
                 let take = data.len().min(room);
-                back.try_reserve_exact(take)
-                    .map_err(|_| SocketError::WouldBlock)?;
+                if back.try_reserve_exact(take).is_err() {
+                    return finish_oom(written);
+                }
                 back.extend_from_slice(&data[..take]);
                 self.len = self.len.saturating_add(take);
+                written = written.saturating_add(take);
                 data = &data[take..];
             }
         }
-        Ok(())
+        Ok(written)
     }
 
     fn peek_into(&self, dst: &mut [u8]) -> usize {
@@ -390,6 +422,8 @@ pub struct LocalSocketState {
     dirty: Vec<SocketHandleId>,
     total_dgram_mem: usize,
     global_mem_waiters: BTreeMap<u64, usize>,
+    #[cfg(test)]
+    fail_next_stream_allocs: Option<usize>,
 }
 
 impl Default for LocalSocketState {
@@ -410,6 +444,8 @@ impl LocalSocketState {
             dirty: Vec::new(),
             total_dgram_mem: 0,
             global_mem_waiters: BTreeMap::new(),
+            #[cfg(test)]
+            fail_next_stream_allocs: None,
         }
     }
 
@@ -974,11 +1010,7 @@ impl LocalSocketState {
                 .sockets
                 .get_mut(&LocalSock::key_of(target_h))
                 .ok_or(SocketError::BrokenPipe)?;
-            if target.shut_rd {
-                if domain == AF_INET {
-                    // Linux TCP accepts and discards writes after peer SHUT_RD.
-                    return Ok(data.len());
-                }
+            if domain == AF_UNIX && target.shut_rd {
                 return Err(SocketError::BrokenPipe);
             }
             let avail = LOCAL_BUF_CAP.saturating_sub(target.rx_stream.len());
@@ -994,11 +1026,19 @@ impl LocalSocketState {
                 return Err(SocketError::WouldBlock);
             }
             let n = data.len().min(max_send);
-            target.rx_stream.try_extend_from_slice(&data[..n])?;
-            self.total_dgram_mem = self.total_dgram_mem.saturating_add(n);
+            #[cfg(test)]
+            let written = {
+                let mut hook = self.fail_next_stream_allocs.take();
+                target
+                    .rx_stream
+                    .try_extend_inner(&data[..n], hook.as_mut())?
+            };
+            #[cfg(not(test))]
+            let written = target.rx_stream.try_extend_from_slice(&data[..n])?;
+            self.total_dgram_mem = self.total_dgram_mem.saturating_add(written);
             self.mark_dirty(target_h);
             self.mark_dirty(handle);
-            Ok(n)
+            Ok(written)
         } else {
             // SOCK_DGRAM: AF_UNIX socketpair uses peer_handle; AF_INET uses dest or peer_addr.
             if data.len() > LOCAL_BUF_CAP {
@@ -1076,12 +1116,12 @@ impl LocalSocketState {
             let mut payload = Vec::new();
             payload
                 .try_reserve_exact(data.len())
-                .map_err(|_| SocketError::WouldBlock)?;
+                .map_err(|_| SocketError::NoBufferSpace)?;
             payload.extend_from_slice(data);
             target
                 .rx_dgram
                 .try_reserve(1)
-                .map_err(|_| SocketError::WouldBlock)?;
+                .map_err(|_| SocketError::NoBufferSpace)?;
             target.rx_bytes = target.rx_bytes.saturating_add(data.len());
             self.total_dgram_mem = self.total_dgram_mem.saturating_add(charge);
             target.rx_dgram.push_back((src_addr, payload));
@@ -1513,5 +1553,80 @@ impl LocalSocketState {
                 linger_secs: s.linger_secs,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn stream_buf_partial_commit_and_first_chunk_enobufs() {
+        let mut buf = StreamBuf::new();
+        let data: Vec<u8> = (0..8192).map(|i| (i & 0xFF) as u8).collect();
+
+        // First-chunk allocation failure returns NoBufferSpace and writes nothing.
+        let mut fail0 = 0usize;
+        assert_eq!(
+            buf.try_extend_inner(&data, Some(&mut fail0)),
+            Err(SocketError::NoBufferSpace)
+        );
+        assert_eq!(buf.len(), 0);
+        assert_eq!(buf.heap_capacity(), 0);
+
+        // Failing the second 4 KiB allocation commits exactly 4096 bytes (short write).
+        let mut fail1 = 1usize;
+        assert_eq!(buf.try_extend_inner(&data, Some(&mut fail1)), Ok(4096));
+        assert_eq!(buf.len(), 4096);
+
+        // Verify sendto-style accounting + retry of remaining 4096 yields exact 8 KiB (no dup).
+        assert_eq!(buf.try_extend_from_slice(&data[4096..]), Ok(4096));
+        assert_eq!(buf.len(), 8192);
+        let mut out = vec![0u8; 8192];
+        assert_eq!(buf.pop_into(&mut out), 8192);
+        assert_eq!(out, data);
+        assert_eq!(buf.heap_capacity(), 0);
+
+        // End-to-end via LocalSocketState::sendto:
+        let mut ls = LocalSocketState::new();
+        let (a, b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+        let sf = SendFlags {
+            dont_wait: true,
+            no_signal: false,
+        };
+        let rf = RecvFlags {
+            dont_wait: true,
+            peek: false,
+            trunc: false,
+        };
+        // First-chunk allocation failure returns NoBufferSpace with zero charge.
+        ls.fail_next_stream_allocs = Some(0);
+        assert_eq!(
+            ls.sendto(a, &data, sf, None),
+            Err(SocketError::NoBufferSpace)
+        );
+        assert_eq!(ls.total_dgram_mem, 0);
+        assert_eq!(ls.stream_rx_capacity(b), 0);
+
+        // Failing the second 4 KiB allocation returns Ok(4096), charges exactly 4096, and marks
+        // both handles dirty.
+        let _ = ls.take_dirty();
+        ls.fail_next_stream_allocs = Some(1);
+        assert_eq!(ls.sendto(a, &data, sf, None), Ok(4096));
+        assert_eq!(ls.total_dgram_mem, 4096);
+        let dirty = ls.take_dirty();
+        assert!(dirty.contains(&a) && dirty.contains(&b));
+
+        // Retrying remaining 4096 delivers exact 8 KiB with no duplicate prefix.
+        assert_eq!(ls.sendto(a, &data[4096..], sf, None), Ok(4096));
+        assert_eq!(ls.total_dgram_mem, 8192);
+        let mut rx_all = vec![0u8; 8192];
+        assert_eq!(ls.recvfrom(b, &mut rx_all, rf), Ok((8192, None)));
+        assert_eq!(rx_all, data);
+        assert_eq!(ls.total_dgram_mem, 0);
+        assert_eq!(ls.stream_rx_capacity(b), 0);
+        let _ = ls.close(a);
+        let _ = ls.close(b);
     }
 }
