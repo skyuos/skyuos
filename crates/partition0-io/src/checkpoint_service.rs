@@ -1973,9 +1973,16 @@ impl CheckpointService {
                 }
                 // Check coordinator writer_epoch first: if another writer holds a
                 // higher epoch, fence this agent instead of reconciling over it (§6.5).
-                let coord_epoch = match coordinator.get_lineage(lineage_id) {
-                    Some(snap) => snap.writer_epoch,
-                    None => continue,
+                let coord_epoch = match coordinator.fetch_lineage(lineage_id) {
+                    Ok(Some(snap)) => snap.writer_epoch,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
+                        report
+                            .agent_errors
+                            .push((agent_id, CheckpointServiceError::Coordinator(err)));
+                        continue;
+                    }
                 };
                 if coord_epoch > local_epoch {
                     if let Some(state) = self.agents.get_mut(&agent_id) {

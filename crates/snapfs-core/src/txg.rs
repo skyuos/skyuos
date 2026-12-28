@@ -1326,6 +1326,60 @@ impl Pool {
         .map(|(outcome, _)| outcome)
     }
 
+    /// Computes the pending root's `logical_blake3` without persisting or
+    /// mutating `self.objset` / `self.allocator` (used by `recv` to reject
+    /// `TargetDigestMismatch` strictly before inspecting directory objects).
+    pub(crate) fn verify_pending_logical_digest(
+        &mut self,
+        io: &mut impl BlockIo,
+        try_lz4: bool,
+        expected: [u8; 16],
+    ) -> Result<Option<[u8; 16]>, TxgError> {
+        self.check_txg_ready(io)?;
+        if !self.objset.has_dirty() {
+            let actual = self.objset.root().logical_blake3()?;
+            return Ok((actual != expected).then_some(actual));
+        }
+        let saved_objset = self.objset.clone();
+        let saved_allocator = self.allocator.clone();
+        let res = {
+            let mut ctx = CowCtx::new(
+                &self.layout,
+                self.curr_txg,
+                try_lz4,
+                io,
+                &mut self.cache,
+                &mut self.allocator,
+            );
+            self.objset.flush(&mut ctx)
+        };
+        // Always roll back preview allocations and ObjSet state.
+        let committed = match res {
+            Ok(c) => {
+                for bp in &c.allocated {
+                    if !bp.is_hole() {
+                        let _ = self.cache.invalidate(bp.offset_blocks);
+                    }
+                }
+                c
+            }
+            Err(failure) => {
+                for bp in &failure.allocated {
+                    if !bp.is_hole() {
+                        let _ = self.cache.invalidate(bp.offset_blocks);
+                    }
+                }
+                self.objset = saved_objset;
+                self.allocator = saved_allocator;
+                return Err(TxgError::ObjSet(failure.error));
+            }
+        };
+        self.objset = saved_objset;
+        self.allocator = saved_allocator;
+        let actual = committed.root.logical_blake3()?;
+        Ok((actual != expected).then_some(actual))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn commit_txg_internal<H: HoldHook>(
         &mut self,

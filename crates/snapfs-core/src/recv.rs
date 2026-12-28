@@ -207,6 +207,20 @@ pub enum RecvError {
     },
     /// Directory decode error while synchronizing restored child generations.
     Dir(crate::DirError),
+    /// Directory object exceeded the maximum safe receive buffer cap (`16 MiB`).
+    DirectoryTooLarge {
+        /// Directory object ID.
+        id: ObjectId,
+        /// Claimed byte size of the directory object.
+        size: u64,
+    },
+    /// Fallible allocation failed while buffering a directory object during `recv`.
+    DirectoryAllocFailed {
+        /// Directory object ID.
+        id: ObjectId,
+        /// Claimed byte size of the directory object.
+        size: u64,
+    },
     /// Stream framing or per-record validation error.
     Stream(StreamError),
     /// Dnode height or validation error.
@@ -292,6 +306,16 @@ impl fmt::Display for RecvError {
                 child_id.get()
             ),
             Self::Dir(err) => write!(f, "recv directory decode error: {err}"),
+            Self::DirectoryTooLarge { id, size } => write!(
+                f,
+                "directory {} size {size} exceeds recv cap ({MAX_RECV_DIR_BYTES} bytes)",
+                id.get()
+            ),
+            Self::DirectoryAllocFailed { id, size } => write!(
+                f,
+                "failed to allocate {size} bytes for directory {} during recv",
+                id.get()
+            ),
             Self::Stream(err) => write!(f, "recv stream error: {err}"),
             Self::Dnode(err) => write!(f, "recv dnode error: {err}"),
             Self::ObjSet(err) => write!(f, "recv ObjSet error: {err}"),
@@ -444,6 +468,37 @@ fn recv_stream_inner(
             return Err(err);
         }
     };
+
+    // Verify target logical digest BEFORE reading or allocating any directory
+    // object for generation alignment.
+    match pool.verify_pending_logical_digest(io, opts.try_lz4, header.target_root_logical) {
+        Ok(None) => {}
+        Ok(Some(actual)) => {
+            pool.restore_tx(snap);
+            return Err(RecvError::TargetDigestMismatch {
+                expected: header.target_root_logical,
+                actual,
+            });
+        }
+        Err(err) => {
+            let recv_err = RecvError::Txg(err);
+            if recv_err.is_io_error() {
+                pool.fail_volume();
+            } else {
+                pool.restore_tx(snap);
+            }
+            return Err(recv_err);
+        }
+    }
+
+    if let Err(err) = sync_directory_child_generations(pool, io) {
+        if err.is_io_error() {
+            pool.fail_volume();
+        } else {
+            pool.restore_tx(snap);
+        }
+        return Err(err);
+    }
 
     let has_tracker = tracker.is_some();
     let commit_outcome = match pool.commit_txg_checked(
@@ -644,8 +699,6 @@ impl RecvApplier {
 
         self.flush_writes(pool, io)?;
 
-        sync_directory_child_generations(pool, io)?;
-
         if let Some(root_dir_id) = self.opts.root_dir_id {
             set_root_dir_id(pool, io, root_dir_id)?;
         }
@@ -833,6 +886,8 @@ fn live_handle(
     Ok(ObjHandle::new(id, dnode.generation))
 }
 
+const MAX_RECV_DIR_BYTES: usize = 16 * 1024 * 1024;
+
 /// Aligns every live child dnode's `generation` field with the generation
 /// recorded in incoming `ObjectType::Directory` entries, advancing
 /// `pending_next_generation` past the maximum observed generation and rejecting
@@ -858,8 +913,19 @@ fn sync_directory_child_generations(
         }
         let dir_handle = ObjHandle::new(dir_id, dnode.generation);
         let size = usize::try_from(dnode.size)
-            .map_err(|_| RecvError::ObjSet(ObjSetError::ObjectNotFound(dir_id)))?;
-        let mut dir_bytes = Vec::with_capacity(size);
+            .ok()
+            .filter(|&n| n <= MAX_RECV_DIR_BYTES)
+            .ok_or(RecvError::DirectoryTooLarge {
+                id: dir_id,
+                size: dnode.size,
+            })?;
+        let mut dir_bytes = Vec::new();
+        dir_bytes
+            .try_reserve_exact(size)
+            .map_err(|_| RecvError::DirectoryAllocFailed {
+                id: dir_id,
+                size: dnode.size,
+            })?;
         let nblocks = dnode.size.div_ceil(BLOCK_SIZE as u64);
         for blk_idx in 0..nblocks {
             pool.read_object_block(io, dir_handle, blk_idx, &mut blk_buf)?;
@@ -2510,5 +2576,27 @@ mod tests {
             .read_object_block(&mut io, h1, 0, &mut got)
             .unwrap();
         assert_eq!(got, *old_data);
+    }
+
+    #[test]
+    fn hostile_sparse_1gib_directory_rejected_without_oom() {
+        let layout = test_layout(256);
+        let mut io = MemFaultIo::new(layout.total_blocks());
+        let mut pool = Pool::new_empty(layout, [0x77; 32], 32).unwrap();
+        let h_dir = pool
+            .alloc_object(&mut io, ObjectType::Directory, 0o040_755, 0, 0, 100)
+            .unwrap();
+        let mut dnode = pool.get_dnode_checked(&mut io, h_dir).unwrap();
+        dnode.size = 1024 * 1024 * 1024; // 1 GiB sparse directory
+        pool.update_dnode_checked(&mut io, h_dir, dnode).unwrap();
+
+        let err = sync_directory_child_generations(&mut pool, &mut io).unwrap_err();
+        assert_eq!(
+            err,
+            RecvError::DirectoryTooLarge {
+                id: h_dir.id,
+                size: 1024 * 1024 * 1024,
+            }
+        );
     }
 }

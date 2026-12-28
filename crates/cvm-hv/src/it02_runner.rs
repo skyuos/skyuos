@@ -1124,10 +1124,16 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
         p0_boot_info.net_gateway_ipv4 = IT02_NET_GATEWAY_IPV4;
         p0_boot_info.net_features = net_features;
     }
-    #[cfg(feature = "test-console")]
+    #[cfg(all(feature = "test-console", not(feature = "lx31b-large-guest")))]
     {
         p0_boot_info.ckpt_enabled = 1;
         p0_boot_info.ckpt_lineage_id = boot_info.lineage_id;
+        if net_pci.is_some() {
+            p0_boot_info.ckpt_server_ipv4 = IT02_NET_GATEWAY_IPV4;
+            p0_boot_info.ckpt_s3_port = 19443;
+            p0_boot_info.ckpt_coord_port = 19444;
+            p0_boot_info.ckpt_kms_port = 19445;
+        }
     }
     p0_boot_info.validate().expect("IT02: P0BootInfo valid");
     // SAFETY: `p0_boot_info` is `#[repr(C)]` Copy inside P0 RAM bounds.
@@ -1223,7 +1229,7 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
     let mut slice_calls: usize = 0;
     const MAX_SLICE_CALLS: usize = 32;
     #[cfg(not(feature = "lx31b-large-guest"))]
-    const MAX_TOTAL_STEPS: usize = 200_000;
+    const MAX_TOTAL_STEPS: usize = 1_000_000;
     #[cfg(all(feature = "lx31b-large-guest", not(feature = "lx32-build-guest")))]
     const MAX_TOTAL_STEPS: usize = 2_000_000;
     #[cfg(feature = "lx32-build-guest")]

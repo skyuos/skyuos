@@ -10,6 +10,7 @@
 #![cfg_attr(all(target_arch = "x86_64", target_os = "none"), no_main)]
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[allow(unexpected_cfgs)]
 mod p0_entry {
     extern crate alloc;
 
@@ -23,6 +24,7 @@ mod p0_entry {
     use core::ptr;
     use core::sync::atomic::{AtomicBool, Ordering};
 
+    use alloc::boxed::Box;
     use frame_api::{AgentArenaSlot, BounceStagingRange, FrameError, P0Frame, UntypedSliceOps};
     use hv_abi::{
         AttestationReq, BounceIoComp, BounceIoDesc, P0BootInfo, PartitionLoadSpec, PartitionOp,
@@ -30,29 +32,32 @@ mod p0_entry {
         VIRTIO_NET_RX_DATA, VIRTIO_NET_RX_RING, VIRTIO_NET_TX_DATA, VIRTIO_NET_TX_RING,
     };
     use p0_frame::{BareMetalP0Frame, RawArenaView, RawBounceStagingView};
-    #[cfg(not(feature = "test-console"))]
-    use partition0_io::TenantDekTable;
     #[cfg(feature = "test-console")]
     use partition0_io::{
         build_coord_attest_request, execute_signed_acquire_writer, prepare_acquire_writer,
-        prepare_coord_attestation_req, AttestationProtocolTag, BootIdentity, CheckpointService,
-        CheckpointServiceConfig, CoordinatorGrantSigner, CoordinatorSession, EntropySource,
+        prepare_coord_attestation_req, AttestationProtocolTag, CoordinatorGrantSigner,
         EvidencePolicy, KmsClient, MockCoordAttestationVerifier, MockCoordinator, MockKms,
-        MockObjectStore, PoolLayout, ServiceAgentConfig, TenantDekTable, TenantId,
-        TestEvidenceSigner, TestEvidenceVerifier, DEFAULT_LOG_BLOCKS,
+        MockObjectStore, PoolLayout, ServiceAgentConfig, TenantId, TestEvidenceSigner,
+        TestEvidenceVerifier, DEFAULT_LOG_BLOCKS,
     };
     use partition0_io::{
-        decode_rx_frame_into_with_mtu, desc_id_device, read_agent_exit_status, AgentId, ArpCache,
-        ArpConfig, ArpProcessOutcome, BlkBackend, BlockHarvester, ConsoleDrainer, CoordClock,
-        DemuxDestination, DeviceSplitRing, EgressPolicy, EgressRule, ForwarderConfig, GroConfig,
-        GroTable, HarvesterConfig, InboundOutcome, Ipv4Cidr, KmsClock, L3Forwarder, L4Proto,
-        NetIoKind, OutboundArpOutcome, P0NetConfig, P0NetEndpoint, P0NetError, P0NetTransport,
-        PortRange, TxPollResult, UpstreamBlkConfig, UpstreamBlkDriver, UpstreamNetConfig,
-        UpstreamNetDemux, UpstreamNetDriver, VirtioNetBackend, VirtioNetHdr, VolumeCrypto,
-        VolumeExtent, VolumeTable, WorkerContext, DEFAULT_PORT_RANGE_END, DEFAULT_PORT_RANGE_START,
-        ETH_HDR_LEN, ETH_TYPE_ARP, ETH_TYPE_IPV4, REQUIRED_UPSTREAM_BLK_FEATURES,
-        VIRTIO_NET_HDR_LEN,
+        decode_rx_frame_into_with_mtu, desc_id_device, read_agent_exit_status, seed_global_bytes,
+        seeded_crypto_provider, AgentId, ArpCache, ArpConfig, ArpProcessOutcome, AwsCredentials,
+        BlkBackend, BlockHarvester, BootIdentity, CheckpointService, CheckpointServiceConfig,
+        CheckpointServiceError, ClientDriver, ConsoleDrainer, CoordClientConfig, CoordClock,
+        Coordinator, CoordinatorClient, CoordinatorSession, DemuxDestination, DeviceSplitRing,
+        EgressPolicy, EgressRule, EntropySource, ForwarderConfig, GroConfig, GroTable,
+        HarvesterConfig, InboundOutcome, Ipv4Cidr, KmsClock, L3Forwarder, L4Proto, NetIoKind,
+        ObjectStore, OutboundArpOutcome, P0NetConfig, P0NetEndpoint, P0NetError, P0NetTransport,
+        P0TlsConfig, PortRange, S3Config, S3ObjectStore, TenantDekTable, TxPollResult,
+        UpstreamBlkConfig, UpstreamBlkDriver, UpstreamNetConfig, UpstreamNetDemux,
+        UpstreamNetDriver, VirtioNetBackend, VirtioNetHdr, VolumeCrypto, VolumeCryptoError,
+        VolumeExtent, VolumeTable, WorkerContext, WorkerTickHook, DEFAULT_PORT_RANGE_END,
+        DEFAULT_PORT_RANGE_START, ETH_HDR_LEN, ETH_TYPE_ARP, ETH_TYPE_IPV4,
+        REQUIRED_UPSTREAM_BLK_FEATURES, VIRTIO_NET_HDR_LEN,
     };
+    #[cfg(all(feature = "test-console", it06b_has_test_ca))]
+    use partition0_io::{AttestationEvidence, CoordAttestError, CoordEvidenceProvider};
 
     // Track linker script as a build input so edits trigger a rebuild and relink.
     const _: &str = include_str!("../../p0-kernel.ld");
@@ -497,62 +502,323 @@ mod p0_entry {
 
     const MAX_P0_NET_QUEUE: usize = 64;
     const MAX_P0_NET_QUEUE_BYTES: usize = 256 * 1024;
+    /// S3 and Coordinator use disjoint ephemeral ports strictly above
+    /// `DEFAULT_PORT_RANGE_END` (`60_000`) so agent NAPT replies never collide.
+    const S3_EPHEMERAL_PORT_START: u16 = 60_001;
+    const S3_EPHEMERAL_PORT_END: u16 = 62_767;
+    const COORD_EPHEMERAL_PORT_START: u16 = 62_768;
+    const COORD_EPHEMERAL_PORT_END: u16 = 65_535;
+    /// Bounded P0 staged ciphertext limit so staging fits comfortably in P0's heap.
+    #[cfg_attr(not(feature = "test-console"), allow(dead_code))]
+    const P0_MAX_STAGED_BYTES: usize = 2 * 1024 * 1024;
+    /// Default wall-clock Unix epoch floor for TLS certificate validity.
+    const DEFAULT_NOW_UNIX_SECS: u64 = 1_766_800_000;
 
-    /// Bounded shared-queue L2 transport bridging `P0NetEndpoint` (`smoltcp` +
-    /// `rustls`) to `NetRuntime`'s `UpstreamNetDemux` over upstream `virtio-net`.
-    struct BareMetalP0NetTransport {
-        rx: VecDeque<Vec<u8>>,
-        rx_bytes: usize,
-        tx: VecDeque<Vec<u8>>,
-        tx_bytes: usize,
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum NetClientKind {
+        S3,
+        Coord,
     }
 
-    impl BareMetalP0NetTransport {
-        const fn new() -> Self {
-            Self {
-                rx: VecDeque::new(),
-                rx_bytes: 0,
-                tx: VecDeque::new(),
-                tx_bytes: 0,
+    struct NetHub {
+        frame: *mut BareMetalP0Frame<'static>,
+        queues: *mut BounceDemuxQueues,
+        net_rt: *mut NetRuntime,
+        agent_arena_va: u64,
+        agent_arena_len: usize,
+        now_unix_base: u64,
+        pumping: bool,
+    }
+
+    struct NetHubCell(core::cell::UnsafeCell<NetHub>);
+    // SAFETY: `p0-kernel` executes strictly on a single vCPU core.
+    unsafe impl Sync for NetHubCell {}
+
+    static NET_HUB: NetHubCell = NetHubCell(core::cell::UnsafeCell::new(NetHub {
+        frame: ptr::null_mut(),
+        queues: ptr::null_mut(),
+        net_rt: ptr::null_mut(),
+        agent_arena_va: 0,
+        agent_arena_len: 0,
+        now_unix_base: DEFAULT_NOW_UNIX_SECS,
+        pumping: false,
+    }));
+
+    struct NetHubGuard;
+    impl NetHubGuard {
+        unsafe fn enter(
+            frame: &mut BareMetalP0Frame<'_>,
+            queues: &mut BounceDemuxQueues,
+            net_rt: &mut NetRuntime,
+            agent_arena_va: u64,
+            agent_arena_len: usize,
+            now_unix_base: u64,
+        ) -> Self {
+            let hub = &mut *NET_HUB.0.get();
+            hub.frame = core::mem::transmute::<
+                *mut BareMetalP0Frame<'_>,
+                *mut BareMetalP0Frame<'static>,
+            >(frame as *mut _);
+            hub.queues = queues as *mut _;
+            hub.net_rt = net_rt as *mut _;
+            hub.agent_arena_va = agent_arena_va;
+            hub.agent_arena_len = agent_arena_len;
+            hub.now_unix_base = now_unix_base;
+            Self
+        }
+    }
+    impl Drop for NetHubGuard {
+        fn drop(&mut self) {
+            // SAFETY: single-vCPU P0 clears pointers before borrowed locals expire.
+            unsafe {
+                let hub = &mut *NET_HUB.0.get();
+                hub.frame = ptr::null_mut();
+                hub.queues = ptr::null_mut();
+                hub.net_rt = ptr::null_mut();
+                hub.pumping = false;
             }
         }
+    }
 
-        fn push_rx(&mut self, frame: &[u8]) {
-            if self.rx.len() >= MAX_P0_NET_QUEUE
-                || self.rx_bytes.saturating_add(frame.len()) > MAX_P0_NET_QUEUE_BYTES
-            {
+    fn hub_pump_nic() {
+        // SAFETY: single-vCPU P0; `pumping` prevents re-entrancy.
+        unsafe {
+            let hub = &mut *NET_HUB.0.get();
+            if hub.pumping || hub.frame.is_null() || hub.queues.is_null() || hub.net_rt.is_null() {
                 return;
             }
-            self.rx_bytes += frame.len();
-            self.rx.push_back(frame.to_vec());
-        }
-
-        fn pop_tx(&mut self) -> Option<Vec<u8>> {
-            let f = self.tx.pop_front()?;
-            self.tx_bytes = self.tx_bytes.saturating_sub(f.len());
-            Some(f)
+            hub.pumping = true;
+            let frame = &mut *hub.frame;
+            let queues = &mut *hub.queues;
+            let net_rt = &mut *hub.net_rt;
+            net_rt.pump(frame, queues, hub.agent_arena_va, hub.agent_arena_len);
+            hub.pumping = false;
         }
     }
 
-    impl P0NetTransport for BareMetalP0NetTransport {
-        fn send_frame(&mut self, frame: &[u8]) -> Result<bool, P0NetError> {
-            if self.tx.len() >= MAX_P0_NET_QUEUE
-                || self.tx_bytes.saturating_add(frame.len()) > MAX_P0_NET_QUEUE_BYTES
-            {
-                return Ok(false);
+    fn hub_now_ns() -> u64 {
+        // SAFETY: single-vCPU P0.
+        unsafe {
+            let hub = &mut *NET_HUB.0.get();
+            if hub.frame.is_null() {
+                0
+            } else {
+                (*hub.frame).monotonic_ns()
             }
-            self.tx_bytes += frame.len();
-            self.tx.push_back(frame.to_vec());
-            Ok(true)
+        }
+    }
+
+    fn hub_now_unix_secs() -> u64 {
+        // SAFETY: single-vCPU P0.
+        unsafe {
+            let hub = &mut *NET_HUB.0.get();
+            let mono = if hub.frame.is_null() {
+                0
+            } else {
+                (*hub.frame).monotonic_ns()
+            };
+            hub.now_unix_base.saturating_add(mono / 1_000_000_000)
+        }
+    }
+
+    fn hub_poll_or_halt() {
+        // SAFETY: single-vCPU P0.
+        unsafe {
+            let hub = &mut *NET_HUB.0.get();
+            if !hub.frame.is_null() {
+                (*hub.frame).poll_or_halt();
+            }
+        }
+    }
+
+    /// Bounded shared-NIC L2 transport bridging `S3ObjectStore` and
+    /// `CoordinatorClient` directly to `NetRuntime` over QEMU `virtio-net-pci`.
+    #[derive(Clone, Copy)]
+    struct SharedVirtioNetTransport(NetClientKind);
+
+    impl P0NetTransport for SharedVirtioNetTransport {
+        fn send_frame(&mut self, eth_frame: &[u8]) -> Result<bool, P0NetError> {
+            // SAFETY: single-vCPU P0; active only while `NetHubGuard` is live.
+            unsafe {
+                let hub = &mut *NET_HUB.0.get();
+                if hub.frame.is_null() || hub.queues.is_null() || hub.net_rt.is_null() {
+                    return Ok(false);
+                }
+                let net_rt = &mut *hub.net_rt;
+                if net_rt.tx_queue.len() >= MAX_P0_NET_QUEUE
+                    || net_rt.tx_queue_bytes.saturating_add(eth_frame.len())
+                        > MAX_P0_NET_QUEUE_BYTES
+                {
+                    return Ok(false);
+                }
+                net_rt.enqueue_tx(PendingTxItem::RawEth(eth_frame.to_vec()));
+                net_rt.flush_tx_queue(&mut *hub.frame, &mut *hub.queues);
+                Ok(true)
+            }
         }
 
         fn recv_frame(&mut self) -> Result<Option<Vec<u8>>, P0NetError> {
-            let Some(f) = self.rx.pop_front() else {
-                return Ok(None);
+            // Check local queue first; if empty, pump `virtio-net-pci` once.
+            // SAFETY: single-vCPU P0.
+            let first = unsafe {
+                let hub = &mut *NET_HUB.0.get();
+                if hub.net_rt.is_null() {
+                    return Ok(None);
+                }
+                (*hub.net_rt).pop_client_rx(self.0)
             };
-            self.rx_bytes = self.rx_bytes.saturating_sub(f.len());
-            Ok(Some(f))
+            if first.is_some() {
+                return Ok(first);
+            }
+            hub_pump_nic();
+            let second = unsafe {
+                let hub = &mut *NET_HUB.0.get();
+                if hub.net_rt.is_null() {
+                    return Ok(None);
+                }
+                (*hub.net_rt).pop_client_rx(self.0)
+            };
+            Ok(second)
         }
+    }
+
+    struct BareMetalS3Driver;
+    impl ClientDriver<SharedVirtioNetTransport> for BareMetalS3Driver {
+        fn now_ns(&mut self) -> u64 {
+            hub_now_ns()
+        }
+        fn now_unix_secs(&mut self) -> u64 {
+            hub_now_unix_secs()
+        }
+        fn step(
+            &mut self,
+            _endpoint: &mut P0NetEndpoint<SharedVirtioNetTransport>,
+            _now_ns: u64,
+            _now_unix_secs: u64,
+        ) {
+            hub_pump_nic();
+            hub_poll_or_halt();
+        }
+        fn request_timeout_ns(&self) -> u64 {
+            15_000_000_000
+        }
+    }
+
+    struct BareMetalCoordClock;
+    impl CoordClock for BareMetalCoordClock {
+        fn now_ns(&mut self) -> u64 {
+            hub_now_ns()
+        }
+        fn now_unix_secs(&mut self) -> u64 {
+            hub_now_unix_secs()
+        }
+        fn wait_ns(&mut self, _ns: u64) {
+            hub_pump_nic();
+            hub_poll_or_halt();
+        }
+    }
+
+    /// Minimal `P0Rng` seeded from hardware `RDRAND` (with deterministic fallback
+    /// strictly inside `test-console` builds when TCG lacks `RDRAND`).
+    struct P0Rng(u64);
+    impl P0Rng {
+        fn from_hw_or_fallback(fallback: u64) -> Option<Self> {
+            if let Some(b) = rdrand_seed() {
+                let v = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                if v != 0 {
+                    return Some(Self(v));
+                }
+            }
+            #[cfg(feature = "test-console")]
+            {
+                return Some(Self(fallback));
+            }
+            #[cfg(not(feature = "test-console"))]
+            {
+                let _ = fallback;
+                None
+            }
+        }
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+    impl EntropySource for P0Rng {
+        fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), partition0_io::IdentityError> {
+            for chunk in dest.chunks_mut(8) {
+                let b = self.next_u64().to_le_bytes();
+                let n = chunk.len();
+                chunk.copy_from_slice(&b[..n]);
+            }
+            Ok(())
+        }
+    }
+
+    /// Returns the base Unix timestamp for TLS certificate verification.
+    #[cfg(all(feature = "test-console", it06b_has_test_ca))]
+    fn it06b_now_unix_secs() -> u64 {
+        let s = env!("IT06B_NOW_UNIX_SECS");
+        let mut acc: u64 = 0;
+        for b in s.bytes() {
+            if b.is_ascii_digit() {
+                acc = acc.saturating_mul(10).saturating_add(u64::from(b - b'0'));
+            }
+        }
+        if acc >= DEFAULT_NOW_UNIX_SECS {
+            acc
+        } else {
+            DEFAULT_NOW_UNIX_SECS
+        }
+    }
+
+    #[cfg(not(all(feature = "test-console", it06b_has_test_ca)))]
+    const fn it06b_now_unix_secs() -> u64 {
+        DEFAULT_NOW_UNIX_SECS
+    }
+
+    enum P0StoreBackend {
+        S3(Box<S3ObjectStore<SharedVirtioNetTransport, BareMetalS3Driver>>),
+        #[cfg(feature = "test-console")]
+        Mock(MockObjectStore),
+    }
+    impl P0StoreBackend {
+        fn as_dyn_mut(&mut self) -> &mut dyn ObjectStore {
+            match self {
+                Self::S3(s) => &mut **s,
+                #[cfg(feature = "test-console")]
+                Self::Mock(m) => m,
+            }
+        }
+    }
+
+    enum P0CoordBackend {
+        Tls(Box<CoordinatorClient<SharedVirtioNetTransport, BareMetalCoordClock>>),
+        #[cfg(feature = "test-console")]
+        Mock(MockCoordinator),
+    }
+    impl P0CoordBackend {
+        fn as_dyn_mut(&mut self) -> &mut dyn Coordinator {
+            match self {
+                Self::Tls(c) => &mut **c,
+                #[cfg(feature = "test-console")]
+                Self::Mock(m) => m,
+            }
+        }
+    }
+
+    struct P0CheckpointRuntime {
+        service: CheckpointService,
+        store: P0StoreBackend,
+        coordinator: P0CoordBackend,
+        coord_session: Option<CoordinatorSession>,
+        rng: P0Rng,
+        is_networked: bool,
+        pinned_once: bool,
     }
 
     /// Hardware `RDRAND` seed helper for `P0NetConfig`; returns `None` if any
@@ -615,7 +881,12 @@ mod p0_entry {
         driver: UpstreamNetDriver,
         gro: GroTable,
         demux: Option<UpstreamNetDemux>,
-        p0_endpoint: Option<P0NetEndpoint<BareMetalP0NetTransport>>,
+        s3_port: u16,
+        coord_port: u16,
+        s3_rx: VecDeque<Vec<u8>>,
+        s3_rx_bytes: usize,
+        coord_rx: VecDeque<Vec<u8>>,
+        coord_rx_bytes: usize,
         local_mac: [u8; 6],
         rx_slot_busy: [bool; NET_RX_SLOTS],
         rx_slot_req: [u64; NET_RX_SLOTS],
@@ -627,6 +898,66 @@ mod p0_entry {
     }
 
     impl NetRuntime {
+        fn push_queue(q: &mut VecDeque<Vec<u8>>, bytes: &mut usize, eth: &[u8]) {
+            if q.len() >= MAX_P0_NET_QUEUE
+                || bytes.saturating_add(eth.len()) > MAX_P0_NET_QUEUE_BYTES
+            {
+                return;
+            }
+            *bytes += eth.len();
+            q.push_back(eth.to_vec());
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn push_p0_rx_split(
+            s3_port: u16,
+            coord_port: u16,
+            s3_rx: &mut VecDeque<Vec<u8>>,
+            s3_rx_bytes: &mut usize,
+            coord_rx: &mut VecDeque<Vec<u8>>,
+            coord_rx_bytes: &mut usize,
+            eth: &[u8],
+            is_arp: bool,
+        ) {
+            if is_arp {
+                if s3_port != 0 {
+                    Self::push_queue(s3_rx, s3_rx_bytes, eth);
+                }
+                if coord_port != 0 {
+                    Self::push_queue(coord_rx, coord_rx_bytes, eth);
+                }
+                return;
+            }
+            if eth.len() < ETH_HDR_LEN + 20 {
+                return;
+            }
+            let ethertype = u16::from_be_bytes([eth[12], eth[13]]);
+            if ethertype != ETH_TYPE_IPV4 {
+                return;
+            }
+            let ihl = usize::from(eth[14] & 0x0f) * 4;
+            let proto = eth[23];
+            if proto != 6 || ihl < 20 || eth.len() < ETH_HDR_LEN + ihl + 4 {
+                return;
+            }
+            let src_port = u16::from_be_bytes([eth[14 + ihl], eth[14 + ihl + 1]]);
+            if s3_port != 0 && src_port == s3_port {
+                Self::push_queue(s3_rx, s3_rx_bytes, eth);
+            } else if coord_port != 0 && src_port == coord_port {
+                Self::push_queue(coord_rx, coord_rx_bytes, eth);
+            }
+        }
+
+        fn pop_client_rx(&mut self, kind: NetClientKind) -> Option<Vec<u8>> {
+            let (q, bytes) = match kind {
+                NetClientKind::S3 => (&mut self.s3_rx, &mut self.s3_rx_bytes),
+                NetClientKind::Coord => (&mut self.coord_rx, &mut self.coord_rx_bytes),
+            };
+            let f = q.pop_front()?;
+            *bytes = bytes.saturating_sub(f.len());
+            Some(f)
+        }
+
         fn new(info: &P0BootInfo) -> Option<Self> {
             let ext_mtu = info.net_ext_mtu;
             let ext_mss = ext_mtu.checked_sub(40)?;
@@ -670,31 +1001,22 @@ mod p0_entry {
             let driver = UpstreamNetDriver::attach(drv_cfg).ok()?;
             let gro = GroTable::new(GroConfig::new(ext_mss).with_ext_mtu(ext_mtu)).ok()?;
 
-            let (demux, p0_endpoint) = if info.ckpt_enabled != 0 {
-                let d = UpstreamNetDemux::new(
-                    info.net_mac,
-                    info.net_ipv4,
-                    Some(info.net_gateway_ipv4),
-                    Some(info.net_mac),
-                    Some(info.net_ipv4),
+            let demux = if info.ckpt_enabled != 0 {
+                Some(
+                    UpstreamNetDemux::new(
+                        info.net_mac,
+                        info.net_ipv4,
+                        Some(info.net_gateway_ipv4),
+                        Some(info.net_mac),
+                        Some(info.net_ipv4),
+                    )
+                    .with_agent_napt_ports(PortRange::new(
+                        DEFAULT_PORT_RANGE_START,
+                        DEFAULT_PORT_RANGE_END,
+                    )?),
                 )
-                .with_agent_napt_ports(PortRange::new(
-                    DEFAULT_PORT_RANGE_START,
-                    DEFAULT_PORT_RANGE_END,
-                )?);
-                let seed = rdrand_seed()?;
-                let net_cfg = P0NetConfig::new(
-                    info.net_mac,
-                    info.net_ipv4,
-                    info.net_prefix_len,
-                    info.net_gateway_ipv4,
-                    seed,
-                )
-                .ok()?;
-                let ep = P0NetEndpoint::new(net_cfg, BareMetalP0NetTransport::new()).ok()?;
-                (Some(d), Some(ep))
             } else {
-                (None, None)
+                None
             };
 
             Some(Self {
@@ -704,7 +1026,12 @@ mod p0_entry {
                 driver,
                 gro,
                 demux,
-                p0_endpoint,
+                s3_port: info.ckpt_s3_port,
+                coord_port: info.ckpt_coord_port,
+                s3_rx: VecDeque::new(),
+                s3_rx_bytes: 0,
+                coord_rx: VecDeque::new(),
+                coord_rx_bytes: 0,
                 local_mac: info.net_mac,
                 rx_slot_busy: [false; NET_RX_SLOTS],
                 rx_slot_req: [0; NET_RX_SLOTS],
@@ -884,21 +1211,6 @@ mod p0_entry {
                 }
             }
 
-            // 1b. Poll Partition 0's own TLS/TCP stack (when checkpoint runtime is enabled).
-            let mut p0_tx = Vec::new();
-            if let Some(ref mut ep) = self.p0_endpoint {
-                let _ = ep.poll(now_ns, now_ns / 1_000_000_000);
-                for _ in 0..16 {
-                    let Some(frame_bytes) = ep.transport_mut().pop_tx() else {
-                        break;
-                    };
-                    p0_tx.push(frame_bytes);
-                }
-            }
-            for frame_bytes in p0_tx {
-                self.enqueue_tx(PendingTxItem::RawEth(frame_bytes));
-            }
-
             // 2. Submit any pending outbound TX item if TX staging slot is free.
             let _ = self.driver.drain_pending(&mut DemuxFrame {
                 inner: frame,
@@ -952,15 +1264,29 @@ mod p0_entry {
                         let route_to_agent = if let Some(ref demux) = self.demux {
                             match demux.demux_frame(eth) {
                                 DemuxDestination::Partition0 => {
-                                    if let Some(ref mut ep) = self.p0_endpoint {
-                                        ep.transport_mut().push_rx(eth);
-                                    }
+                                    Self::push_p0_rx_split(
+                                        self.s3_port,
+                                        self.coord_port,
+                                        &mut self.s3_rx,
+                                        &mut self.s3_rx_bytes,
+                                        &mut self.coord_rx,
+                                        &mut self.coord_rx_bytes,
+                                        eth,
+                                        false,
+                                    );
                                     false
                                 }
                                 DemuxDestination::BothArp => {
-                                    if let Some(ref mut ep) = self.p0_endpoint {
-                                        ep.transport_mut().push_rx(eth);
-                                    }
+                                    Self::push_p0_rx_split(
+                                        self.s3_port,
+                                        self.coord_port,
+                                        &mut self.s3_rx,
+                                        &mut self.s3_rx_bytes,
+                                        &mut self.coord_rx,
+                                        &mut self.coord_rx_bytes,
+                                        eth,
+                                        true,
+                                    );
                                     true
                                 }
                                 DemuxDestination::AgentForwarder => true,
@@ -1020,21 +1346,6 @@ mod p0_entry {
                         }
                     }
                 }
-            }
-
-            // 3b. Re-poll P0NetEndpoint after feeding newly received frames.
-            let mut p0_tx = Vec::new();
-            if let Some(ref mut ep) = self.p0_endpoint {
-                let _ = ep.poll(now_ns, now_ns / 1_000_000_000);
-                for _ in 0..16 {
-                    let Some(frame_bytes) = ep.transport_mut().pop_tx() else {
-                        break;
-                    };
-                    p0_tx.push(frame_bytes);
-                }
-            }
-            for frame_bytes in p0_tx {
-                self.enqueue_tx(PendingTxItem::RawEth(frame_bytes));
             }
 
             for pkt in self.gro.flush_all() {
@@ -1104,350 +1415,14 @@ mod p0_entry {
 
         emit_p0_msg(&mut frame, b"p0-kernel: booted\n");
 
-        #[cfg(feature = "test-console")]
-        struct P0TestRng(u64);
-        #[cfg(feature = "test-console")]
-        impl P0TestRng {
-            fn next_u64(&mut self) -> u64 {
-                let mut x = self.0;
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                self.0 = x;
-                x
-            }
-        }
-        #[cfg(feature = "test-console")]
-        impl EntropySource for P0TestRng {
-            fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), partition0_io::IdentityError> {
-                for chunk in dest.chunks_mut(8) {
-                    let b = self.next_u64().to_le_bytes();
-                    let n = chunk.len();
-                    chunk.copy_from_slice(&b[..n]);
-                }
-                Ok(())
-            }
-        }
-
         // Configure IO07 VolumeCrypto unified on TenantDekTable in BOTH builds:
         // - `test-console`: bootstraps `info.fixture_dek` through real `MockKms::release_deks_hpke`
         //   -> `KmsSession::unwrap_into_table` -> `CheckpointService::install_kms_deks`.
         // - Confidential builds: NEVER read `info.fixture_dek` and start fail-closed with an
         //   empty `TenantDekTable` until attested KMS DEK release completes (`IT07b`/`IT08b`).
-        #[cfg_attr(not(feature = "test-console"), allow(unused_mut))]
-        let mut crypto = VolumeCrypto::new(TenantDekTable::new());
+        let crypto = VolumeCrypto::new(TenantDekTable::new());
         let mut ctx = WorkerContext::new(info.worker_id, vec![1u16])
             .unwrap_or_else(|_| halt_with_frame(&mut frame));
-
-        #[cfg(feature = "test-console")]
-        struct It02CheckpointRuntime {
-            service: CheckpointService,
-            store: MockObjectStore,
-            coordinator: MockCoordinator,
-            coord_session: CoordinatorSession,
-            rng: P0TestRng,
-            pinned_once: bool,
-        }
-
-        #[cfg(feature = "test-console")]
-        let mut ckpt_rt: Option<It02CheckpointRuntime> = {
-            let seed = rdrand_seed()
-                .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
-                .filter(|&v| v != 0)
-                .unwrap_or(0x534B_5955_4954_3032);
-            let mut rng = P0TestRng(seed);
-            let identity = BootIdentity::generate(&mut rng).unwrap_or_else(|e| {
-                emit_p0_fmt(
-                    &mut frame,
-                    format_args!("p0-kernel: BootIdentity err: {e:?}\n"),
-                );
-                halt_with_frame(&mut frame);
-            });
-            let evidence_signer = TestEvidenceSigner::generate(&mut rng).unwrap_or_else(|e| {
-                emit_p0_fmt(
-                    &mut frame,
-                    format_args!("p0-kernel: ev signer err: {e:?}\n"),
-                );
-                halt_with_frame(&mut frame);
-            });
-            let grant_signer = CoordinatorGrantSigner::generate(&mut rng).unwrap_or_else(|e| {
-                emit_p0_fmt(
-                    &mut frame,
-                    format_args!("p0-kernel: grant signer err: {e:?}\n"),
-                );
-                halt_with_frame(&mut frame);
-            });
-            let launch_digest = [0x42u8; 48];
-            let mut kms = MockKms::new(
-                TestEvidenceVerifier::new(
-                    *evidence_signer.public_key(),
-                    EvidencePolicy {
-                        expected_domain_tag: AttestationProtocolTag::P0KmsV1,
-                        expected_launch_digest: launch_digest,
-                        min_tcb_version: 2,
-                    },
-                )
-                .unwrap_or_else(|e| {
-                    emit_p0_fmt(&mut frame, format_args!("p0-kernel: kms ver err: {e:?}\n"));
-                    halt_with_frame(&mut frame);
-                }),
-                *grant_signer.public_key(),
-            )
-            .unwrap_or_else(|e| {
-                emit_p0_fmt(&mut frame, format_args!("p0-kernel: kms new err: {e:?}\n"));
-                halt_with_frame(&mut frame);
-            });
-            let mut coord_verifier = MockCoordAttestationVerifier::new(
-                TestEvidenceVerifier::new(
-                    *evidence_signer.public_key(),
-                    EvidencePolicy {
-                        expected_domain_tag: AttestationProtocolTag::P0CoordV1,
-                        expected_launch_digest: launch_digest,
-                        min_tcb_version: 2,
-                    },
-                )
-                .unwrap_or_else(|e| {
-                    emit_p0_fmt(&mut frame, format_args!("p0-kernel: cv ver err: {e:?}\n"));
-                    halt_with_frame(&mut frame);
-                }),
-            )
-            .unwrap_or_else(|e| {
-                emit_p0_fmt(&mut frame, format_args!("p0-kernel: cv new err: {e:?}\n"));
-                halt_with_frame(&mut frame);
-            });
-            if kms
-                .seed_dek("tenant-it02", "dek-v1", info.fixture_dek)
-                .is_err()
-            {
-                emit_p0_msg(&mut frame, b"p0-kernel: invalid fixture DEK\n");
-                halt_with_frame(&mut frame);
-            }
-            let mut service = CheckpointService::from_identity(
-                CheckpointServiceConfig::with_tick_interval_ms(10).unwrap_or_else(|e| {
-                    emit_p0_fmt(&mut frame, format_args!("p0-kernel: svc cfg err: {e:?}\n"));
-                    halt_with_frame(&mut frame);
-                }),
-                &identity,
-            )
-            .unwrap_or_else(|e| {
-                emit_p0_fmt(&mut frame, format_args!("p0-kernel: svc new err: {e:?}\n"));
-                halt_with_frame(&mut frame);
-            });
-
-            // 1. KMS HPKE release into shared TenantDekTable.
-            let now_ns = frame.monotonic_ns();
-            let kms_exp = [0xA1u8; 32];
-            let kms_nonce = kms
-                .issue_nonce(&mut rng, now_ns, 60_000_000_000)
-                .unwrap_or_else(|e| {
-                    emit_p0_fmt(
-                        &mut frame,
-                        format_args!("p0-kernel: kms nonce err: {e:?}\n"),
-                    );
-                    halt_with_frame(&mut frame);
-                });
-            let mut kms_session = KmsClient::new(&identity).start_session(kms_nonce.nonce, kms_exp);
-            let kms_rd = kms_session.report_data().unwrap_or_else(|e| {
-                emit_p0_fmt(&mut frame, format_args!("p0-kernel: kms rd err: {e:?}\n"));
-                halt_with_frame(&mut frame);
-            });
-            let kms_ev = evidence_signer
-                .sign_evidence(
-                    AttestationProtocolTag::P0KmsV1,
-                    launch_digest,
-                    2,
-                    false,
-                    false,
-                    kms_rd,
-                )
-                .unwrap_or_else(|e| {
-                    emit_p0_fmt(&mut frame, format_args!("p0-kernel: kms ev err: {e:?}\n"));
-                    halt_with_frame(&mut frame);
-                });
-            let tenants = vec![alloc::string::String::from("tenant-it02")];
-            let grant = grant_signer
-                .sign_grant(
-                    [0x19u8; 16],
-                    tenants.clone(),
-                    vec![],
-                    *identity.hpke_recipient().public_key(),
-                    *identity.signing_key().public_key(),
-                    now_ns,
-                    now_ns.saturating_add(60_000_000_000),
-                )
-                .unwrap_or_else(|e| {
-                    emit_p0_fmt(&mut frame, format_args!("p0-kernel: grant err: {e:?}\n"));
-                    halt_with_frame(&mut frame);
-                });
-            let rel_req = kms_session
-                .build_release_request(kms_ev, tenants, Some(grant))
-                .unwrap_or_else(|e| {
-                    emit_p0_fmt(
-                        &mut frame,
-                        format_args!("p0-kernel: build_release err: {e:?}\n"),
-                    );
-                    halt_with_frame(&mut frame);
-                });
-            let envelopes = kms
-                .release_deks_hpke(&rel_req, &kms_exp, now_ns, &mut rng)
-                .unwrap_or_else(|e| {
-                    emit_p0_fmt(
-                        &mut frame,
-                        format_args!("p0-kernel: release_hpke err: {e:?}\n"),
-                    );
-                    halt_with_frame(&mut frame);
-                });
-            if let Err(e) =
-                service.install_kms_deks(&mut crypto, &mut kms_session, &envelopes, false)
-            {
-                emit_p0_fmt(
-                    &mut frame,
-                    format_args!("p0-kernel: KMS HPKE DEK install err: {e:?}\n"),
-                );
-                halt_with_frame(&mut frame);
-            }
-            emit_p0_msg(&mut frame, b"p0-kernel: KMS HPKE DEK installed\n");
-
-            if info.ckpt_enabled != 0 {
-                // 2. Coordinator attestation & writer lease acquisition.
-                let coord_exp = [0xA2u8; 32];
-                let coord_nonce = coord_verifier
-                    .issue_nonce(&mut rng, now_ns, 60_000_000_000)
-                    .unwrap_or_else(|e| {
-                        emit_p0_fmt(
-                            &mut frame,
-                            format_args!("p0-kernel: coord nonce err: {e:?}\n"),
-                        );
-                        halt_with_frame(&mut frame);
-                    });
-                let att_req =
-                    prepare_coord_attestation_req(&identity, coord_nonce.nonce, coord_exp)
-                        .unwrap_or_else(|e| {
-                            emit_p0_fmt(
-                                &mut frame,
-                                format_args!("p0-kernel: att_req err: {e:?}\n"),
-                            );
-                            halt_with_frame(&mut frame);
-                        });
-                let coord_rd = identity
-                    .report_data(
-                        AttestationProtocolTag::P0CoordV1,
-                        &att_req.nonce,
-                        &att_req.tls_exporter,
-                    )
-                    .unwrap_or_else(|e| {
-                        emit_p0_fmt(&mut frame, format_args!("p0-kernel: coord rd err: {e:?}\n"));
-                        halt_with_frame(&mut frame);
-                    });
-                let coord_ev = evidence_signer
-                    .sign_evidence(
-                        AttestationProtocolTag::P0CoordV1,
-                        launch_digest,
-                        2,
-                        false,
-                        false,
-                        coord_rd,
-                    )
-                    .unwrap_or_else(|e| {
-                        emit_p0_fmt(&mut frame, format_args!("p0-kernel: coord ev err: {e:?}\n"));
-                        halt_with_frame(&mut frame);
-                    });
-                let coord_req =
-                    build_coord_attest_request(&identity, coord_nonce.nonce, &coord_exp, coord_ev)
-                        .unwrap_or_else(|e| {
-                            emit_p0_fmt(
-                                &mut frame,
-                                format_args!("p0-kernel: coord_req err: {e:?}\n"),
-                            );
-                            halt_with_frame(&mut frame);
-                        });
-                let coord_session = coord_verifier
-                    .verify_and_open_session(&coord_req, &coord_exp, now_ns)
-                    .unwrap_or_else(|e| {
-                        emit_p0_fmt(
-                            &mut frame,
-                            format_args!("p0-kernel: coord_session err: {e:?}\n"),
-                        );
-                        halt_with_frame(&mut frame);
-                    });
-                let mut coordinator = MockCoordinator::new();
-                let mut lease_nonce = [0u8; 32];
-                let _ = rng.fill_bytes(&mut lease_nonce);
-                let prep = prepare_acquire_writer(
-                    &mut coordinator,
-                    identity.signing_key(),
-                    info.ckpt_lineage_id,
-                    None,
-                    lease_nonce,
-                )
-                .unwrap_or_else(|e| {
-                    emit_p0_fmt(
-                        &mut frame,
-                        format_args!("p0-kernel: prep_acquire err: {e:?}\n"),
-                    );
-                    halt_with_frame(&mut frame);
-                });
-                let lease = execute_signed_acquire_writer(
-                    &mut coordinator,
-                    &prep.signed_request,
-                    coord_session.instance_key(),
-                    &lease_nonce,
-                    prep.head_seq(),
-                    prep.origin(),
-                )
-                .unwrap_or_else(|e| {
-                    emit_p0_fmt(
-                        &mut frame,
-                        format_args!("p0-kernel: exec_acquire err: {e:?}\n"),
-                    );
-                    halt_with_frame(&mut frame);
-                });
-                let layout = PoolLayout::new(info.blk_capacity_sectors / 8, DEFAULT_LOG_BLOCKS)
-                    .unwrap_or_else(|e| {
-                        emit_p0_fmt(&mut frame, format_args!("p0-kernel: layout err: {e:?}\n"));
-                        halt_with_frame(&mut frame);
-                    });
-                let tenant =
-                    TenantId::new("tenant-it02").unwrap_or_else(|_| halt_with_frame(&mut frame));
-                let agent_cfg = ServiceAgentConfig::new(
-                    AgentId(1),
-                    tenant,
-                    info.ckpt_lineage_id,
-                    info.blk_volume_id,
-                    layout,
-                    "tenants/it02/agent-1",
-                    "tenants/it02/manifests",
-                    lease.writer_epoch(),
-                )
-                .unwrap_or_else(|e| {
-                    emit_p0_fmt(
-                        &mut frame,
-                        format_args!("p0-kernel: agent_cfg err: {e:?}\n"),
-                    );
-                    halt_with_frame(&mut frame);
-                });
-                if let Err(e) = service.register_agent(&ctx, &mut crypto, agent_cfg) {
-                    emit_p0_fmt(
-                        &mut frame,
-                        format_args!("p0-kernel: register_agent err: {e:?}\n"),
-                    );
-                    halt_with_frame(&mut frame);
-                }
-                emit_p0_msg(&mut frame, b"p0-kernel: CheckpointService enabled\n");
-                Some(It02CheckpointRuntime {
-                    service,
-                    store: MockObjectStore::new(),
-                    coordinator,
-                    coord_session,
-                    rng,
-                    pinned_once: false,
-                })
-            } else {
-                None
-            }
-        };
-        #[cfg(not(feature = "test-console"))]
-        let _ = info.fixture_dek;
 
         let extent = VolumeExtent::new(0, 0, info.blk_capacity_sectors)
             .unwrap_or_else(|_| halt_with_frame(&mut frame));
@@ -1498,86 +1473,578 @@ mod p0_entry {
             None
         };
 
+        let now_unix_base = it06b_now_unix_secs();
+
+        // Seed global TLS CSPRNG from hardware RDRAND (or deterministic seed strictly in test-console).
+        if let Some(hw_seed) = rdrand_seed() {
+            let _ = seed_global_bytes(&hw_seed);
+        } else {
+            #[cfg(feature = "test-console")]
+            {
+                let _ = seed_global_bytes(&[0x53; 32]);
+            }
+        }
+
+        // Under `test-console`, ALWAYS install `info.fixture_dek` into the shared
+        // `TenantDekTable` via `MockKms::release_deks_hpke` -> `KmsSession::unwrap_into_table`
+        // even when `info.ckpt_enabled == 0` (`lx31b-large-guest` / `lx32-build-guest`).
+        #[cfg(feature = "test-console")]
+        let (mut rng_opt, test_bootstrap) = {
+            let Some(mut rng) = P0Rng::from_hw_or_fallback(0x534B_5955_4954_3032) else {
+                emit_p0_msg(&mut frame, b"p0-kernel: RDRAND unavailable\n");
+                halt_with_frame(&mut frame);
+            };
+            let identity = BootIdentity::generate(&mut rng).unwrap_or_else(|_| {
+                emit_p0_msg(&mut frame, b"p0-kernel: BootIdentity failed\n");
+                halt_with_frame(&mut frame);
+            });
+            let mut service = CheckpointService::from_identity(
+                CheckpointServiceConfig::with_tick_interval_ms(10)
+                    .unwrap_or_else(|_| halt_with_frame(&mut frame)),
+                &identity,
+            )
+            .unwrap_or_else(|_| halt_with_frame(&mut frame));
+            let evidence_signer = TestEvidenceSigner::generate(&mut rng)
+                .unwrap_or_else(|_| halt_with_frame(&mut frame));
+            let grant_signer = CoordinatorGrantSigner::generate(&mut rng)
+                .unwrap_or_else(|_| halt_with_frame(&mut frame));
+            let launch_digest = [0x42u8; 48];
+            let mut kms = MockKms::new(
+                TestEvidenceVerifier::new(
+                    *evidence_signer.public_key(),
+                    EvidencePolicy {
+                        expected_domain_tag: AttestationProtocolTag::P0KmsV1,
+                        expected_launch_digest: launch_digest,
+                        min_tcb_version: 2,
+                    },
+                )
+                .unwrap_or_else(|_| halt_with_frame(&mut frame)),
+                *grant_signer.public_key(),
+            )
+            .unwrap_or_else(|_| halt_with_frame(&mut frame));
+            if kms
+                .seed_dek("tenant-it02", "dek-v1", info.fixture_dek)
+                .is_err()
+            {
+                emit_p0_msg(&mut frame, b"p0-kernel: invalid fixture DEK\n");
+                halt_with_frame(&mut frame);
+            }
+            let now_ns = frame.monotonic_ns();
+            let kms_exp = [0xA1u8; 32];
+            let kms_nonce = kms
+                .issue_nonce(&mut rng, now_ns, 60_000_000_000)
+                .unwrap_or_else(|_| halt_with_frame(&mut frame));
+            let mut kms_session = KmsClient::new(&identity).start_session(kms_nonce.nonce, kms_exp);
+            let kms_rd = kms_session
+                .report_data()
+                .unwrap_or_else(|_| halt_with_frame(&mut frame));
+            let kms_ev = evidence_signer
+                .sign_evidence(
+                    AttestationProtocolTag::P0KmsV1,
+                    launch_digest,
+                    2,
+                    false,
+                    false,
+                    kms_rd,
+                )
+                .unwrap_or_else(|_| halt_with_frame(&mut frame));
+            let tenants = vec![alloc::string::String::from("tenant-it02")];
+            let grant = grant_signer
+                .sign_grant(
+                    [0x19u8; 16],
+                    tenants.clone(),
+                    vec![],
+                    *identity.hpke_recipient().public_key(),
+                    *identity.signing_key().public_key(),
+                    now_ns,
+                    now_ns.saturating_add(60_000_000_000),
+                )
+                .unwrap_or_else(|_| halt_with_frame(&mut frame));
+            let rel_req = kms_session
+                .build_release_request(kms_ev, tenants, Some(grant))
+                .unwrap_or_else(|_| halt_with_frame(&mut frame));
+            let envelopes = kms
+                .release_deks_hpke(&rel_req, &kms_exp, now_ns, &mut rng)
+                .unwrap_or_else(|_| halt_with_frame(&mut frame));
+            if service
+                .install_kms_deks(harvester.crypto_mut(), &mut kms_session, &envelopes, false)
+                .is_err()
+            {
+                emit_p0_msg(&mut frame, b"p0-kernel: KMS HPKE DEK install failed\n");
+                halt_with_frame(&mut frame);
+            }
+            if harvester
+                .crypto_mut()
+                .key_table_mut()
+                .bind_volume(info.blk_volume_id, "tenant-it02")
+                .is_err()
+            {
+                emit_p0_msg(&mut frame, b"p0-kernel: test volume bind failed\n");
+                halt_with_frame(&mut frame);
+            }
+            emit_p0_msg(&mut frame, b"p0-kernel: KMS HPKE DEK installed\n");
+            (
+                Some(rng),
+                (identity, service, evidence_signer, launch_digest),
+            )
+        };
+
+        let mut ckpt_rt: Option<P0CheckpointRuntime> = if info.ckpt_enabled != 0 {
+            let is_networked = info.ckpt_s3_port != 0 || info.ckpt_coord_port != 0;
+            if is_networked && (info.ckpt_s3_port == 0 || info.ckpt_coord_port == 0) {
+                emit_p0_msg(&mut frame, b"p0-kernel: incomplete networked ckpt config\n");
+                halt_with_frame(&mut frame);
+            }
+            if is_networked && net_rt.is_none() {
+                emit_p0_msg(
+                    &mut frame,
+                    b"p0-kernel: networked ckpt requires virtio-net\n",
+                );
+                halt_with_frame(&mut frame);
+            }
+            #[cfg(feature = "test-console")]
+            let (mut rng, (identity, mut service, ev_signer, launch_digest)) = (
+                rng_opt
+                    .take()
+                    .unwrap_or_else(|| halt_with_frame(&mut frame)),
+                test_bootstrap,
+            );
+            #[cfg(feature = "test-console")]
+            let test_evidence_signer = (ev_signer, launch_digest);
+            #[cfg(not(feature = "test-console"))]
+            let (mut rng, _identity, service) = {
+                let Some(mut rng) = P0Rng::from_hw_or_fallback(0x534B_5955_4954_3032) else {
+                    emit_p0_msg(&mut frame, b"p0-kernel: RDRAND unavailable\n");
+                    halt_with_frame(&mut frame);
+                };
+                let identity = BootIdentity::generate(&mut rng).unwrap_or_else(|_| {
+                    emit_p0_msg(&mut frame, b"p0-kernel: BootIdentity failed\n");
+                    halt_with_frame(&mut frame);
+                });
+                let service = CheckpointService::from_identity(
+                    CheckpointServiceConfig::with_tick_interval_ms(10)
+                        .unwrap_or_else(|_| halt_with_frame(&mut frame)),
+                    &identity,
+                )
+                .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                (rng, identity, service)
+            };
+            #[cfg(not(feature = "test-console"))]
+            let _ = info.fixture_dek;
+
+            if is_networked {
+                // Real S3ObjectStore + CoordinatorClient (CK13) over QEMU virtio-net-pci.
+                // NEVER falls back to MockObjectStore / MockCoordinator!
+                let mut tls_seed_s3 = [0u8; 32];
+                let mut tls_seed_coord = [0u8; 32];
+                let _ = rng.fill_bytes(&mut tls_seed_s3);
+                let _ = rng.fill_bytes(&mut tls_seed_coord);
+                let mut tls_provider_seed = [0u8; 32];
+                let _ = rng.fill_bytes(&mut tls_provider_seed);
+                let tls_provider = seeded_crypto_provider(&tls_provider_seed)
+                    .unwrap_or_else(|_| halt_with_frame(&mut frame));
+
+                #[cfg(all(feature = "test-console", it06b_has_test_ca))]
+                let tls_cfg = P0TlsConfig::from_ca_der(
+                    include_bytes!(env!("IT06B_TEST_CA_DER")),
+                    tls_provider,
+                )
+                .unwrap_or_else(|e| {
+                    emit_p0_fmt(&mut frame, format_args!("p0-kernel: CA DER err: {e:?}\n"));
+                    halt_with_frame(&mut frame);
+                });
+                #[cfg(not(all(feature = "test-console", it06b_has_test_ca)))]
+                let tls_cfg = P0TlsConfig::empty_roots(tls_provider)
+                    .unwrap_or_else(|_| halt_with_frame(&mut frame));
+
+                let s3_net_cfg = P0NetConfig::new(
+                    info.net_mac,
+                    info.net_ipv4,
+                    info.net_prefix_len,
+                    info.net_gateway_ipv4,
+                    tls_seed_s3,
+                )
+                .and_then(|c| {
+                    c.with_ephemeral_ports(S3_EPHEMERAL_PORT_START, S3_EPHEMERAL_PORT_END)
+                })
+                .map(|c| c.with_min_unix_secs(now_unix_base))
+                .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                let coord_net_cfg = P0NetConfig::new(
+                    info.net_mac,
+                    info.net_ipv4,
+                    info.net_prefix_len,
+                    info.net_gateway_ipv4,
+                    tls_seed_coord,
+                )
+                .and_then(|c| {
+                    c.with_ephemeral_ports(COORD_EPHEMERAL_PORT_START, COORD_EPHEMERAL_PORT_END)
+                })
+                .map(|c| c.with_min_unix_secs(now_unix_base))
+                .unwrap_or_else(|_| halt_with_frame(&mut frame));
+
+                let s3_ep =
+                    P0NetEndpoint::new(s3_net_cfg, SharedVirtioNetTransport(NetClientKind::S3))
+                        .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                let coord_ep = P0NetEndpoint::new(
+                    coord_net_cfg,
+                    SharedVirtioNetTransport(NetClientKind::Coord),
+                )
+                .unwrap_or_else(|_| halt_with_frame(&mut frame));
+
+                let mut s3_cfg = S3Config::new(
+                    "s3.skyuos.local",
+                    info.ckpt_server_ipv4,
+                    "skyuos-it06b",
+                    "us-east-1",
+                    AwsCredentials::new("AKIAIT06BTEST", "it06b-test-secret-key")
+                        .unwrap_or_else(|_| halt_with_frame(&mut frame)),
+                    now_unix_base,
+                )
+                .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                s3_cfg.remote_port = info.ckpt_s3_port;
+                let s3_store =
+                    S3ObjectStore::new(s3_cfg, s3_ep, tls_cfg.clone(), BareMetalS3Driver)
+                        .unwrap_or_else(|_| halt_with_frame(&mut frame));
+
+                let coord_cfg = CoordClientConfig::new(
+                    alloc::string::String::from("coord.skyuos.local"),
+                    info.ckpt_server_ipv4,
+                    info.ckpt_coord_port,
+                )
+                .and_then(|c| c.with_rpc_timeout_ns(15_000_000_000))
+                .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                let mut coord_client =
+                    CoordinatorClient::new(coord_cfg, coord_ep, tls_cfg, BareMetalCoordClock)
+                        .unwrap_or_else(|_| halt_with_frame(&mut frame));
+
+                #[cfg(all(feature = "test-console", it06b_has_test_ca))]
+                let coord_session = {
+                    struct LocalEvProvider<'a> {
+                        identity: &'a BootIdentity,
+                        signer: &'a TestEvidenceSigner,
+                        launch_digest: [u8; 48],
+                    }
+                    impl CoordEvidenceProvider for LocalEvProvider<'_> {
+                        fn attest(
+                            &mut self,
+                            req: &AttestationReq,
+                        ) -> Result<AttestationEvidence, CoordAttestError> {
+                            let rd = self
+                                .identity
+                                .report_data(
+                                    AttestationProtocolTag::P0CoordV1,
+                                    &req.nonce,
+                                    &req.tls_exporter,
+                                )
+                                .map_err(|_| CoordAttestError::InvalidEvidencePolicy)?;
+                            self.signer
+                                .sign_evidence(
+                                    AttestationProtocolTag::P0CoordV1,
+                                    self.launch_digest,
+                                    2,
+                                    false,
+                                    false,
+                                    rd,
+                                )
+                                .map_err(|_| CoordAttestError::InvalidEvidencePolicy)
+                        }
+                    }
+                    let (sess, epoch) = {
+                        let rt = net_rt
+                            .as_mut()
+                            .unwrap_or_else(|| halt_with_frame(&mut frame));
+                        // SAFETY: single-vCPU P0; guard drops strictly before block exits.
+                        let _guard = unsafe {
+                            NetHubGuard::enter(
+                                &mut frame,
+                                &mut queues,
+                                rt,
+                                info.agent1_arena_va,
+                                arena_len,
+                                now_unix_base,
+                            )
+                        };
+                        let mut ev = LocalEvProvider {
+                            identity: &identity,
+                            signer: &test_evidence_signer.0,
+                            launch_digest: test_evidence_signer.1,
+                        };
+                        coord_client
+                            .connect_and_attest(&identity, &mut ev)
+                            .map_err(|e| alloc::format!("attest: {e:?}"))
+                            .and_then(|s| {
+                                coord_client
+                                    .acquire_writer(&s, info.ckpt_lineage_id, None)
+                                    .map(|ep| (s, ep))
+                                    .map_err(|e| alloc::format!("acquire: {e:?}"))
+                            })
+                    }
+                    .unwrap_or_else(|e| {
+                        emit_p0_fmt(&mut frame, format_args!("p0-kernel: coord TLS err: {e}\n"));
+                        halt_with_frame(&mut frame);
+                    });
+                    let layout = PoolLayout::new(info.blk_capacity_sectors / 8, DEFAULT_LOG_BLOCKS)
+                        .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let tenant = TenantId::new("tenant-it02")
+                        .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let mut agent_cfg = ServiceAgentConfig::new(
+                        AgentId(1),
+                        tenant,
+                        info.ckpt_lineage_id,
+                        info.blk_volume_id,
+                        layout,
+                        "tenants/it02/agent-1",
+                        "tenants/it02/manifests",
+                        epoch,
+                    )
+                    .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    agent_cfg.stream_config.max_staged_bytes = P0_MAX_STAGED_BYTES;
+                    if let Err(e) = service.register_agent(&ctx, harvester.crypto_mut(), agent_cfg)
+                    {
+                        emit_p0_fmt(
+                            &mut frame,
+                            format_args!("p0-kernel: register_agent err: {e:?}\n"),
+                        );
+                        halt_with_frame(&mut frame);
+                    }
+                    emit_p0_msg(
+                        &mut frame,
+                        b"p0-kernel: CheckpointService enabled (virtio-net)\n",
+                    );
+                    Some(sess)
+                };
+                #[cfg(not(all(feature = "test-console", it06b_has_test_ca)))]
+                let coord_session: Option<CoordinatorSession> = {
+                    let _ = &mut coord_client;
+                    #[cfg(feature = "test-console")]
+                    let _ = &test_evidence_signer;
+                    None
+                };
+
+                Some(P0CheckpointRuntime {
+                    service,
+                    store: P0StoreBackend::S3(Box::new(s3_store)),
+                    coordinator: P0CoordBackend::Tls(Box::new(coord_client)),
+                    coord_session,
+                    rng,
+                    is_networked: true,
+                    pinned_once: false,
+                })
+            } else {
+                // Offline mock mode strictly under `test-console` when BOTH ports == 0.
+                #[cfg(feature = "test-console")]
+                {
+                    let now_ns = frame.monotonic_ns();
+                    let mut coord_verifier = MockCoordAttestationVerifier::new(
+                        TestEvidenceVerifier::new(
+                            *test_evidence_signer.0.public_key(),
+                            EvidencePolicy {
+                                expected_domain_tag: AttestationProtocolTag::P0CoordV1,
+                                expected_launch_digest: test_evidence_signer.1,
+                                min_tcb_version: 2,
+                            },
+                        )
+                        .unwrap_or_else(|_| halt_with_frame(&mut frame)),
+                    )
+                    .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let coord_exp = [0xA2u8; 32];
+                    let coord_nonce = coord_verifier
+                        .issue_nonce(&mut rng, now_ns, 60_000_000_000)
+                        .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let att_req =
+                        prepare_coord_attestation_req(&identity, coord_nonce.nonce, coord_exp)
+                            .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let coord_rd = identity
+                        .report_data(
+                            AttestationProtocolTag::P0CoordV1,
+                            &att_req.nonce,
+                            &att_req.tls_exporter,
+                        )
+                        .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let coord_ev = test_evidence_signer
+                        .0
+                        .sign_evidence(
+                            AttestationProtocolTag::P0CoordV1,
+                            test_evidence_signer.1,
+                            2,
+                            false,
+                            false,
+                            coord_rd,
+                        )
+                        .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let coord_req = build_coord_attest_request(
+                        &identity,
+                        coord_nonce.nonce,
+                        &coord_exp,
+                        coord_ev,
+                    )
+                    .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let coord_session = coord_verifier
+                        .verify_and_open_session(&coord_req, &coord_exp, now_ns)
+                        .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let mut coordinator = MockCoordinator::new();
+                    let mut lease_nonce = [0u8; 32];
+                    let _ = rng.fill_bytes(&mut lease_nonce);
+                    let prep = prepare_acquire_writer(
+                        &mut coordinator,
+                        identity.signing_key(),
+                        info.ckpt_lineage_id,
+                        None,
+                        lease_nonce,
+                    )
+                    .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let lease = execute_signed_acquire_writer(
+                        &mut coordinator,
+                        &prep.signed_request,
+                        coord_session.instance_key(),
+                        &lease_nonce,
+                        prep.head_seq(),
+                        prep.origin(),
+                    )
+                    .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let layout = PoolLayout::new(info.blk_capacity_sectors / 8, DEFAULT_LOG_BLOCKS)
+                        .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let tenant = TenantId::new("tenant-it02")
+                        .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let mut agent_cfg = ServiceAgentConfig::new(
+                        AgentId(1),
+                        tenant,
+                        info.ckpt_lineage_id,
+                        info.blk_volume_id,
+                        layout,
+                        "tenants/it02/agent-1",
+                        "tenants/it02/manifests",
+                        lease.writer_epoch(),
+                    )
+                    .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    agent_cfg.stream_config.max_staged_bytes = P0_MAX_STAGED_BYTES;
+                    if let Err(e) = service.register_agent(&ctx, harvester.crypto_mut(), agent_cfg)
+                    {
+                        emit_p0_fmt(
+                            &mut frame,
+                            format_args!("p0-kernel: register_agent err: {e:?}\n"),
+                        );
+                        halt_with_frame(&mut frame);
+                    }
+                    emit_p0_msg(&mut frame, b"p0-kernel: CheckpointService enabled (mock)\n");
+                    Some(P0CheckpointRuntime {
+                        service,
+                        store: P0StoreBackend::Mock(MockObjectStore::new()),
+                        coordinator: P0CoordBackend::Mock(coordinator),
+                        coord_session: Some(coord_session),
+                        rng,
+                        is_networked: false,
+                        pinned_once: false,
+                    })
+                }
+                #[cfg(not(feature = "test-console"))]
+                {
+                    emit_p0_msg(
+                        &mut frame,
+                        b"p0-kernel: mock ckpt forbidden in confidential build\n",
+                    );
+                    halt_with_frame(&mut frame);
+                }
+            }
+        } else {
+            #[cfg(not(feature = "test-console"))]
+            let _ = info.fixture_dek;
+            None
+        };
+
         emit_p0_msg(&mut frame, b"p0-kernel: starting worker loop\n");
 
-        let mut reported_exit = false;
-        let mut pending_exit_code: Option<i32> = None;
-        loop {
-            #[cfg(feature = "test-console")]
-            let sweep_res = if let Some(ref mut ckpt) = ckpt_rt {
+        struct LiveCkptTickHook<'a, 'b> {
+            ckpt: &'a mut P0CheckpointRuntime,
+            harvester: &'a mut BlockHarvester<TenantDekTable>,
+            frame: &'a mut BareMetalP0Frame<'b>,
+            queues: &'a mut BounceDemuxQueues,
+            arena_va: u64,
+            arena_len: usize,
+            fatal_err: Option<CheckpointServiceError>,
+            recoverable_err: Option<CheckpointServiceError>,
+            pinned_seq: Option<u64>,
+        }
+
+        impl WorkerTickHook for LiveCkptTickHook<'_, '_> {
+            fn on_tick(&mut self, ctx: &mut WorkerContext, now_ms: u64) {
+                if self.harvester.is_halted() {
+                    self.fatal_err = Some(CheckpointServiceError::Crypto(
+                        VolumeCryptoError::CryptoHalted,
+                    ));
+                    return;
+                }
+                let Some(ref coord_session) = self.ckpt.coord_session else {
+                    return;
+                };
                 let mut blk_frame = DemuxFrame {
-                    inner: &mut frame,
-                    queues: &mut queues,
+                    inner: self.frame,
+                    queues: self.queues,
                     target: DemuxTarget::Blk,
                 };
-                let now_ms = blk_frame.inner.monotonic_ns() / 1_000_000;
-                let res = harvester.harvest_sweep_with_checkpoints(
-                    &mut ctx,
+                let arena_va = self.arena_va;
+                let arena_len = self.arena_len;
+                let res = self.ckpt.service.worker_tick_with_harvester(
+                    ctx,
                     &mut blk_frame,
-                    &mut backends,
-                    &mut ckpt.service,
+                    self.harvester,
                     |_f, agent_id| {
                         if agent_id == 1 {
                             // SAFETY: matches exclusive mapped agent 1 arena bounds from P0BootInfo.
-                            unsafe {
-                                RawArenaView::new(info.agent1_arena_va as *mut u8, arena_len).ok()
-                            }
+                            unsafe { RawArenaView::new(arena_va as *mut u8, arena_len).ok() }
                         } else {
                             None
                         }
                     },
-                    |f| f.inner.poll_or_halt(),
+                    |f| {
+                        hub_pump_nic();
+                        f.inner.poll_or_halt();
+                    },
                     64,
-                    &mut ckpt.store,
-                    &mut ckpt.coordinator,
-                    &ckpt.coord_session,
-                    &mut ckpt.rng,
+                    self.ckpt.store.as_dyn_mut(),
+                    self.ckpt.coordinator.as_dyn_mut(),
+                    coord_session,
+                    &mut self.ckpt.rng,
                     now_ms,
                 );
                 match res {
-                    Ok((_sweep, ckpt_rep)) => {
-                        if !ckpt.pinned_once && !ckpt_rep.confirmed_pins.is_empty() {
-                            ckpt.pinned_once = true;
-                            let pin = &ckpt_rep.confirmed_pins[0];
-                            emit_p0_fmt(
-                                &mut frame,
-                                format_args!(
-                                    "p0-kernel: checkpoint pinned (seq={}, expected_head={})\n",
-                                    pin.identity.seq,
-                                    pin.expected_head.is_some()
-                                ),
-                            );
+                    Ok(rep) => {
+                        if !self.ckpt.pinned_once && !rep.confirmed_pins.is_empty() {
+                            self.ckpt.pinned_once = true;
+                            self.pinned_seq = Some(rep.confirmed_pins[0].identity.seq);
                         }
-                        Ok(())
                     }
                     Err(err) => {
-                        emit_p0_fmt(
-                            &mut frame,
-                            format_args!("p0-kernel: checkpoint tick error: {err:?}\n"),
-                        );
-                        Ok(())
+                        let is_fatal = self.harvester.is_halted()
+                            || matches!(
+                                err,
+                                CheckpointServiceError::Harvester(_)
+                                    | CheckpointServiceError::Crypto(
+                                        VolumeCryptoError::CryptoHalted
+                                    )
+                                    | CheckpointServiceError::TableHalted
+                            );
+                        if is_fatal {
+                            self.fatal_err = Some(err);
+                        } else {
+                            self.recoverable_err = Some(err);
+                        }
                     }
                 }
-            } else {
-                let mut blk_frame = DemuxFrame {
-                    inner: &mut frame,
-                    queues: &mut queues,
-                    target: DemuxTarget::Blk,
-                };
-                harvester
-                    .harvest_sweep(&mut ctx, &mut blk_frame, &mut backends)
-                    .map(|_| ())
-            };
-            #[cfg(not(feature = "test-console"))]
+            }
+        }
+
+        let mut reported_exit = false;
+        let mut pending_exit_code: Option<i32> = None;
+        loop {
+            // 1. Always run the block sweep first and propagate any fatal error.
             let sweep_res = {
                 let mut blk_frame = DemuxFrame {
                     inner: &mut frame,
                     queues: &mut queues,
                     target: DemuxTarget::Blk,
                 };
-                harvester
-                    .harvest_sweep(&mut ctx, &mut blk_frame, &mut backends)
-                    .map(|_| ())
+                harvester.harvest_sweep(&mut ctx, &mut blk_frame, &mut backends)
             };
             if let Err(err) = sweep_res {
                 emit_p0_fmt(
@@ -1586,6 +2053,65 @@ mod p0_entry {
                 );
                 halt_with_frame(&mut frame);
             }
+            if harvester.is_halted() {
+                emit_p0_msg(&mut frame, b"p0-kernel: harvester halted\n");
+                halt_with_frame(&mut frame);
+            }
+
+            // 2. Drive live CheckpointService via WorkerContext::run_tick_hook.
+            if let Some(ref mut ckpt) = ckpt_rt {
+                let now_ms = frame.monotonic_ns() / 1_000_000;
+                let is_networked = ckpt.is_networked;
+                let (fatal_err, recoverable_err, pinned_seq) = {
+                    // SAFETY: single-vCPU P0; guard drops strictly before block exits.
+                    let _guard = net_rt.as_mut().map(|rt| unsafe {
+                        NetHubGuard::enter(
+                            &mut frame,
+                            &mut queues,
+                            rt,
+                            info.agent1_arena_va,
+                            arena_len,
+                            now_unix_base,
+                        )
+                    });
+                    let mut hook = LiveCkptTickHook {
+                        ckpt,
+                        harvester: &mut harvester,
+                        frame: &mut frame,
+                        queues: &mut queues,
+                        arena_va: info.agent1_arena_va,
+                        arena_len,
+                        fatal_err: None,
+                        recoverable_err: None,
+                        pinned_seq: None,
+                    };
+                    ctx.run_tick_hook(&mut hook, now_ms);
+                    (hook.fatal_err, hook.recoverable_err, hook.pinned_seq)
+                };
+                if let Some(err) = fatal_err {
+                    emit_p0_fmt(
+                        &mut frame,
+                        format_args!("p0-kernel: fatal checkpoint error: {err:?}\n"),
+                    );
+                    halt_with_frame(&mut frame);
+                }
+                if let Some(err) = recoverable_err {
+                    emit_p0_fmt(
+                        &mut frame,
+                        format_args!("p0-kernel: checkpoint tick error: {err:?}\n"),
+                    );
+                }
+                if let Some(seq) = pinned_seq {
+                    let transport = if is_networked { "virtio-net" } else { "mock" };
+                    emit_p0_fmt(
+                        &mut frame,
+                        format_args!(
+                            "p0-kernel: checkpoint pinned (transport={transport}, seq={seq})\n"
+                        ),
+                    );
+                }
+            }
+
             if let Some(ref mut rt) = net_rt {
                 rt.pump(&mut frame, &mut queues, info.agent1_arena_va, arena_len);
             }

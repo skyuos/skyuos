@@ -1092,6 +1092,10 @@ fn full_and_incremental_checkpoint_restore_resume_fence_and_readonly() {
             .expect("reconcile resumed lineage"),
         Some((m1_id, 1))
     );
+    assert!(
+        res.base_record.next_generation.is_some(),
+        "restore must populate base_record.next_generation for target-only incremental send"
+    );
     inst2
         .service
         .seed_base_from_restore(AgentId(2), &res)

@@ -1058,6 +1058,22 @@ impl P0TlsConfig {
         })
     }
 
+    /// Builds a strict TLS 1.3 client config trusting a single DER-encoded X.509
+    /// root CA certificate using the supplied `CryptoProvider`.
+    pub fn from_ca_der(ca_der: &[u8], provider: Arc<CryptoProvider>) -> Result<Self, P0NetError> {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca_der.to_vec()))
+            .map_err(|e| P0NetError::InvalidTlsConfig(format!("invalid CA DER: {e}")))?;
+        Self::new(roots, provider)
+    }
+
+    /// Builds a strict TLS 1.3 client config trusting the empty root set (fail-closed
+    /// placeholder for confidential builds before provisioned root CA injection).
+    pub fn empty_roots(provider: Arc<CryptoProvider>) -> Result<Self, P0NetError> {
+        Self::new(RootCertStore::empty(), provider)
+    }
+
     /// Configures ALPN protocols offered in `ClientHello`.
     pub fn with_alpn(mut self, protocols: Vec<Vec<u8>>) -> Self {
         self.client_config.alpn_protocols = protocols;

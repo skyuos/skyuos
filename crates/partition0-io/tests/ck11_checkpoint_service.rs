@@ -5110,3 +5110,303 @@ fn head_mismatch_higher_coord_epoch_fences_and_fenced_agent_skips_reconcile() {
     assert_eq!(service.pin_batcher().lineage_head(lin), Some((m0, 0)));
     assert!(rep_fenced.agent_errors.is_empty());
 }
+
+#[test]
+fn head_mismatch_uses_fetch_lineage_when_get_lineage_returns_none() {
+    use partition0_io::{
+        Coordinator, CoordinatorError, LineageSnapshot, PinRootEntry, PinRootOutcome,
+    };
+
+    /// Simulates `TlsCoordinatorClient` after a `HeadMismatch` when the local
+    /// `get_lineage` cache is cold (`None`) while live `fetch_lineage` succeeds.
+    struct ColdCacheCoordinator<'a> {
+        inner: &'a mut MockCoordinator,
+        force_mismatch: Option<ManifestId>,
+    }
+
+    impl Coordinator for ColdCacheCoordinator<'_> {
+        fn pin_roots(
+            &mut self,
+            session: &CoordinatorSession,
+            entries: &[PinRootEntry],
+        ) -> Result<Vec<PinRootOutcome>, CoordinatorError> {
+            if let Some(head) = self.force_mismatch.take() {
+                return Ok(entries
+                    .iter()
+                    .map(|_| PinRootOutcome::HeadMismatch {
+                        current_head: Some(head),
+                    })
+                    .collect());
+            }
+            self.inner.pin_roots(session, entries)
+        }
+        fn acquire_writer(
+            &mut self,
+            session: &CoordinatorSession,
+            lineage_id: LineageId,
+            expected_head: Option<ManifestId>,
+        ) -> Result<u64, CoordinatorError> {
+            self.inner
+                .acquire_writer(session, lineage_id, expected_head)
+        }
+        fn fork(
+            &mut self,
+            session: &CoordinatorSession,
+            source_lineage: LineageId,
+            forked_manifest: ManifestId,
+            new_lineage_id: LineageId,
+        ) -> Result<u64, CoordinatorError> {
+            self.inner
+                .fork(session, source_lineage, forked_manifest, new_lineage_id)
+        }
+        fn get_lineage(&self, _lineage_id: LineageId) -> Option<LineageSnapshot> {
+            None // Cold cache!
+        }
+        fn fetch_lineage(
+            &mut self,
+            lineage_id: LineageId,
+        ) -> Result<Option<LineageSnapshot>, CoordinatorError> {
+            self.inner.fetch_lineage(lineage_id)
+        }
+    }
+
+    let mut rng = TestRng(0x16B0_00F3);
+    let identity = BootIdentity::generate(&mut rng).unwrap();
+    let mut env = AttestEnv::new(&mut rng);
+    let dek = [0x55u8; PACKFILE_DEK_LEN];
+    env.kms.seed_dek("tenant-a", "dek-v1", dek).unwrap();
+
+    let mut service = CheckpointService::from_identity(
+        CheckpointServiceConfig::with_tick_interval_ms(25).unwrap(),
+        &identity,
+    )
+    .unwrap();
+    let mut crypto = VolumeCrypto::new(TenantDekTable::new());
+    let mut ctx = WorkerContext::new(0, vec![1]).unwrap();
+    let mut frame = MockP0Frame::with_arena_size(0, 1, 0x10_000).unwrap();
+    let mut store = MockObjectStore::new();
+    let mut coordinator = MockCoordinator::new();
+    env.release_deks_into(
+        &identity,
+        &mut service,
+        &mut crypto,
+        &["tenant-a"],
+        false,
+        &mut rng,
+        [0xC1u8; 32],
+        1_000,
+    );
+    let coord_session = env.open_coord_session(&identity, &mut rng, [0xC2u8; 32], 1_000);
+    let lin = [0xC3u8; 16];
+    let ep1 = acquire_epoch_for(&mut coordinator, &identity, &coord_session, lin, &mut rng);
+    let layout = test_layout(128);
+    service
+        .register_agent(
+            &ctx,
+            &mut crypto,
+            ServiceAgentConfig::new(
+                AgentId(1),
+                TenantId::new("tenant-a").unwrap(),
+                lin,
+                1,
+                layout,
+                "tenants/a/agent-1",
+                "tenants/a/manifests",
+                ep1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut fs = format_fs(layout, [0x61u8; 32]);
+    let mut step = new_step(lin, fs.pool().curr_txg());
+    let arena = frame.clone_agent_arena(1).unwrap();
+    let mut tail = 0u32;
+
+    write_file(&mut fs, b"doc", b"v0", 10);
+    let CheckpointAck::Committed { ack: a0, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 20, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc0 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 0, &a0);
+    let rep0 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc0.clone()),
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_000,
+        )
+        .unwrap();
+    let m0 = rep0.published[0].manifest_id;
+    for r in drain_p2g_releases(&arena, &mut tail) {
+        step.apply_snap_release(r, fs.pool_mut()).unwrap();
+    }
+
+    // Trigger HeadMismatch while coordinator reports higher epoch ONLY via fetch_lineage
+    // (get_lineage returns None). Must fence — proving fetch_lineage was actually used!
+    write_file(&mut fs, b"doc", b"v1", 30);
+    let CheckpointAck::Committed { ack: a1, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 40, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc1 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 1, &a1);
+    let mut nonce2 = [0u8; 32];
+    rng.fill_bytes(&mut nonce2).unwrap();
+    let prep2 = prepare_acquire_writer(
+        &mut coordinator,
+        identity.signing_key(),
+        lin,
+        Some(&rep0.published[0].manifest),
+        nonce2,
+    )
+    .unwrap();
+    let _ep2 = execute_signed_acquire_writer(
+        &mut coordinator,
+        &prep2.signed_request,
+        coord_session.instance_key(),
+        &nonce2,
+        prep2.head_seq(),
+        prep2.origin(),
+    )
+    .unwrap();
+    let mut cold = ColdCacheCoordinator {
+        inner: &mut coordinator,
+        force_mismatch: Some(m0),
+    };
+    let _ = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc1.clone()),
+            &mut store,
+            &mut cold,
+            &coord_session,
+            &mut rng,
+            1_050,
+        )
+        .unwrap();
+    assert!(
+        service.is_fenced(AgentId(1)),
+        "must consult fetch_lineage even when get_lineage returns None"
+    );
+}
+
+#[test]
+fn fatal_crypto_halted_surfaces_from_harvest_sweep_with_checkpoints() {
+    let mut rng = TestRng(0x16B0_00F4);
+    let identity = BootIdentity::generate(&mut rng).unwrap();
+    let mut env = AttestEnv::new(&mut rng);
+    env.kms
+        .seed_dek("tenant-a", "dek-v1", [0x33u8; PACKFILE_DEK_LEN])
+        .unwrap();
+    let mut service = CheckpointService::from_identity(
+        CheckpointServiceConfig::with_tick_interval_ms(25).unwrap(),
+        &identity,
+    )
+    .unwrap();
+    let mut crypto = VolumeCrypto::new(TenantDekTable::new());
+    let mut ctx = WorkerContext::new(0, vec![1]).unwrap();
+    let mut frame = MockP0Frame::with_arena_size(0, 1, 0x10_000).unwrap();
+    let mut store = MockObjectStore::new();
+    let mut coordinator = MockCoordinator::new();
+    env.release_deks_into(
+        &identity,
+        &mut service,
+        &mut crypto,
+        &["tenant-a"],
+        false,
+        &mut rng,
+        [0xD1u8; 32],
+        1_000,
+    );
+    let coord_session = env.open_coord_session(&identity, &mut rng, [0xD2u8; 32], 1_000);
+    let lin = [0xD3u8; 16];
+    let ep1 = acquire_epoch_for(&mut coordinator, &identity, &coord_session, lin, &mut rng);
+    let extent = VolumeExtent::new(0, 0, 2048).unwrap();
+    let mut harvester = BlockHarvester::new(
+        VolumeTable::new(vec![(1u16, extent)]).unwrap(),
+        crypto,
+        HarvesterConfig::default(),
+    )
+    .unwrap();
+    harvester
+        .add_device(
+            UpstreamBlkDriver::attach(UpstreamBlkConfig::new(
+                0,
+                partition0_io::REQUIRED_UPSTREAM_BLK_FEATURES,
+                2048,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    harvester.bind_volume(1, 1).unwrap();
+    let ring = DeviceSplitRing::new(
+        1,
+        EV_VIRTIO_BLK,
+        hv_abi::VIRTIO_BLK_RING.offset,
+        hv_abi::VIRTIO_BLK_DATA,
+    )
+    .unwrap();
+    let mut backends = [BlkBackend::new(ring, extent).unwrap()];
+    service
+        .register_agent(
+            &ctx,
+            harvester.crypto_mut(),
+            ServiceAgentConfig::new(
+                AgentId(1),
+                TenantId::new("tenant-a").unwrap(),
+                lin,
+                1,
+                test_layout(128),
+                "tenants/a/agent-1",
+                "tenants/a/manifests",
+                ep1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Latch CryptoHalted on the shared harvester.
+    harvester.halt_and_zeroize();
+    assert!(harvester.is_halted());
+
+    // Repeat twice: MUST surface fatal error every iteration without swallowing.
+    for now_ms in [1_000u64, 1_050u64] {
+        let err = harvester
+            .harvest_sweep_with_checkpoints(
+                &mut ctx,
+                &mut frame,
+                &mut backends,
+                &mut service,
+                |f, id| f.clone_agent_arena(id),
+                |_| {},
+                8,
+                &mut store,
+                &mut coordinator,
+                &coord_session,
+                &mut rng,
+                now_ms,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CheckpointServiceError::Harvester(_)
+                    | CheckpointServiceError::Crypto(VolumeCryptoError::CryptoHalted)
+            ),
+            "expected fatal Harvester/CryptoHalted error, got {err:?}"
+        );
+    }
+}
