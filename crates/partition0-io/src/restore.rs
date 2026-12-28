@@ -987,11 +987,12 @@ fn restore_checkpoint_inner(
     // scrub rings on any unexpected post-apply invariant error as well.
     let base_res: Result<(AgentBaseState, BaseRecord), RestoreError> = (|| {
         let mut local_base = AgentBaseState::new();
-        local_base.set_from_pin(
+        local_base.set_from_pin_with_next_gen(
             target.manifest_id,
             final_summary.root_logical_blake3,
             final_summary.local_commit_txg,
             target.manifest.lineage_id,
+            final_summary.local_next_generation,
         )?;
         let base_record = *local_base
             .current()

@@ -68,6 +68,9 @@ pub struct BaseRecord {
     pub local_txg: Txg,
     /// Single-writer lineage identifier for this agent's active chain.
     pub lineage_id: LineageId,
+    /// Sender `ObjSetRoot::next_generation` corresponding to `local_txg`, when
+    /// known (enables target-only incremental sends with zero base reads).
+    pub next_generation: Option<u64>,
 }
 
 impl BaseRecord {
@@ -85,6 +88,26 @@ impl BaseRecord {
             base_logical_digest,
             local_txg,
             lineage_id,
+            next_generation: None,
+        }
+    }
+
+    /// Constructs a [`BaseRecord`] after a checkpoint pin including the base
+    /// root's exact `ObjSetRoot::next_generation` counter.
+    #[inline]
+    pub const fn from_pin_with_next_gen(
+        manifest_id: ManifestId,
+        base_logical_digest: [u8; DIGEST_128_LEN],
+        local_txg: Txg,
+        lineage_id: LineageId,
+        next_generation: u64,
+    ) -> Self {
+        Self {
+            manifest_id,
+            base_logical_digest,
+            local_txg,
+            lineage_id,
+            next_generation: Some(next_generation),
         }
     }
 
@@ -99,6 +122,7 @@ impl BaseRecord {
             base_logical_digest: summary.root_logical_blake3,
             local_txg: summary.local_commit_txg,
             lineage_id: summary.header.lineage_id,
+            next_generation: Some(summary.local_next_generation),
         }
     }
 
@@ -244,6 +268,29 @@ impl AgentBaseState {
             lineage_id,
         ));
         Ok(())
+    }
+
+    /// Sets the fast-path base after a remote pin including the base root's
+    /// exact `ObjSetRoot::next_generation` counter.
+    pub fn set_from_pin_with_next_gen(
+        &mut self,
+        manifest_id: ManifestId,
+        base_logical_digest: [u8; DIGEST_128_LEN],
+        local_txg: Txg,
+        lineage_id: LineageId,
+        next_generation: u64,
+    ) -> Result<(), BaseRecordError> {
+        self.set_from_pin(manifest_id, base_logical_digest, local_txg, lineage_id)?;
+        if let Some(rec) = self.base.as_mut() {
+            rec.next_generation = Some(next_generation);
+        }
+        Ok(())
+    }
+
+    /// Returns the base root's recorded `next_generation`, if available.
+    #[inline]
+    pub fn next_generation(&self) -> Option<u64> {
+        self.base.and_then(|r| r.next_generation)
     }
 
     /// Sets the fast-path base record strictly from a committed [`RecvSummary`].

@@ -31,7 +31,7 @@ pub const BOOT_INFO_VERSION: u32 = 1;
 pub const INIT_CMDLINE_MAX: usize = 512;
 
 /// Exact byte length of [`BootInfo::reserved1`] padding to fill one 4 KiB page.
-pub const BOOT_INFO_RESERVED1_LEN: usize = (PAGE_SIZE as usize) - 648;
+pub const BOOT_INFO_RESERVED1_LEN: usize = (PAGE_SIZE as usize) - 664;
 
 /// Minimum accepted IPv4 interface MTU (RFC 791 minimum reassembly buffer size).
 pub const MIN_EXT_MTU: u16 = 576;
@@ -204,6 +204,8 @@ pub struct BootInfo {
     pub reserved0: u32,
     /// NUL-separated `argv` bytes for the guest `init` process (trailing unused bytes zero).
     pub init_cmdline: [u8; INIT_CMDLINE_MAX],
+    /// Snapshot lineage identifier for this partition's checkpoint stream (§6.3).
+    pub lineage_id: [u8; 16],
     /// Reserved zero-filled tail padding out to 4096 bytes.
     pub reserved1: [u8; BOOT_INFO_RESERVED1_LEN],
 }
@@ -243,6 +245,7 @@ impl BootInfo {
             init_cmdline_len: 0,
             reserved0: 0,
             init_cmdline: [0; INIT_CMDLINE_MAX],
+            lineage_id: [0; 16],
             reserved1: [0; BOOT_INFO_RESERVED1_LEN],
         }
     }
@@ -456,6 +459,7 @@ mod tests {
         let cmd = b"/bin/init\0--flag\0val\0";
         bi.init_cmdline_len = cmd.len() as u32;
         bi.init_cmdline[..cmd.len()].copy_from_slice(cmd);
+        bi.lineage_id = [0x11; 16];
         bi
     }
 
@@ -516,8 +520,9 @@ mod tests {
         assert_eq!(offset_of!(BootInfo, init_cmdline_len), 128);
         assert_eq!(offset_of!(BootInfo, reserved0), 132);
         assert_eq!(offset_of!(BootInfo, init_cmdline), 136);
-        assert_eq!(offset_of!(BootInfo, reserved1), 648);
-        assert_eq!(BOOT_INFO_RESERVED1_LEN, 3448);
+        assert_eq!(offset_of!(BootInfo, lineage_id), 648);
+        assert_eq!(offset_of!(BootInfo, reserved1), 664);
+        assert_eq!(BOOT_INFO_RESERVED1_LEN, 3432);
     }
 
     #[test]

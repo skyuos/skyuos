@@ -507,13 +507,14 @@ mod kernel_entry {
                     dma: dma_region,
                     vcpu_state,
                 };
-                #[allow(unused_mut)]
-                let mut cfg = linux_abi::agent_kernel::AgentKernelConfig::default();
-                #[cfg(feature = "xl-heap")]
-                {
-                    cfg.snapfs_cache_capacity = 1024;
-                    cfg.file_page_cache_capacity = 32768;
-                }
+                let cfg = linux_abi::agent_kernel::AgentKernelConfig {
+                    lineage_id: boot_info.lineage_id,
+                    #[cfg(feature = "xl-heap")]
+                    snapfs_cache_capacity: 1024,
+                    #[cfg(feature = "xl-heap")]
+                    file_page_cache_capacity: 32768,
+                    ..linux_abi::agent_kernel::AgentKernelConfig::default()
+                };
                 if let Err(_err) = linux_abi::agent_kernel::run_agent_kernel_with_net(
                     wrapped, blk, cfg, entropy, net_stack,
                 ) {

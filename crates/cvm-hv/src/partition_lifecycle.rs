@@ -66,7 +66,7 @@
 //! `write_volatile` `unsafe` blocks).
 
 use core::fmt;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use hv_abi::{
     BootInfo, HvStatus, P0Call, PartitionLoadSpec, PartitionOp, PartitionState, MAX_USER_ASIDS,
@@ -78,7 +78,7 @@ use crate::bounce_io::BounceIoService;
 use crate::context_switch::{
     scrub_slice_volatile, ContextSwitchError, PartitionContext, SegmentBases, XsaveConfig,
 };
-use crate::dma_notify::WorkerDoorbellTable;
+use crate::dma_notify::{WorkerDoorbellTable, DOORBELL_IPI_VECTOR};
 use crate::elf_loader::{
     decode_boot_info_page, encode_boot_info_page, stage_elf_into_ram, validate_elf64, ElfError,
     LoadedPartition, PartitionRam, BOOT_INFO_PAGE_LEN, INITIAL_CPL3_RFLAGS,
@@ -86,9 +86,14 @@ use crate::elf_loader::{
 use crate::events_timer::{
     validate_vcpu_shared_state_gpa, verify_vcpu_shared_state_mapping, EventsError, SharedStateOps,
 };
+use crate::lapic::{
+    wait_icr_idle_with, IcrAccess, ICR_DELIVERY_FIXED, ICR_LEVEL_ASSERT, ICR_TRIGGER_EDGE,
+    LAPIC_REG_ICR_HIGH, LAPIC_REG_ICR_LOW, LAPIC_TIMER_VECTOR, SVR_SPURIOUS_VECTOR,
+};
 use crate::mmu_map::{InvpcidDescriptor, InvpcidKind, TlbInvalidator};
 use crate::p0_gate::{
     ActiveUserTracker, EventIpiSender, P0ExtensionHandler, P0MemIo, SnapAckQueueTable,
+    EVENT_INJECT_IPI_VECTOR,
 };
 use crate::page_table::{is_valid_phys_4k, FrameId, PageTableMemory};
 use crate::partition_map::{
@@ -96,6 +101,7 @@ use crate::partition_map::{
     MAX_CORES,
 };
 use crate::scheduler::{CoreScheduler, SchedulerError};
+use crate::smp::{CoreState, PerCoreState};
 use crate::syscall::HypercallResult;
 
 /// Static partition ID reserved for privileged Partition 0.
@@ -475,6 +481,304 @@ impl<T: TlbInvalidator + ?Sized> CoreTlbInvalidator for LocalCoreTlbInvalidator<
             InvpcidKind::SingleContext,
             InvpcidDescriptor::for_context(pcid),
         );
+        Ok(())
+    }
+}
+
+/// Dedicated LAPIC fixed-mode IPI vector for synchronous remote-core TLB
+/// shootdown during partition scrub and failed-load rollback.
+pub const TLB_SHOOTDOWN_VECTOR: u8 = 0xEE;
+
+const _: () = {
+    assert!(TLB_SHOOTDOWN_VECTOR >= 0x20);
+    assert!(TLB_SHOOTDOWN_VECTOR != LAPIC_TIMER_VECTOR);
+    assert!(TLB_SHOOTDOWN_VECTOR != DOORBELL_IPI_VECTOR);
+    assert!(TLB_SHOOTDOWN_VECTOR != EVENT_INJECT_IPI_VECTOR);
+    assert!(TLB_SHOOTDOWN_VECTOR != SVR_SPURIOUS_VECTOR);
+};
+
+/// Default spin bound waiting for a remote core to acknowledge a TLB shootdown IPI.
+pub const DEFAULT_TLB_SHOOTDOWN_MAX_SPINS: u64 = 10_000_000;
+
+/// Cache-line-aligned per-core mailbox coordinating synchronous TLB shootdown IPIs.
+#[repr(C, align(64))]
+pub struct TlbShootdownMailbox {
+    /// Monotonic request generation published by the requester before sending IPI.
+    pub req_gen: AtomicU64,
+    /// Target PCID (`0` = kernel ASID, `1..=63` = user ASID) for the active request.
+    pub pcid: AtomicU64,
+    /// Last request generation acknowledged by the target core after invalidation.
+    pub ack_gen: AtomicU64,
+    /// Total shootdown interrupts handled by the target core (telemetry/self-test).
+    pub handled_count: AtomicU64,
+    /// Last PCID invalidated by the target core (telemetry/self-test).
+    pub last_pcid: AtomicU64,
+}
+
+impl Default for TlbShootdownMailbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TlbShootdownMailbox {
+    /// Constructs a zero-initialized shootdown mailbox.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            req_gen: AtomicU64::new(0),
+            pcid: AtomicU64::new(0),
+            ack_gen: AtomicU64::new(0),
+            handled_count: AtomicU64::new(0),
+            last_pcid: AtomicU64::new(0),
+        }
+    }
+
+    /// Publishes a new shootdown request for `pcid` and returns its generation.
+    pub fn publish_request(&self, pcid: u16) -> u64 {
+        self.pcid.store(u64::from(pcid), Ordering::Relaxed);
+        let prev = self.req_gen.fetch_add(1, Ordering::Release);
+        prev.wrapping_add(1)
+    }
+
+    /// Returns `true` iff `gen` has been acknowledged by the target core.
+    #[must_use]
+    pub fn is_acked(&self, gen: u64) -> bool {
+        self.ack_gen.load(Ordering::Acquire) == gen
+    }
+
+    /// Total number of shootdown interrupts processed by this core.
+    #[must_use]
+    pub fn handled_count(&self) -> u64 {
+        self.handled_count.load(Ordering::Acquire)
+    }
+
+    /// Last PCID invalidated by this core.
+    #[must_use]
+    pub fn last_pcid(&self) -> u16 {
+        self.last_pcid.load(Ordering::Acquire) as u16
+    }
+
+    /// Executes `invalidate(pcid)` for the latest published request, records
+    /// `last_pcid`, bumps `handled_count`, and publishes `ack_gen = req_gen`.
+    pub fn handle_local_irq<F: FnOnce(u16)>(&self, invalidate: F) {
+        let req_gen = self.req_gen.load(Ordering::Acquire);
+        let pcid = self.pcid.load(Ordering::Relaxed) as u16;
+        invalidate(pcid);
+        self.last_pcid.store(u64::from(pcid), Ordering::Release);
+        self.handled_count.fetch_add(1, Ordering::AcqRel);
+        self.ack_gen.store(req_gen, Ordering::Release);
+    }
+}
+
+/// Synchronous cross-core [`CoreTlbInvalidator`] issuing fixed-mode LAPIC
+/// shootdown IPIs on [`TLB_SHOOTDOWN_VECTOR`] and spinning until the remote
+/// core publishes its matching `ack_gen`.
+pub struct SmpCoreTlbInvalidator<'a, I: IcrAccess + ?Sized, T: TlbInvalidator + ?Sized> {
+    local_core_id: u16,
+    icr: &'a I,
+    per_core: &'a [Option<&'a PerCoreState>],
+    mailboxes: &'a [Option<&'a TlbShootdownMailbox>],
+    local_tlb: &'a mut T,
+    max_spins: u64,
+}
+
+impl<'a, I: IcrAccess + ?Sized, T: TlbInvalidator + ?Sized> SmpCoreTlbInvalidator<'a, I, T> {
+    /// Constructs a synchronous cross-core TLB invalidator bound to `local_core_id`.
+    pub fn new(
+        local_core_id: u16,
+        icr: &'a I,
+        per_core: &'a [Option<&'a PerCoreState>],
+        mailboxes: &'a [Option<&'a TlbShootdownMailbox>],
+        local_tlb: &'a mut T,
+        max_spins: u64,
+    ) -> Self {
+        Self {
+            local_core_id,
+            icr,
+            per_core,
+            mailboxes,
+            local_tlb,
+            max_spins,
+        }
+    }
+}
+
+impl<I: IcrAccess + ?Sized, T: TlbInvalidator + ?Sized> CoreTlbInvalidator
+    for SmpCoreTlbInvalidator<'_, I, T>
+{
+    fn invpcid_single_context_on_core(
+        &mut self,
+        target_core_id: u16,
+        pcid: u16,
+    ) -> Result<(), HvStatus> {
+        if target_core_id == self.local_core_id {
+            self.local_tlb.invpcid(
+                InvpcidKind::SingleContext,
+                InvpcidDescriptor::for_context(pcid),
+            );
+            return Ok(());
+        }
+        let idx = usize::from(target_core_id);
+        let core_state = self
+            .per_core
+            .get(idx)
+            .and_then(|c| *c)
+            .ok_or(HvStatus::Einval)?;
+        if core_state.state() != CoreState::Online {
+            return Err(HvStatus::Einval);
+        }
+        let mailbox = self
+            .mailboxes
+            .get(idx)
+            .and_then(|m| *m)
+            .ok_or(HvStatus::Einval)?;
+        let apic_id = u8::try_from(core_state.reported_apic_id()).map_err(|_| HvStatus::Einval)?;
+        if apic_id == 0xFF {
+            return Err(HvStatus::Einval);
+        }
+        if !wait_icr_idle_with(self.icr, self.max_spins) {
+            return Err(HvStatus::Eio);
+        }
+
+        let req_gen = mailbox.publish_request(pcid);
+        let icr_low = ICR_DELIVERY_FIXED
+            | ICR_LEVEL_ASSERT
+            | ICR_TRIGGER_EDGE
+            | u32::from(TLB_SHOOTDOWN_VECTOR);
+        self.icr
+            .write_reg(LAPIC_REG_ICR_HIGH, u32::from(apic_id) << 24);
+        self.icr.write_reg(LAPIC_REG_ICR_LOW, icr_low);
+
+        for _ in 0..self.max_spins {
+            if mailbox.is_acked(req_gen) {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err(HvStatus::Eio)
+    }
+}
+
+/// Physical-HPA-backed [`PartitionSlotMemory`] for bare-metal `cvm-hv`.
+///
+/// Uses [`scrub_slice_volatile`] (volatile writes + `SeqCst` compiler fence)
+/// for all RAM, `[STATIC_DMA_ARENA]`, and `vcpu_state` zeroization, enforcing
+/// strict bounds and overflow checks against [`StaticPartitionMap`].
+pub struct BareMetalPartitionSlotMemory<'a> {
+    map: &'a StaticPartitionMap,
+    vcpu_states: &'a mut [Option<(*mut u8, usize)>],
+}
+
+impl<'a> BareMetalPartitionSlotMemory<'a> {
+    /// Creates a [`BareMetalPartitionSlotMemory`] over the validated agent HPA
+    /// slices in `map` and per-partition `vcpu_state` backing ranges indexed by
+    /// `partition_id`.
+    ///
+    /// # Safety
+    ///
+    /// Every agent partition slice in `map` and every `Some((ptr, len))` in
+    /// `vcpu_states` must be identity-mapped, writable, disjoint from
+    /// hypervisor/P0/other-agent memory, and exclusively owned by this handle
+    /// for lifetime `'a`.
+    pub unsafe fn new(
+        map: &'a StaticPartitionMap,
+        vcpu_states: &'a mut [Option<(*mut u8, usize)>],
+    ) -> Self {
+        Self { map, vcpu_states }
+    }
+
+    fn agent_slice(&self, partition_id: u16) -> Result<&PartitionSlice, HvStatus> {
+        if partition_id == PARTITION_ZERO_ID {
+            return Err(HvStatus::Einval);
+        }
+        let slice = self.map.partition(partition_id).ok_or(HvStatus::Einval)?;
+        if slice.kind != PartitionKind::Agent {
+            return Err(HvStatus::Einval);
+        }
+        Ok(slice)
+    }
+
+    fn checked_ram_ptr(
+        &self,
+        partition_id: u16,
+        offset: u64,
+        len: u64,
+    ) -> Result<(*mut u8, usize), HvStatus> {
+        let slice = self.agent_slice(partition_id)?;
+        let end = offset.checked_add(len).ok_or(HvStatus::Einval)?;
+        if end > slice.hpa.len {
+            return Err(HvStatus::Einval);
+        }
+        let addr_u64 = slice.hpa.base.checked_add(offset).ok_or(HvStatus::Einval)?;
+        let addr = usize::try_from(addr_u64).map_err(|_| HvStatus::Einval)?;
+        let byte_len = usize::try_from(len).map_err(|_| HvStatus::Einval)?;
+        if addr.checked_add(byte_len).is_none() || addr == 0 && byte_len > 0 {
+            return Err(HvStatus::Einval);
+        }
+        Ok((addr as *mut u8, byte_len))
+    }
+}
+
+impl PartitionSlotMemory for BareMetalPartitionSlotMemory<'_> {
+    fn ram_len(&self, partition_id: u16) -> Result<u64, HvStatus> {
+        Ok(self.agent_slice(partition_id)?.hpa.len)
+    }
+
+    fn zero_ram_range(&mut self, partition_id: u16, offset: u64, len: u64) -> Result<(), HvStatus> {
+        if len == 0 {
+            let _ = self.checked_ram_ptr(partition_id, offset, 0)?;
+            return Ok(());
+        }
+        let (ptr, byte_len) = self.checked_ram_ptr(partition_id, offset, len)?;
+        // Safety: caller guaranteed exclusive writable identity-mapped agent RAM
+        // in `BareMetalPartitionSlotMemory::new`, and bounds were checked above.
+        let slice = unsafe { core::slice::from_raw_parts_mut(ptr, byte_len) };
+        scrub_slice_volatile(slice);
+        Ok(())
+    }
+
+    fn zero_dma_arena(&mut self, partition_id: u16) -> Result<(), HvStatus> {
+        let slice = self.agent_slice(partition_id)?;
+        let dma_off = slice.dma_offset;
+        self.zero_ram_range(partition_id, dma_off, AGENT_DMA_ARENA_SIZE)
+    }
+
+    fn scrub_vcpu_state(&mut self, partition_id: u16) -> Result<(), HvStatus> {
+        let _ = self.agent_slice(partition_id)?;
+        let entry = self
+            .vcpu_states
+            .get_mut(usize::from(partition_id))
+            .and_then(|slot| *slot)
+            .ok_or(HvStatus::Einval)?;
+        let (ptr, len) = entry;
+        if len == 0 {
+            return Ok(());
+        }
+        if ptr.is_null() || (ptr as usize).checked_add(len).is_none() {
+            return Err(HvStatus::Einval);
+        }
+        // Safety: caller guaranteed exclusive writable vcpu_state slice in `new`.
+        let slice = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+        scrub_slice_volatile(slice);
+        Ok(())
+    }
+
+    fn write_ram_bytes(
+        &mut self,
+        partition_id: u16,
+        offset: u64,
+        src: &[u8],
+    ) -> Result<(), HvStatus> {
+        if src.is_empty() {
+            let _ = self.checked_ram_ptr(partition_id, offset, 0)?;
+            return Ok(());
+        }
+        let (ptr, byte_len) = self.checked_ram_ptr(partition_id, offset, src.len() as u64)?;
+        // Safety: caller guaranteed exclusive writable identity-mapped agent RAM
+        // in `new`, and bounds were checked above.
+        let dst = unsafe { core::slice::from_raw_parts_mut(ptr, byte_len) };
+        dst.copy_from_slice(src);
         Ok(())
     }
 }
@@ -1070,6 +1374,7 @@ impl PartitionLifecycleTable {
     /// error; if rollback scrub fails, the slot stays in
     /// [`LifecycleSlotState::Scrubbing`] with `scrub_required = true`.
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     pub fn handle_load_elf<M, T, R, P, B>(
         &mut self,
         map: &StaticPartitionMap,
@@ -5010,5 +5315,173 @@ mod tests {
         let slot = sched.slot(1).unwrap();
         assert_eq!(slot.guest_timer_deadline_ns, Some(50_000));
         assert!(slot.guest_evt_masked);
+    }
+
+    #[test]
+    fn bare_metal_partition_slot_memory_bounds_and_volatile_scrub() {
+        use std::boxed::Box;
+        // Allocate a real 2 MiB-aligned buffer for agent 1 (24 MiB) + vcpu_state (64 B).
+        const ALIGN: usize = 2 * 1024 * 1024;
+        const RAM_LEN: usize = 24 * 1024 * 1024;
+        let layout = std::alloc::Layout::from_size_align(RAM_LEN, ALIGN).unwrap();
+        // SAFETY: `layout` has non-zero size and power-of-two alignment.
+        let raw_ptr = unsafe { std::alloc::alloc(layout) };
+        assert!(!raw_ptr.is_null());
+        // SAFETY: `raw_ptr` owns `RAM_LEN` initialized bytes until explicit dealloc below.
+        let mut backing =
+            unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(raw_ptr, RAM_LEN)) };
+        backing.fill(0xA5);
+        let base_hpa = backing.as_ptr() as u64;
+        let mut vcpu_buf = [0x5Au8; 64];
+
+        let mut map = test_map();
+        let slice1 = map.partitions[1].as_mut().unwrap();
+        slice1.hpa = HpaRange::new(base_hpa, RAM_LEN as u64);
+        slice1.kernel_typed_len = 4 * 1024 * 1024;
+        slice1.dma_offset = 4 * 1024 * 1024;
+        // Guard against test-host addresses where P0 could theoretically overlap.
+        let mut vcpu_slots: [Option<(*mut u8, usize)>; 2] =
+            [None, Some((vcpu_buf.as_mut_ptr(), vcpu_buf.len()))];
+        // SAFETY: `backing` and `vcpu_buf` are exclusively owned for the scope.
+        let mut mem = unsafe { BareMetalPartitionSlotMemory::new(&map, &mut vcpu_slots) };
+
+        assert_eq!(mem.ram_len(0), Err(HvStatus::Einval));
+        assert_eq!(mem.ram_len(1), Ok(RAM_LEN as u64));
+
+        // Bounds & overflow checks.
+        assert_eq!(mem.zero_ram_range(1, u64::MAX, 16), Err(HvStatus::Einval));
+        assert_eq!(
+            mem.zero_ram_range(1, RAM_LEN as u64, 4096),
+            Err(HvStatus::Einval)
+        );
+        assert_eq!(
+            mem.write_ram_bytes(1, (RAM_LEN - 2) as u64, &[1, 2, 3, 4]),
+            Err(HvStatus::Einval)
+        );
+
+        // Write and verify RAM bytes.
+        let payload = [0x11u8, 0x22, 0x33, 0x44];
+        mem.write_ram_bytes(1, 0x1000, &payload).unwrap();
+        assert_eq!(&backing[0x1000..0x1004], &payload);
+
+        // Scrub RAM range, DMA arena, and vcpu_state.
+        mem.zero_ram_range(1, 0x1000, 16).unwrap();
+        assert!(backing[0x1000..0x1010].iter().all(|&b| b == 0));
+        assert_eq!(backing[0x1010], 0xA5);
+
+        mem.zero_dma_arena(1).unwrap();
+        let dma_start = 4 * 1024 * 1024;
+        let dma_end = dma_start + (AGENT_DMA_ARENA_SIZE as usize);
+        assert!(backing[dma_start..dma_end].iter().all(|&b| b == 0));
+        assert_eq!(backing[dma_end], 0xA5);
+
+        mem.scrub_vcpu_state(1).unwrap();
+        assert!(vcpu_buf.iter().all(|&b| b == 0));
+
+        // Restore default alloc/dealloc layout matching `layout`.
+        let raw_back = Box::into_raw(backing) as *mut u8;
+        // SAFETY: `raw_back` was allocated with `layout`.
+        unsafe { std::alloc::dealloc(raw_back, layout) };
+    }
+
+    #[test]
+    fn smp_core_tlb_invalidator_local_offline_ack_and_timeout() {
+        use core::cell::RefCell;
+
+        #[derive(Default)]
+        struct CountTlb {
+            calls: usize,
+        }
+        impl TlbInvalidator for CountTlb {
+            fn invpcid(&mut self, _kind: InvpcidKind, _desc: InvpcidDescriptor) {
+                self.calls += 1;
+            }
+        }
+
+        struct MockIcr<'a> {
+            icr_high: RefCell<u32>,
+            icr_low: RefCell<u32>,
+            mailbox: &'a TlbShootdownMailbox,
+            auto_ack: bool,
+            sent: RefCell<Vec<(u8, u8)>>,
+        }
+        impl IcrAccess for MockIcr<'_> {
+            fn read_reg(&self, _offset: u32) -> u32 {
+                0
+            }
+            fn write_reg(&self, offset: u32, value: u32) {
+                if offset == LAPIC_REG_ICR_HIGH {
+                    *self.icr_high.borrow_mut() = value;
+                } else if offset == LAPIC_REG_ICR_LOW {
+                    *self.icr_low.borrow_mut() = value;
+                    let dest = (*self.icr_high.borrow() >> 24) as u8;
+                    let vec = (value & 0xFF) as u8;
+                    self.sent.borrow_mut().push((dest, vec));
+                    if self.auto_ack {
+                        self.mailbox.handle_local_irq(|_pcid| {});
+                    }
+                }
+            }
+        }
+
+        let core0 = PerCoreState::new(0);
+        let core1_offline = PerCoreState::new(1);
+        let mut core1_online = PerCoreState::new(1);
+        core1_online.configure(3, 0x2000, 0x3000);
+        core1_online.mark_starting().unwrap();
+        crate::smp::ap_signal_online(&core1_online, 3).unwrap();
+        let mb1 = TlbShootdownMailbox::new();
+
+        let icr_ok = MockIcr {
+            icr_high: RefCell::new(0),
+            icr_low: RefCell::new(0),
+            mailbox: &mb1,
+            auto_ack: true,
+            sent: RefCell::new(Vec::new()),
+        };
+
+        // 1. Offline remote core fails closed with Einval and sends no IPI.
+        let offline_cores: [Option<&PerCoreState>; 2] = [Some(&core0), Some(&core1_offline)];
+        let mailboxes: [Option<&TlbShootdownMailbox>; 2] = [None, Some(&mb1)];
+        let mut local_tlb = CountTlb::default();
+        let mut inv_off =
+            SmpCoreTlbInvalidator::new(0, &icr_ok, &offline_cores, &mailboxes, &mut local_tlb, 16);
+        assert_eq!(
+            inv_off.invpcid_single_context_on_core(1, 7),
+            Err(HvStatus::Einval)
+        );
+        assert!(icr_ok.sent.borrow().is_empty());
+
+        // 2. Local core executes INVPCID directly without sending an IPI.
+        let online_cores: [Option<&PerCoreState>; 2] = [Some(&core0), Some(&core1_online)];
+        let mut inv_on =
+            SmpCoreTlbInvalidator::new(0, &icr_ok, &online_cores, &mailboxes, &mut local_tlb, 16);
+        assert_eq!(inv_on.invpcid_single_context_on_core(0, 5), Ok(()));
+        assert!(icr_ok.sent.borrow().is_empty());
+
+        // 3. Online remote core receives fixed IPI on TLB_SHOOTDOWN_VECTOR and acks.
+        assert_eq!(inv_on.invpcid_single_context_on_core(1, 9), Ok(()));
+        assert_eq!(local_tlb.calls, 1);
+        assert_eq!(*icr_ok.sent.borrow(), std::vec![(3, TLB_SHOOTDOWN_VECTOR)]);
+        assert_eq!(mb1.handled_count(), 1);
+        assert_eq!(mb1.pcid.load(Ordering::Acquire), 9);
+
+        // 4. Unacked remote core returns bounded timeout error (Eio).
+        let mb2 = TlbShootdownMailbox::new();
+        let icr_hang = MockIcr {
+            icr_high: RefCell::new(0),
+            icr_low: RefCell::new(0),
+            mailbox: &mb2,
+            auto_ack: false,
+            sent: RefCell::new(Vec::new()),
+        };
+        let mb2_slice: [Option<&TlbShootdownMailbox>; 2] = [None, Some(&mb2)];
+        let mut inv_hang =
+            SmpCoreTlbInvalidator::new(0, &icr_hang, &online_cores, &mb2_slice, &mut local_tlb, 8);
+        assert_eq!(
+            inv_hang.invpcid_single_context_on_core(1, 3),
+            Err(HvStatus::Eio)
+        );
+        assert_eq!(mb2.handled_count(), 0);
     }
 }

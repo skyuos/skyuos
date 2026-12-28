@@ -1876,6 +1876,7 @@ mod tests {
                 record_count: pack_payloads.len() as u64,
                 object_count: 1,
                 write_count: pack_payloads.len() as u64,
+                target_next_generation: 1,
             },
             packs,
             index_id,

@@ -5,6 +5,8 @@
 
 extern crate alloc;
 
+pub use snapfs_core::{PoolLayout, DEFAULT_LOG_BLOCKS};
+
 pub mod blk_backend;
 pub mod checkpoint_service;
 pub mod console_drain;
