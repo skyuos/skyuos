@@ -25,10 +25,11 @@ mod p0_entry {
     use core::sync::atomic::{AtomicBool, Ordering};
 
     use alloc::boxed::Box;
-    use frame_api::{AgentArenaSlot, BounceStagingRange, FrameError, P0Frame, UntypedSliceOps};
+    use frame_api::{AgentArenaSlot, BounceStagingRange, P0Frame, UntypedSliceOps};
+    #[cfg(all(feature = "test-console", it06b_has_test_ca))]
+    use hv_abi::AttestationReq;
     use hv_abi::{
-        AttestationReq, BounceIoComp, BounceIoDesc, P0BootInfo, PartitionLoadSpec, PartitionOp,
-        SnapCommitAckNotice, VcpuSharedState, EV_VIRTIO_BLK, VIRTIO_BLK_DATA, VIRTIO_BLK_RING,
+        P0BootInfo, VcpuSharedState, EV_VIRTIO_BLK, VIRTIO_BLK_DATA, VIRTIO_BLK_RING,
         VIRTIO_NET_RX_DATA, VIRTIO_NET_RX_RING, VIRTIO_NET_TX_DATA, VIRTIO_NET_TX_RING,
     };
     use p0_frame::{BareMetalP0Frame, RawArenaView, RawBounceStagingView};
@@ -331,164 +332,18 @@ mod p0_entry {
         pos
     }
 
-    // ---- Completion demultiplexer so blk and net share BounceIoPoll cleanly ----
-
-    struct BounceDemuxQueues {
-        net_device_id: Option<u16>,
-        blk: VecDeque<BounceIoComp>,
-        net: VecDeque<BounceIoComp>,
-    }
-
-    impl BounceDemuxQueues {
-        const fn new(net_device_id: Option<u16>) -> Self {
-            Self {
-                net_device_id,
-                blk: VecDeque::new(),
-                net: VecDeque::new(),
-            }
-        }
-
-        fn refill_from(&mut self, inner: &mut BareMetalP0Frame<'_>) -> Result<(), FrameError> {
-            let mut tmp = [BounceIoComp::default(); 64];
-            loop {
-                let n = usize::from(inner.poll_bounce_io(&mut tmp)?).min(tmp.len());
-                if n == 0 {
-                    break;
-                }
-                for &comp in &tmp[..n] {
-                    if self.net_device_id == Some(desc_id_device(comp.req_id)) {
-                        self.net.push_back(comp);
-                    } else {
-                        self.blk.push_back(comp);
-                    }
-                }
-                if n < tmp.len() {
-                    break;
-                }
-            }
-            Ok(())
-        }
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    #[allow(dead_code)]
-    enum DemuxTarget {
-        Blk,
-        Net,
-    }
-
-    struct DemuxFrame<'a, 'b> {
-        inner: &'a mut BareMetalP0Frame<'b>,
-        queues: &'a mut BounceDemuxQueues,
-        target: DemuxTarget,
-    }
-
-    impl<'b> P0Frame for DemuxFrame<'_, 'b> {
-        type ArenaView = RawArenaView;
-        type StagingView = RawBounceStagingView;
-
-        fn worker_id(&self) -> u16 {
-            self.inner.worker_id()
-        }
-
-        fn agent_count(&self) -> u16 {
-            self.inner.agent_count()
-        }
-
-        fn agent_ids(&self) -> &[u16] {
-            self.inner.agent_ids()
-        }
-
-        fn agent_arena(&self, partition_id: u16) -> Option<&Self::ArenaView> {
-            self.inner.agent_arena(partition_id)
-        }
-
-        fn bounce_staging_range(&self) -> BounceStagingRange {
-            self.inner.bounce_staging_range()
-        }
-
-        fn bounce_staging_view(&self) -> &Self::StagingView {
-            self.inner.bounce_staging_view()
-        }
-
-        fn take_pending_events(&mut self) -> u32 {
-            self.inner.take_pending_events()
-        }
-
-        fn set_poll_active(&mut self, active: bool) {
-            self.inner.set_poll_active(active);
-        }
-
-        fn inject_agent_event(
-            &mut self,
-            target_partition: u16,
-            event_mask: u32,
-        ) -> Result<(), FrameError> {
-            self.inner.inject_agent_event(target_partition, event_mask)
-        }
-
-        fn submit_bounce_io(&mut self, descs: &[BounceIoDesc]) -> Result<u16, FrameError> {
-            self.inner.submit_bounce_io(descs)
-        }
-
-        fn poll_bounce_io(&mut self, out: &mut [BounceIoComp]) -> Result<u16, FrameError> {
-            self.queues.refill_from(self.inner)?;
-            let src = match self.target {
-                DemuxTarget::Blk => &mut self.queues.blk,
-                DemuxTarget::Net => &mut self.queues.net,
-            };
-            let mut n = 0usize;
-            while n < out.len() {
-                let Some(comp) = src.pop_front() else {
-                    break;
-                };
-                out[n] = comp;
-                n += 1;
-            }
-            Ok(n as u16)
-        }
-
-        fn poll_snap_commit_acks(
-            &mut self,
-            out: &mut [SnapCommitAckNotice],
-        ) -> Result<u16, FrameError> {
-            self.inner.poll_snap_commit_acks(out)
-        }
-
-        fn request_attestation(
-            &mut self,
-            req: &AttestationReq,
-            resp_buf: &mut [u8],
-        ) -> Result<usize, FrameError> {
-            self.inner.request_attestation(req, resp_buf)
-        }
-
-        fn partition_control(
-            &mut self,
-            target_partition: u16,
-            op: PartitionOp,
-            arg: Option<&PartitionLoadSpec>,
-        ) -> Result<u64, FrameError> {
-            self.inner.partition_control(target_partition, op, arg)
-        }
-
-        #[cfg(feature = "test-console")]
-        fn console_write(&mut self, agent_partition: u16, bytes: &[u8]) -> Result<(), FrameError> {
-            self.inner.console_write(agent_partition, bytes)
-        }
-
-        fn arm_timer(&mut self, deadline_ns: u64) {
-            self.inner.arm_timer(deadline_ns);
-        }
-
-        fn poll_or_halt(&mut self) {
-            self.inner.poll_or_halt();
-        }
-
-        fn monotonic_ns(&self) -> u64 {
-            self.inner.monotonic_ns()
-        }
-    }
+    // ---- Completion demultiplexer & safe single-owner frame (shared via p0_frame::scoped_demux) ----
+    use p0_frame::scoped_demux::{
+        BounceDemuxQueues, DemuxFrame, DemuxTarget, ScopedDemuxFrame, ScopedIoOwner,
+    };
+    #[cfg_attr(
+        not(all(feature = "test-console", it06b_has_test_ca)),
+        allow(unused_imports)
+    )]
+    use p0_frame::{
+        classify_p0_tcp_rx, P0RxRoute, COORD_EPHEMERAL_PORT_END, COORD_EPHEMERAL_PORT_START,
+        S3_EPHEMERAL_PORT_END, S3_EPHEMERAL_PORT_START,
+    };
 
     // ---- Optional upstream virtio-net forwarding pipeline ----
 
@@ -504,28 +359,6 @@ mod p0_entry {
 
     const MAX_P0_NET_QUEUE: usize = 64;
     const MAX_P0_NET_QUEUE_BYTES: usize = 256 * 1024;
-    /// S3 and Coordinator use disjoint ephemeral ports strictly above
-    /// `DEFAULT_PORT_RANGE_END` (`60_000`) so agent NAPT replies never collide.
-    #[cfg_attr(
-        not(all(feature = "test-console", it06b_has_test_ca)),
-        allow(dead_code)
-    )]
-    const S3_EPHEMERAL_PORT_START: u16 = 60_001;
-    #[cfg_attr(
-        not(all(feature = "test-console", it06b_has_test_ca)),
-        allow(dead_code)
-    )]
-    const S3_EPHEMERAL_PORT_END: u16 = 62_767;
-    #[cfg_attr(
-        not(all(feature = "test-console", it06b_has_test_ca)),
-        allow(dead_code)
-    )]
-    const COORD_EPHEMERAL_PORT_START: u16 = 62_768;
-    #[cfg_attr(
-        not(all(feature = "test-console", it06b_has_test_ca)),
-        allow(dead_code)
-    )]
-    const COORD_EPHEMERAL_PORT_END: u16 = 65_535;
     /// Bounded P0 staged ciphertext limit so staging fits comfortably in P0's heap.
     #[cfg_attr(not(feature = "test-console"), allow(dead_code))]
     const P0_MAX_STAGED_BYTES: usize = 2 * 1024 * 1024;
@@ -535,168 +368,30 @@ mod p0_entry {
     use alloc::rc::Rc;
     use core::cell::RefCell;
 
-    struct P0IoOwner {
-        frame: BareMetalP0Frame<'static>,
-        queues: BounceDemuxQueues,
+    struct P0NetState {
         net_rt: Option<NetRuntime>,
         agent_arena_va: u64,
         agent_arena_len: usize,
         now_unix_base: u64,
-        pumping: bool,
     }
 
-    impl P0IoOwner {
-        fn pump_net(&mut self) {
-            if self.pumping {
-                return;
-            }
-            if let Some(ref mut rt) = self.net_rt {
-                self.pumping = true;
-                rt.pump(
-                    &mut self.frame,
-                    &mut self.queues,
-                    self.agent_arena_va,
-                    self.agent_arena_len,
-                );
-                self.pumping = false;
-            }
-        }
+    type P0IoOwner = ScopedIoOwner<BareMetalP0Frame<'static>, P0NetState>;
+    type ScopedP0Frame =
+        ScopedDemuxFrame<BareMetalP0Frame<'static>, P0NetState, RawArenaView, RawBounceStagingView>;
 
-        fn now_ns(&mut self) -> u64 {
-            self.frame.monotonic_ns()
-        }
-
-        fn now_unix_secs(&mut self) -> u64 {
-            let mono = self.frame.monotonic_ns();
-            self.now_unix_base.saturating_add(mono / 1_000_000_000)
-        }
-
-        fn poll_or_halt(&mut self) {
-            self.frame.poll_or_halt();
+    fn pump_owner_net(
+        frame: &mut BareMetalP0Frame<'static>,
+        queues: &mut BounceDemuxQueues,
+        state: &mut P0NetState,
+    ) {
+        if let Some(ref mut rt) = state.net_rt {
+            rt.pump(frame, queues, state.agent_arena_va, state.agent_arena_len);
         }
     }
 
-    /// Safe, single-owner `P0Frame` wrapper that acquires `RefCell::try_borrow_mut`
-    /// strictly per method call and drops the borrow before returning — ZERO raw
-    /// pointers, ZERO `transmute`, ZERO aliased `&mut` references.
-    struct ScopedP0Frame {
-        io: Rc<RefCell<P0IoOwner>>,
-        worker_id: u16,
-        agent_count: u16,
-        agent_ids: &'static [u16],
-        arena_view: RawArenaView,
-        staging_range: BounceStagingRange,
-        staging_view: RawBounceStagingView,
-    }
-
-    impl ScopedP0Frame {
-        fn poll_and_pump_net(&mut self) {
-            if let Ok(mut owner) = self.io.try_borrow_mut() {
-                owner.poll_or_halt();
-                owner.pump_net();
-            }
-        }
-    }
-
-    impl P0Frame for ScopedP0Frame {
-        type ArenaView = RawArenaView;
-        type StagingView = RawBounceStagingView;
-
-        fn worker_id(&self) -> u16 {
-            self.worker_id
-        }
-        fn agent_count(&self) -> u16 {
-            self.agent_count
-        }
-        fn agent_ids(&self) -> &[u16] {
-            self.agent_ids
-        }
-        fn agent_arena(&self, partition_id: u16) -> Option<&Self::ArenaView> {
-            if partition_id == 1 {
-                Some(&self.arena_view)
-            } else {
-                None
-            }
-        }
-        fn bounce_staging_range(&self) -> BounceStagingRange {
-            self.staging_range
-        }
-        fn bounce_staging_view(&self) -> &Self::StagingView {
-            &self.staging_view
-        }
-        fn take_pending_events(&mut self) -> u32 {
-            self.io.borrow_mut().frame.take_pending_events()
-        }
-        fn set_poll_active(&mut self, active: bool) {
-            self.io.borrow_mut().frame.set_poll_active(active);
-        }
-        fn inject_agent_event(
-            &mut self,
-            target_partition: u16,
-            event_mask: u32,
-        ) -> Result<(), FrameError> {
-            self.io
-                .borrow_mut()
-                .frame
-                .inject_agent_event(target_partition, event_mask)
-        }
-        fn submit_bounce_io(&mut self, descs: &[BounceIoDesc]) -> Result<u16, FrameError> {
-            self.io.borrow_mut().frame.submit_bounce_io(descs)
-        }
-        fn poll_bounce_io(&mut self, out: &mut [BounceIoComp]) -> Result<u16, FrameError> {
-            let mut owner = self.io.borrow_mut();
-            let P0IoOwner { frame, queues, .. } = &mut *owner;
-            queues.refill_from(frame)?;
-            let mut n = 0usize;
-            while n < out.len() {
-                let Some(comp) = queues.blk.pop_front() else {
-                    break;
-                };
-                out[n] = comp;
-                n += 1;
-            }
-            Ok(n as u16)
-        }
-        fn poll_snap_commit_acks(
-            &mut self,
-            out: &mut [SnapCommitAckNotice],
-        ) -> Result<u16, FrameError> {
-            self.io.borrow_mut().frame.poll_snap_commit_acks(out)
-        }
-        fn request_attestation(
-            &mut self,
-            req: &AttestationReq,
-            resp_buf: &mut [u8],
-        ) -> Result<usize, FrameError> {
-            self.io
-                .borrow_mut()
-                .frame
-                .request_attestation(req, resp_buf)
-        }
-        fn partition_control(
-            &mut self,
-            target_partition: u16,
-            op: PartitionOp,
-            arg: Option<&PartitionLoadSpec>,
-        ) -> Result<u64, FrameError> {
-            self.io
-                .borrow_mut()
-                .frame
-                .partition_control(target_partition, op, arg)
-        }
-        #[cfg(feature = "test-console")]
-        fn console_write(&mut self, agent_id: u16, bytes: &[u8]) -> Result<(), FrameError> {
-            self.io.borrow_mut().frame.console_write(agent_id, bytes)
-        }
-        fn poll_or_halt(&mut self) {
-            self.io.borrow_mut().poll_or_halt();
-        }
-        fn arm_timer(&mut self, deadline_ns: u64) {
-            self.io.borrow_mut().frame.arm_timer(deadline_ns);
-        }
-        fn monotonic_ns(&self) -> u64 {
-            self.io.borrow().frame.monotonic_ns()
-        }
+    fn owner_now_unix_secs(owner: &mut P0IoOwner) -> u64 {
+        let mono = owner.frame.monotonic_ns();
+        owner.net.now_unix_base.saturating_add(mono / 1_000_000_000)
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -722,13 +417,10 @@ mod p0_entry {
             let Ok(mut owner) = self.io.try_borrow_mut() else {
                 return Ok(false);
             };
-            let P0IoOwner {
-                frame,
-                queues,
-                net_rt,
-                ..
+            let ScopedIoOwner {
+                frame, queues, net, ..
             } = &mut *owner;
-            let Some(rt) = net_rt.as_mut() else {
+            let Some(rt) = net.net_rt.as_mut() else {
                 return Ok(false);
             };
             if rt.tx_queue.len() >= MAX_P0_NET_QUEUE
@@ -747,14 +439,16 @@ mod p0_entry {
                 Err(_) => return Ok(None),
             };
             if let Some(f) = owner
+                .net
                 .net_rt
                 .as_mut()
                 .and_then(|rt| rt.pop_client_rx(self.kind))
             {
                 return Ok(Some(f));
             }
-            owner.pump_net();
+            owner.run_pump(pump_owner_net);
             Ok(owner
+                .net
                 .net_rt
                 .as_mut()
                 .and_then(|rt| rt.pop_client_rx(self.kind)))
@@ -764,10 +458,10 @@ mod p0_entry {
     struct BareMetalS3Driver(Rc<RefCell<P0IoOwner>>);
     impl ClientDriver<SharedVirtioNetTransport> for BareMetalS3Driver {
         fn now_ns(&mut self) -> u64 {
-            self.0.borrow_mut().now_ns()
+            self.0.borrow_mut().frame.monotonic_ns()
         }
         fn now_unix_secs(&mut self) -> u64 {
-            self.0.borrow_mut().now_unix_secs()
+            owner_now_unix_secs(&mut self.0.borrow_mut())
         }
         fn step(
             &mut self,
@@ -776,8 +470,8 @@ mod p0_entry {
             _now_unix_secs: u64,
         ) {
             if let Ok(mut owner) = self.0.try_borrow_mut() {
-                owner.pump_net();
-                owner.poll_or_halt();
+                owner.run_pump(pump_owner_net);
+                owner.frame.poll_or_halt();
             }
         }
         fn request_timeout_ns(&self) -> u64 {
@@ -788,15 +482,15 @@ mod p0_entry {
     struct BareMetalCoordClock(Rc<RefCell<P0IoOwner>>);
     impl CoordClock for BareMetalCoordClock {
         fn now_ns(&mut self) -> u64 {
-            self.0.borrow_mut().now_ns()
+            self.0.borrow_mut().frame.monotonic_ns()
         }
         fn now_unix_secs(&mut self) -> u64 {
-            self.0.borrow_mut().now_unix_secs()
+            owner_now_unix_secs(&mut self.0.borrow_mut())
         }
         fn wait_ns(&mut self, _ns: u64) {
             if let Ok(mut owner) = self.0.try_borrow_mut() {
-                owner.pump_net();
-                owner.poll_or_halt();
+                owner.run_pump(pump_owner_net);
+                owner.frame.poll_or_halt();
             }
         }
     }
@@ -1026,23 +720,10 @@ mod p0_entry {
                 }
                 return;
             }
-            if eth.len() < ETH_HDR_LEN + 20 {
-                return;
-            }
-            let ethertype = u16::from_be_bytes([eth[12], eth[13]]);
-            if ethertype != ETH_TYPE_IPV4 {
-                return;
-            }
-            let ihl = usize::from(eth[14] & 0x0f) * 4;
-            let proto = eth[23];
-            if proto != 6 || ihl < 20 || eth.len() < ETH_HDR_LEN + ihl + 4 {
-                return;
-            }
-            let src_port = u16::from_be_bytes([eth[14 + ihl], eth[14 + ihl + 1]]);
-            if s3_port != 0 && src_port == s3_port {
-                Self::push_queue(s3_rx, s3_rx_bytes, eth);
-            } else if coord_port != 0 && src_port == coord_port {
-                Self::push_queue(coord_rx, coord_rx_bytes, eth);
+            match classify_p0_tcp_rx(eth, s3_port, coord_port) {
+                P0RxRoute::S3 => Self::push_queue(s3_rx, s3_rx_bytes, eth),
+                P0RxRoute::Coord => Self::push_queue(coord_rx, coord_rx_bytes, eth),
+                P0RxRoute::Drop => {}
             }
         }
 
@@ -1512,11 +1193,14 @@ mod p0_entry {
         }
         .unwrap_or_else(|_| halt_forever());
 
-        let queues = BounceDemuxQueues::new(if info.net_enabled != 0 {
-            Some(info.net_device_id)
-        } else {
-            None
-        });
+        let queues = BounceDemuxQueues::new(
+            if info.net_enabled != 0 {
+                Some(info.net_device_id)
+            } else {
+                None
+            },
+            desc_id_device,
+        );
         let mut queues_opt = queues;
         let net_rt = if info.net_enabled != 0 {
             let Some(mut rt) = NetRuntime::new(&info) else {
@@ -1533,15 +1217,16 @@ mod p0_entry {
         };
 
         let now_unix_base = it06b_now_unix_secs();
-        let io = Rc::new(RefCell::new(P0IoOwner {
-            frame: raw_frame,
-            queues: queues_opt,
-            net_rt,
-            agent_arena_va: info.agent1_arena_va,
-            agent_arena_len: arena_len,
-            now_unix_base,
-            pumping: false,
-        }));
+        let io = Rc::new(RefCell::new(ScopedIoOwner::new(
+            raw_frame,
+            queues_opt,
+            P0NetState {
+                net_rt,
+                agent_arena_va: info.agent1_arena_va,
+                agent_arena_len: arena_len,
+                now_unix_base,
+            },
+        )));
         // SAFETY: same exclusively mapped `P0BootInfo` regions as `raw_frame`.
         let scoped_arena_view =
             unsafe { RawArenaView::new(info.agent1_arena_va as *mut u8, arena_len) }
@@ -1549,15 +1234,14 @@ mod p0_entry {
         let scoped_staging_view =
             unsafe { RawBounceStagingView::new(info.staging_base_gpa as *mut u8, staging_len) }
                 .unwrap_or_else(|_| halt_forever());
-        let mut frame = ScopedP0Frame {
-            io: Rc::clone(&io),
-            worker_id: info.worker_id,
-            agent_count: 1,
-            agent_ids,
-            arena_view: scoped_arena_view,
+        let mut frame = ScopedDemuxFrame::new(
+            Rc::clone(&io),
+            info.worker_id,
+            vec![1u16],
+            vec![AgentArenaSlot::new(1, scoped_arena_view)],
             staging_range,
-            staging_view: scoped_staging_view,
-        };
+            scoped_staging_view,
+        );
 
         emit_p0_msg(&mut frame, b"p0-kernel: booted\n");
 
@@ -1621,7 +1305,7 @@ mod p0_entry {
         }
 
         // Validate checkpoint configuration fail-closed BEFORE entering the worker loop.
-        let has_net = io.borrow().net_rt.is_some();
+        let has_net = io.borrow().net.net_rt.is_some();
         let has_test_ca = cfg!(all(feature = "test-console", it06b_has_test_ca));
         let ckpt_mode = match p0_frame::validate_ckpt_init_mode(
             info.ckpt_enabled,
@@ -2101,7 +1785,9 @@ mod p0_entry {
                             None
                         }
                     },
-                    |f| f.poll_and_pump_net(),
+                    |f| {
+                        let _ = f.poll_and_pump(pump_owner_net);
+                    },
                     64,
                     self.ckpt.store.as_dyn_mut(),
                     self.ckpt.coordinator.as_dyn_mut(),
@@ -2195,7 +1881,7 @@ mod p0_entry {
                 }
             }
 
-            io.borrow_mut().pump_net();
+            io.borrow_mut().run_pump(pump_owner_net);
             let summary = drainer.drain_all(&mut frame);
             if summary.errors > 0 {
                 emit_p0_fmt(

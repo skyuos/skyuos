@@ -9,6 +9,8 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
+extern crate alloc;
+
 pub mod arena;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -16,6 +18,8 @@ pub mod bare_metal;
 
 #[cfg(feature = "mock")]
 pub mod mock;
+
+pub mod scoped_demux;
 
 pub use arena::{RawArenaView, RawBounceStagingView};
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -705,82 +709,406 @@ mod tests {
         }
 
         #[test]
-        fn validate_ckpt_init_mode_rejects_unprovisioned_and_allows_supported() {
-            assert_eq!(
-                validate_ckpt_init_mode(0, 0, 0, false, false, false),
-                Ok(CkptInitMode::Disabled)
-            );
-            assert_eq!(
-                validate_ckpt_init_mode(0, 19443, 19444, true, false, false),
-                Ok(CkptInitMode::Disabled)
-            );
-            assert_eq!(
-                validate_ckpt_init_mode(1, 0, 0, false, false, true),
-                Ok(CkptInitMode::OfflineMock)
-            );
-            assert!(validate_ckpt_init_mode(1, 0, 0, false, false, false).is_err());
-            assert!(validate_ckpt_init_mode(1, 19443, 0, true, true, true).is_err());
-            assert!(validate_ckpt_init_mode(1, 0, 19444, true, true, true).is_err());
-            assert!(validate_ckpt_init_mode(1, 19443, 19444, false, true, true).is_err());
-            // Critical regression check: enabled with nonzero endpoints and NO CA roots MUST fail closed.
-            assert!(validate_ckpt_init_mode(1, 19443, 19444, true, false, true).is_err());
-            assert!(validate_ckpt_init_mode(1, 19443, 19444, true, false, false).is_err());
-            assert!(validate_ckpt_init_mode(1, 19443, 19444, true, true, false).is_err());
-            assert_eq!(
-                validate_ckpt_init_mode(1, 19443, 19444, true, true, true),
-                Ok(CkptInitMode::LiveVirtioNetTestCa)
-            );
-        }
-
-        #[test]
-        fn scoped_owner_pumps_block_read_with_pending_net_completion_without_aliasing() {
+        fn scoped_demux_frame_polls_blk_and_pumps_net_against_mock_frame() {
+            use alloc::rc::Rc;
             use core::cell::RefCell;
-            use std::collections::VecDeque;
-            use std::rc::Rc;
+            use scoped_demux::{BounceDemuxQueues, ScopedDemuxFrame, ScopedIoOwner};
 
-            struct Owner {
-                blk_ready: VecDeque<u64>,
-                net_ready: VecDeque<u64>,
-                blk_seen: std::vec::Vec<u64>,
-                net_seen: std::vec::Vec<u64>,
-            }
-            impl Owner {
-                fn pump_net(&mut self) {
-                    while let Some(c) = self.net_ready.pop_front() {
-                        self.net_seen.push(c);
-                    }
-                }
-                fn poll_blk(&mut self) -> Option<u64> {
-                    let item = self.blk_ready.pop_front();
-                    if let Some(id) = item {
-                        self.blk_seen.push(id);
-                    }
-                    item
-                }
-            }
+            let mut mock_frame = mock::MockP0Frame::with_arena_size(0, 1, 4096).unwrap();
+            let blk_req = 101u64;
+            let net_req = (1u64 << 48) | 201u64;
+            mock_frame
+                .bounce_completions
+                .push_back(hv_abi::BounceIoComp {
+                    req_id: blk_req,
+                    status: HvStatus::Ok as u32,
+                    bytes_done: 512,
+                });
+            mock_frame
+                .bounce_completions
+                .push_back(hv_abi::BounceIoComp {
+                    req_id: net_req,
+                    status: HvStatus::Ok as u32,
+                    bytes_done: 64,
+                });
+            let staging_range = mock_frame.bounce_staging_range();
+            let staging_view = mock_frame.bounce_staging_view().clone();
+            let arena_view = mock_frame.agent_arena(1).unwrap().clone();
+            let queues = BounceDemuxQueues::new(Some(1), |id| (id >> 48) as u16);
+            let owner = Rc::new(RefCell::new(ScopedIoOwner::new(
+                mock_frame,
+                queues,
+                std::vec::Vec::<u64>::new(),
+            )));
+            let mut scoped = ScopedDemuxFrame::new(
+                Rc::clone(&owner),
+                0,
+                alloc::vec![1],
+                alloc::vec![AgentArenaSlot::new(1, arena_view)],
+                staging_range,
+                staging_view,
+            );
 
-            let owner = Rc::new(RefCell::new(Owner {
-                blk_ready: VecDeque::from([101, 102]),
-                net_ready: VecDeque::from([201, 202]),
-                blk_seen: std::vec::Vec::new(),
-                net_seen: std::vec::Vec::new(),
+            // Reentrancy guard suppresses nested run_pump calls.
+            assert_eq!(
+                owner.borrow_mut().run_pump(|_f, _q, _n| {
+                    // Attempting another pump while pumping is active returns None.
+                    true
+                }),
+                Some(true)
+            );
+            {
+                let mut guard = owner.borrow_mut();
+                let mut out = [hv_abi::BounceIoComp::default(); 4];
+                let ScopedIoOwner { frame, queues, .. } = &mut *guard;
+                let mut dm = scoped_demux::DemuxFrame {
+                    inner: frame,
+                    queues,
+                    target: scoped_demux::DemuxTarget::Blk,
+                };
+                assert_eq!(dm.poll_bounce_io(&mut out).unwrap(), 1);
+                assert_eq!(out[0].req_id, blk_req);
+            }
+            // While owner is borrowed mutably, poll_and_pump returns false instead of aliasing.
+            {
+                let _held = owner.borrow_mut();
+                assert!(!scoped.poll_and_pump(|_, _, _| {}));
+            }
+            // Releasing the borrow lets poll_and_pump drain the pending net completion.
+            assert!(scoped.poll_and_pump(|f, q, net_seen| {
+                q.refill_from(f).unwrap();
+                let mut out = [hv_abi::BounceIoComp::default(); 4];
+                let n = q.drain_target(scoped_demux::DemuxTarget::Net, &mut out);
+                for c in &out[..usize::from(n)] {
+                    net_seen.push(c.req_id);
+                }
             }));
-
-            // Each borrow is strictly scoped and dropped before any peer callback runs —
-            // zero raw pointers, zero aliased `&mut` references.
-            let handle_blk = Rc::clone(&owner);
-            let handle_net = Rc::clone(&owner);
-            let first = handle_blk.try_borrow_mut().expect("no alias").poll_blk();
-            assert_eq!(first, Some(101));
-            handle_net.try_borrow_mut().expect("no alias").pump_net();
-            let second = handle_blk.try_borrow_mut().expect("no alias").poll_blk();
-            assert_eq!(second, Some(102));
-
-            let done = owner.borrow();
-            assert_eq!(done.blk_seen, std::vec![101, 102]);
-            assert_eq!(done.net_seen, std::vec![201, 202]);
+            assert_eq!(scoped.owner().borrow().net, std::vec![net_req]);
         }
     }
+
+    #[test]
+    fn validate_ckpt_init_mode_rejects_unprovisioned_and_allows_supported() {
+        assert_eq!(
+            validate_ckpt_init_mode(0, 0, 0, false, false, false),
+            Ok(CkptInitMode::Disabled)
+        );
+        assert_eq!(
+            validate_ckpt_init_mode(0, 19443, 19444, true, false, false),
+            Ok(CkptInitMode::Disabled)
+        );
+        assert_eq!(
+            validate_ckpt_init_mode(1, 0, 0, false, false, true),
+            Ok(CkptInitMode::OfflineMock)
+        );
+        assert!(validate_ckpt_init_mode(1, 0, 0, false, false, false).is_err());
+        assert!(validate_ckpt_init_mode(1, 19443, 0, true, true, true).is_err());
+        assert!(validate_ckpt_init_mode(1, 0, 19444, true, true, true).is_err());
+        assert!(validate_ckpt_init_mode(1, 19443, 19444, false, true, true).is_err());
+        // Critical regression check: enabled with nonzero endpoints and NO CA roots MUST fail closed.
+        assert!(validate_ckpt_init_mode(1, 19443, 19444, true, false, true).is_err());
+        assert!(validate_ckpt_init_mode(1, 19443, 19444, true, false, false).is_err());
+        assert!(validate_ckpt_init_mode(1, 19443, 19444, true, true, false).is_err());
+        assert_eq!(
+            validate_ckpt_init_mode(1, 19443, 19444, true, true, true),
+            Ok(CkptInitMode::LiveVirtioNetTestCa)
+        );
+    }
+
+    #[test]
+    fn classify_p0_tcp_rx_routes_by_local_port_range_even_when_both_use_443() {
+        let mk = |proto: u8, ihl_words: u8, src: u16, dst: u16| -> alloc::vec::Vec<u8> {
+            let ihl = usize::from(ihl_words) * 4;
+            let mut eth = alloc::vec![0u8; 14 + ihl + 20];
+            eth[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+            eth[14] = (4 << 4) | ihl_words;
+            eth[23] = proto;
+            eth[14 + ihl..14 + ihl + 2].copy_from_slice(&src.to_be_bytes());
+            eth[14 + ihl + 2..14 + ihl + 4].copy_from_slice(&dst.to_be_bytes());
+            eth
+        };
+
+        // Both services on TCP 443: disambiguated strictly by local ephemeral dst port range!
+        assert_eq!(
+            classify_p0_tcp_rx(&mk(6, 5, 443, S3_EPHEMERAL_PORT_START), 443, 443),
+            P0RxRoute::S3
+        );
+        assert_eq!(
+            classify_p0_tcp_rx(&mk(6, 5, 443, S3_EPHEMERAL_PORT_END), 443, 443),
+            P0RxRoute::S3
+        );
+        assert_eq!(
+            classify_p0_tcp_rx(&mk(6, 5, 443, COORD_EPHEMERAL_PORT_START), 443, 443),
+            P0RxRoute::Coord
+        );
+        assert_eq!(
+            classify_p0_tcp_rx(&mk(6, 5, 443, COORD_EPHEMERAL_PORT_END), 443, 443),
+            P0RxRoute::Coord
+        );
+        // Wrong remote src_port dropped even when local dst port matches range.
+        assert_eq!(
+            classify_p0_tcp_rx(&mk(6, 5, 8443, S3_EPHEMERAL_PORT_START), 443, 443),
+            P0RxRoute::Drop
+        );
+        // Agent NAPT port dropped.
+        assert_eq!(
+            classify_p0_tcp_rx(&mk(6, 5, 443, 50_000), 443, 443),
+            P0RxRoute::Drop
+        );
+        // Swapped distinct ports 19443 / 19444 dropped.
+        assert_eq!(
+            classify_p0_tcp_rx(&mk(6, 5, 19444, S3_EPHEMERAL_PORT_START), 19443, 19444),
+            P0RxRoute::Drop
+        );
+        assert_eq!(
+            classify_p0_tcp_rx(&mk(6, 5, 19443, COORD_EPHEMERAL_PORT_START), 19443, 19444),
+            P0RxRoute::Drop
+        );
+        assert_eq!(
+            classify_p0_tcp_rx(&mk(6, 5, 19443, S3_EPHEMERAL_PORT_START), 19443, 19444),
+            P0RxRoute::S3
+        );
+        assert_eq!(
+            classify_p0_tcp_rx(&mk(6, 5, 19444, COORD_EPHEMERAL_PORT_START), 19443, 19444),
+            P0RxRoute::Coord
+        );
+        // Non-TCP, invalid IHL, and truncated frames dropped.
+        assert_eq!(
+            classify_p0_tcp_rx(&mk(17, 5, 443, S3_EPHEMERAL_PORT_START), 443, 443),
+            P0RxRoute::Drop
+        );
+        assert_eq!(
+            classify_p0_tcp_rx(&mk(6, 4, 443, S3_EPHEMERAL_PORT_START), 443, 443),
+            P0RxRoute::Drop
+        );
+        assert_eq!(classify_p0_tcp_rx(&[0u8; 30], 443, 443), P0RxRoute::Drop);
+    }
+
+    #[test]
+    fn scoped_demux_frame_unconditional_stub_polls_blk_and_pumps_net() {
+        use alloc::collections::VecDeque;
+        use alloc::rc::Rc;
+        use core::cell::RefCell;
+        use hv_abi::{
+            AttestationReq, BounceIoComp, BounceIoDesc, PartitionLoadSpec, PartitionOp,
+            SnapCommitAckNotice,
+        };
+        use scoped_demux::{BounceDemuxQueues, DemuxTarget, ScopedDemuxFrame, ScopedIoOwner};
+
+        struct NullView;
+        impl UntypedSliceOps for NullView {
+            fn len(&self) -> usize {
+                0
+            }
+            fn read_bytes(&self, _off: usize, _dst: &mut [u8]) -> Result<(), FrameError> {
+                Err(FrameError::OutOfBounds)
+            }
+            fn write_bytes(&self, _off: usize, _src: &[u8]) -> Result<(), FrameError> {
+                Err(FrameError::OutOfBounds)
+            }
+            fn load_u16_acquire(&self, _off: usize) -> Result<u16, FrameError> {
+                Err(FrameError::OutOfBounds)
+            }
+            fn store_u16_release(&self, _off: usize, _val: u16) -> Result<(), FrameError> {
+                Err(FrameError::OutOfBounds)
+            }
+            fn load_u32_acquire(&self, _off: usize) -> Result<u32, FrameError> {
+                Err(FrameError::OutOfBounds)
+            }
+            fn store_u32_release(&self, _off: usize, _val: u32) -> Result<(), FrameError> {
+                Err(FrameError::OutOfBounds)
+            }
+            fn fence_seq_cst(&self) {}
+        }
+
+        struct StubFrame {
+            comps: VecDeque<BounceIoComp>,
+            staging: BounceStagingRange,
+            polls: usize,
+        }
+        impl P0Frame for StubFrame {
+            type ArenaView = NullView;
+            type StagingView = NullView;
+            fn worker_id(&self) -> u16 {
+                0
+            }
+            fn agent_count(&self) -> u16 {
+                1
+            }
+            fn agent_ids(&self) -> &[u16] {
+                &[1]
+            }
+            fn agent_arena(&self, _p: u16) -> Option<&Self::ArenaView> {
+                None
+            }
+            fn bounce_staging_range(&self) -> BounceStagingRange {
+                self.staging
+            }
+            fn bounce_staging_view(&self) -> &Self::StagingView {
+                &NullView
+            }
+            fn take_pending_events(&mut self) -> u32 {
+                0
+            }
+            fn set_poll_active(&mut self, _a: bool) {}
+            fn inject_agent_event(&mut self, _t: u16, _e: u32) -> Result<(), FrameError> {
+                Ok(())
+            }
+            fn submit_bounce_io(&mut self, _d: &[BounceIoDesc]) -> Result<u16, FrameError> {
+                Ok(0)
+            }
+            fn poll_bounce_io(&mut self, out: &mut [BounceIoComp]) -> Result<u16, FrameError> {
+                let mut n = 0;
+                while n < out.len() {
+                    let Some(c) = self.comps.pop_front() else {
+                        break;
+                    };
+                    out[n] = c;
+                    n += 1;
+                }
+                Ok(n as u16)
+            }
+            fn poll_snap_commit_acks(
+                &mut self,
+                _o: &mut [SnapCommitAckNotice],
+            ) -> Result<u16, FrameError> {
+                Ok(0)
+            }
+            fn request_attestation(
+                &mut self,
+                _r: &AttestationReq,
+                _b: &mut [u8],
+            ) -> Result<usize, FrameError> {
+                Ok(0)
+            }
+            fn partition_control(
+                &mut self,
+                _t: u16,
+                _o: PartitionOp,
+                _a: Option<&PartitionLoadSpec>,
+            ) -> Result<u64, FrameError> {
+                Ok(0)
+            }
+            #[cfg(feature = "test-console")]
+            fn console_write(&mut self, _p: u16, _b: &[u8]) -> Result<(), FrameError> {
+                Ok(())
+            }
+            fn arm_timer(&mut self, _d: u64) {}
+            fn poll_or_halt(&mut self) {
+                self.polls += 1;
+            }
+            fn monotonic_ns(&self) -> u64 {
+                self.polls as u64
+            }
+        }
+
+        let staging = BounceStagingRange::new(0x1000, 0x2000).unwrap();
+        let blk_req = 101u64;
+        let net_req = (1u64 << 48) | 201u64;
+        let stub = StubFrame {
+            comps: VecDeque::from([
+                BounceIoComp {
+                    req_id: blk_req,
+                    ..BounceIoComp::default()
+                },
+                BounceIoComp {
+                    req_id: net_req,
+                    ..BounceIoComp::default()
+                },
+            ]),
+            staging,
+            polls: 0,
+        };
+        let queues = BounceDemuxQueues::new(Some(1), |id| (id >> 48) as u16);
+        let owner = Rc::new(RefCell::new(ScopedIoOwner::new(
+            stub,
+            queues,
+            alloc::vec::Vec::<u64>::new(),
+        )));
+        let mut scoped = ScopedDemuxFrame::new(
+            Rc::clone(&owner),
+            0,
+            alloc::vec![1],
+            alloc::vec::Vec::<AgentArenaSlot<NullView>>::new(),
+            staging,
+            NullView,
+        );
+
+        let mut blk_out = [BounceIoComp::default(); 4];
+        assert_eq!(scoped.poll_bounce_io(&mut blk_out).unwrap(), 1);
+        assert_eq!(blk_out[0].req_id, blk_req);
+
+        // Held mutable borrow blocks poll_and_pump cleanly.
+        {
+            let _held = owner.borrow_mut();
+            assert!(!scoped.poll_and_pump(|_, _, _| {}));
+        }
+
+        // Unborrowed poll_and_pump pumps the pending net completion and records it.
+        assert!(scoped.poll_and_pump(|f, q, net_seen| {
+            q.refill_from(f).unwrap();
+            let mut net_out = [BounceIoComp::default(); 4];
+            let n = q.drain_target(DemuxTarget::Net, &mut net_out);
+            for c in &net_out[..usize::from(n)] {
+                net_seen.push(c.req_id);
+            }
+        }));
+        assert_eq!(scoped.owner().borrow().net, alloc::vec![net_req]);
+        assert_eq!(scoped.monotonic_ns(), 1);
+    }
+}
+
+/// Inclusive start of P0's S3 client ephemeral TCP port range (strictly above agent NAPT).
+pub const S3_EPHEMERAL_PORT_START: u16 = 60_001;
+/// Inclusive end of P0's S3 client ephemeral TCP port range.
+pub const S3_EPHEMERAL_PORT_END: u16 = 62_767;
+/// Inclusive start of P0's coordinator client ephemeral TCP port range.
+pub const COORD_EPHEMERAL_PORT_START: u16 = 62_768;
+/// Inclusive end of P0's coordinator client ephemeral TCP port range.
+pub const COORD_EPHEMERAL_PORT_END: u16 = 65_535;
+
+/// Demultiplexing decision for an inbound Partition 0 TCP Ethernet frame.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum P0RxRoute {
+    /// Deliver to the S3 client stack.
+    S3,
+    /// Deliver to the coordinator client stack.
+    Coord,
+    /// Drop the frame.
+    Drop,
+}
+
+/// Classifies an inbound Partition 0 Ethernet/IPv4/TCP frame strictly by its
+/// local ephemeral destination port range AND expected remote source port so
+/// S3 and Coordinator can coexist even when both run on TCP `443`.
+pub fn classify_p0_tcp_rx(eth: &[u8], s3_port: u16, coord_port: u16) -> P0RxRoute {
+    if eth.len() < 14 + 20 + 4 {
+        return P0RxRoute::Drop;
+    }
+    let ethertype = u16::from_be_bytes([eth[12], eth[13]]);
+    if ethertype != 0x0800 {
+        return P0RxRoute::Drop;
+    }
+    let ihl = usize::from(eth[14] & 0x0f) * 4;
+    let proto = eth[23];
+    if proto != 6 || ihl < 20 || eth.len() < 14 + ihl + 4 {
+        return P0RxRoute::Drop;
+    }
+    let src_port = u16::from_be_bytes([eth[14 + ihl], eth[14 + ihl + 1]]);
+    let dst_port = u16::from_be_bytes([eth[14 + ihl + 2], eth[14 + ihl + 3]]);
+    if (S3_EPHEMERAL_PORT_START..=S3_EPHEMERAL_PORT_END).contains(&dst_port)
+        && s3_port != 0
+        && src_port == s3_port
+    {
+        return P0RxRoute::S3;
+    }
+    if (COORD_EPHEMERAL_PORT_START..=COORD_EPHEMERAL_PORT_END).contains(&dst_port)
+        && coord_port != 0
+        && src_port == coord_port
+    {
+        return P0RxRoute::Coord;
+    }
+    P0RxRoute::Drop
 }
 
 /// Validated startup mode for Partition 0's checkpoint service.

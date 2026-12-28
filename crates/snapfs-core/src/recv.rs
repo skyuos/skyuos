@@ -207,20 +207,6 @@ pub enum RecvError {
     },
     /// Directory decode error while synchronizing restored child generations.
     Dir(crate::DirError),
-    /// Directory object exceeded the maximum safe receive buffer cap (`16 MiB`).
-    DirectoryTooLarge {
-        /// Directory object ID.
-        id: ObjectId,
-        /// Claimed byte size of the directory object.
-        size: u64,
-    },
-    /// Fallible allocation failed while buffering a directory object during `recv`.
-    DirectoryAllocFailed {
-        /// Directory object ID.
-        id: ObjectId,
-        /// Claimed byte size of the directory object.
-        size: u64,
-    },
     /// Stream framing or per-record validation error.
     Stream(StreamError),
     /// Dnode height or validation error.
@@ -306,16 +292,6 @@ impl fmt::Display for RecvError {
                 child_id.get()
             ),
             Self::Dir(err) => write!(f, "recv directory decode error: {err}"),
-            Self::DirectoryTooLarge { id, size } => write!(
-                f,
-                "directory {} size {size} exceeds recv cap ({MAX_RECV_DIR_BYTES} bytes)",
-                id.get()
-            ),
-            Self::DirectoryAllocFailed { id, size } => write!(
-                f,
-                "failed to allocate {size} bytes for directory {} during recv",
-                id.get()
-            ),
             Self::Stream(err) => write!(f, "recv stream error: {err}"),
             Self::Dnode(err) => write!(f, "recv dnode error: {err}"),
             Self::ObjSet(err) => write!(f, "recv ObjSet error: {err}"),
@@ -886,12 +862,15 @@ fn live_handle(
     Ok(ObjHandle::new(id, dnode.generation))
 }
 
-const MAX_RECV_DIR_BYTES: usize = 16 * 1024 * 1024;
-
 /// Aligns every live child dnode's `generation` field with the generation
 /// recorded in incoming `ObjectType::Directory` entries, advancing
 /// `pending_next_generation` past the maximum observed generation and rejecting
 /// conflicting generations for the same `child_id`.
+///
+/// Streams each directory object block-by-block through
+/// [`crate::dir::StreamingDirDecoder`] in O(1) inline memory (zero `Vec`
+/// buffering of directory contents), supporting arbitrarily large valid
+/// directories while rejecting hostile sparse directories in at most 2 reads.
 ///
 /// Safe with respect to placement-independent verification because
 /// `DOMAIN_DNODE_BLOCK` excludes `Dnode::generation`.
@@ -904,58 +883,62 @@ fn sync_directory_child_generations(
         alloc::collections::BTreeMap::new();
     let mut blk_buf = alloc::boxed::Box::new([0u8; BLOCK_SIZE]);
 
-    for dir_id in ids {
+    for &dir_id in &ids {
         let Some(dnode) = read_dnode_in_pool(pool, io, dir_id)? else {
             continue;
         };
         if dnode.obj_type != ObjectType::Directory || dnode.size == 0 {
             continue;
         }
+        if dnode.root_bp.is_hole() {
+            return Err(RecvError::Dir(crate::DirError::InvalidMagic([0; 8])));
+        }
         let dir_handle = ObjHandle::new(dir_id, dnode.generation);
-        let size = usize::try_from(dnode.size)
-            .ok()
-            .filter(|&n| n <= MAX_RECV_DIR_BYTES)
-            .ok_or(RecvError::DirectoryTooLarge {
-                id: dir_id,
-                size: dnode.size,
-            })?;
-        let mut dir_bytes = Vec::new();
-        dir_bytes
-            .try_reserve_exact(size)
-            .map_err(|_| RecvError::DirectoryAllocFailed {
-                id: dir_id,
-                size: dnode.size,
-            })?;
+        pool.read_object_block(io, dir_handle, 0, &mut blk_buf)?;
+        if dnode.size < 8 || blk_buf[..8] != crate::dir::DIR_MAGIC {
+            // Preserve synthetic non-SKYUDR01 directory fixtures used in tests.
+            continue;
+        }
+        let mut decoder =
+            crate::dir::StreamingDirDecoder::new(dnode.size).map_err(RecvError::Dir)?;
         let nblocks = dnode.size.div_ceil(BLOCK_SIZE as u64);
         for blk_idx in 0..nblocks {
-            pool.read_object_block(io, dir_handle, blk_idx, &mut blk_buf)?;
-            let remaining = size.saturating_sub(dir_bytes.len());
-            let take = remaining.min(BLOCK_SIZE);
-            dir_bytes.extend_from_slice(&blk_buf[..take]);
-        }
-        let entries = match crate::dir::decode_dir_entries(&dir_bytes) {
-            Ok(entries) => entries,
-            Err(crate::DirError::InvalidMagic(_)) => continue,
-            Err(err) => return Err(RecvError::Dir(err)),
-        };
-        for entry in entries {
-            let child_id = entry.handle.id;
-            let entry_gen = entry.handle.generation;
-            if child_id.is_meta_dnode() || entry_gen == 0 {
-                continue;
+            if blk_idx > 0 {
+                pool.read_object_block(io, dir_handle, blk_idx, &mut blk_buf)?;
             }
-            if let Some(&prev) = expected_gens.get(&child_id) {
-                if prev != entry_gen {
-                    return Err(RecvError::ConflictingDirectoryGeneration {
-                        child_id,
-                        expected: prev,
-                        found: entry_gen,
-                    });
-                }
-            } else {
-                expected_gens.insert(child_id, entry_gen);
-            }
+            let start = blk_idx.saturating_mul(BLOCK_SIZE as u64);
+            let valid_len = dnode.size.saturating_sub(start).min(BLOCK_SIZE as u64) as usize;
+            let is_last = blk_idx + 1 == nblocks;
+            decoder
+                .feed_block(&blk_buf, valid_len, is_last, |child_handle, _kind| {
+                    let child_id = child_handle.id;
+                    let entry_gen = child_handle.generation;
+                    if child_id.is_meta_dnode() || entry_gen == 0 {
+                        return Ok(());
+                    }
+                    // Bound `expected_gens` strictly to live object IDs (`ids` is sorted).
+                    if ids.binary_search(&child_id).is_err() {
+                        return Ok(());
+                    }
+                    if let Some(&prev) = expected_gens.get(&child_id) {
+                        if prev != entry_gen {
+                            return Err(RecvError::ConflictingDirectoryGeneration {
+                                child_id,
+                                expected: prev,
+                                found: entry_gen,
+                            });
+                        }
+                    } else {
+                        expected_gens.insert(child_id, entry_gen);
+                    }
+                    Ok(())
+                })
+                .map_err(|err| match err {
+                    crate::dir::StreamingDirError::Dir(d) => RecvError::Dir(d),
+                    crate::dir::StreamingDirError::Callback(e) => e,
+                })?;
         }
+        decoder.finish().map_err(RecvError::Dir)?;
     }
 
     for (child_id, target_gen) in expected_gens {
@@ -2580,23 +2563,315 @@ mod tests {
 
     #[test]
     fn hostile_sparse_1gib_directory_rejected_without_oom() {
+        const ONE_GIB: u64 = 1024 * 1024 * 1024;
         let layout = test_layout(256);
-        let mut io = MemFaultIo::new(layout.total_blocks());
-        let mut pool = Pool::new_empty(layout, [0x77; 32], 32).unwrap();
-        let h_dir = pool
-            .alloc_object(&mut io, ObjectType::Directory, 0o040_755, 0, 0, 100)
-            .unwrap();
-        let mut dnode = pool.get_dnode_checked(&mut io, h_dir).unwrap();
-        dnode.size = 1024 * 1024 * 1024; // 1 GiB sparse directory
-        pool.update_dnode_checked(&mut io, h_dir, dnode).unwrap();
 
-        let err = sync_directory_child_generations(&mut pool, &mut io).unwrap_err();
-        assert_eq!(
-            err,
-            RecvError::DirectoryTooLarge {
-                id: h_dir.id,
-                size: 1024 * 1024 * 1024,
+        // Case 1: size = 1 GiB, root_bp is hole -> InvalidMagic([0; 8]), 0 data reads.
+        {
+            let mut io = MemFaultIo::new(layout.total_blocks());
+            let mut pool = Pool::new_empty(layout, [0x77; 32], 32).unwrap();
+            let h_dir = pool
+                .alloc_object(&mut io, ObjectType::Directory, 0o040_755, 0, 0, 100)
+                .unwrap();
+            let mut dnode = pool.get_dnode_checked(&mut io, h_dir).unwrap();
+            dnode.size = ONE_GIB;
+            pool.update_dnode_checked(&mut io, h_dir, dnode).unwrap();
+            pool.commit_txg(&mut io, 100, false, true).unwrap();
+
+            io.read_count = 0;
+            let err = sync_directory_child_generations(&mut pool, &mut io).unwrap_err();
+            assert_eq!(err, RecvError::Dir(crate::DirError::InvalidMagic([0; 8])));
+            assert_eq!(io.read_count, 0);
+        }
+
+        // Case 2: size = 1 GiB, block 0 valid SKYUDR01 header with entry_count = 1
+        // -> NonCanonicalSize after reading strictly 1 block.
+        {
+            let mut io = MemFaultIo::new(layout.total_blocks());
+            let mut pool = Pool::new_empty(layout, [0x78; 32], 32).unwrap();
+            let h_dir = pool
+                .alloc_object(&mut io, ObjectType::Directory, 0o040_755, 0, 0, 100)
+                .unwrap();
+            let mut blk0 = [0u8; BLOCK_SIZE];
+            blk0[0..8].copy_from_slice(&crate::dir::DIR_MAGIC);
+            blk0[8..12].copy_from_slice(&crate::dir::DIR_VERSION.to_le_bytes());
+            blk0[12..16].copy_from_slice(&1u32.to_le_bytes());
+            pool.write_object_block(&mut io, h_dir, 0, &blk0, Some(ONE_GIB), false)
+                .unwrap();
+            pool.commit_txg(&mut io, 100, false, true).unwrap();
+            pool.cache_mut().clear_unpinned();
+
+            io.read_count = 0;
+            let err = sync_directory_child_generations(&mut pool, &mut io).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RecvError::Dir(crate::DirError::NonCanonicalSize { .. })
+                ),
+                "expected NonCanonicalSize, got {err:?}"
+            );
+            assert!(
+                io.read_count <= 2,
+                "expected <= 2 reads (meta + blk0), got {}",
+                io.read_count
+            );
+        }
+
+        // Case 3: size = 1 GiB, block 0 valid SKYUDR01 header with entry_count = 4_000_000
+        // and valid entries filling block 0, block 1 sparse hole -> rejected in <= 2 data reads.
+        {
+            let mut io = MemFaultIo::new(layout.total_blocks());
+            let mut pool = Pool::new_empty(layout, [0x79; 32], 32).unwrap();
+            let h_file = pool
+                .alloc_object(&mut io, ObjectType::FileData, 0o100_644, 0, 0, 100)
+                .unwrap();
+            let h_dir = pool
+                .alloc_object(&mut io, ObjectType::Directory, 0o040_755, 0, 0, 100)
+                .unwrap();
+            let mut blk0 = [0u8; BLOCK_SIZE];
+            blk0[0..8].copy_from_slice(&crate::dir::DIR_MAGIC);
+            blk0[8..12].copy_from_slice(&crate::dir::DIR_VERSION.to_le_bytes());
+            blk0[12..16].copy_from_slice(&4_000_000u32.to_le_bytes());
+            let mut pos = crate::dir::DIR_HEADER_LEN;
+            let mut idx = 0u32;
+            while pos + crate::dir::DIR_ENTRY_HEADER_LEN + 255 <= BLOCK_SIZE {
+                let name = alloc::format!("{idx:0>255}");
+                blk0[pos..pos + 8].copy_from_slice(&h_file.id.get().to_le_bytes());
+                blk0[pos + 8..pos + 16].copy_from_slice(&h_file.generation.to_le_bytes());
+                blk0[pos + 16] = crate::dir::DirEntryKind::FileData.as_u8();
+                blk0[pos + 17] = 255;
+                blk0[pos + 24..pos + 24 + 255].copy_from_slice(name.as_bytes());
+                pos += crate::dir::DIR_ENTRY_HEADER_LEN + 255;
+                idx += 1;
             }
+            // Write last partial entry header across end of block 0 into block 1 hole.
+            let tail = BLOCK_SIZE - pos;
+            if tail > 0 {
+                let mut rec = [0u8; crate::dir::DIR_ENTRY_HEADER_LEN];
+                rec[0..8].copy_from_slice(&h_file.id.get().to_le_bytes());
+                rec[8..16].copy_from_slice(&h_file.generation.to_le_bytes());
+                rec[16] = crate::dir::DirEntryKind::FileData.as_u8();
+                rec[17] = 255;
+                let copy = tail.min(rec.len());
+                blk0[pos..pos + copy].copy_from_slice(&rec[..copy]);
+            }
+            pool.write_object_block(&mut io, h_dir, 0, &blk0, Some(ONE_GIB), false)
+                .unwrap();
+            pool.commit_txg(&mut io, 100, false, true).unwrap();
+            pool.cache_mut().clear_unpinned();
+
+            io.read_count = 0;
+            let err = sync_directory_child_generations(&mut pool, &mut io).unwrap_err();
+            assert!(
+                matches!(err, RecvError::Dir(_)),
+                "expected Dir error on sparse hole block 1, got {err:?}"
+            );
+            assert!(
+                io.read_count <= 4,
+                "expected bounded reads (meta + indirect + blk0 + blk1), got {}",
+                io.read_count
+            );
+        }
+    }
+
+    #[test]
+    fn large_directory_over_16mib_full_then_incremental_restores_cleanly() {
+        const COUNT_BASE: u32 = 60_133;
+        const ENTRY_LEN: usize = crate::dir::DIR_ENTRY_HEADER_LEN + 255; // 279 bytes
+        const SIZE_BASE: usize = crate::dir::DIR_HEADER_LEN + COUNT_BASE as usize * ENTRY_LEN;
+        const SIZE_INC: usize = SIZE_BASE + ENTRY_LEN;
+        assert_eq!(SIZE_BASE, 16_777_139);
+        assert_eq!(SIZE_INC, 16_777_418);
+        const { assert!(SIZE_INC > 16 * 1024 * 1024) };
+
+        let layout = test_layout(12_288);
+        let mut s_io = MemFaultIo::new(layout.total_blocks());
+        let mut s_pool = Pool::new_empty(layout, [0x41; 32], 128).unwrap();
+
+        let h_file = s_pool
+            .alloc_object(&mut s_io, ObjectType::FileData, 0o100_644, 0, 0, 100)
+            .unwrap();
+        let mut f_dnode = s_pool.get_dnode_checked(&mut s_io, h_file).unwrap();
+        f_dnode.nlink = COUNT_BASE;
+        s_pool
+            .update_dnode_checked(&mut s_io, h_file, f_dnode)
+            .unwrap();
+
+        let h_dir = s_pool
+            .alloc_object(&mut s_io, ObjectType::Directory, 0o040_755, 0, 0, 100)
+            .unwrap();
+
+        // Build canonical 60,133-entry stream (16,777,139 bytes = 4,096 blocks).
+        let nblocks_base = SIZE_BASE.div_ceil(BLOCK_SIZE);
+        assert_eq!(nblocks_base, 4_096);
+        let mut raw = vec![0u8; nblocks_base * BLOCK_SIZE];
+        raw[0..8].copy_from_slice(&crate::dir::DIR_MAGIC);
+        raw[8..12].copy_from_slice(&crate::dir::DIR_VERSION.to_le_bytes());
+        raw[12..16].copy_from_slice(&COUNT_BASE.to_le_bytes());
+        let fid_bytes = h_file.id.get().to_le_bytes();
+        let fgen_bytes = h_file.generation.to_le_bytes();
+        let kind_byte = crate::dir::DirEntryKind::FileData.as_u8();
+        let mut name_buf = [b'0'; 255];
+        for i in 0..COUNT_BASE {
+            // Write 5-digit decimal index in the tail of the 255-byte name.
+            let mut v = i;
+            for d in 0..5 {
+                name_buf[254 - d] = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+            let off = crate::dir::DIR_HEADER_LEN + i as usize * ENTRY_LEN;
+            raw[off..off + 8].copy_from_slice(&fid_bytes);
+            raw[off + 8..off + 16].copy_from_slice(&fgen_bytes);
+            raw[off + 16] = kind_byte;
+            raw[off + 17] = 255;
+            raw[off + 24..off + ENTRY_LEN].copy_from_slice(&name_buf);
+        }
+
+        // Write blocks in chunks of 64.
+        let mut blk_scratch = alloc::boxed::Box::new([[0u8; BLOCK_SIZE]; 64]);
+        let mut start = 0usize;
+        while start < nblocks_base {
+            let chunk = (nblocks_base - start).min(64);
+            let mut writes: Vec<(u64, &[u8; BLOCK_SIZE])> = Vec::with_capacity(chunk);
+            for j in 0..chunk {
+                let b_idx = start + j;
+                blk_scratch[j].copy_from_slice(&raw[b_idx * BLOCK_SIZE..(b_idx + 1) * BLOCK_SIZE]);
+            }
+            for (j, blk) in blk_scratch.iter().take(chunk).enumerate() {
+                writes.push(((start + j) as u64, blk));
+            }
+            let new_size = (start == 0).then_some(SIZE_BASE as u64);
+            s_pool
+                .write_object_blocks(&mut s_io, h_dir, &writes, new_size, false)
+                .unwrap();
+            start += chunk;
+        }
+        let base_ub = s_pool
+            .commit_txg(&mut s_io, 100, false, true)
+            .unwrap()
+            .uberblock
+            .unwrap();
+        let base_root = base_ub.root_bp;
+        let base_logical = s_pool.objset().root().logical_blake3().unwrap();
+        let base_txg = base_ub.txg;
+
+        // Full send -> recv onto fresh pool (16,777,139 bytes).
+        let mut full_wire = Vec::new();
+        let mut full_sink = EncodedStreamSink::new(|chunk: &[u8]| -> Result<(), ()> {
+            full_wire.extend_from_slice(chunk);
+            Ok(())
+        });
+        let full_summary = send_full(
+            &mut s_io,
+            s_pool.cache_mut(),
+            &layout,
+            &base_root,
+            [0xBB; 16],
+            &mut full_sink,
+        )
+        .unwrap();
+
+        let mut r_io = MemFaultIo::new(layout.total_blocks());
+        let mut r_pool = Pool::new_empty(layout, [0x99; 32], 128).unwrap();
+        let recv_full = recv_bytes(
+            &mut r_pool,
+            &mut r_io,
+            &full_wire,
+            RecvOptions::full(None, false, 10),
+        )
+        .unwrap();
+        assert_eq!(recv_full.header.target_root_logical, base_logical);
+
+        // Append 1 sorted 255-byte entry -> 16,777,418 bytes (> 16 MiB, 4,097 blocks).
+        let count_inc = COUNT_BASE + 1;
+        raw[12..16].copy_from_slice(&count_inc.to_le_bytes());
+        raw.resize(4_097 * BLOCK_SIZE, 0);
+        let mut v = COUNT_BASE;
+        for d in 0..5 {
+            name_buf[254 - d] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        let off = SIZE_BASE;
+        raw[off..off + 8].copy_from_slice(&fid_bytes);
+        raw[off + 8..off + 16].copy_from_slice(&fgen_bytes);
+        raw[off + 16] = kind_byte;
+        raw[off + 17] = 255;
+        raw[off + 24..off + ENTRY_LEN].copy_from_slice(&name_buf);
+
+        let mut b0 = [0u8; BLOCK_SIZE];
+        let mut b4095 = [0u8; BLOCK_SIZE];
+        let mut b4096 = [0u8; BLOCK_SIZE];
+        b0.copy_from_slice(&raw[0..BLOCK_SIZE]);
+        b4095.copy_from_slice(&raw[4_095 * BLOCK_SIZE..4_096 * BLOCK_SIZE]);
+        b4096.copy_from_slice(&raw[4_096 * BLOCK_SIZE..4_097 * BLOCK_SIZE]);
+        s_pool
+            .write_object_blocks(
+                &mut s_io,
+                h_dir,
+                &[(0, &b0), (4_095, &b4095), (4_096, &b4096)],
+                Some(SIZE_INC as u64),
+                false,
+            )
+            .unwrap();
+        let mut f_dnode = s_pool.get_dnode_checked(&mut s_io, h_file).unwrap();
+        f_dnode.nlink = count_inc;
+        s_pool
+            .update_dnode_checked(&mut s_io, h_file, f_dnode)
+            .unwrap();
+        let inc_ub = s_pool
+            .commit_txg(&mut s_io, 200, false, true)
+            .unwrap()
+            .uberblock
+            .unwrap();
+        let inc_root = inc_ub.root_bp;
+        let inc_logical = s_pool.objset().root().logical_blake3().unwrap();
+
+        let base_manifest_id = ManifestId::from_bytes([0x11; 32]);
+        let mut inc_wire = Vec::new();
+        let mut inc_sink = EncodedStreamSink::new(|chunk: &[u8]| -> Result<(), ()> {
+            inc_wire.extend_from_slice(chunk);
+            Ok(())
+        });
+        crate::send_inc::send_incremental_from_base_with_next_gen(
+            &mut s_io,
+            s_pool.cache_mut(),
+            &layout,
+            base_manifest_id,
+            base_logical,
+            base_txg,
+            full_summary.target_next_generation,
+            &inc_root,
+            [0xBB; 16],
+            &mut inc_sink,
+        )
+        .unwrap();
+        // Compact incremental stream: only 3 changed directory blocks + headers/dnodes.
+        assert!(
+            inc_wire.len() < 64 * 1024,
+            "expected compact incremental stream (< 64 KiB), got {} bytes",
+            inc_wire.len()
         );
+
+        let recv_inc = recv_bytes(
+            &mut r_pool,
+            &mut r_io,
+            &inc_wire,
+            RecvOptions::incremental(base_manifest_id, None, false, 20),
+        )
+        .unwrap();
+        assert_eq!(recv_inc.header.target_root_logical, inc_logical);
+        assert_eq!(
+            r_pool.objset().root().logical_blake3().unwrap(),
+            inc_logical
+        );
+        let r_dir = read_dnode_in_pool(&mut r_pool, &mut r_io, h_dir.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_dir.size, SIZE_INC as u64);
+        let r_file = read_dnode_in_pool(&mut r_pool, &mut r_io, h_file.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_file.nlink, count_inc);
+        assert_eq!(r_file.generation, h_file.generation);
     }
 }
