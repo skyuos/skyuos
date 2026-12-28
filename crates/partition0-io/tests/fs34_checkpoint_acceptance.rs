@@ -3317,14 +3317,26 @@ fn mid_recv_crash_boundaries_and_fault_subsets() {
             .unwrap();
         let mut f_tracker = ReleaseTracker::with_durable_txg(f_pool.committed_txg());
         let mut f_base = AgentBaseState::new();
-        f_base
-            .set_from_pin(
-                c1_base_record.manifest_id,
-                c1_base_record.base_logical_digest,
-                c1_base_record.local_txg,
-                c1_base_record.lineage_id,
-            )
-            .unwrap();
+        if let Some(next_gen) = c1_base_record.next_generation {
+            f_base
+                .set_from_pin_with_next_gen(
+                    c1_base_record.manifest_id,
+                    c1_base_record.base_logical_digest,
+                    c1_base_record.local_txg,
+                    c1_base_record.lineage_id,
+                    next_gen,
+                )
+                .unwrap();
+        } else {
+            f_base
+                .set_from_pin(
+                    c1_base_record.manifest_id,
+                    c1_base_record.base_logical_digest,
+                    c1_base_record.local_txg,
+                    c1_base_record.lineage_id,
+                )
+                .unwrap();
+        }
         f_io.set_faults(fault);
         let err = recv_bytes_with_base_and_tracker(
             &mut f_pool,

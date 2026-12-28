@@ -430,6 +430,7 @@ pub fn send_incremental<D: BlockIo, S: StreamSink>(
         record_count,
         object_count,
         write_count,
+        target_next_generation: target_root.next_generation,
     })
 }
 
@@ -1199,6 +1200,764 @@ impl<D: BlockIo> DiffWalker<'_, D> {
         }
 
         Ok(buf)
+    }
+}
+
+/// Target-only incremental sender (`docs/skyuos-design.md` §6.3) using the
+/// base root's exact `next_generation` counter so rewritten pre-existing
+/// objects emit `replace: false` (preserving receiver `dnode.generation` for
+/// directory handles) while newly created or reused slots emit `replace: true`.
+///
+/// Reads **zero** blocks of the old base tree.
+#[allow(clippy::too_many_arguments)]
+pub fn send_incremental_from_base_with_next_gen<D: BlockIo, S: StreamSink>(
+    io: &mut D,
+    cache: &mut BlockCache,
+    layout: &PoolLayout,
+    base_manifest_id: ManifestId,
+    base_logical_digest: [u8; 16],
+    base_txg: Txg,
+    base_next_generation: u64,
+    target_root_bp: &BlkPtr,
+    lineage_id: [u8; 16],
+    sink: &mut S,
+) -> Result<SendSummary, SendError<S::Error>> {
+    send_incremental_from_base_inner(
+        io,
+        cache,
+        layout,
+        base_manifest_id,
+        base_logical_digest,
+        base_txg,
+        base_next_generation,
+        target_root_bp,
+        lineage_id,
+        sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_incremental_from_base_inner<D: BlockIo, S: StreamSink>(
+    io: &mut D,
+    cache: &mut BlockCache,
+    layout: &PoolLayout,
+    base_manifest_id: ManifestId,
+    base_logical_digest: [u8; 16],
+    base_txg: Txg,
+    base_next_generation: u64,
+    target_root_bp: &BlkPtr,
+    lineage_id: [u8; 16],
+    sink: &mut S,
+) -> Result<SendSummary, SendError<S::Error>> {
+    // Validate target root pointer and TXG monotonicity before any cache lookup or I/O.
+    let target_is_non_hole = validate_root_bp(layout, target_root_bp)?;
+    if base_txg > target_root_bp.birth_txg {
+        return Err(SendError::BirthTxgRegression {
+            earlier: base_txg,
+            later: target_root_bp.birth_txg,
+        });
+    }
+
+    let mut scratch = alloc_block_box();
+    let (target_root, target_root_phys, target_root_logical) = load_verified_root(
+        io,
+        cache,
+        layout,
+        target_root_bp,
+        target_is_non_hole,
+        &mut scratch,
+    )?;
+
+    validate_dnode_root_canonical(&target_root.meta_dnode)?;
+
+    let header = StreamHeader {
+        lineage_id,
+        target_root_phys,
+        target_root_logical,
+        base: Some(StreamBase {
+            manifest_id: base_manifest_id,
+            root_logical: base_logical_digest,
+        }),
+    };
+    sink.on_header(&header).map_err(SendError::Sink)?;
+
+    let meta_record = dnode_to_object_record(ObjectId::META_DNODE, &target_root.meta_dnode, false);
+    meta_record.validate()?;
+    sink.on_record(&meta_record).map_err(SendError::Sink)?;
+
+    let mut record_count: u64 = 1;
+    let mut object_count: u64 = 0;
+    let mut write_count: u64 = 0;
+
+    if target_root.meta_dnode.root_bp.is_hole() {
+        // Empty target meta-dnode: emit FREEOBJECTS covering block 0 (skipping ObjectId 0).
+        // Higher object IDs (>= 16) are dropped by recv via meta-dnode nlevels == 1.
+        let mut free_objs = FreeObjectsCoalescer::new();
+        free_objs.push(1, (DNODES_PER_BLOCK - 1) as u64, sink, &mut record_count)?;
+        free_objs.flush(sink, &mut record_count)?;
+    } else if target_root.meta_dnode.root_bp.birth_txg <= base_txg {
+        // Validate the pruned pointer's invariants without reading the subtree.
+        validate_child_bp(
+            layout,
+            &target_root.meta_dnode.root_bp,
+            target_root.meta_dnode.nlevels - 1,
+            ObjectType::MetaDnode.as_u8(),
+            target_root_bp.birth_txg,
+        )?;
+    } else {
+        let mut target_meta_leaf = alloc_block_box();
+        let mut obj_leaf_buf = alloc_block_box();
+        let mut meta_stack = Vec::new();
+        let mut meta_free_bufs = Vec::new();
+        let mut obj_stack = Vec::new();
+        let mut obj_free_bufs = Vec::new();
+        let mut obj_full_stack = Vec::new();
+        let mut obj_full_free_bufs = Vec::new();
+        let mut reusable_write = StreamRecord::Write {
+            id: ObjectId::META_DNODE,
+            block_idx: 0,
+            data: alloc_block_box(),
+        };
+        let mut free_objs = FreeObjectsCoalescer::new();
+
+        let mut meta_walker = TargetOnlyWalker {
+            io,
+            cache,
+            layout,
+            base_txg,
+            scratch: &mut scratch,
+            stack: &mut meta_stack,
+            free_bufs: &mut meta_free_bufs,
+        };
+
+        meta_walker.walk_target_tree(
+            ObjectId::META_DNODE,
+            &target_root.meta_dnode,
+            target_root_bp.birth_txg,
+            &mut target_meta_leaf,
+            |io, cache, layout, scratch, event| match event {
+                TargetEvent::Hole {
+                    child_level,
+                    child_base,
+                } => {
+                    let stride = 1u64 << (6 * child_level as u32);
+                    let mut first_obj = child_base
+                        .checked_mul(DNODES_PER_BLOCK as u64)
+                        .ok_or(SendError::IntegerOverflow)?;
+                    let mut count_objs = stride
+                        .checked_mul(DNODES_PER_BLOCK as u64)
+                        .ok_or(SendError::IntegerOverflow)?;
+                    if first_obj == 0 {
+                        first_obj = 1;
+                        count_objs = count_objs
+                            .checked_sub(1)
+                            .ok_or(SendError::IntegerOverflow)?;
+                    }
+                    free_objs.push(first_obj, count_objs, sink, &mut record_count)
+                }
+                TargetEvent::Leaf {
+                    block_idx: meta_block_idx,
+                    leaf_txg: target_meta_leaf_txg,
+                    leaf_buf: target_meta_bytes,
+                    ..
+                } => {
+                    let base_id = meta_block_idx
+                        .checked_mul(DNODES_PER_BLOCK as u64)
+                        .ok_or(SendError::IntegerOverflow)?;
+
+                    for slot_idx in 0..DNODES_PER_BLOCK {
+                        let raw_id = base_id
+                            .checked_add(slot_idx as u64)
+                            .ok_or(SendError::IntegerOverflow)?;
+                        let obj_id = ObjectId::new(raw_id);
+                        let off = slot_idx * DNODE_LEN;
+                        let target_dnode =
+                            Dnode::decode_from_slice(&target_meta_bytes[off..off + DNODE_LEN])?;
+
+                        if obj_id.is_meta_dnode() {
+                            if !target_dnode.is_free() {
+                                return Err(SendError::NonFreeMetaDnodeSlot);
+                            }
+                            continue;
+                        }
+
+                        if target_dnode.is_free() {
+                            free_objs.push(obj_id.get(), 1, sink, &mut record_count)?;
+                            continue;
+                        }
+
+                        if !is_user_object_type(target_dnode.obj_type) {
+                            return Err(SendError::InvalidUserObjectType {
+                                id: obj_id,
+                                obj_type: target_dnode.obj_type,
+                            });
+                        }
+                        validate_dnode_root_canonical(&target_dnode)?;
+
+                        let is_replace = target_dnode.generation >= base_next_generation;
+
+                        if is_replace {
+                            free_objs.flush(sink, &mut record_count)?;
+                            let obj_record = dnode_to_object_record(obj_id, &target_dnode, true);
+                            obj_record.validate()?;
+                            sink.on_record(&obj_record).map_err(SendError::Sink)?;
+                            record_count = record_count
+                                .checked_add(1)
+                                .ok_or(SendError::IntegerOverflow)?;
+                            object_count = object_count
+                                .checked_add(1)
+                                .ok_or(SendError::IntegerOverflow)?;
+
+                            if !target_dnode.root_bp.is_hole() {
+                                let mut full_walker = TreeWalker {
+                                    io,
+                                    cache,
+                                    layout,
+                                    scratch,
+                                    stack: &mut obj_full_stack,
+                                    free_bufs: &mut obj_full_free_bufs,
+                                };
+                                full_walker.visit_non_hole_blocks(
+                                    obj_id,
+                                    &target_dnode,
+                                    target_meta_leaf_txg,
+                                    &mut obj_leaf_buf,
+                                    |_io,
+                                     _cache,
+                                     _layout,
+                                     _scratch,
+                                     block_idx,
+                                     _leaf_txg,
+                                     leaf_buf| {
+                                        emit_write_record(
+                                            &mut reusable_write,
+                                            obj_id,
+                                            block_idx,
+                                            leaf_buf,
+                                            sink,
+                                            &mut record_count,
+                                            &mut write_count,
+                                        )
+                                    },
+                                )?;
+                            }
+                            continue;
+                        }
+
+                        // Guaranteed pre-existing object: emit replace=false so recv
+                        // preserves `dnode.generation`, truncates past `size`, prunes
+                        // past `64^(nlevels-1)`, and updates attrs.
+                        free_objs.flush(sink, &mut record_count)?;
+                        let obj_record = dnode_to_object_record(obj_id, &target_dnode, false);
+                        obj_record.validate()?;
+                        sink.on_record(&obj_record).map_err(SendError::Sink)?;
+                        record_count = record_count
+                            .checked_add(1)
+                            .ok_or(SendError::IntegerOverflow)?;
+                        object_count = object_count
+                            .checked_add(1)
+                            .ok_or(SendError::IntegerOverflow)?;
+
+                        if target_dnode.root_bp.is_hole() {
+                            let mut free_blks = FreeBlocksCoalescer::new(obj_id);
+                            free_blks.push(0, 1, sink, &mut record_count)?;
+                            free_blks.flush(sink, &mut record_count)?;
+                            continue;
+                        }
+
+                        if target_dnode.root_bp.birth_txg <= base_txg {
+                            validate_child_bp(
+                                layout,
+                                &target_dnode.root_bp,
+                                target_dnode.nlevels - 1,
+                                target_dnode.obj_type.as_u8(),
+                                target_meta_leaf_txg,
+                            )?;
+                            continue;
+                        }
+
+                        let mut free_blks = FreeBlocksCoalescer::new(obj_id);
+                        let mut obj_walker = TargetOnlyWalker {
+                            io,
+                            cache,
+                            layout,
+                            base_txg,
+                            scratch,
+                            stack: &mut obj_stack,
+                            free_bufs: &mut obj_free_bufs,
+                        };
+                        obj_walker.walk_target_tree(
+                            obj_id,
+                            &target_dnode,
+                            target_meta_leaf_txg,
+                            &mut obj_leaf_buf,
+                            |_io, _cache, _layout, _scratch, event| match event {
+                                TargetEvent::Hole {
+                                    child_level,
+                                    child_base,
+                                } => {
+                                    let stride = 1u64 << (6 * child_level as u32);
+                                    free_blks.push(child_base, stride, sink, &mut record_count)
+                                }
+                                TargetEvent::Leaf {
+                                    block_idx,
+                                    leaf_buf,
+                                    ..
+                                } => {
+                                    free_blks.flush(sink, &mut record_count)?;
+                                    emit_write_record(
+                                        &mut reusable_write,
+                                        obj_id,
+                                        block_idx,
+                                        leaf_buf,
+                                        sink,
+                                        &mut record_count,
+                                        &mut write_count,
+                                    )
+                                }
+                            },
+                        )?;
+                        free_blks.flush(sink, &mut record_count)?;
+                    }
+                    Ok(())
+                }
+            },
+        )?;
+
+        free_objs.flush(sink, &mut record_count)?;
+    }
+
+    let end_record = StreamRecord::End { record_count };
+    sink.on_record(&end_record).map_err(SendError::Sink)?;
+
+    Ok(SendSummary {
+        header,
+        sender_txg: target_root_bp.birth_txg,
+        root_dir_id: target_root.root_dir_id,
+        record_count,
+        object_count,
+        write_count,
+        target_next_generation: target_root.next_generation,
+    })
+}
+
+/// Guarded target-only incremental sender using the base root's exact
+/// `next_generation` counter to preserve receiver `dnode.generation` on
+/// rewritten pre-existing objects. Reads **zero** blocks of the old base tree.
+#[allow(clippy::too_many_arguments)]
+pub fn send_incremental_from_base_record_with_next_gen<D: BlockIo, S: StreamSink>(
+    io: &mut D,
+    cache: &mut BlockCache,
+    layout: &PoolLayout,
+    base_state: &crate::AgentBaseState,
+    base_next_generation: u64,
+    target_root_bp: &BlkPtr,
+    lineage_id: crate::LineageId,
+    sink: &mut S,
+) -> Result<SendSummary, crate::BaseSendError<S::Error>> {
+    send_incremental_from_base_record_inner(
+        io,
+        cache,
+        layout,
+        base_state,
+        base_next_generation,
+        target_root_bp,
+        lineage_id,
+        sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_incremental_from_base_record_inner<D: BlockIo, S: StreamSink>(
+    io: &mut D,
+    cache: &mut BlockCache,
+    layout: &PoolLayout,
+    base_state: &crate::AgentBaseState,
+    base_next_generation: u64,
+    target_root_bp: &BlkPtr,
+    lineage_id: crate::LineageId,
+    sink: &mut S,
+) -> Result<SendSummary, crate::BaseSendError<S::Error>> {
+    let record = base_state
+        .current()
+        .ok_or(crate::BaseSendError::Base(crate::BaseRecordError::NoBase))?;
+    if record.lineage_id != lineage_id {
+        return Err(crate::BaseSendError::Base(
+            crate::BaseRecordError::LineageMismatch {
+                expected: record.lineage_id,
+                actual: lineage_id,
+            },
+        ));
+    }
+    if record.local_txg > target_root_bp.birth_txg {
+        return Err(crate::BaseSendError::Base(
+            crate::BaseRecordError::TargetTxgRegression {
+                local_txg: record.local_txg,
+                target_birth_txg: target_root_bp.birth_txg,
+            },
+        ));
+    }
+    send_incremental_from_base_inner(
+        io,
+        cache,
+        layout,
+        record.manifest_id,
+        record.base_logical_digest,
+        record.local_txg,
+        base_next_generation,
+        target_root_bp,
+        lineage_id,
+        sink,
+    )
+    .map_err(crate::BaseSendError::Send)
+}
+
+enum TargetEvent<'a> {
+    Hole {
+        child_level: u8,
+        child_base: u64,
+    },
+    Leaf {
+        block_idx: u64,
+        leaf_buf: &'a mut Box<[u8; BLOCK_SIZE]>,
+        leaf_txg: Txg,
+    },
+}
+
+struct TargetCursor {
+    target_buf: Box<[u8; BLOCK_SIZE]>,
+    level: u8,
+    base_block: u64,
+    next_slot: usize,
+}
+
+struct TargetOnlyWalker<'a, D: BlockIo> {
+    io: &'a mut D,
+    cache: &'a mut BlockCache,
+    layout: &'a PoolLayout,
+    base_txg: Txg,
+    scratch: &'a mut [u8; BLOCK_SIZE],
+    stack: &'a mut Vec<TargetCursor>,
+    free_bufs: &'a mut Vec<Box<[u8; BLOCK_SIZE]>>,
+}
+
+impl<D: BlockIo> TargetOnlyWalker<'_, D> {
+    fn alloc_buf(&mut self) -> Box<[u8; BLOCK_SIZE]> {
+        self.free_bufs.pop().unwrap_or_else(alloc_block_box)
+    }
+
+    fn recycle_buf(&mut self, buf: Box<[u8; BLOCK_SIZE]>) {
+        self.free_bufs.push(buf);
+    }
+
+    fn load_indirect<E>(
+        &mut self,
+        bp: &BlkPtr,
+        level: u8,
+        expected_type: u8,
+        is_root: bool,
+    ) -> Result<Box<[u8; BLOCK_SIZE]>, SendError<E>> {
+        let mut buf = self.alloc_buf();
+        if let Err(err) =
+            read_verified_block(self.io, self.cache, self.layout, bp, &mut buf, self.scratch)
+        {
+            self.recycle_buf(buf);
+            return Err(err.into());
+        }
+
+        let mut non_hole_count = 0usize;
+        let mut any_upper_non_hole = false;
+        let child_level = level - 1;
+        for slot_idx in 0..BLKPTRS_PER_INDIRECT {
+            let child_bp = match decode_slot(&buf, slot_idx) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.recycle_buf(buf);
+                    return Err(err);
+                }
+            };
+            let is_non_hole = match validate_child_bp(
+                self.layout,
+                &child_bp,
+                child_level,
+                expected_type,
+                bp.birth_txg,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.recycle_buf(buf);
+                    return Err(err);
+                }
+            };
+            if is_non_hole {
+                non_hole_count += 1;
+                if slot_idx >= 1 {
+                    any_upper_non_hole = true;
+                }
+            }
+        }
+
+        if non_hole_count == 0 {
+            self.recycle_buf(buf);
+            return Err(SendError::AllHoleIndirect {
+                level,
+                block: bp.offset_blocks,
+            });
+        }
+        if is_root && !any_upper_non_hole {
+            self.recycle_buf(buf);
+            return Err(SendError::NonCanonicalHeight {
+                nlevels: level + 1,
+                block: bp.offset_blocks,
+            });
+        }
+
+        Ok(buf)
+    }
+
+    fn walk_target_tree<E, F>(
+        &mut self,
+        obj_id: ObjectId,
+        target_dnode: &Dnode,
+        target_root_parent_txg: Txg,
+        leaf_buf: &mut Box<[u8; BLOCK_SIZE]>,
+        mut on_event: F,
+    ) -> Result<(), SendError<E>>
+    where
+        F: FnMut(
+            &mut D,
+            &mut BlockCache,
+            &PoolLayout,
+            &mut [u8; BLOCK_SIZE],
+            TargetEvent<'_>,
+        ) -> Result<(), SendError<E>>,
+    {
+        validate_dnode_root_canonical(target_dnode)?;
+        debug_assert!(!target_dnode.root_bp.is_hole());
+        debug_assert!(target_dnode.root_bp.birth_txg > self.base_txg);
+
+        let expected_type = target_dnode.obj_type.as_u8();
+        let target_root_level = target_dnode.nlevels - 1;
+        let max_blocks_for_size = target_dnode.size.div_ceil(BLOCK_SIZE as u64);
+
+        validate_child_bp(
+            self.layout,
+            &target_dnode.root_bp,
+            target_root_level,
+            expected_type,
+            target_root_parent_txg,
+        )?;
+
+        if target_dnode.nlevels == 1 {
+            if max_blocks_for_size == 0 {
+                return Err(SendError::BlockPastEof {
+                    id: obj_id,
+                    block_idx: 0,
+                    size: target_dnode.size,
+                });
+            }
+            read_verified_block(
+                self.io,
+                self.cache,
+                self.layout,
+                &target_dnode.root_bp,
+                leaf_buf,
+                self.scratch,
+            )?;
+            if is_all_zero_block(leaf_buf) {
+                return Err(SendError::AllZeroLeaf {
+                    id: obj_id,
+                    block_idx: 0,
+                });
+            }
+            return on_event(
+                self.io,
+                self.cache,
+                self.layout,
+                self.scratch,
+                TargetEvent::Leaf {
+                    block_idx: 0,
+                    leaf_txg: target_dnode.root_bp.birth_txg,
+                    leaf_buf,
+                },
+            );
+        }
+
+        while let Some(frame) = self.stack.pop() {
+            self.recycle_buf(frame.target_buf);
+        }
+
+        let target_buf = self.load_indirect(
+            &target_dnode.root_bp,
+            target_root_level,
+            expected_type,
+            true,
+        )?;
+        self.stack.push(TargetCursor {
+            target_buf,
+            level: target_root_level,
+            base_block: 0,
+            next_slot: 0,
+        });
+
+        let result = loop {
+            enum Step {
+                Pop,
+                Skip,
+                Hole {
+                    child_level: u8,
+                    child_base: u64,
+                },
+                Leaf {
+                    target_child: BlkPtr,
+                    child_base: u64,
+                },
+                Descend {
+                    target_child: BlkPtr,
+                    child_level: u8,
+                    child_base: u64,
+                },
+            }
+
+            let step = match self.stack.last_mut() {
+                None => break Ok(()),
+                Some(frame) => {
+                    if frame.next_slot >= BLKPTRS_PER_INDIRECT {
+                        Step::Pop
+                    } else {
+                        let slot_idx = frame.next_slot;
+                        frame.next_slot += 1;
+                        let child_level = frame.level - 1;
+                        let stride = 1u64 << (6 * child_level as u32);
+                        let child_base = match (slot_idx as u64)
+                            .checked_mul(stride)
+                            .and_then(|off| frame.base_block.checked_add(off))
+                        {
+                            Some(b) => b,
+                            None => break Err(SendError::IntegerOverflow),
+                        };
+
+                        let target_child = match decode_slot(&frame.target_buf, slot_idx) {
+                            Ok(bp) => bp,
+                            Err(err) => break Err(err),
+                        };
+
+                        if target_child.is_hole() {
+                            Step::Hole {
+                                child_level,
+                                child_base,
+                            }
+                        } else if target_child.birth_txg <= self.base_txg {
+                            Step::Skip
+                        } else if child_level == 0 {
+                            Step::Leaf {
+                                target_child,
+                                child_base,
+                            }
+                        } else {
+                            Step::Descend {
+                                target_child,
+                                child_level,
+                                child_base,
+                            }
+                        }
+                    }
+                }
+            };
+
+            match step {
+                Step::Pop => {
+                    if let Some(frame) = self.stack.pop() {
+                        self.recycle_buf(frame.target_buf);
+                    }
+                }
+                Step::Skip => {}
+                Step::Hole {
+                    child_level,
+                    child_base,
+                } => {
+                    if let Err(err) = on_event(
+                        self.io,
+                        self.cache,
+                        self.layout,
+                        self.scratch,
+                        TargetEvent::Hole {
+                            child_level,
+                            child_base,
+                        },
+                    ) {
+                        break Err(err);
+                    }
+                }
+                Step::Leaf {
+                    target_child,
+                    child_base,
+                } => {
+                    if child_base >= max_blocks_for_size {
+                        break Err(SendError::BlockPastEof {
+                            id: obj_id,
+                            block_idx: child_base,
+                            size: target_dnode.size,
+                        });
+                    }
+                    if let Err(err) = read_verified_block(
+                        self.io,
+                        self.cache,
+                        self.layout,
+                        &target_child,
+                        leaf_buf,
+                        self.scratch,
+                    ) {
+                        break Err(err.into());
+                    }
+                    if is_all_zero_block(leaf_buf) {
+                        break Err(SendError::AllZeroLeaf {
+                            id: obj_id,
+                            block_idx: child_base,
+                        });
+                    }
+                    if let Err(err) = on_event(
+                        self.io,
+                        self.cache,
+                        self.layout,
+                        self.scratch,
+                        TargetEvent::Leaf {
+                            block_idx: child_base,
+                            leaf_txg: target_child.birth_txg,
+                            leaf_buf,
+                        },
+                    ) {
+                        break Err(err);
+                    }
+                }
+                Step::Descend {
+                    target_child,
+                    child_level,
+                    child_base,
+                } => {
+                    let target_buf = match self.load_indirect(
+                        &target_child,
+                        child_level,
+                        expected_type,
+                        false,
+                    ) {
+                        Ok(b) => b,
+                        Err(err) => break Err(err),
+                    };
+                    self.stack.push(TargetCursor {
+                        target_buf,
+                        level: child_level,
+                        base_block: child_base,
+                        next_slot: 0,
+                    });
+                }
+            }
+        };
+
+        while let Some(frame) = self.stack.pop() {
+            self.recycle_buf(frame.target_buf);
+        }
+        result
     }
 }
 
@@ -2614,5 +3373,660 @@ mod tests {
             .unwrap_err(),
             SendError::Tree(TreeError::Codec(CodecError::DigestMismatch))
         );
+    }
+
+    #[test]
+    fn target_only_incremental_round_trips_with_base_blocks_zeroed() {
+        use crate::base_record::AgentBaseState;
+        use crate::recv::{recv_bytes, RecvOptions};
+        use crate::txg::Pool;
+
+        fn zero_unshared_base_blocks(
+            base_io: &MemBlockIo,
+            target_io: &mut MemBlockIo,
+            layout: &PoolLayout,
+            target_root_bp: &BlkPtr,
+            base_txg: Txg,
+        ) {
+            // Collect all physical blocks reachable from target_root_bp so we only
+            // zero blocks that belonged exclusively to the old base tree (simulating
+            // reclamation & overwrite after SnapRelease).
+            let mut live = BTreeSet::new();
+            let mut stack = alloc::vec::Vec::new();
+            if !target_root_bp.is_hole() {
+                let mut cache = BlockCache::new(32).unwrap();
+                let mut scratch = [0u8; BLOCK_SIZE];
+                let mut root_buf = [0u8; BLOCK_SIZE];
+                read_verified_block(
+                    target_io,
+                    &mut cache,
+                    layout,
+                    target_root_bp,
+                    &mut root_buf,
+                    &mut scratch,
+                )
+                .unwrap();
+                live.insert(target_root_bp.offset_blocks.get());
+                let root = ObjSetRoot::decode(&root_buf).unwrap();
+                if !root.meta_dnode.root_bp.is_hole() {
+                    stack.push((root.meta_dnode.root_bp, true));
+                }
+                while let Some((bp, is_meta)) = stack.pop() {
+                    if !live.insert(bp.offset_blocks.get()) {
+                        continue;
+                    }
+                    let mut buf = [0u8; BLOCK_SIZE];
+                    read_verified_block(target_io, &mut cache, layout, &bp, &mut buf, &mut scratch)
+                        .unwrap();
+                    if bp.level > 0 {
+                        for i in 0..BLKPTRS_PER_INDIRECT {
+                            let c = decode_slot::<Infallible>(&buf, i).unwrap();
+                            if !c.is_hole() {
+                                stack.push((c, is_meta));
+                            }
+                        }
+                    } else if is_meta {
+                        for slot in 0..DNODES_PER_BLOCK {
+                            let off = slot * DNODE_LEN;
+                            let d = Dnode::decode_from_slice(&buf[off..off + DNODE_LEN]).unwrap();
+                            if !d.is_free() && !d.root_bp.is_hole() {
+                                stack.push((d.root_bp, false));
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = base_txg;
+            for blk in layout.data_start().get()..layout.data_end().get() {
+                if !live.contains(&blk) && base_io.blocks[blk as usize] != [0u8; BLOCK_SIZE] {
+                    target_io.blocks[blk as usize] = [0u8; BLOCK_SIZE];
+                }
+            }
+        }
+
+        fn send_target_only_bytes(
+            io: &mut MemBlockIo,
+            layout: &PoolLayout,
+            base_state: &AgentBaseState,
+            base_next_gen: u64,
+            target_root_bp: &BlkPtr,
+            lineage: [u8; 16],
+        ) -> (Vec<u8>, SendSummary) {
+            let mut cache = BlockCache::new(64).unwrap();
+            let mut wire = Vec::new();
+            let mut sink = EncodedStreamSink::new(|chunk: &[u8]| {
+                wire.extend_from_slice(chunk);
+                Ok::<(), Infallible>(())
+            });
+            let summary = send_incremental_from_base_record_with_next_gen(
+                io,
+                &mut cache,
+                layout,
+                base_state,
+                base_next_gen,
+                target_root_bp,
+                lineage,
+                &mut sink,
+            )
+            .unwrap();
+            (wire, summary)
+        }
+
+        fn send_full_bytes(
+            io: &mut MemBlockIo,
+            layout: &PoolLayout,
+            target_root_bp: &BlkPtr,
+            lineage: [u8; 16],
+        ) -> (Vec<u8>, SendSummary) {
+            let mut cache = BlockCache::new(64).unwrap();
+            let mut wire = Vec::new();
+            let mut sink = EncodedStreamSink::new(|chunk: &[u8]| {
+                wire.extend_from_slice(chunk);
+                Ok::<(), Infallible>(())
+            });
+            let summary =
+                crate::send_full(io, &mut cache, layout, target_root_bp, lineage, &mut sink)
+                    .unwrap();
+            (wire, summary)
+        }
+
+        let layout = make_layout(512);
+        let lineage = [0xAB; 16];
+        let mut src_io = MemBlockIo::new(layout.total_blocks());
+        let mut dst_io = MemBlockIo::new(layout.total_blocks());
+        let mut src = Pool::new_empty(layout, [0x11; 32], 64).unwrap();
+        let mut dst = Pool::new_empty(layout, [0x22; 32], 64).unwrap();
+        let mut base_state = AgentBaseState::with_lineage(lineage);
+
+        // Helper: commit src, send target-only incremental from previous base with
+        // all unshared old base blocks ZEROED, recv into dst, verify identical logical digest.
+        let mut next_mid = 1u8;
+        let mut step_verify = |src: &mut Pool,
+                               src_io: &mut MemBlockIo,
+                               dst: &mut Pool,
+                               dst_io: &mut MemBlockIo,
+                               base_state: &mut AgentBaseState,
+                               base_snapshot: Option<MemBlockIo>,
+                               label: &str|
+         -> (MemBlockIo, BlkPtr) {
+            let c = src.commit_txg(src_io, 1000, false, true).unwrap();
+            let target_root = c.uberblock.unwrap().root_bp;
+            let mid = manifest_id(next_mid);
+            next_mid += 1;
+
+            if let Some(prev_io) = base_snapshot {
+                let prev_base = *base_state.current().unwrap();
+                let prev_next_gen = prev_base.next_generation.unwrap();
+                let mut poisoned = MemBlockIo {
+                    blocks: src_io.blocks.clone(),
+                    read_blocks: BTreeSet::new(),
+                    reads: 0,
+                };
+                zero_unshared_base_blocks(
+                    &prev_io,
+                    &mut poisoned,
+                    &layout,
+                    &target_root,
+                    prev_base.local_txg,
+                );
+                let (bytes, sum) = send_target_only_bytes(
+                    &mut poisoned,
+                    &layout,
+                    base_state,
+                    prev_next_gen,
+                    &target_root,
+                    lineage,
+                );
+                assert_eq!(
+                    sum.header.base.unwrap().manifest_id,
+                    prev_base.manifest_id,
+                    "{label}"
+                );
+                let recv_sum = recv_bytes(
+                    dst,
+                    dst_io,
+                    &bytes,
+                    RecvOptions::incremental(
+                        prev_base.manifest_id,
+                        Some(sum.root_dir_id),
+                        false,
+                        2000,
+                    ),
+                )
+                .unwrap_or_else(|e| panic!("{label}: recv_bytes failed: {e}"));
+                assert_eq!(
+                    recv_sum.root_logical_blake3, sum.header.target_root_logical,
+                    "{label}: logical digest mismatch"
+                );
+                base_state
+                    .set_from_pin_with_next_gen(
+                        mid,
+                        sum.header.target_root_logical,
+                        target_root.birth_txg,
+                        lineage,
+                        sum.target_next_generation,
+                    )
+                    .unwrap();
+            } else {
+                let (bytes, sum) = send_full_bytes(src_io, &layout, &target_root, lineage);
+                let recv_sum = recv_bytes(
+                    dst,
+                    dst_io,
+                    &bytes,
+                    RecvOptions::full(Some(sum.root_dir_id), false, 2000),
+                )
+                .unwrap();
+                assert_eq!(
+                    recv_sum.root_logical_blake3, sum.header.target_root_logical,
+                    "{label}"
+                );
+                base_state
+                    .set_from_pin_with_next_gen(
+                        mid,
+                        sum.header.target_root_logical,
+                        target_root.birth_txg,
+                        lineage,
+                        sum.target_next_generation,
+                    )
+                    .unwrap();
+            }
+
+            // Return snapshot of src_io for next step's poisoning check.
+            (
+                MemBlockIo {
+                    blocks: src_io.blocks.clone(),
+                    read_blocks: BTreeSet::new(),
+                    reads: 0,
+                },
+                target_root,
+            )
+        };
+
+        // 0. Empty -> empty (base_txg == target_txg on hole root).
+        let (snap0, _) = step_verify(
+            &mut src,
+            &mut src_io,
+            &mut dst,
+            &mut dst_io,
+            &mut base_state,
+            None,
+            "init-empty",
+        );
+
+        // 1. Empty -> non-empty: create objects (file A, file B, file C).
+        let h_a = src
+            .alloc_object(&mut src_io, ObjectType::FileData, 0o644, 0, 0, 100)
+            .unwrap();
+        let h_b = src
+            .alloc_object(&mut src_io, ObjectType::FileData, 0o644, 0, 0, 100)
+            .unwrap();
+        let h_c = src
+            .alloc_object(&mut src_io, ObjectType::FileData, 0o644, 0, 0, 100)
+            .unwrap();
+        let b0 = pattern_block(0x10, 0);
+        let b1 = pattern_block(0x20, 1);
+        let b2 = pattern_block(0x30, 2);
+        let blk = BLOCK_SIZE as u64;
+        src.write_object_block(&mut src_io, h_a, 0, &b0, Some(blk), false)
+            .unwrap();
+        // Grow h_b to nlevels == 2 (blocks 0 and 10).
+        src.write_object_block(&mut src_io, h_b, 0, &b0, Some(blk), false)
+            .unwrap();
+        src.write_object_block(&mut src_io, h_b, 10, &b1, Some(11 * blk), false)
+            .unwrap();
+        src.write_object_block(&mut src_io, h_c, 0, &b2, Some(blk), false)
+            .unwrap();
+        let (snap1, last_root_bp) = step_verify(
+            &mut src,
+            &mut src_io,
+            &mut dst,
+            &mut dst_io,
+            &mut base_state,
+            Some(snap0),
+            "empty->nonempty",
+        );
+
+        // 2. Unchanged target_txg == base_txg (zero data edits).
+        let (same_bytes, same_sum) = send_target_only_bytes(
+            &mut src_io,
+            &layout,
+            &base_state,
+            base_state.next_generation().unwrap(),
+            &last_root_bp,
+            lineage,
+        );
+        assert_eq!(same_sum.write_count, 0);
+        let recv_same = recv_bytes(
+            &mut dst,
+            &mut dst_io,
+            &same_bytes,
+            RecvOptions::incremental(
+                base_state.manifest_id().unwrap(),
+                Some(same_sum.root_dir_id),
+                false,
+                2001,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            recv_same.root_logical_blake3,
+            same_sum.header.target_root_logical
+        );
+
+        // 3. Overwrite, setattr-only, punch-hole (indirect hole child -> FREE!), height collapse 2->1, truncate.
+        let b0_new = pattern_block(0x40, 0);
+        src.write_object_block(&mut src_io, h_a, 0, &b0_new, None, false)
+            .unwrap();
+        let mut attrs = src.get_dnode_checked(&mut src_io, h_c).unwrap();
+        attrs.mode = 0o755;
+        attrs.mtime_ns = 9999;
+        src.update_dnode_checked(&mut src_io, h_c, attrs).unwrap();
+        src.punch_hole(&mut src_io, h_b, 10, 1, false).unwrap(); // 2 -> 1 collapse
+        src.truncate_object(&mut src_io, h_b, 2048, false).unwrap();
+        let (snap2, _) = step_verify(
+            &mut src,
+            &mut src_io,
+            &mut dst,
+            &mut dst_io,
+            &mut base_state,
+            Some(snap1),
+            "overwrite+setattr+collapse-2->1+truncate",
+        );
+
+        // 4. Re-grow 1 -> 2 (block 20) + punch hole in block 0 of h_a (root becomes hole -> FREE(0,1)!).
+        let b20 = pattern_block(0x50, 20);
+        src.write_object_block(&mut src_io, h_b, 20, &b20, Some(21 * blk), false)
+            .unwrap();
+        src.punch_hole(&mut src_io, h_a, 0, 1, false).unwrap();
+        let (snap3, _) = step_verify(
+            &mut src,
+            &mut src_io,
+            &mut dst,
+            &mut dst_io,
+            &mut base_state,
+            Some(snap2),
+            "regrow-1->2+root-hole",
+        );
+        // Verify indirect-block hole child (h_b block 10 is zeroed, block 20 is b20).
+        let mut read_b = [0u8; BLOCK_SIZE];
+        let hb_dnode = {
+            let l = *dst.layout();
+            let (os, ca) = dst.objset_and_cache_mut();
+            os.read_dnode(h_b.id, &mut dst_io, ca, &l).unwrap().unwrap()
+        };
+        let hb_h = ObjHandle::new(h_b.id, hb_dnode.generation);
+        dst.read_object_block(&mut dst_io, hb_h, 10, &mut read_b)
+            .unwrap();
+        assert!(
+            read_b.iter().all(|&b| b == 0),
+            "indirect hole block 10 must be zero"
+        );
+        dst.read_object_block(&mut dst_io, hb_h, 20, &mut read_b)
+            .unwrap();
+        assert_eq!(read_b, b20, "block 20 must match b20");
+        // Verify root-hole FREE (h_a block 0 is zeroed).
+        let ha_dnode = {
+            let l = *dst.layout();
+            let (os, ca) = dst.objset_and_cache_mut();
+            os.read_dnode(h_a.id, &mut dst_io, ca, &l).unwrap().unwrap()
+        };
+        assert!(
+            ha_dnode.root_bp.is_hole(),
+            "h_a root_bp must be hole after FREE(0,1)"
+        );
+
+        // 4b. Re-verify indirect hole FREE directly without collapse (stay at nlevels == 2:
+        //     punch block 20 leaving block 0 and block 65 -> block 20 becomes a hole inside
+        //     the rewritten indirect block!).
+        let b65 = pattern_block(0x77, 65);
+        src.write_object_block(&mut src_io, h_b, 65, &b65, Some(66 * blk), false)
+            .unwrap();
+        let (snap3b, _) = step_verify(
+            &mut src,
+            &mut src_io,
+            &mut dst,
+            &mut dst_io,
+            &mut base_state,
+            Some(snap3),
+            "grow-block-65-for-indirect-hole",
+        );
+        src.punch_hole(&mut src_io, h_b, 20, 1, false).unwrap();
+        let (snap3c, _) = step_verify(
+            &mut src,
+            &mut src_io,
+            &mut dst,
+            &mut dst_io,
+            &mut base_state,
+            Some(snap3b),
+            "indirect-hole-child-FREE",
+        );
+        let hb_h2 = {
+            let l = *dst.layout();
+            let (os, ca) = dst.objset_and_cache_mut();
+            ObjHandle::new(
+                h_b.id,
+                os.read_dnode(h_b.id, &mut dst_io, ca, &l)
+                    .unwrap()
+                    .unwrap()
+                    .generation,
+            )
+        };
+        dst.read_object_block(&mut dst_io, hb_h2, 20, &mut read_b)
+            .unwrap();
+        assert!(
+            read_b.iter().all(|&b| b == 0),
+            "indirect hole child block 20 must be freed to zero"
+        );
+        dst.read_object_block(&mut dst_io, hb_h2, 65, &mut read_b)
+            .unwrap();
+        assert_eq!(read_b, b65, "block 65 must remain intact");
+
+        // 5. Advance 20 empty TXGs so base_txg >> next_generation, then unlink h_c
+        //    and reuse its slot with a DIFFERENT ObjectType (FileData -> Directory).
+        let mut snap_mid = snap3c;
+        for _ in 0..20 {
+            let (s, _) = step_verify(
+                &mut src,
+                &mut src_io,
+                &mut dst,
+                &mut dst_io,
+                &mut base_state,
+                Some(snap_mid),
+                "empty-txg",
+            );
+            snap_mid = s;
+        }
+        src.free_object(&mut src_io, h_c).unwrap();
+        let h_c_reused = src
+            .alloc_object(&mut src_io, ObjectType::Directory, 0o755, 0, 0, 500)
+            .unwrap();
+        assert_eq!(h_c_reused.id, h_c.id);
+        assert!(h_c_reused.generation > h_c.generation);
+        let (snap4, _) = step_verify(
+            &mut src,
+            &mut src_io,
+            &mut dst,
+            &mut dst_io,
+            &mut base_state,
+            Some(snap_mid),
+            "unlink+slot-reuse-type-change-after-empty-txgs",
+        );
+
+        // 6. Non-empty -> empty (free all objects).
+        src.free_object(&mut src_io, h_a).unwrap();
+        src.free_object(&mut src_io, h_b).unwrap();
+        src.free_object(&mut src_io, h_c_reused).unwrap();
+        let _snap5 = step_verify(
+            &mut src,
+            &mut src_io,
+            &mut dst,
+            &mut dst_io,
+            &mut base_state,
+            Some(snap4),
+            "nonempty->empty",
+        );
+
+        // Also sanity-check empty base_state error path.
+        let mut sink = EncodedStreamSink::new(|_c: &[u8]| Ok::<(), Infallible>(()));
+        let err = send_incremental_from_base_record_with_next_gen(
+            &mut src_io,
+            &mut BlockCache::new(8).unwrap(),
+            &layout,
+            &AgentBaseState::new(),
+            1,
+            &last_root_bp,
+            lineage,
+            &mut sink,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::BaseSendError::Base(crate::BaseRecordError::NoBase)
+        ));
+    }
+
+    #[test]
+    fn snapfs_reopen_and_read_transient_create_unlink_and_overwrite() {
+        use crate::base_record::AgentBaseState;
+        use crate::fs::{CreateAttrs, FsOps, SnapFs};
+        use crate::recv::{recv_bytes, RecvOptions};
+        use crate::txg::Pool;
+
+        let layout = make_layout(512);
+        let lineage = [0xCD; 16];
+        let file_attrs = CreateAttrs {
+            mode: 0o100_644,
+            uid: 0,
+            gid: 0,
+            now_ns: 100,
+        };
+
+        let send_full_wire = |io: &mut MemBlockIo, root_bp: &BlkPtr| {
+            let mut cache = BlockCache::new(64).unwrap();
+            let mut wire = Vec::new();
+            let mut sink = EncodedStreamSink::new(|c: &[u8]| {
+                wire.extend_from_slice(c);
+                Ok::<(), Infallible>(())
+            });
+            let sum =
+                crate::send_full(io, &mut cache, &layout, root_bp, lineage, &mut sink).unwrap();
+            (wire, sum)
+        };
+        let send_inc_wire =
+            |io: &mut MemBlockIo, base: &AgentBaseState, base_next_gen: u64, root_bp: &BlkPtr| {
+                let mut cache = BlockCache::new(64).unwrap();
+                let mut wire = Vec::new();
+                let mut sink = EncodedStreamSink::new(|c: &[u8]| {
+                    wire.extend_from_slice(c);
+                    Ok::<(), Infallible>(())
+                });
+                let sum = send_incremental_from_base_record_with_next_gen(
+                    io,
+                    &mut cache,
+                    &layout,
+                    base,
+                    base_next_gen,
+                    root_bp,
+                    lineage,
+                    &mut sink,
+                )
+                .unwrap();
+                (wire, sum)
+            };
+        let read_all = |fs: &mut SnapFs<MemBlockIo>, path: &str| -> Vec<u8> {
+            let entry = fs.lookup_path(path.as_bytes()).unwrap();
+            let st = fs.getattr(entry.handle).unwrap();
+            let mut out = vec![0u8; st.size as usize];
+            if !out.is_empty() {
+                let n = fs.read(entry.handle, 0, &mut out).unwrap();
+                out.truncate(n);
+            }
+            out
+        };
+
+        // 1. Create /file and sync -> full send to BOTH dst_full and dst_inc.
+        let src_io = MemBlockIo::new(layout.total_blocks());
+        let mut src = SnapFs::format(src_io, layout, [0x11; 32], 16, 10, false).unwrap();
+        let root = src.root();
+        let e_file = src.create(root, b"file", file_attrs).unwrap();
+        src.write(e_file, 0, b"hello-v1", 101).unwrap();
+        src.sync(102).unwrap();
+        let bp0 = src.pool().last_uberblock().unwrap().root_bp;
+        let (full0_wire, full0_sum) = send_full_wire(src.io_mut(), &bp0);
+        let mut base = AgentBaseState::with_lineage(lineage);
+        base.set_from_pin_with_next_gen(
+            manifest_id(1),
+            full0_sum.header.target_root_logical,
+            bp0.birth_txg,
+            lineage,
+            full0_sum.target_next_generation,
+        )
+        .unwrap();
+
+        let mut dst_inc_io = MemBlockIo::new(layout.total_blocks());
+        let mut dst_inc = Pool::new_empty(layout, [0x22; 32], 64).unwrap();
+        let r0 = recv_bytes(
+            &mut dst_inc,
+            &mut dst_inc_io,
+            &full0_wire,
+            RecvOptions::full(Some(full0_sum.root_dir_id), false, 200),
+        )
+        .unwrap();
+        assert_eq!(r0.root_logical_blake3, full0_sum.header.target_root_logical);
+
+        // 2. Transient create & unlink /temp (consumes a sender generation unseen on dst!),
+        //    create /new, overwrite /file, sync -> target-only inc AND full send.
+        let e_tmp = src.create(root, b"temp", file_attrs).unwrap();
+        src.write(e_tmp, 0, b"gone", 110).unwrap();
+        src.unlink(root, b"temp", 111).unwrap();
+        let e_new = src.create(root, b"new", file_attrs).unwrap();
+        src.write(e_new, 0, b"brand-new-payload", 112).unwrap();
+        src.write(e_file, 0, b"hello-v2-overwritten", 113).unwrap();
+        src.sync(114).unwrap();
+        let bp1 = src.pool().last_uberblock().unwrap().root_bp;
+
+        // 2a. Target-only incremental send -> recv -> SnapFs::open -> lookup/getattr/read!
+        let (inc1_wire, inc1_sum) =
+            send_inc_wire(src.io_mut(), &base, base.next_generation().unwrap(), &bp1);
+        let r1 = recv_bytes(
+            &mut dst_inc,
+            &mut dst_inc_io,
+            &inc1_wire,
+            RecvOptions::incremental(manifest_id(1), Some(inc1_sum.root_dir_id), false, 201),
+        )
+        .unwrap();
+        assert_eq!(r1.root_logical_blake3, inc1_sum.header.target_root_logical);
+        let mut reopened_inc = SnapFs::open(
+            MemBlockIo {
+                blocks: dst_inc_io.blocks.clone(),
+                read_blocks: BTreeSet::new(),
+                reads: 0,
+            },
+            layout,
+            None,
+            16,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(read_all(&mut reopened_inc, "/new"), b"brand-new-payload");
+        assert_eq!(
+            read_all(&mut reopened_inc, "/file"),
+            b"hello-v2-overwritten"
+        );
+        assert!(reopened_inc.lookup_path(b"/temp").is_err());
+
+        // 2b. Full send of the same transient-gen state -> recv -> SnapFs::open -> read!
+        let (full1_wire, full1_sum) = send_full_wire(src.io_mut(), &bp1);
+        let mut dst_full_io = MemBlockIo::new(layout.total_blocks());
+        let mut dst_full = Pool::new_empty(layout, [0x33; 32], 64).unwrap();
+        let rf = recv_bytes(
+            &mut dst_full,
+            &mut dst_full_io,
+            &full1_wire,
+            RecvOptions::full(Some(full1_sum.root_dir_id), false, 300),
+        )
+        .unwrap();
+        assert_eq!(rf.root_logical_blake3, full1_sum.header.target_root_logical);
+        let mut reopened_full = SnapFs::open(dst_full_io, layout, None, 16, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_all(&mut reopened_full, "/new"), b"brand-new-payload");
+        assert_eq!(
+            read_all(&mut reopened_full, "/file"),
+            b"hello-v2-overwritten"
+        );
+
+        // 2c. Plain overwrite of /file -> target-only inc -> recv -> reopen -> read!
+        base.set_from_pin_with_next_gen(
+            manifest_id(2),
+            inc1_sum.header.target_root_logical,
+            bp1.birth_txg,
+            lineage,
+            inc1_sum.target_next_generation,
+        )
+        .unwrap();
+        let e_file2 = src.lookup_path(b"/file").unwrap().handle;
+        src.write(e_file2, 0, b"hello-v3-overwritten", 120).unwrap();
+        src.sync(121).unwrap();
+        let bp2 = src.pool().last_uberblock().unwrap().root_bp;
+        let (inc2_wire, inc2_sum) =
+            send_inc_wire(src.io_mut(), &base, base.next_generation().unwrap(), &bp2);
+        let r2 = recv_bytes(
+            &mut dst_inc,
+            &mut dst_inc_io,
+            &inc2_wire,
+            RecvOptions::incremental(manifest_id(2), Some(inc2_sum.root_dir_id), false, 202),
+        )
+        .unwrap();
+        assert_eq!(r2.root_logical_blake3, inc2_sum.header.target_root_logical);
+        let mut reopened_inc2 = SnapFs::open(dst_inc_io, layout, None, 16, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            read_all(&mut reopened_inc2, "/file"),
+            b"hello-v3-overwritten"
+        );
+        assert_eq!(read_all(&mut reopened_inc2, "/new"), b"brand-new-payload");
     }
 }

@@ -639,6 +639,7 @@ fn single_full_checkpoint_publish_and_restore_uses_local_commit_txg() {
     assert_eq!(res.base_record.local_txg, Txg::new(1));
     assert_eq!(res.base_record.manifest_id, pub_cp.manifest_id);
     assert_eq!(res.base_record.lineage_id, lineage);
+    assert!(res.base_record.next_generation.is_some());
     assert_eq!(
         res.base_record.base_logical_digest,
         pub_cp.root_logical_blake3

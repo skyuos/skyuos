@@ -80,7 +80,7 @@ pub const DIR_ENTRY_HEADER_LEN: usize = 24;
 pub const MAX_DIR_NAME_LEN: usize = 255;
 
 /// Maximum logical byte size addressable by a directory dnode (`64 GiB`).
-const MAX_DIR_BYTES: u64 = (1u64 << (6 * (MAX_NLEVELS - 1) as u32)) * BLOCK_SIZE as u64;
+pub(crate) const MAX_DIR_BYTES: u64 = (1u64 << (6 * (MAX_NLEVELS - 1) as u32)) * BLOCK_SIZE as u64;
 
 const HDR_MAGIC_RANGE: Range<usize> = 0..8;
 const HDR_VERSION_RANGE: Range<usize> = 8..12;
@@ -583,28 +583,7 @@ pub fn decode_dir_entries(bytes: &[u8]) -> Result<Vec<DirEntry>, DirError> {
             return Err(DirError::TruncatedData);
         }
 
-        let rec = &bytes[pos..rec_end];
-        if rec[ENT_RESERVED_RANGE].iter().any(|&b| b != 0) {
-            return Err(DirError::NonZeroReservedBytes);
-        }
-
-        let object_id = ObjectId::new(read_u64_le(&rec[ENT_OBJECT_ID_RANGE]));
-        if object_id.is_meta_dnode() {
-            return Err(DirError::InvalidObjectId(object_id));
-        }
-
-        let generation = read_u64_le(&rec[ENT_GENERATION_RANGE]);
-        if generation == 0 {
-            return Err(DirError::InvalidGeneration(generation));
-        }
-
-        let raw_kind = rec[ENT_TYPE_OFFSET];
-        let kind = DirEntryKind::from_u8(raw_kind).ok_or(DirError::InvalidEntryType(raw_kind))?;
-
-        let name_len = rec[ENT_NAME_LEN_OFFSET] as usize;
-        if name_len == 0 {
-            return Err(DirError::InvalidName);
-        }
+        let (handle, kind, name_len) = parse_entry_header(&bytes[pos..rec_end])?;
 
         let Some(name_end) = rec_end.checked_add(name_len) else {
             return Err(DirError::TruncatedData);
@@ -624,7 +603,7 @@ pub fn decode_dir_entries(bytes: &[u8]) -> Result<Vec<DirEntry>, DirError> {
 
         entries.push(DirEntry {
             name: name.to_vec(),
-            handle: ObjHandle::new(object_id, generation),
+            handle,
             kind,
         });
         pos = name_end;
@@ -638,6 +617,237 @@ pub fn decode_dir_entries(bytes: &[u8]) -> Result<Vec<DirEntry>, DirError> {
     }
 
     Ok(entries)
+}
+
+fn parse_entry_header(rec: &[u8]) -> Result<(ObjHandle, DirEntryKind, usize), DirError> {
+    if rec[ENT_RESERVED_RANGE].iter().any(|&b| b != 0) {
+        return Err(DirError::NonZeroReservedBytes);
+    }
+
+    let object_id = ObjectId::new(read_u64_le(&rec[ENT_OBJECT_ID_RANGE]));
+    if object_id.is_meta_dnode() {
+        return Err(DirError::InvalidObjectId(object_id));
+    }
+
+    let generation = read_u64_le(&rec[ENT_GENERATION_RANGE]);
+    if generation == 0 {
+        return Err(DirError::InvalidGeneration(generation));
+    }
+
+    let raw_kind = rec[ENT_TYPE_OFFSET];
+    let kind = DirEntryKind::from_u8(raw_kind).ok_or(DirError::InvalidEntryType(raw_kind))?;
+
+    let name_len = rec[ENT_NAME_LEN_OFFSET] as usize;
+    if name_len == 0 {
+        return Err(DirError::InvalidName);
+    }
+
+    Ok((ObjHandle::new(object_id, generation), kind, name_len))
+}
+
+/// Error returned by [`StreamingDirDecoder::feed_block`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StreamingDirError<E> {
+    /// Directory format or canonical-ordering validation failed.
+    Dir(DirError),
+    /// Caller callback returned an error.
+    Callback(E),
+}
+
+impl<E> From<DirError> for StreamingDirError<E> {
+    #[inline]
+    fn from(err: DirError) -> Self {
+        Self::Dir(err)
+    }
+}
+
+/// Strictly O(1) inline streaming decoder for `SKYUDR01` directory objects.
+///
+/// Holds no heap allocations (`carry` + `prev_name` live inline in ~600 bytes),
+/// validates entry headers before waiting for name bytes, and enforces exact
+/// `decode_dir_entries` semantics across arbitrary 4 KiB block boundaries.
+pub(crate) struct StreamingDirDecoder {
+    total_size: u64,
+    bytes_consumed: u64,
+    entry_count: u32,
+    entries_seen: u32,
+    header_parsed: bool,
+    carry: [u8; DIR_ENTRY_HEADER_LEN + MAX_DIR_NAME_LEN],
+    carry_len: usize,
+    prev_name: [u8; MAX_DIR_NAME_LEN],
+    prev_name_len: usize,
+    has_prev: bool,
+}
+
+impl StreamingDirDecoder {
+    pub(crate) fn new(total_size: u64) -> Result<Self, DirError> {
+        if total_size > MAX_DIR_BYTES {
+            return Err(DirError::SizeOverflow);
+        }
+        if total_size > 0 && total_size < DIR_HEADER_LEN as u64 {
+            return Err(DirError::TruncatedData);
+        }
+        Ok(Self {
+            total_size,
+            bytes_consumed: 0,
+            entry_count: 0,
+            entries_seen: 0,
+            header_parsed: false,
+            carry: [0u8; DIR_ENTRY_HEADER_LEN + MAX_DIR_NAME_LEN],
+            carry_len: 0,
+            prev_name: [0u8; MAX_DIR_NAME_LEN],
+            prev_name_len: 0,
+            has_prev: false,
+        })
+    }
+
+    pub(crate) fn feed_block<E>(
+        &mut self,
+        blk: &[u8; BLOCK_SIZE],
+        valid_len: usize,
+        is_last_block: bool,
+        mut on_entry: impl FnMut(ObjHandle, DirEntryKind) -> Result<(), E>,
+    ) -> Result<(), StreamingDirError<E>> {
+        if valid_len > BLOCK_SIZE {
+            return Err(DirError::TruncatedData.into());
+        }
+        if is_last_block && valid_len < BLOCK_SIZE && blk[valid_len..].iter().any(|&b| b != 0) {
+            return Err(DirError::NonZeroTrailingPadding.into());
+        }
+        let data = &blk[..valid_len];
+        let mut offset = 0usize;
+
+        if !self.header_parsed {
+            if self.total_size == 0 {
+                if valid_len != 0 {
+                    return Err(DirError::NonCanonicalSize {
+                        expected: 0,
+                        found: self.total_size,
+                    }
+                    .into());
+                }
+                return Ok(());
+            }
+            if data.len() < DIR_HEADER_LEN {
+                return Err(DirError::TruncatedData.into());
+            }
+            let entry_count = parse_dir_header(&data[..DIR_HEADER_LEN])?;
+            let min_size = (DIR_HEADER_LEN as u64).saturating_add(
+                u64::from(entry_count).saturating_mul((DIR_ENTRY_HEADER_LEN + 1) as u64),
+            );
+            let max_size = (DIR_HEADER_LEN as u64).saturating_add(
+                u64::from(entry_count)
+                    .saturating_mul((DIR_ENTRY_HEADER_LEN + MAX_DIR_NAME_LEN) as u64),
+            );
+            if self.total_size < min_size {
+                return Err(DirError::TruncatedData.into());
+            }
+            if self.total_size > max_size {
+                return Err(DirError::NonCanonicalSize {
+                    expected: max_size,
+                    found: self.total_size,
+                }
+                .into());
+            }
+            self.entry_count = entry_count;
+            self.header_parsed = true;
+            self.bytes_consumed = DIR_HEADER_LEN as u64;
+            offset = DIR_HEADER_LEN;
+        }
+
+        while offset < data.len() {
+            if self.entries_seen == self.entry_count {
+                return Err(DirError::NonCanonicalSize {
+                    expected: self.bytes_consumed,
+                    found: self.total_size,
+                }
+                .into());
+            }
+
+            let (handle, kind, rec_len, name_buf) = if self.carry_len > 0 {
+                if self.carry_len < DIR_ENTRY_HEADER_LEN {
+                    let need = DIR_ENTRY_HEADER_LEN - self.carry_len;
+                    let take = need.min(data.len() - offset);
+                    self.carry[self.carry_len..self.carry_len + take]
+                        .copy_from_slice(&data[offset..offset + take]);
+                    self.carry_len += take;
+                    offset += take;
+                    if self.carry_len < DIR_ENTRY_HEADER_LEN {
+                        return Ok(());
+                    }
+                }
+                // Validate the 24-byte header before waiting for name bytes so
+                // zeroed sparse hole blocks fail immediately.
+                let (handle, kind, name_len) =
+                    parse_entry_header(&self.carry[..DIR_ENTRY_HEADER_LEN])?;
+                let rec_len = DIR_ENTRY_HEADER_LEN + name_len;
+                if self.carry_len < rec_len {
+                    let need = rec_len - self.carry_len;
+                    let take = need.min(data.len() - offset);
+                    self.carry[self.carry_len..self.carry_len + take]
+                        .copy_from_slice(&data[offset..offset + take]);
+                    self.carry_len += take;
+                    offset += take;
+                    if self.carry_len < rec_len {
+                        return Ok(());
+                    }
+                }
+                self.carry_len = 0;
+                (
+                    handle,
+                    kind,
+                    rec_len,
+                    &self.carry[DIR_ENTRY_HEADER_LEN..rec_len],
+                )
+            } else {
+                let rem = &data[offset..];
+                if rem.len() < DIR_ENTRY_HEADER_LEN {
+                    self.carry[..rem.len()].copy_from_slice(rem);
+                    self.carry_len = rem.len();
+                    return Ok(());
+                }
+                let (handle, kind, name_len) = parse_entry_header(&rem[..DIR_ENTRY_HEADER_LEN])?;
+                let rec_len = DIR_ENTRY_HEADER_LEN + name_len;
+                if rem.len() < rec_len {
+                    self.carry[..rem.len()].copy_from_slice(rem);
+                    self.carry_len = rem.len();
+                    return Ok(());
+                }
+                offset += rec_len;
+                (handle, kind, rec_len, &rem[DIR_ENTRY_HEADER_LEN..rec_len])
+            };
+
+            validate_entry_name(name_buf)?;
+            if self.has_prev && &self.prev_name[..self.prev_name_len] >= name_buf {
+                return Err(DirError::UnsortedOrDuplicateEntry.into());
+            }
+            self.prev_name[..name_buf.len()].copy_from_slice(name_buf);
+            self.prev_name_len = name_buf.len();
+            self.has_prev = true;
+            self.entries_seen += 1;
+            self.bytes_consumed = self.bytes_consumed.saturating_add(rec_len as u64);
+
+            on_entry(handle, kind).map_err(StreamingDirError::Callback)?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<u32, DirError> {
+        if self.total_size == 0 {
+            return Ok(0);
+        }
+        if !self.header_parsed || self.entries_seen < self.entry_count {
+            return Err(DirError::TruncatedData);
+        }
+        if self.carry_len != 0 || self.bytes_consumed != self.total_size {
+            return Err(DirError::NonCanonicalSize {
+                expected: self.bytes_consumed,
+                found: self.total_size,
+            });
+        }
+        Ok(self.entries_seen)
+    }
 }
 
 /// Returns `true` if `dir_handle` is a live empty directory (`0` entries).
@@ -2181,5 +2391,167 @@ mod tests {
         assert!(!DirError::DirectoryNotEmpty(ObjectId::new(5))
             .to_string()
             .is_empty());
+    }
+
+    fn feed_all_blocks(
+        encoded: &[u8],
+        pad_nonzero: bool,
+    ) -> Result<Vec<(ObjHandle, DirEntryKind)>, DirError> {
+        let mut dec = StreamingDirDecoder::new(encoded.len() as u64)?;
+        let mut out = Vec::new();
+        let nblocks = encoded.len().div_ceil(BLOCK_SIZE);
+        for blk_idx in 0..nblocks {
+            let start = blk_idx * BLOCK_SIZE;
+            let end = (start + BLOCK_SIZE).min(encoded.len());
+            let valid_len = end - start;
+            let is_last = blk_idx + 1 == nblocks;
+            let mut blk = [0u8; BLOCK_SIZE];
+            blk[..valid_len].copy_from_slice(&encoded[start..end]);
+            if is_last && pad_nonzero && valid_len < BLOCK_SIZE {
+                blk[BLOCK_SIZE - 1] = 0xAA;
+            }
+            dec.feed_block::<()>(&blk, valid_len, is_last, |h, k| {
+                out.push((h, k));
+                Ok(())
+            })
+            .map_err(|e| match e {
+                StreamingDirError::Dir(d) => d,
+                StreamingDirError::Callback(()) => unreachable!(),
+            })?;
+        }
+        let count = dec.finish()?;
+        assert_eq!(count as usize, out.len());
+        Ok(out)
+    }
+
+    #[test]
+    fn streaming_dir_decoder_matches_batch_across_boundary_splits() {
+        // Build sorted entries whose records split across 4 KiB boundaries inside:
+        // (1) the 24-byte entry header, (2) the entry name, and (3) exact boundary.
+        let mut entries = Vec::new();
+        for i in 0u32..40 {
+            let mut name = vec![b'a'; 120];
+            let suffix = alloc::format!("{i:04}");
+            name.extend_from_slice(suffix.as_bytes());
+            entries.push(
+                DirEntry::new(
+                    name,
+                    ObjHandle::new(ObjectId::new(10 + u64::from(i)), 1 + u64::from(i)),
+                    DirEntryKind::FileData,
+                )
+                .unwrap(),
+            );
+        }
+        let encoded = encode_dir_entries(&entries).unwrap();
+        assert!(encoded.len() > BLOCK_SIZE);
+
+        let expected: Vec<_> = decode_dir_entries(&encoded)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.handle, e.kind))
+            .collect();
+        let actual = feed_all_blocks(&encoded, false).unwrap();
+        assert_eq!(actual, expected);
+
+        // Exact block boundary test: construct last name so total length == BLOCK_SIZE.
+        let mut exact_entries = Vec::new();
+        let mut cur = DIR_HEADER_LEN;
+        let mut idx = 0u64;
+        while cur + DIR_ENTRY_HEADER_LEN + 200 <= BLOCK_SIZE {
+            let name = alloc::format!("e{idx:03}_{}", "x".repeat(150)).into_bytes();
+            cur += DIR_ENTRY_HEADER_LEN + name.len();
+            exact_entries.push(
+                DirEntry::new(
+                    name,
+                    ObjHandle::new(ObjectId::new(100 + idx), 1),
+                    DirEntryKind::FileData,
+                )
+                .unwrap(),
+            );
+            idx += 1;
+        }
+        let rem = BLOCK_SIZE - cur - DIR_ENTRY_HEADER_LEN;
+        let last_name = alloc::format!("z{:0>width$}", 0, width = rem - 1).into_bytes();
+        assert_eq!(last_name.len(), rem);
+        exact_entries.push(
+            DirEntry::new(
+                last_name,
+                ObjHandle::new(ObjectId::new(200), 1),
+                DirEntryKind::FileData,
+            )
+            .unwrap(),
+        );
+        let exact_enc = encode_dir_entries(&exact_entries).unwrap();
+        assert_eq!(exact_enc.len(), BLOCK_SIZE);
+        let exact_expected: Vec<_> = decode_dir_entries(&exact_enc)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.handle, e.kind))
+            .collect();
+        assert_eq!(feed_all_blocks(&exact_enc, false).unwrap(), exact_expected);
+
+        // Non-zero trailing padding rejected.
+        assert_eq!(
+            feed_all_blocks(&encoded, true),
+            Err(DirError::NonZeroTrailingPadding)
+        );
+
+        // Entry-header split right across block 0 -> block 1 boundary.
+        let mut split_entries = Vec::new();
+        let mut used = DIR_HEADER_LEN;
+        let mut k = 0u64;
+        while used < BLOCK_SIZE - 10 {
+            let left = (BLOCK_SIZE - 10) - used;
+            let name_len = (left - DIR_ENTRY_HEADER_LEN).min(MAX_DIR_NAME_LEN);
+            let name = alloc::format!("p{k:02}_{}", "b".repeat(name_len - 4)).into_bytes();
+            used += DIR_ENTRY_HEADER_LEN + name.len();
+            split_entries.push(
+                DirEntry::new(
+                    name,
+                    ObjHandle::new(ObjectId::new(300 + k), 2),
+                    DirEntryKind::FileData,
+                )
+                .unwrap(),
+            );
+            k += 1;
+            if left <= DIR_ENTRY_HEADER_LEN + MAX_DIR_NAME_LEN {
+                break;
+            }
+        }
+        split_entries.push(
+            DirEntry::new(
+                b"z_split_across_boundary_name".to_vec(),
+                ObjHandle::new(ObjectId::new(400), 3),
+                DirEntryKind::Symlink,
+            )
+            .unwrap(),
+        );
+        let split_enc = encode_dir_entries(&split_entries).unwrap();
+        let split_expected: Vec<_> = decode_dir_entries(&split_enc)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.handle, e.kind))
+            .collect();
+        assert_eq!(feed_all_blocks(&split_enc, false).unwrap(), split_expected);
+
+        // Error parity: unsorted/duplicate, truncated, trailing garbage.
+        let mut dup_enc = encode_dir_entries(&entries[..2]).unwrap();
+        let name0 = entries[0].name.as_slice();
+        let pos1 = DIR_HEADER_LEN + DIR_ENTRY_HEADER_LEN + name0.len() + DIR_ENTRY_HEADER_LEN;
+        dup_enc[pos1..pos1 + name0.len()].copy_from_slice(name0);
+        assert_eq!(
+            feed_all_blocks(&dup_enc, false),
+            Err(DirError::UnsortedOrDuplicateEntry)
+        );
+        assert_eq!(
+            feed_all_blocks(&encoded[..encoded.len() - 5], false),
+            Err(DirError::TruncatedData)
+        );
+        let mut trailing = encoded.clone();
+        trailing.push(0x01);
+        assert!(matches!(
+            feed_all_blocks(&trailing, false),
+            Err(DirError::NonCanonicalSize { .. })
+        ));
     }
 }

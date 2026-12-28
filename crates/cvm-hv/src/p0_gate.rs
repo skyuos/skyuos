@@ -100,6 +100,9 @@ pub const EVENT_IRQ_DOORBELL_STUB_VA: u64 =
 /// Virtual address of the `EVENT_INJECT_IPI_VECTOR` (`0x42`) entry stub in `ENTRY_AREA_VA`.
 pub const EVENT_IRQ_INJECT_STUB_VA: u64 =
     EVENT_IRQ_DOORBELL_STUB_VA + (EVENT_IRQ_STUB_STRIDE as u64);
+/// Virtual address of the `TLB_SHOOTDOWN_VECTOR` (`0xEE`) entry stub in `ENTRY_AREA_VA`.
+pub const EVENT_IRQ_SHOOTDOWN_STUB_VA: u64 =
+    EVENT_IRQ_INJECT_STUB_VA + (EVENT_IRQ_STUB_STRIDE as u64);
 
 const FIRST_EXTERNAL_VECTOR: u8 = 32;
 
@@ -1736,7 +1739,8 @@ pub mod arch {
 
     use super::{
         EVENT_INJECT_IPI_VECTOR, EVENT_IRQ_DOORBELL_STUB_VA, EVENT_IRQ_INJECT_STUB_VA,
-        EVENT_IRQ_STUB_MAX_LEN, EVENT_IRQ_STUB_OFFSET, EVENT_IRQ_TIMER_STUB_VA,
+        EVENT_IRQ_SHOOTDOWN_STUB_VA, EVENT_IRQ_STUB_MAX_LEN, EVENT_IRQ_STUB_OFFSET,
+        EVENT_IRQ_TIMER_STUB_VA,
     };
     use crate::dma_notify::DOORBELL_IPI_VECTOR;
     use crate::entry_area::{Idt, IdtEntry, ENTRY_AREA_META_VA};
@@ -1801,6 +1805,15 @@ pub mod arch {
         EVENT_IRQ_HANDLER.store(core::ptr::null_mut(), Ordering::Release);
     }
 
+    static TLB_SHOOTDOWN_HOOK: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+
+    /// Registers the bare-metal handler invoked by `HV17`'s entry-area
+    /// `CR3`-switching trampoline when `TLB_SHOOTDOWN_VECTOR` (`0xEE`) fires.
+    pub fn register_tlb_shootdown_hook(handler: extern "C" fn()) {
+        TLB_SHOOTDOWN_HOOK.store(handler as *const () as usize, Ordering::Release);
+    }
+
     /// C-ABI bridge called from [`cvm_hv_event_irq_dispatch_entry`] strictly on
     /// `hv_cr3[c]` after user `XSAVE` state has been swapped safely.
     ///
@@ -1813,6 +1826,15 @@ pub mod arch {
     ) -> u64 {
         let frame = &*frame_ptr;
         let gprs = &*gprs_ptr;
+        if frame.vector == u64::from(crate::partition_lifecycle::TLB_SHOOTDOWN_VECTOR) {
+            let ptr = TLB_SHOOTDOWN_HOOK.load(Ordering::Acquire);
+            if ptr != 0 {
+                // Safety: `TLB_SHOOTDOWN_HOOK` stores only `extern "C" fn()` pointers.
+                let handler: extern "C" fn() = core::mem::transmute(ptr);
+                handler();
+            }
+            return STUB_ACTION_RESUME;
+        }
         let ptr = EVENT_IRQ_HANDLER.load(Ordering::Acquire);
         let should_abort_user = if ptr.is_null() {
             default_event_irq_handler(frame.vector as u8, frame, gprs)
@@ -1834,7 +1856,7 @@ pub mod arch {
         .global cvm_hv_event_irq_stubs_start
         cvm_hv_event_irq_stubs_start:
 
-        // Fixed 16-byte shims for 0x40 (timer), 0x41 (doorbell), 0x42 (event inject).
+        // Fixed 16-byte shims for 0x40 (timer), 0x41 (doorbell), 0x42 (event inject), 0xEE (TLB shootdown).
         .p2align 4
             push 0
             push {vec_timer}
@@ -1846,6 +1868,10 @@ pub mod arch {
         .p2align 4
             push 0
             push {vec_inject}
+            jmp .Lirq_common
+        .p2align 4
+            push 0
+            push {vec_shootdown}
             jmp .Lirq_common
         .p2align 4
 
@@ -1992,6 +2018,7 @@ pub mod arch {
         vec_timer = const LAPIC_TIMER_VECTOR as u64,
         vec_doorbell = const DOORBELL_IPI_VECTOR as u64,
         vec_inject = const EVENT_INJECT_IPI_VECTOR as u64,
+        vec_shootdown = const crate::partition_lifecycle::TLB_SHOOTDOWN_VECTOR as u64,
         meta_hv_cr3 = const (ENTRY_AREA_META_VA + META_OFF_HV_CR3 as u64) as i32,
         meta_hv_stack_top = const (ENTRY_AREA_META_VA + META_OFF_HV_STACK_TOP as u64) as i32,
         cr3_addr_mask = const CR3_ADDR_MASK,
@@ -2061,6 +2088,8 @@ pub mod arch {
             IdtEntry::interrupt_gate(EVENT_IRQ_DOORBELL_STUB_VA, 0);
         idt.entries[usize::from(EVENT_INJECT_IPI_VECTOR)] =
             IdtEntry::interrupt_gate(EVENT_IRQ_INJECT_STUB_VA, 0);
+        idt.entries[usize::from(crate::partition_lifecycle::TLB_SHOOTDOWN_VECTOR)] =
+            IdtEntry::interrupt_gate(EVENT_IRQ_SHOOTDOWN_STUB_VA, 0);
     }
 }
 

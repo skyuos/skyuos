@@ -614,7 +614,8 @@ pub fn encode_boot_info_page(boot_info: &BootInfo) -> Result<[u8; BOOT_INFO_PAGE
     write_u32_le(&mut page, 128, boot_info.init_cmdline_len);
     write_u32_le(&mut page, 132, boot_info.reserved0);
     page[136..136 + INIT_CMDLINE_MAX].copy_from_slice(&boot_info.init_cmdline);
-    page[648..648 + BOOT_INFO_RESERVED1_LEN].copy_from_slice(&boot_info.reserved1);
+    page[648..664].copy_from_slice(&boot_info.lineage_id);
+    page[664..664 + BOOT_INFO_RESERVED1_LEN].copy_from_slice(&boot_info.reserved1);
     Ok(page)
 }
 
@@ -648,8 +649,9 @@ pub fn decode_boot_info_page(page: &[u8; BOOT_INFO_PAGE_LEN]) -> Result<BootInfo
     bi.reserved0 = read_u32_le(page, 132).ok_or(ElfError::TooShort)?;
     bi.init_cmdline
         .copy_from_slice(&page[136..136 + INIT_CMDLINE_MAX]);
+    bi.lineage_id.copy_from_slice(&page[648..664]);
     bi.reserved1
-        .copy_from_slice(&page[648..648 + BOOT_INFO_RESERVED1_LEN]);
+        .copy_from_slice(&page[664..664 + BOOT_INFO_RESERVED1_LEN]);
     bi.validate().map_err(ElfError::InvalidBootInfo)?;
     Ok(bi)
 }
@@ -1163,7 +1165,8 @@ const _: () = {
     assert!(offset_of!(BootInfo, init_cmdline_len) == 128);
     assert!(offset_of!(BootInfo, reserved0) == 132);
     assert!(offset_of!(BootInfo, init_cmdline) == 136);
-    assert!(offset_of!(BootInfo, reserved1) == 648);
+    assert!(offset_of!(BootInfo, lineage_id) == 648);
+    assert!(offset_of!(BootInfo, reserved1) == 664);
 };
 
 #[cfg(test)]

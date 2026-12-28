@@ -154,9 +154,10 @@ trap 'rm -f "${OUT_FILE}"' EXIT
 set +e
 timeout 30 qemu-system-x86_64 \
   -machine q35 \
-  -cpu max \
+  -cpu max,vendor=GenuineIntel \
+  -smp 2,sockets=1,cores=2,threads=1 \
   -accel tcg \
-  -m 128M \
+  -m 256M \
   -nographic \
   -no-reboot \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
@@ -220,4 +221,10 @@ if ! grep -qF "${EXPECTED_HV30_BANNER}" "${OUT_FILE}"; then
   exit 1
 fi
 
-echo "HV01/HV04/HV06/HV14/HV15/HV17/HV18/HV30 QEMU PVH boot + entry area + syscall + run_user_asid + events/timer/pv-clock + p0 gate/event inject + L0_SWIOTLB bounce io + hv30 hypercall conformance check passed (${PROFILE}, exit=${QEMU_EXIT})."
+EXPECTED_LIFECYCLE_BANNER="cvm-hv: partition lifecycle ok"
+if ! grep -qF "${EXPECTED_LIFECYCLE_BANNER}" "${OUT_FILE}"; then
+  echo "error: serial output missing expected banner: ${EXPECTED_LIFECYCLE_BANNER}" >&2
+  exit 1
+fi
+
+echo "HV01/HV04/HV06/HV14/HV15/HV17/HV18/HV19/HV30 QEMU PVH boot + entry area + syscall + run_user_asid + events/timer/pv-clock + p0 gate/event inject + L0_SWIOTLB bounce io + partition lifecycle + hv30 hypercall conformance check passed (${PROFILE}, exit=${QEMU_EXIT})."

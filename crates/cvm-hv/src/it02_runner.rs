@@ -1010,6 +1010,10 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
     let cmd = b"/init\0";
     boot_info.init_cmdline_len = cmd.len() as u32;
     boot_info.init_cmdline[..cmd.len()].copy_from_slice(cmd);
+    boot_info.lineage_id = [
+        0x53, 0x4B, 0x59, 0x55, 0x4C, 0x49, 0x4E, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01,
+    ];
     boot_info.validate().expect("IT02: BootInfo valid");
 
     let mut agent_ram = DirectRam {
@@ -1120,6 +1124,17 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
         p0_boot_info.net_gateway_ipv4 = IT02_NET_GATEWAY_IPV4;
         p0_boot_info.net_features = net_features;
     }
+    #[cfg(all(feature = "test-console", not(feature = "lx31b-large-guest")))]
+    {
+        p0_boot_info.ckpt_enabled = 1;
+        p0_boot_info.ckpt_lineage_id = boot_info.lineage_id;
+        if net_pci.is_some() {
+            p0_boot_info.ckpt_server_ipv4 = IT02_NET_GATEWAY_IPV4;
+            p0_boot_info.ckpt_s3_port = 19443;
+            p0_boot_info.ckpt_coord_port = 19444;
+            p0_boot_info.ckpt_kms_port = 19445;
+        }
+    }
     p0_boot_info.validate().expect("IT02: P0BootInfo valid");
     // SAFETY: `p0_boot_info` is `#[repr(C)]` Copy inside P0 RAM bounds.
     unsafe {
@@ -1163,7 +1178,7 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
 
     let mut p0_gprs = SavedGprs::new_user_entry(
         p0_elf.entry_point(),
-        IT02_P0_STACK_TOP,
+        IT02_P0_STACK_TOP - 8,
         RFLAGS_IF | RFLAGS_ALWAYS_1,
     );
     p0_gprs.rdi = IT02_P0_BOOT_INFO_GPA;
@@ -1214,7 +1229,7 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
     let mut slice_calls: usize = 0;
     const MAX_SLICE_CALLS: usize = 32;
     #[cfg(not(feature = "lx31b-large-guest"))]
-    const MAX_TOTAL_STEPS: usize = 200_000;
+    const MAX_TOTAL_STEPS: usize = 1_000_000;
     #[cfg(all(feature = "lx31b-large-guest", not(feature = "lx32-build-guest")))]
     const MAX_TOTAL_STEPS: usize = 2_000_000;
     #[cfg(feature = "lx32-build-guest")]

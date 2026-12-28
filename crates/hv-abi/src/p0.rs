@@ -885,6 +885,22 @@ pub struct P0BootInfo {
     pub net_reserved: u32,
     /// Negotiated upstream `virtio-net` features from `BounceIoService`.
     pub net_features: u64,
+    /// `0` = live Partition 0 checkpoint runtime disabled, `1` = enabled.
+    pub ckpt_enabled: u8,
+    /// Explicit alignment padding; must be `0`.
+    pub ckpt_pad: [u8; 3],
+    /// TCP port for the object store (S3/GCS) TLS endpoint when `ckpt_enabled != 0`.
+    pub ckpt_s3_port: u16,
+    /// TCP port for the checkpoint coordinator TLS endpoint when `ckpt_enabled != 0`.
+    pub ckpt_coord_port: u16,
+    /// TCP port for the KMS attestation/DEK-release TLS endpoint when `ckpt_enabled != 0`.
+    pub ckpt_kms_port: u16,
+    /// Explicit alignment padding; must be `0`.
+    pub ckpt_pad2: u16,
+    /// IPv4 address of the checkpoint backend endpoint (S3/coordinator/KMS) when `ckpt_enabled != 0`.
+    pub ckpt_server_ipv4: [u8; 4],
+    /// Active 16-byte lineage identifier for agent 1 when `ckpt_enabled != 0`.
+    pub ckpt_lineage_id: [u8; 16],
 }
 
 impl P0BootInfo {
@@ -912,11 +928,20 @@ impl P0BootInfo {
             net_gateway_ipv4: [0; 4],
             net_reserved: 0,
             net_features: 0,
+            ckpt_enabled: 0,
+            ckpt_pad: [0; 3],
+            ckpt_s3_port: 0,
+            ckpt_coord_port: 0,
+            ckpt_kms_port: 0,
+            ckpt_pad2: 0,
+            ckpt_server_ipv4: [0; 4],
+            ckpt_lineage_id: [0; 16],
         }
     }
 
-    /// Validates magic, version, required nonzero geometry fields, and optional
-    /// upstream `virtio-net` configuration when `net_enabled != 0`.
+    /// Validates magic, version, required nonzero geometry fields, optional
+    /// upstream `virtio-net` configuration when `net_enabled != 0`, and optional
+    /// checkpoint endpoint configuration when `ckpt_enabled != 0`.
     pub fn validate(&self) -> Result<(), HvStatus> {
         if self.magic != P0_BOOT_INFO_MAGIC || self.version != P0_BOOT_INFO_VERSION {
             return Err(HvStatus::Einval);
@@ -946,6 +971,28 @@ impl P0BootInfo {
                 || self.net_gateway_ipv4 == [0; 4])
         {
             return Err(HvStatus::Einval);
+        }
+        if self.ckpt_enabled > 1 || self.ckpt_pad != [0; 3] || self.ckpt_pad2 != 0 {
+            return Err(HvStatus::Einval);
+        }
+        if self.ckpt_enabled != 0 {
+            if self.ckpt_lineage_id == [0; 16] {
+                return Err(HvStatus::Einval);
+            }
+            let all_endpoints_zero = self.ckpt_s3_port == 0
+                && self.ckpt_coord_port == 0
+                && self.ckpt_kms_port == 0
+                && self.ckpt_server_ipv4 == [0; 4];
+            let allow_mock_bringup = cfg!(feature = "test-console") && all_endpoints_zero;
+            if !allow_mock_bringup
+                && (self.net_enabled == 0
+                    || self.ckpt_s3_port == 0
+                    || self.ckpt_coord_port == 0
+                    || self.ckpt_kms_port == 0
+                    || self.ckpt_server_ipv4 == [0; 4])
+            {
+                return Err(HvStatus::Einval);
+            }
         }
         Ok(())
     }
@@ -1510,7 +1557,7 @@ mod tests {
 
     #[test]
     fn p0_boot_info_layout_and_validation() {
-        assert_eq!(size_of::<P0BootInfo>(), 136);
+        assert_eq!(size_of::<P0BootInfo>(), 168);
         assert_eq!(align_of::<P0BootInfo>(), 8);
         assert_eq!(offset_of!(P0BootInfo, magic), 0);
         assert_eq!(offset_of!(P0BootInfo, version), 8);
@@ -1533,6 +1580,15 @@ mod tests {
         assert_eq!(offset_of!(P0BootInfo, net_gateway_ipv4), 120);
         assert_eq!(offset_of!(P0BootInfo, net_reserved), 124);
         assert_eq!(offset_of!(P0BootInfo, net_features), 128);
+        assert_eq!(offset_of!(P0BootInfo, ckpt_enabled), 136);
+        assert_eq!(offset_of!(P0BootInfo, ckpt_pad), 137);
+        assert_eq!(offset_of!(P0BootInfo, ckpt_s3_port), 140);
+        assert_eq!(offset_of!(P0BootInfo, ckpt_coord_port), 142);
+        assert_eq!(offset_of!(P0BootInfo, ckpt_kms_port), 144);
+        assert_eq!(offset_of!(P0BootInfo, ckpt_pad2), 146);
+        assert_eq!(offset_of!(P0BootInfo, ckpt_server_ipv4), 148);
+        assert_eq!(offset_of!(P0BootInfo, ckpt_lineage_id), 152);
+        assert_eq!(size_of::<P0BootInfo>(), 168);
 
         let valid = P0BootInfo {
             magic: P0_BOOT_INFO_MAGIC,
@@ -1556,6 +1612,14 @@ mod tests {
             net_gateway_ipv4: [0; 4],
             net_reserved: 0,
             net_features: 0,
+            ckpt_enabled: 0,
+            ckpt_pad: [0; 3],
+            ckpt_s3_port: 0,
+            ckpt_coord_port: 0,
+            ckpt_kms_port: 0,
+            ckpt_pad2: 0,
+            ckpt_server_ipv4: [0; 4],
+            ckpt_lineage_id: [0; 16],
         };
         assert_eq!(valid.validate(), Ok(()));
 
@@ -1591,6 +1655,30 @@ mod tests {
             ..valid
         };
         assert_eq!(net_ok.validate(), Ok(()));
+
+        let ckpt_ok = P0BootInfo {
+            ckpt_enabled: 1,
+            ckpt_s3_port: 443,
+            ckpt_coord_port: 8443,
+            ckpt_kms_port: 9443,
+            ckpt_server_ipv4: [192, 168, 76, 2],
+            ckpt_lineage_id: [0x22; 16],
+            ..net_ok
+        };
+        assert_eq!(ckpt_ok.validate(), Ok(()));
+
+        let mut ckpt_no_net = ckpt_ok;
+        ckpt_no_net.net_enabled = 0;
+        assert_eq!(ckpt_no_net.validate(), Err(HvStatus::Einval));
+        let mut ckpt_bad_pad = ckpt_ok;
+        ckpt_bad_pad.ckpt_pad = [1, 0, 0];
+        assert_eq!(ckpt_bad_pad.validate(), Err(HvStatus::Einval));
+        let mut ckpt_bad_port = ckpt_ok;
+        ckpt_bad_port.ckpt_s3_port = 0;
+        assert_eq!(ckpt_bad_port.validate(), Err(HvStatus::Einval));
+        let mut ckpt_bad_lin = ckpt_ok;
+        ckpt_bad_lin.ckpt_lineage_id = [0; 16];
+        assert_eq!(ckpt_bad_lin.validate(), Err(HvStatus::Einval));
 
         let mut bad_mtu = net_ok;
         bad_mtu.net_ext_mtu = MIN_EXT_MTU - 1;
