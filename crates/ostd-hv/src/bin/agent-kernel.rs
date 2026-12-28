@@ -347,12 +347,30 @@ mod kernel_entry {
             if dst.len() < XSAVE_SYNC_BYTES {
                 return Err(FrameError::OutOfBounds);
             }
-            let bounce = AlignedXsaveBuf([0u8; XSAVE_SYNC_BYTES]);
-            let buf_gpa = bounce.0.as_ptr() as u64;
-            // SAFETY: `bounce` is 64-byte aligned, exclusively owned on the identity-mapped
-            // kernel stack inside `[KERNEL_TYPED_MEM]`, and `XSAVE_SYNC_BYTES` bytes long.
+            if self.pending_resets.contains(&id) {
+                dst[..XSAVE_SYNC_BYTES].fill(0);
+                dst[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
+                dst[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+                dst[512..520].copy_from_slice(&0x3u64.to_le_bytes());
+                return Ok(XSAVE_SYNC_BYTES);
+            }
+            let effective_id = self
+                .pending_eager_clones
+                .iter()
+                .rev()
+                .find(|&&(_, c)| c == id)
+                .map_or(id, |&(p, _)| p);
+            let mut bounce = AlignedXsaveBuf([0u8; XSAVE_SYNC_BYTES]);
+            let buf_gpa = bounce.0.as_mut_ptr() as u64;
+            // SAFETY: `bounce` is mutable, 64-byte aligned, exclusively owned on the
+            // identity-mapped kernel stack inside `[KERNEL_TYPED_MEM]`, and `XSAVE_SYNC_BYTES` long.
             let status = unsafe {
-                ostd_hv::hv_sync_task_xsave(RunUserXsaveSyncOp::Read { ctx_id: id }, buf_gpa)
+                ostd_hv::hv_sync_task_xsave(
+                    RunUserXsaveSyncOp::Read {
+                        ctx_id: effective_id,
+                    },
+                    buf_gpa,
+                )
             };
             if status != hv_abi::HvStatus::Ok {
                 return Err(FrameError::from(status));
@@ -380,6 +398,10 @@ mod kernel_entry {
             if status != hv_abi::HvStatus::Ok {
                 return Err(FrameError::from(status));
             }
+            // Clear deferred reset/clone hints so the next `run_user` does not clobber the
+            // freshly restored `fpstate`.
+            self.pending_resets.retain(|&x| x != id);
+            self.pending_eager_clones.retain(|&(_, c)| c != id);
             Ok(())
         }
 
