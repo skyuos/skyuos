@@ -35,29 +35,30 @@ mod p0_entry {
     #[cfg(feature = "test-console")]
     use partition0_io::{
         build_coord_attest_request, execute_signed_acquire_writer, prepare_acquire_writer,
-        prepare_coord_attestation_req, AttestationProtocolTag, CoordinatorGrantSigner,
-        EvidencePolicy, KmsClient, MockCoordAttestationVerifier, MockCoordinator, MockKms,
-        MockObjectStore, PoolLayout, ServiceAgentConfig, TenantId, TestEvidenceSigner,
-        TestEvidenceVerifier, DEFAULT_LOG_BLOCKS,
+        prepare_coord_attestation_req, AttestationProtocolTag, BootIdentity,
+        CheckpointServiceConfig, CoordinatorGrantSigner, EvidencePolicy, KmsClient,
+        MockCoordAttestationVerifier, MockCoordinator, MockKms, MockObjectStore, PoolLayout,
+        ServiceAgentConfig, TenantId, TestEvidenceSigner, TestEvidenceVerifier, DEFAULT_LOG_BLOCKS,
     };
     use partition0_io::{
         decode_rx_frame_into_with_mtu, desc_id_device, read_agent_exit_status, seed_global_bytes,
-        seeded_crypto_provider, AgentId, ArpCache, ArpConfig, ArpProcessOutcome, AwsCredentials,
-        BlkBackend, BlockHarvester, BootIdentity, CheckpointService, CheckpointServiceConfig,
-        CheckpointServiceError, ClientDriver, ConsoleDrainer, CoordClientConfig, CoordClock,
+        AgentId, ArpCache, ArpConfig, ArpProcessOutcome, BlkBackend, BlockHarvester,
+        CheckpointService, CheckpointServiceError, ClientDriver, ConsoleDrainer, CoordClock,
         Coordinator, CoordinatorClient, CoordinatorSession, DemuxDestination, DeviceSplitRing,
         EgressPolicy, EgressRule, EntropySource, ForwarderConfig, GroConfig, GroTable,
         HarvesterConfig, InboundOutcome, Ipv4Cidr, KmsClock, L3Forwarder, L4Proto, NetIoKind,
-        ObjectStore, OutboundArpOutcome, P0NetConfig, P0NetEndpoint, P0NetError, P0NetTransport,
-        P0TlsConfig, PortRange, S3Config, S3ObjectStore, TenantDekTable, TxPollResult,
-        UpstreamBlkConfig, UpstreamBlkDriver, UpstreamNetConfig, UpstreamNetDemux,
-        UpstreamNetDriver, VirtioNetBackend, VirtioNetHdr, VolumeCrypto, VolumeCryptoError,
-        VolumeExtent, VolumeTable, WorkerContext, WorkerTickHook, DEFAULT_PORT_RANGE_END,
-        DEFAULT_PORT_RANGE_START, ETH_HDR_LEN, ETH_TYPE_ARP, ETH_TYPE_IPV4,
+        ObjectStore, OutboundArpOutcome, P0NetEndpoint, P0NetError, P0NetTransport, PortRange,
+        S3ObjectStore, TenantDekTable, TxPollResult, UpstreamBlkConfig, UpstreamBlkDriver,
+        UpstreamNetConfig, UpstreamNetDemux, UpstreamNetDriver, VirtioNetBackend, VirtioNetHdr,
+        VolumeCrypto, VolumeCryptoError, VolumeExtent, VolumeTable, WorkerContext, WorkerTickHook,
+        DEFAULT_PORT_RANGE_END, DEFAULT_PORT_RANGE_START, ETH_HDR_LEN, ETH_TYPE_ARP, ETH_TYPE_IPV4,
         REQUIRED_UPSTREAM_BLK_FEATURES, VIRTIO_NET_HDR_LEN,
     };
     #[cfg(all(feature = "test-console", it06b_has_test_ca))]
-    use partition0_io::{AttestationEvidence, CoordAttestError, CoordEvidenceProvider};
+    use partition0_io::{
+        seeded_crypto_provider, AttestationEvidence, AwsCredentials, CoordAttestError,
+        CoordClientConfig, CoordEvidenceProvider, P0NetConfig, P0TlsConfig, S3Config,
+    };
 
     // Track linker script as a build input so edits trigger a rebuild and relink.
     const _: &str = include_str!("../../p0-kernel.ld");
@@ -260,15 +261,15 @@ mod p0_entry {
     static P0_HEAP: P0Heap<P0_HEAP_SIZE> = P0Heap::new();
 
     #[cfg(feature = "test-console")]
-    fn emit_p0_msg(frame: &mut BareMetalP0Frame<'_>, msg: &[u8]) {
+    fn emit_p0_msg(frame: &mut ScopedP0Frame, msg: &[u8]) {
         let _ = frame.console_write(1, msg);
     }
 
     #[cfg(not(feature = "test-console"))]
-    fn emit_p0_msg(_frame: &mut BareMetalP0Frame<'_>, _msg: &[u8]) {}
+    fn emit_p0_msg(_frame: &mut ScopedP0Frame, _msg: &[u8]) {}
 
     #[cfg(feature = "test-console")]
-    fn emit_p0_fmt(frame: &mut BareMetalP0Frame<'_>, args: core::fmt::Arguments<'_>) {
+    fn emit_p0_fmt(frame: &mut ScopedP0Frame, args: core::fmt::Arguments<'_>) {
         use core::fmt::Write;
         struct FixedBuf {
             buf: [u8; 256],
@@ -294,7 +295,7 @@ mod p0_entry {
     }
 
     #[cfg(not(feature = "test-console"))]
-    fn emit_p0_fmt(_frame: &mut BareMetalP0Frame<'_>, _args: core::fmt::Arguments<'_>) {}
+    fn emit_p0_fmt(_frame: &mut ScopedP0Frame, _args: core::fmt::Arguments<'_>) {}
 
     #[cfg(feature = "test-console")]
     fn format_exit_line(code: i32, out: &mut [u8; 64]) -> usize {
@@ -370,6 +371,7 @@ mod p0_entry {
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
+    #[allow(dead_code)]
     enum DemuxTarget {
         Blk,
         Net,
@@ -504,9 +506,25 @@ mod p0_entry {
     const MAX_P0_NET_QUEUE_BYTES: usize = 256 * 1024;
     /// S3 and Coordinator use disjoint ephemeral ports strictly above
     /// `DEFAULT_PORT_RANGE_END` (`60_000`) so agent NAPT replies never collide.
+    #[cfg_attr(
+        not(all(feature = "test-console", it06b_has_test_ca)),
+        allow(dead_code)
+    )]
     const S3_EPHEMERAL_PORT_START: u16 = 60_001;
+    #[cfg_attr(
+        not(all(feature = "test-console", it06b_has_test_ca)),
+        allow(dead_code)
+    )]
     const S3_EPHEMERAL_PORT_END: u16 = 62_767;
+    #[cfg_attr(
+        not(all(feature = "test-console", it06b_has_test_ca)),
+        allow(dead_code)
+    )]
     const COORD_EPHEMERAL_PORT_START: u16 = 62_768;
+    #[cfg_attr(
+        not(all(feature = "test-console", it06b_has_test_ca)),
+        allow(dead_code)
+    )]
     const COORD_EPHEMERAL_PORT_END: u16 = 65_535;
     /// Bounded P0 staged ciphertext limit so staging fits comfortably in P0's heap.
     #[cfg_attr(not(feature = "test-console"), allow(dead_code))]
@@ -514,181 +532,242 @@ mod p0_entry {
     /// Default wall-clock Unix epoch floor for TLS certificate validity.
     const DEFAULT_NOW_UNIX_SECS: u64 = 1_766_800_000;
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum NetClientKind {
-        S3,
-        Coord,
-    }
+    use alloc::rc::Rc;
+    use core::cell::RefCell;
 
-    struct NetHub {
-        frame: *mut BareMetalP0Frame<'static>,
-        queues: *mut BounceDemuxQueues,
-        net_rt: *mut NetRuntime,
+    struct P0IoOwner {
+        frame: BareMetalP0Frame<'static>,
+        queues: BounceDemuxQueues,
+        net_rt: Option<NetRuntime>,
         agent_arena_va: u64,
         agent_arena_len: usize,
         now_unix_base: u64,
         pumping: bool,
     }
 
-    struct NetHubCell(core::cell::UnsafeCell<NetHub>);
-    // SAFETY: `p0-kernel` executes strictly on a single vCPU core.
-    unsafe impl Sync for NetHubCell {}
-
-    static NET_HUB: NetHubCell = NetHubCell(core::cell::UnsafeCell::new(NetHub {
-        frame: ptr::null_mut(),
-        queues: ptr::null_mut(),
-        net_rt: ptr::null_mut(),
-        agent_arena_va: 0,
-        agent_arena_len: 0,
-        now_unix_base: DEFAULT_NOW_UNIX_SECS,
-        pumping: false,
-    }));
-
-    struct NetHubGuard;
-    impl NetHubGuard {
-        unsafe fn enter(
-            frame: &mut BareMetalP0Frame<'_>,
-            queues: &mut BounceDemuxQueues,
-            net_rt: &mut NetRuntime,
-            agent_arena_va: u64,
-            agent_arena_len: usize,
-            now_unix_base: u64,
-        ) -> Self {
-            let hub = &mut *NET_HUB.0.get();
-            hub.frame = core::mem::transmute::<
-                *mut BareMetalP0Frame<'_>,
-                *mut BareMetalP0Frame<'static>,
-            >(frame as *mut _);
-            hub.queues = queues as *mut _;
-            hub.net_rt = net_rt as *mut _;
-            hub.agent_arena_va = agent_arena_va;
-            hub.agent_arena_len = agent_arena_len;
-            hub.now_unix_base = now_unix_base;
-            Self
-        }
-    }
-    impl Drop for NetHubGuard {
-        fn drop(&mut self) {
-            // SAFETY: single-vCPU P0 clears pointers before borrowed locals expire.
-            unsafe {
-                let hub = &mut *NET_HUB.0.get();
-                hub.frame = ptr::null_mut();
-                hub.queues = ptr::null_mut();
-                hub.net_rt = ptr::null_mut();
-                hub.pumping = false;
-            }
-        }
-    }
-
-    fn hub_pump_nic() {
-        // SAFETY: single-vCPU P0; `pumping` prevents re-entrancy.
-        unsafe {
-            let hub = &mut *NET_HUB.0.get();
-            if hub.pumping || hub.frame.is_null() || hub.queues.is_null() || hub.net_rt.is_null() {
+    impl P0IoOwner {
+        fn pump_net(&mut self) {
+            if self.pumping {
                 return;
             }
-            hub.pumping = true;
-            let frame = &mut *hub.frame;
-            let queues = &mut *hub.queues;
-            let net_rt = &mut *hub.net_rt;
-            net_rt.pump(frame, queues, hub.agent_arena_va, hub.agent_arena_len);
-            hub.pumping = false;
+            if let Some(ref mut rt) = self.net_rt {
+                self.pumping = true;
+                rt.pump(
+                    &mut self.frame,
+                    &mut self.queues,
+                    self.agent_arena_va,
+                    self.agent_arena_len,
+                );
+                self.pumping = false;
+            }
+        }
+
+        fn now_ns(&mut self) -> u64 {
+            self.frame.monotonic_ns()
+        }
+
+        fn now_unix_secs(&mut self) -> u64 {
+            let mono = self.frame.monotonic_ns();
+            self.now_unix_base.saturating_add(mono / 1_000_000_000)
+        }
+
+        fn poll_or_halt(&mut self) {
+            self.frame.poll_or_halt();
         }
     }
 
-    fn hub_now_ns() -> u64 {
-        // SAFETY: single-vCPU P0.
-        unsafe {
-            let hub = &mut *NET_HUB.0.get();
-            if hub.frame.is_null() {
-                0
-            } else {
-                (*hub.frame).monotonic_ns()
+    /// Safe, single-owner `P0Frame` wrapper that acquires `RefCell::try_borrow_mut`
+    /// strictly per method call and drops the borrow before returning — ZERO raw
+    /// pointers, ZERO `transmute`, ZERO aliased `&mut` references.
+    struct ScopedP0Frame {
+        io: Rc<RefCell<P0IoOwner>>,
+        worker_id: u16,
+        agent_count: u16,
+        agent_ids: &'static [u16],
+        arena_view: RawArenaView,
+        staging_range: BounceStagingRange,
+        staging_view: RawBounceStagingView,
+    }
+
+    impl ScopedP0Frame {
+        fn poll_and_pump_net(&mut self) {
+            if let Ok(mut owner) = self.io.try_borrow_mut() {
+                owner.poll_or_halt();
+                owner.pump_net();
             }
         }
     }
 
-    fn hub_now_unix_secs() -> u64 {
-        // SAFETY: single-vCPU P0.
-        unsafe {
-            let hub = &mut *NET_HUB.0.get();
-            let mono = if hub.frame.is_null() {
-                0
-            } else {
-                (*hub.frame).monotonic_ns()
-            };
-            hub.now_unix_base.saturating_add(mono / 1_000_000_000)
-        }
-    }
+    impl P0Frame for ScopedP0Frame {
+        type ArenaView = RawArenaView;
+        type StagingView = RawBounceStagingView;
 
-    fn hub_poll_or_halt() {
-        // SAFETY: single-vCPU P0.
-        unsafe {
-            let hub = &mut *NET_HUB.0.get();
-            if !hub.frame.is_null() {
-                (*hub.frame).poll_or_halt();
+        fn worker_id(&self) -> u16 {
+            self.worker_id
+        }
+        fn agent_count(&self) -> u16 {
+            self.agent_count
+        }
+        fn agent_ids(&self) -> &[u16] {
+            self.agent_ids
+        }
+        fn agent_arena(&self, partition_id: u16) -> Option<&Self::ArenaView> {
+            if partition_id == 1 {
+                Some(&self.arena_view)
+            } else {
+                None
             }
         }
+        fn bounce_staging_range(&self) -> BounceStagingRange {
+            self.staging_range
+        }
+        fn bounce_staging_view(&self) -> &Self::StagingView {
+            &self.staging_view
+        }
+        fn take_pending_events(&mut self) -> u32 {
+            self.io.borrow_mut().frame.take_pending_events()
+        }
+        fn set_poll_active(&mut self, active: bool) {
+            self.io.borrow_mut().frame.set_poll_active(active);
+        }
+        fn inject_agent_event(
+            &mut self,
+            target_partition: u16,
+            event_mask: u32,
+        ) -> Result<(), FrameError> {
+            self.io
+                .borrow_mut()
+                .frame
+                .inject_agent_event(target_partition, event_mask)
+        }
+        fn submit_bounce_io(&mut self, descs: &[BounceIoDesc]) -> Result<u16, FrameError> {
+            self.io.borrow_mut().frame.submit_bounce_io(descs)
+        }
+        fn poll_bounce_io(&mut self, out: &mut [BounceIoComp]) -> Result<u16, FrameError> {
+            let mut owner = self.io.borrow_mut();
+            let P0IoOwner { frame, queues, .. } = &mut *owner;
+            queues.refill_from(frame)?;
+            let mut n = 0usize;
+            while n < out.len() {
+                let Some(comp) = queues.blk.pop_front() else {
+                    break;
+                };
+                out[n] = comp;
+                n += 1;
+            }
+            Ok(n as u16)
+        }
+        fn poll_snap_commit_acks(
+            &mut self,
+            out: &mut [SnapCommitAckNotice],
+        ) -> Result<u16, FrameError> {
+            self.io.borrow_mut().frame.poll_snap_commit_acks(out)
+        }
+        fn request_attestation(
+            &mut self,
+            req: &AttestationReq,
+            resp_buf: &mut [u8],
+        ) -> Result<usize, FrameError> {
+            self.io
+                .borrow_mut()
+                .frame
+                .request_attestation(req, resp_buf)
+        }
+        fn partition_control(
+            &mut self,
+            target_partition: u16,
+            op: PartitionOp,
+            arg: Option<&PartitionLoadSpec>,
+        ) -> Result<u64, FrameError> {
+            self.io
+                .borrow_mut()
+                .frame
+                .partition_control(target_partition, op, arg)
+        }
+        #[cfg(feature = "test-console")]
+        fn console_write(&mut self, agent_id: u16, bytes: &[u8]) -> Result<(), FrameError> {
+            self.io.borrow_mut().frame.console_write(agent_id, bytes)
+        }
+        fn poll_or_halt(&mut self) {
+            self.io.borrow_mut().poll_or_halt();
+        }
+        fn arm_timer(&mut self, deadline_ns: u64) {
+            self.io.borrow_mut().frame.arm_timer(deadline_ns);
+        }
+        fn monotonic_ns(&self) -> u64 {
+            self.io.borrow().frame.monotonic_ns()
+        }
     }
 
-    /// Bounded shared-NIC L2 transport bridging `S3ObjectStore` and
-    /// `CoordinatorClient` directly to `NetRuntime` over QEMU `virtio-net-pci`.
-    #[derive(Clone, Copy)]
-    struct SharedVirtioNetTransport(NetClientKind);
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[cfg_attr(
+        not(all(feature = "test-console", it06b_has_test_ca)),
+        allow(dead_code)
+    )]
+    enum NetClientKind {
+        S3,
+        Coord,
+    }
+
+    /// Safe shared-NIC L2 transport bridging `S3ObjectStore` and
+    /// `CoordinatorClient` directly to `P0IoOwner` via `RefCell::try_borrow_mut`.
+    #[derive(Clone)]
+    struct SharedVirtioNetTransport {
+        io: Rc<RefCell<P0IoOwner>>,
+        kind: NetClientKind,
+    }
 
     impl P0NetTransport for SharedVirtioNetTransport {
         fn send_frame(&mut self, eth_frame: &[u8]) -> Result<bool, P0NetError> {
-            // SAFETY: single-vCPU P0; active only while `NetHubGuard` is live.
-            unsafe {
-                let hub = &mut *NET_HUB.0.get();
-                if hub.frame.is_null() || hub.queues.is_null() || hub.net_rt.is_null() {
-                    return Ok(false);
-                }
-                let net_rt = &mut *hub.net_rt;
-                if net_rt.tx_queue.len() >= MAX_P0_NET_QUEUE
-                    || net_rt.tx_queue_bytes.saturating_add(eth_frame.len())
-                        > MAX_P0_NET_QUEUE_BYTES
-                {
-                    return Ok(false);
-                }
-                net_rt.enqueue_tx(PendingTxItem::RawEth(eth_frame.to_vec()));
-                net_rt.flush_tx_queue(&mut *hub.frame, &mut *hub.queues);
-                Ok(true)
+            let Ok(mut owner) = self.io.try_borrow_mut() else {
+                return Ok(false);
+            };
+            let P0IoOwner {
+                frame,
+                queues,
+                net_rt,
+                ..
+            } = &mut *owner;
+            let Some(rt) = net_rt.as_mut() else {
+                return Ok(false);
+            };
+            if rt.tx_queue.len() >= MAX_P0_NET_QUEUE
+                || rt.tx_queue_bytes.saturating_add(eth_frame.len()) > MAX_P0_NET_QUEUE_BYTES
+            {
+                return Ok(false);
             }
+            rt.enqueue_tx(PendingTxItem::RawEth(eth_frame.to_vec()));
+            rt.flush_tx_queue(frame, queues);
+            Ok(true)
         }
 
         fn recv_frame(&mut self) -> Result<Option<Vec<u8>>, P0NetError> {
-            // Check local queue first; if empty, pump `virtio-net-pci` once.
-            // SAFETY: single-vCPU P0.
-            let first = unsafe {
-                let hub = &mut *NET_HUB.0.get();
-                if hub.net_rt.is_null() {
-                    return Ok(None);
-                }
-                (*hub.net_rt).pop_client_rx(self.0)
+            let mut owner = match self.io.try_borrow_mut() {
+                Ok(g) => g,
+                Err(_) => return Ok(None),
             };
-            if first.is_some() {
-                return Ok(first);
+            if let Some(f) = owner
+                .net_rt
+                .as_mut()
+                .and_then(|rt| rt.pop_client_rx(self.kind))
+            {
+                return Ok(Some(f));
             }
-            hub_pump_nic();
-            let second = unsafe {
-                let hub = &mut *NET_HUB.0.get();
-                if hub.net_rt.is_null() {
-                    return Ok(None);
-                }
-                (*hub.net_rt).pop_client_rx(self.0)
-            };
-            Ok(second)
+            owner.pump_net();
+            Ok(owner
+                .net_rt
+                .as_mut()
+                .and_then(|rt| rt.pop_client_rx(self.kind)))
         }
     }
 
-    struct BareMetalS3Driver;
+    struct BareMetalS3Driver(Rc<RefCell<P0IoOwner>>);
     impl ClientDriver<SharedVirtioNetTransport> for BareMetalS3Driver {
         fn now_ns(&mut self) -> u64 {
-            hub_now_ns()
+            self.0.borrow_mut().now_ns()
         }
         fn now_unix_secs(&mut self) -> u64 {
-            hub_now_unix_secs()
+            self.0.borrow_mut().now_unix_secs()
         }
         fn step(
             &mut self,
@@ -696,31 +775,49 @@ mod p0_entry {
             _now_ns: u64,
             _now_unix_secs: u64,
         ) {
-            hub_pump_nic();
-            hub_poll_or_halt();
+            if let Ok(mut owner) = self.0.try_borrow_mut() {
+                owner.pump_net();
+                owner.poll_or_halt();
+            }
         }
         fn request_timeout_ns(&self) -> u64 {
             15_000_000_000
         }
     }
 
-    struct BareMetalCoordClock;
+    struct BareMetalCoordClock(Rc<RefCell<P0IoOwner>>);
     impl CoordClock for BareMetalCoordClock {
         fn now_ns(&mut self) -> u64 {
-            hub_now_ns()
+            self.0.borrow_mut().now_ns()
         }
         fn now_unix_secs(&mut self) -> u64 {
-            hub_now_unix_secs()
+            self.0.borrow_mut().now_unix_secs()
         }
         fn wait_ns(&mut self, _ns: u64) {
-            hub_pump_nic();
-            hub_poll_or_halt();
+            if let Ok(mut owner) = self.0.try_borrow_mut() {
+                owner.pump_net();
+                owner.poll_or_halt();
+            }
         }
     }
 
-    /// Minimal `P0Rng` seeded from hardware `RDRAND` (with deterministic fallback
-    /// strictly inside `test-console` builds when TCG lacks `RDRAND`).
+    /// Production cryptographic `EntropySource` backed by `P0_SECURE_RANDOM`
+    /// (seeded strictly from full 256-bit hardware `RDRAND`). Fails closed on
+    /// any unseeded/fill error — never falls back to a deterministic PRNG.
+    #[cfg(not(feature = "test-console"))]
+    struct P0Rng(&'static partition0_io::P0SecureRandom);
+    #[cfg(not(feature = "test-console"))]
+    impl EntropySource for P0Rng {
+        fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), partition0_io::IdentityError> {
+            self.0.fill_bytes_checked(dest)
+        }
+    }
+
+    /// Deterministic PRNG confined strictly to `test-console` builds when TCG
+    /// lacks `RDRAND`.
+    #[cfg(feature = "test-console")]
     struct P0Rng(u64);
+    #[cfg(feature = "test-console")]
     impl P0Rng {
         fn from_hw_or_fallback(fallback: u64) -> Option<Self> {
             if let Some(b) = rdrand_seed() {
@@ -729,15 +826,7 @@ mod p0_entry {
                     return Some(Self(v));
                 }
             }
-            #[cfg(feature = "test-console")]
-            {
-                Some(Self(fallback))
-            }
-            #[cfg(not(feature = "test-console"))]
-            {
-                let _ = fallback;
-                None
-            }
+            Some(Self(fallback))
         }
         fn next_u64(&mut self) -> u64 {
             let mut x = self.0;
@@ -748,6 +837,7 @@ mod p0_entry {
             x
         }
     }
+    #[cfg(feature = "test-console")]
     impl EntropySource for P0Rng {
         fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), partition0_io::IdentityError> {
             for chunk in dest.chunks_mut(8) {
@@ -781,6 +871,10 @@ mod p0_entry {
         DEFAULT_NOW_UNIX_SECS
     }
 
+    #[cfg_attr(
+        not(all(feature = "test-console", it06b_has_test_ca)),
+        allow(dead_code)
+    )]
     enum P0StoreBackend {
         S3(Box<S3ObjectStore<SharedVirtioNetTransport, BareMetalS3Driver>>),
         #[cfg(feature = "test-console")]
@@ -796,6 +890,10 @@ mod p0_entry {
         }
     }
 
+    #[cfg_attr(
+        not(all(feature = "test-console", it06b_has_test_ca)),
+        allow(dead_code)
+    )]
     enum P0CoordBackend {
         Tls(Box<CoordinatorClient<SharedVirtioNetTransport, BareMetalCoordClock>>),
         #[cfg(feature = "test-console")]
@@ -815,7 +913,7 @@ mod p0_entry {
         service: CheckpointService,
         store: P0StoreBackend,
         coordinator: P0CoordBackend,
-        coord_session: Option<CoordinatorSession>,
+        coord_session: CoordinatorSession,
         rng: P0Rng,
         is_networked: bool,
         pinned_once: bool,
@@ -1396,22 +1494,70 @@ mod p0_entry {
         let staging_range = BounceStagingRange::new(info.staging_base_gpa, info.staging_len)
             .unwrap_or_else(|_| halt_forever());
 
-        let arenas = [AgentArenaSlot::new(1, arena_view)];
-        let agent_ids = [1u16];
+        let arenas: &'static [AgentArenaSlot<RawArenaView>] =
+            Box::leak(Box::new([AgentArenaSlot::new(1, arena_view)]));
+        let agent_ids: &'static [u16] = Box::leak(Box::new([1u16]));
         // SAFETY: `shared_state_gpa`, `arenas`, `agent_ids`, `staging_range`, and
         // `staging_view` are exclusively mapped by `cvm-hv` per `P0BootInfo`.
-        let mut frame = unsafe {
+        let mut raw_frame = unsafe {
             BareMetalP0Frame::new(
                 info.worker_id,
                 info.shared_state_gpa as *mut VcpuSharedState,
-                &arenas,
-                &agent_ids,
+                arenas,
+                agent_ids,
                 0,
                 staging_range,
                 staging_view,
             )
         }
         .unwrap_or_else(|_| halt_forever());
+
+        let queues = BounceDemuxQueues::new(if info.net_enabled != 0 {
+            Some(info.net_device_id)
+        } else {
+            None
+        });
+        let mut queues_opt = queues;
+        let net_rt = if info.net_enabled != 0 {
+            let Some(mut rt) = NetRuntime::new(&info) else {
+                #[cfg(feature = "test-console")]
+                let _ = raw_frame.console_write(1, b"p0-kernel: NetRuntime init failed\n");
+                halt_forever();
+            };
+            rt.refill_rx(&mut raw_frame, &mut queues_opt);
+            #[cfg(feature = "test-console")]
+            let _ = raw_frame.console_write(1, b"p0-kernel: upstream virtio-net enabled\n");
+            Some(rt)
+        } else {
+            None
+        };
+
+        let now_unix_base = it06b_now_unix_secs();
+        let io = Rc::new(RefCell::new(P0IoOwner {
+            frame: raw_frame,
+            queues: queues_opt,
+            net_rt,
+            agent_arena_va: info.agent1_arena_va,
+            agent_arena_len: arena_len,
+            now_unix_base,
+            pumping: false,
+        }));
+        // SAFETY: same exclusively mapped `P0BootInfo` regions as `raw_frame`.
+        let scoped_arena_view =
+            unsafe { RawArenaView::new(info.agent1_arena_va as *mut u8, arena_len) }
+                .unwrap_or_else(|_| halt_forever());
+        let scoped_staging_view =
+            unsafe { RawBounceStagingView::new(info.staging_base_gpa as *mut u8, staging_len) }
+                .unwrap_or_else(|_| halt_forever());
+        let mut frame = ScopedP0Frame {
+            io: Rc::clone(&io),
+            worker_id: info.worker_id,
+            agent_count: 1,
+            agent_ids,
+            arena_view: scoped_arena_view,
+            staging_range,
+            staging_view: scoped_staging_view,
+        };
 
         emit_p0_msg(&mut frame, b"p0-kernel: booted\n");
 
@@ -1456,34 +1602,44 @@ mod p0_entry {
         let mut backends = [backend];
         let mut drainer = ConsoleDrainer::new();
 
-        let mut queues = BounceDemuxQueues::new(if info.net_enabled != 0 {
-            Some(info.net_device_id)
-        } else {
-            None
-        });
-        let mut net_rt = if info.net_enabled != 0 {
-            let mut rt = NetRuntime::new(&info).unwrap_or_else(|| {
-                emit_p0_msg(&mut frame, b"p0-kernel: NetRuntime init failed\n");
-                halt_with_frame(&mut frame);
-            });
-            rt.refill_rx(&mut frame, &mut queues);
-            emit_p0_msg(&mut frame, b"p0-kernel: upstream virtio-net enabled\n");
-            Some(rt)
-        } else {
-            None
-        };
-
-        let now_unix_base = it06b_now_unix_secs();
-
-        // Seed global TLS CSPRNG from hardware RDRAND (or deterministic seed strictly in test-console).
+        // Seed global cryptographic CSPRNG (`P0_SECURE_RANDOM`) strictly from full
+        // 256-bit hardware `RDRAND`. Non-`test-console` builds fail closed on failure.
         if let Some(hw_seed) = rdrand_seed() {
-            let _ = seed_global_bytes(&hw_seed);
+            if seed_global_bytes(&hw_seed).is_err() {
+                emit_p0_msg(&mut frame, b"p0-kernel: CSPRNG seed failed\n");
+                halt_with_frame(&mut frame);
+            }
         } else {
             #[cfg(feature = "test-console")]
             {
                 let _ = seed_global_bytes(&[0x53; 32]);
             }
+            #[cfg(not(feature = "test-console"))]
+            {
+                halt_with_frame(&mut frame);
+            }
         }
+
+        // Validate checkpoint configuration fail-closed BEFORE entering the worker loop.
+        let has_net = io.borrow().net_rt.is_some();
+        let has_test_ca = cfg!(all(feature = "test-console", it06b_has_test_ca));
+        let ckpt_mode = match p0_frame::validate_ckpt_init_mode(
+            info.ckpt_enabled,
+            info.ckpt_s3_port,
+            info.ckpt_coord_port,
+            has_net,
+            has_test_ca,
+            cfg!(feature = "test-console"),
+        ) {
+            Ok(mode) => mode,
+            Err(msg) => {
+                emit_p0_fmt(
+                    &mut frame,
+                    format_args!("p0-kernel: unsupported ckpt config: {msg}\n"),
+                );
+                halt_with_frame(&mut frame);
+            }
+        };
 
         // Under `test-console`, ALWAYS install `info.fixture_dek` into the shared
         // `TenantDekTable` via `MockKms::release_deks_hpke` -> `KmsSession::unwrap_into_table`
@@ -1588,137 +1744,115 @@ mod p0_entry {
                 (identity, service, evidence_signer, launch_digest),
             )
         };
+        #[cfg(not(feature = "test-console"))]
+        let _ = info.fixture_dek;
 
-        let mut ckpt_rt: Option<P0CheckpointRuntime> = if info.ckpt_enabled != 0 {
-            let is_networked = info.ckpt_s3_port != 0 || info.ckpt_coord_port != 0;
-            if is_networked && (info.ckpt_s3_port == 0 || info.ckpt_coord_port == 0) {
-                emit_p0_msg(&mut frame, b"p0-kernel: incomplete networked ckpt config\n");
-                halt_with_frame(&mut frame);
-            }
-            if is_networked && net_rt.is_none() {
-                emit_p0_msg(
-                    &mut frame,
-                    b"p0-kernel: networked ckpt requires virtio-net\n",
-                );
-                halt_with_frame(&mut frame);
-            }
-            #[cfg(feature = "test-console")]
-            let (mut rng, (identity, mut service, ev_signer, launch_digest)) = (
-                rng_opt
-                    .take()
-                    .unwrap_or_else(|| halt_with_frame(&mut frame)),
-                test_bootstrap,
-            );
-            #[cfg(feature = "test-console")]
-            let test_evidence_signer = (ev_signer, launch_digest);
-            #[cfg(not(feature = "test-console"))]
-            let (mut rng, _identity, service) = {
-                let Some(mut rng) = P0Rng::from_hw_or_fallback(0x534B_5955_4954_3032) else {
-                    emit_p0_msg(&mut frame, b"p0-kernel: RDRAND unavailable\n");
-                    halt_with_frame(&mut frame);
-                };
-                let identity = BootIdentity::generate(&mut rng).unwrap_or_else(|_| {
-                    emit_p0_msg(&mut frame, b"p0-kernel: BootIdentity failed\n");
-                    halt_with_frame(&mut frame);
-                });
-                let service = CheckpointService::from_identity(
-                    CheckpointServiceConfig::with_tick_interval_ms(10)
-                        .unwrap_or_else(|_| halt_with_frame(&mut frame)),
-                    &identity,
-                )
-                .unwrap_or_else(|_| halt_with_frame(&mut frame));
-                (rng, identity, service)
-            };
-            #[cfg(not(feature = "test-console"))]
-            let _ = info.fixture_dek;
+        let mut ckpt_rt: Option<P0CheckpointRuntime> = match ckpt_mode {
+            p0_frame::CkptInitMode::Disabled => None,
+            p0_frame::CkptInitMode::LiveVirtioNetTestCa => {
+                #[cfg(all(feature = "test-console", it06b_has_test_ca))]
+                {
+                    let (mut rng, (identity, mut service, ev_signer, launch_digest)) = (
+                        rng_opt
+                            .take()
+                            .unwrap_or_else(|| halt_with_frame(&mut frame)),
+                        test_bootstrap,
+                    );
+                    let mut tls_seed_s3 = [0u8; 32];
+                    let mut tls_seed_coord = [0u8; 32];
+                    let mut tls_provider_seed = [0u8; 32];
+                    let _ = rng.fill_bytes(&mut tls_seed_s3);
+                    let _ = rng.fill_bytes(&mut tls_seed_coord);
+                    let _ = rng.fill_bytes(&mut tls_provider_seed);
+                    let tls_provider = seeded_crypto_provider(&tls_provider_seed)
+                        .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let tls_cfg = P0TlsConfig::from_ca_der(
+                        include_bytes!(env!("IT06B_TEST_CA_DER")),
+                        tls_provider,
+                    )
+                    .unwrap_or_else(|e| {
+                        emit_p0_fmt(&mut frame, format_args!("p0-kernel: CA DER err: {e:?}\n"));
+                        halt_with_frame(&mut frame);
+                    });
 
-            if is_networked {
-                // Real S3ObjectStore + CoordinatorClient (CK13) over QEMU virtio-net-pci.
-                // NEVER falls back to MockObjectStore / MockCoordinator!
-                let mut tls_seed_s3 = [0u8; 32];
-                let mut tls_seed_coord = [0u8; 32];
-                let _ = rng.fill_bytes(&mut tls_seed_s3);
-                let _ = rng.fill_bytes(&mut tls_seed_coord);
-                let mut tls_provider_seed = [0u8; 32];
-                let _ = rng.fill_bytes(&mut tls_provider_seed);
-                let tls_provider = seeded_crypto_provider(&tls_provider_seed)
+                    let s3_net_cfg = P0NetConfig::new(
+                        info.net_mac,
+                        info.net_ipv4,
+                        info.net_prefix_len,
+                        info.net_gateway_ipv4,
+                        tls_seed_s3,
+                    )
+                    .and_then(|c| {
+                        c.with_ephemeral_ports(S3_EPHEMERAL_PORT_START, S3_EPHEMERAL_PORT_END)
+                    })
+                    .map(|c| c.with_min_unix_secs(now_unix_base))
+                    .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let coord_net_cfg = P0NetConfig::new(
+                        info.net_mac,
+                        info.net_ipv4,
+                        info.net_prefix_len,
+                        info.net_gateway_ipv4,
+                        tls_seed_coord,
+                    )
+                    .and_then(|c| {
+                        c.with_ephemeral_ports(COORD_EPHEMERAL_PORT_START, COORD_EPHEMERAL_PORT_END)
+                    })
+                    .map(|c| c.with_min_unix_secs(now_unix_base))
                     .unwrap_or_else(|_| halt_with_frame(&mut frame));
 
-                #[cfg(all(feature = "test-console", it06b_has_test_ca))]
-                let tls_cfg = P0TlsConfig::from_ca_der(
-                    include_bytes!(env!("IT06B_TEST_CA_DER")),
-                    tls_provider,
-                )
-                .unwrap_or_else(|e| {
-                    emit_p0_fmt(&mut frame, format_args!("p0-kernel: CA DER err: {e:?}\n"));
-                    halt_with_frame(&mut frame);
-                });
-                #[cfg(not(all(feature = "test-console", it06b_has_test_ca)))]
-                let tls_cfg = P0TlsConfig::empty_roots(tls_provider)
+                    let s3_ep = P0NetEndpoint::new(
+                        s3_net_cfg,
+                        SharedVirtioNetTransport {
+                            io: Rc::clone(&io),
+                            kind: NetClientKind::S3,
+                        },
+                    )
+                    .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let coord_ep = P0NetEndpoint::new(
+                        coord_net_cfg,
+                        SharedVirtioNetTransport {
+                            io: Rc::clone(&io),
+                            kind: NetClientKind::Coord,
+                        },
+                    )
                     .unwrap_or_else(|_| halt_with_frame(&mut frame));
 
-                let s3_net_cfg = P0NetConfig::new(
-                    info.net_mac,
-                    info.net_ipv4,
-                    info.net_prefix_len,
-                    info.net_gateway_ipv4,
-                    tls_seed_s3,
-                )
-                .and_then(|c| {
-                    c.with_ephemeral_ports(S3_EPHEMERAL_PORT_START, S3_EPHEMERAL_PORT_END)
-                })
-                .map(|c| c.with_min_unix_secs(now_unix_base))
-                .unwrap_or_else(|_| halt_with_frame(&mut frame));
-                let coord_net_cfg = P0NetConfig::new(
-                    info.net_mac,
-                    info.net_ipv4,
-                    info.net_prefix_len,
-                    info.net_gateway_ipv4,
-                    tls_seed_coord,
-                )
-                .and_then(|c| {
-                    c.with_ephemeral_ports(COORD_EPHEMERAL_PORT_START, COORD_EPHEMERAL_PORT_END)
-                })
-                .map(|c| c.with_min_unix_secs(now_unix_base))
-                .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    // Test-only S3 endpoint credentials strictly gated behind
+                    // `#[cfg(all(feature = "test-console", it06b_has_test_ca))]`.
+                    let mut s3_cfg = S3Config::new(
+                        "s3.skyuos.local",
+                        info.ckpt_server_ipv4,
+                        "skyuos-it06b",
+                        "us-east-1",
+                        AwsCredentials::new("AKIAIT06BTEST", "it06b-test-secret-key")
+                            .unwrap_or_else(|_| halt_with_frame(&mut frame)),
+                        now_unix_base,
+                    )
+                    .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    s3_cfg.remote_port = info.ckpt_s3_port;
+                    let s3_store = S3ObjectStore::new(
+                        s3_cfg,
+                        s3_ep,
+                        tls_cfg.clone(),
+                        BareMetalS3Driver(Rc::clone(&io)),
+                    )
+                    .unwrap_or_else(|_| halt_with_frame(&mut frame));
 
-                let s3_ep =
-                    P0NetEndpoint::new(s3_net_cfg, SharedVirtioNetTransport(NetClientKind::S3))
-                        .unwrap_or_else(|_| halt_with_frame(&mut frame));
-                let coord_ep = P0NetEndpoint::new(
-                    coord_net_cfg,
-                    SharedVirtioNetTransport(NetClientKind::Coord),
-                )
-                .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let coord_cfg = CoordClientConfig::new(
+                        alloc::string::String::from("coord.skyuos.local"),
+                        info.ckpt_server_ipv4,
+                        info.ckpt_coord_port,
+                    )
+                    .and_then(|c| c.with_rpc_timeout_ns(15_000_000_000))
+                    .unwrap_or_else(|_| halt_with_frame(&mut frame));
+                    let mut coord_client = CoordinatorClient::new(
+                        coord_cfg,
+                        coord_ep,
+                        tls_cfg,
+                        BareMetalCoordClock(Rc::clone(&io)),
+                    )
+                    .unwrap_or_else(|_| halt_with_frame(&mut frame));
 
-                let mut s3_cfg = S3Config::new(
-                    "s3.skyuos.local",
-                    info.ckpt_server_ipv4,
-                    "skyuos-it06b",
-                    "us-east-1",
-                    AwsCredentials::new("AKIAIT06BTEST", "it06b-test-secret-key")
-                        .unwrap_or_else(|_| halt_with_frame(&mut frame)),
-                    now_unix_base,
-                )
-                .unwrap_or_else(|_| halt_with_frame(&mut frame));
-                s3_cfg.remote_port = info.ckpt_s3_port;
-                let s3_store =
-                    S3ObjectStore::new(s3_cfg, s3_ep, tls_cfg.clone(), BareMetalS3Driver)
-                        .unwrap_or_else(|_| halt_with_frame(&mut frame));
-
-                let coord_cfg = CoordClientConfig::new(
-                    alloc::string::String::from("coord.skyuos.local"),
-                    info.ckpt_server_ipv4,
-                    info.ckpt_coord_port,
-                )
-                .and_then(|c| c.with_rpc_timeout_ns(15_000_000_000))
-                .unwrap_or_else(|_| halt_with_frame(&mut frame));
-                let mut coord_client =
-                    CoordinatorClient::new(coord_cfg, coord_ep, tls_cfg, BareMetalCoordClock)
-                        .unwrap_or_else(|_| halt_with_frame(&mut frame));
-
-                #[cfg(all(feature = "test-console", it06b_has_test_ca))]
-                let coord_session = {
                     struct LocalEvProvider<'a> {
                         identity: &'a BootIdentity,
                         signer: &'a TestEvidenceSigner,
@@ -1749,40 +1883,28 @@ mod p0_entry {
                                 .map_err(|_| CoordAttestError::InvalidEvidencePolicy)
                         }
                     }
-                    let (sess, epoch) = {
-                        let rt = net_rt
-                            .as_mut()
-                            .unwrap_or_else(|| halt_with_frame(&mut frame));
-                        // SAFETY: single-vCPU P0; guard drops strictly before block exits.
-                        let _guard = unsafe {
-                            NetHubGuard::enter(
+
+                    let mut ev = LocalEvProvider {
+                        identity: &identity,
+                        signer: &ev_signer,
+                        launch_digest,
+                    };
+                    let (sess, epoch) = coord_client
+                        .connect_and_attest(&identity, &mut ev)
+                        .map_err(|e| alloc::format!("attest: {e:?}"))
+                        .and_then(|s| {
+                            coord_client
+                                .acquire_writer(&s, info.ckpt_lineage_id, None)
+                                .map(|ep| (s, ep))
+                                .map_err(|e| alloc::format!("acquire: {e:?}"))
+                        })
+                        .unwrap_or_else(|e| {
+                            emit_p0_fmt(
                                 &mut frame,
-                                &mut queues,
-                                rt,
-                                info.agent1_arena_va,
-                                arena_len,
-                                now_unix_base,
-                            )
-                        };
-                        let mut ev = LocalEvProvider {
-                            identity: &identity,
-                            signer: &test_evidence_signer.0,
-                            launch_digest: test_evidence_signer.1,
-                        };
-                        coord_client
-                            .connect_and_attest(&identity, &mut ev)
-                            .map_err(|e| alloc::format!("attest: {e:?}"))
-                            .and_then(|s| {
-                                coord_client
-                                    .acquire_writer(&s, info.ckpt_lineage_id, None)
-                                    .map(|ep| (s, ep))
-                                    .map_err(|e| alloc::format!("acquire: {e:?}"))
-                            })
-                    }
-                    .unwrap_or_else(|e| {
-                        emit_p0_fmt(&mut frame, format_args!("p0-kernel: coord TLS err: {e}\n"));
-                        halt_with_frame(&mut frame);
-                    });
+                                format_args!("p0-kernel: coord TLS err: {e}\n"),
+                            );
+                            halt_with_frame(&mut frame);
+                        });
                     let layout = PoolLayout::new(info.blk_capacity_sectors / 8, DEFAULT_LOG_BLOCKS)
                         .unwrap_or_else(|_| halt_with_frame(&mut frame));
                     let tenant = TenantId::new("tenant-it02")
@@ -1811,36 +1933,37 @@ mod p0_entry {
                         &mut frame,
                         b"p0-kernel: CheckpointService enabled (virtio-net)\n",
                     );
-                    Some(sess)
-                };
+                    Some(P0CheckpointRuntime {
+                        service,
+                        store: P0StoreBackend::S3(Box::new(s3_store)),
+                        coordinator: P0CoordBackend::Tls(Box::new(coord_client)),
+                        coord_session: sess,
+                        rng,
+                        is_networked: true,
+                        pinned_once: false,
+                    })
+                }
                 #[cfg(not(all(feature = "test-console", it06b_has_test_ca)))]
-                let coord_session: Option<CoordinatorSession> = {
-                    let _ = &mut coord_client;
-                    #[cfg(feature = "test-console")]
-                    let _ = &test_evidence_signer;
-                    None
-                };
-
-                Some(P0CheckpointRuntime {
-                    service,
-                    store: P0StoreBackend::S3(Box::new(s3_store)),
-                    coordinator: P0CoordBackend::Tls(Box::new(coord_client)),
-                    coord_session,
-                    rng,
-                    is_networked: true,
-                    pinned_once: false,
-                })
-            } else {
-                // Offline mock mode strictly under `test-console` when BOTH ports == 0.
+                {
+                    halt_with_frame(&mut frame);
+                }
+            }
+            p0_frame::CkptInitMode::OfflineMock => {
                 #[cfg(feature = "test-console")]
                 {
+                    let (mut rng, (identity, mut service, ev_signer, launch_digest)) = (
+                        rng_opt
+                            .take()
+                            .unwrap_or_else(|| halt_with_frame(&mut frame)),
+                        test_bootstrap,
+                    );
                     let now_ns = frame.monotonic_ns();
                     let mut coord_verifier = MockCoordAttestationVerifier::new(
                         TestEvidenceVerifier::new(
-                            *test_evidence_signer.0.public_key(),
+                            *ev_signer.public_key(),
                             EvidencePolicy {
                                 expected_domain_tag: AttestationProtocolTag::P0CoordV1,
-                                expected_launch_digest: test_evidence_signer.1,
+                                expected_launch_digest: launch_digest,
                                 min_tcb_version: 2,
                             },
                         )
@@ -1861,11 +1984,10 @@ mod p0_entry {
                             &att_req.tls_exporter,
                         )
                         .unwrap_or_else(|_| halt_with_frame(&mut frame));
-                    let coord_ev = test_evidence_signer
-                        .0
+                    let coord_ev = ev_signer
                         .sign_evidence(
                             AttestationProtocolTag::P0CoordV1,
-                            test_evidence_signer.1,
+                            launch_digest,
                             2,
                             false,
                             false,
@@ -1931,7 +2053,7 @@ mod p0_entry {
                         service,
                         store: P0StoreBackend::Mock(MockObjectStore::new()),
                         coordinator: P0CoordBackend::Mock(coordinator),
-                        coord_session: Some(coord_session),
+                        coord_session,
                         rng,
                         is_networked: false,
                         pinned_once: false,
@@ -1939,26 +2061,17 @@ mod p0_entry {
                 }
                 #[cfg(not(feature = "test-console"))]
                 {
-                    emit_p0_msg(
-                        &mut frame,
-                        b"p0-kernel: mock ckpt forbidden in confidential build\n",
-                    );
                     halt_with_frame(&mut frame);
                 }
             }
-        } else {
-            #[cfg(not(feature = "test-console"))]
-            let _ = info.fixture_dek;
-            None
         };
 
         emit_p0_msg(&mut frame, b"p0-kernel: starting worker loop\n");
 
-        struct LiveCkptTickHook<'a, 'b> {
+        struct LiveCkptTickHook<'a> {
             ckpt: &'a mut P0CheckpointRuntime,
             harvester: &'a mut BlockHarvester<TenantDekTable>,
-            frame: &'a mut BareMetalP0Frame<'b>,
-            queues: &'a mut BounceDemuxQueues,
+            frame: &'a mut ScopedP0Frame,
             arena_va: u64,
             arena_len: usize,
             fatal_err: Option<CheckpointServiceError>,
@@ -1966,7 +2079,7 @@ mod p0_entry {
             pinned_seq: Option<u64>,
         }
 
-        impl WorkerTickHook for LiveCkptTickHook<'_, '_> {
+        impl WorkerTickHook for LiveCkptTickHook<'_> {
             fn on_tick(&mut self, ctx: &mut WorkerContext, now_ms: u64) {
                 if self.harvester.is_halted() {
                     self.fatal_err = Some(CheckpointServiceError::Crypto(
@@ -1974,19 +2087,11 @@ mod p0_entry {
                     ));
                     return;
                 }
-                let Some(ref coord_session) = self.ckpt.coord_session else {
-                    return;
-                };
-                let mut blk_frame = DemuxFrame {
-                    inner: self.frame,
-                    queues: self.queues,
-                    target: DemuxTarget::Blk,
-                };
                 let arena_va = self.arena_va;
                 let arena_len = self.arena_len;
                 let res = self.ckpt.service.worker_tick_with_harvester(
                     ctx,
-                    &mut blk_frame,
+                    self.frame,
                     self.harvester,
                     |_f, agent_id| {
                         if agent_id == 1 {
@@ -1996,14 +2101,11 @@ mod p0_entry {
                             None
                         }
                     },
-                    |f| {
-                        hub_pump_nic();
-                        f.inner.poll_or_halt();
-                    },
+                    |f| f.poll_and_pump_net(),
                     64,
                     self.ckpt.store.as_dyn_mut(),
                     self.ckpt.coordinator.as_dyn_mut(),
-                    coord_session,
+                    &self.ckpt.coord_session,
                     &mut self.ckpt.rng,
                     now_ms,
                 );
@@ -2038,14 +2140,7 @@ mod p0_entry {
         let mut pending_exit_code: Option<i32> = None;
         loop {
             // 1. Always run the block sweep first and propagate any fatal error.
-            let sweep_res = {
-                let mut blk_frame = DemuxFrame {
-                    inner: &mut frame,
-                    queues: &mut queues,
-                    target: DemuxTarget::Blk,
-                };
-                harvester.harvest_sweep(&mut ctx, &mut blk_frame, &mut backends)
-            };
+            let sweep_res = harvester.harvest_sweep(&mut ctx, &mut frame, &mut backends);
             if let Err(err) = sweep_res {
                 emit_p0_fmt(
                     &mut frame,
@@ -2063,22 +2158,10 @@ mod p0_entry {
                 let now_ms = frame.monotonic_ns() / 1_000_000;
                 let is_networked = ckpt.is_networked;
                 let (fatal_err, recoverable_err, pinned_seq) = {
-                    // SAFETY: single-vCPU P0; guard drops strictly before block exits.
-                    let _guard = net_rt.as_mut().map(|rt| unsafe {
-                        NetHubGuard::enter(
-                            &mut frame,
-                            &mut queues,
-                            rt,
-                            info.agent1_arena_va,
-                            arena_len,
-                            now_unix_base,
-                        )
-                    });
                     let mut hook = LiveCkptTickHook {
                         ckpt,
                         harvester: &mut harvester,
                         frame: &mut frame,
-                        queues: &mut queues,
                         arena_va: info.agent1_arena_va,
                         arena_len,
                         fatal_err: None,
@@ -2112,9 +2195,7 @@ mod p0_entry {
                 }
             }
 
-            if let Some(ref mut rt) = net_rt {
-                rt.pump(&mut frame, &mut queues, info.agent1_arena_va, arena_len);
-            }
+            io.borrow_mut().pump_net();
             let summary = drainer.drain_all(&mut frame);
             if summary.errors > 0 {
                 emit_p0_fmt(
@@ -2140,7 +2221,6 @@ mod p0_entry {
                 let ready_to_report_exit = true;
                 if let Some(code) = pending_exit_code {
                     if ready_to_report_exit {
-                        // Drain any trailing bytes published before exit_status_valid = 1.
                         for _ in 0..16 {
                             let tail = drainer.drain_all(&mut frame);
                             if tail.errors > 0 {
@@ -2173,7 +2253,7 @@ mod p0_entry {
         }
     }
 
-    fn halt_with_frame(frame: &mut BareMetalP0Frame<'_>) -> ! {
+    fn halt_with_frame(frame: &mut ScopedP0Frame) -> ! {
         loop {
             frame.poll_or_halt();
         }

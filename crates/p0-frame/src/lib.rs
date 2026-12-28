@@ -703,5 +703,127 @@ mod tests {
                 Err(FrameError::InvalidRange)
             );
         }
+
+        #[test]
+        fn validate_ckpt_init_mode_rejects_unprovisioned_and_allows_supported() {
+            assert_eq!(
+                validate_ckpt_init_mode(0, 0, 0, false, false, false),
+                Ok(CkptInitMode::Disabled)
+            );
+            assert_eq!(
+                validate_ckpt_init_mode(0, 19443, 19444, true, false, false),
+                Ok(CkptInitMode::Disabled)
+            );
+            assert_eq!(
+                validate_ckpt_init_mode(1, 0, 0, false, false, true),
+                Ok(CkptInitMode::OfflineMock)
+            );
+            assert!(validate_ckpt_init_mode(1, 0, 0, false, false, false).is_err());
+            assert!(validate_ckpt_init_mode(1, 19443, 0, true, true, true).is_err());
+            assert!(validate_ckpt_init_mode(1, 0, 19444, true, true, true).is_err());
+            assert!(validate_ckpt_init_mode(1, 19443, 19444, false, true, true).is_err());
+            // Critical regression check: enabled with nonzero endpoints and NO CA roots MUST fail closed.
+            assert!(validate_ckpt_init_mode(1, 19443, 19444, true, false, true).is_err());
+            assert!(validate_ckpt_init_mode(1, 19443, 19444, true, false, false).is_err());
+            assert!(validate_ckpt_init_mode(1, 19443, 19444, true, true, false).is_err());
+            assert_eq!(
+                validate_ckpt_init_mode(1, 19443, 19444, true, true, true),
+                Ok(CkptInitMode::LiveVirtioNetTestCa)
+            );
+        }
+
+        #[test]
+        fn scoped_owner_pumps_block_read_with_pending_net_completion_without_aliasing() {
+            use core::cell::RefCell;
+            use std::collections::VecDeque;
+            use std::rc::Rc;
+
+            struct Owner {
+                blk_ready: VecDeque<u64>,
+                net_ready: VecDeque<u64>,
+                blk_seen: std::vec::Vec<u64>,
+                net_seen: std::vec::Vec<u64>,
+            }
+            impl Owner {
+                fn pump_net(&mut self) {
+                    while let Some(c) = self.net_ready.pop_front() {
+                        self.net_seen.push(c);
+                    }
+                }
+                fn poll_blk(&mut self) -> Option<u64> {
+                    let item = self.blk_ready.pop_front();
+                    if let Some(id) = item {
+                        self.blk_seen.push(id);
+                    }
+                    item
+                }
+            }
+
+            let owner = Rc::new(RefCell::new(Owner {
+                blk_ready: VecDeque::from([101, 102]),
+                net_ready: VecDeque::from([201, 202]),
+                blk_seen: std::vec::Vec::new(),
+                net_seen: std::vec::Vec::new(),
+            }));
+
+            // Each borrow is strictly scoped and dropped before any peer callback runs —
+            // zero raw pointers, zero aliased `&mut` references.
+            let handle_blk = Rc::clone(&owner);
+            let handle_net = Rc::clone(&owner);
+            let first = handle_blk.try_borrow_mut().expect("no alias").poll_blk();
+            assert_eq!(first, Some(101));
+            handle_net.try_borrow_mut().expect("no alias").pump_net();
+            let second = handle_blk.try_borrow_mut().expect("no alias").poll_blk();
+            assert_eq!(second, Some(102));
+
+            let done = owner.borrow();
+            assert_eq!(done.blk_seen, std::vec![101, 102]);
+            assert_eq!(done.net_seen, std::vec![201, 202]);
+        }
     }
+}
+
+/// Validated startup mode for Partition 0's checkpoint service.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CkptInitMode {
+    /// Checkpointing is disabled (`ckpt_enabled == 0`).
+    Disabled,
+    /// Offline mock store/coordinator strictly for `test-console` bring-up (`IT02`)
+    /// when both network endpoint ports are zero.
+    OfflineMock,
+    /// Live `S3ObjectStore` + `CoordinatorClient` (`CK13`) over `virtio-net-pci`
+    /// using an ephemeral test root CA strictly under `test-console` + `it06b_has_test_ca`.
+    LiveVirtioNetTestCa,
+}
+
+/// Validates `P0BootInfo` checkpoint settings fail-closed BEFORE entering the
+/// worker loop so unsupported endpoint/CA combinations never install
+/// `coord_session = None` or silently skip checkpoints.
+pub const fn validate_ckpt_init_mode(
+    ckpt_enabled: u8,
+    s3_port: u16,
+    coord_port: u16,
+    has_net: bool,
+    has_test_ca: bool,
+    is_test_console: bool,
+) -> Result<CkptInitMode, &'static str> {
+    if ckpt_enabled == 0 {
+        return Ok(CkptInitMode::Disabled);
+    }
+    if s3_port == 0 && coord_port == 0 {
+        if is_test_console {
+            return Ok(CkptInitMode::OfflineMock);
+        }
+        return Err("mock checkpoint mode forbidden in confidential build");
+    }
+    if s3_port == 0 || coord_port == 0 {
+        return Err("incomplete networked checkpoint endpoints");
+    }
+    if !has_net {
+        return Err("networked checkpointing requires virtio-net");
+    }
+    if is_test_console && has_test_ca {
+        return Ok(CkptInitMode::LiveVirtioNetTestCa);
+    }
+    Err("networked checkpointing requires provisioned TLS root CA and attestation session support (deferred to IT07b/IT08b)")
 }

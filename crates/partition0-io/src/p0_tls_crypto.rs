@@ -223,6 +223,13 @@ impl P0SecureRandom {
         self.mix_seed(&seed)
     }
 
+    /// Fills `buf` from the CSPRNG pool, returning [`IdentityError::EntropyFailed`]
+    /// if the pool is unseeded or locked.
+    pub fn fill_bytes_checked(&self, buf: &mut [u8]) -> Result<(), IdentityError> {
+        self.fill_checked(buf)
+            .map_err(|_| IdentityError::EntropyFailed)
+    }
+
     fn fill_checked(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed> {
         if !self.is_seeded() {
             return Err(GetRandomFailed);

@@ -5410,3 +5410,204 @@ fn fatal_crypto_halted_surfaces_from_harvest_sweep_with_checkpoints() {
         );
     }
 }
+
+#[test]
+fn head_mismatch_uses_single_fetch_lineage_snapshot_even_on_concurrent_epoch_bump() {
+    use core::cell::Cell;
+    use partition0_io::{
+        Coordinator, CoordinatorError, LineageSnapshot, PinRootEntry, PinRootOutcome,
+    };
+
+    struct RacingEpochCoordinator<'a> {
+        inner: &'a mut MockCoordinator,
+        force_mismatch: Option<ManifestId>,
+        fetch_calls: Cell<usize>,
+        stale_head: ManifestId,
+    }
+
+    impl Coordinator for RacingEpochCoordinator<'_> {
+        fn pin_roots(
+            &mut self,
+            session: &CoordinatorSession,
+            entries: &[PinRootEntry],
+        ) -> Result<Vec<PinRootOutcome>, CoordinatorError> {
+            if let Some(head) = self.force_mismatch.take() {
+                return Ok(entries
+                    .iter()
+                    .map(|_| PinRootOutcome::HeadMismatch {
+                        current_head: Some(head),
+                    })
+                    .collect());
+            }
+            self.inner.pin_roots(session, entries)
+        }
+        fn acquire_writer(
+            &mut self,
+            session: &CoordinatorSession,
+            lineage_id: LineageId,
+            expected_head: Option<ManifestId>,
+        ) -> Result<u64, CoordinatorError> {
+            self.inner
+                .acquire_writer(session, lineage_id, expected_head)
+        }
+        fn fork(
+            &mut self,
+            session: &CoordinatorSession,
+            source_lineage: LineageId,
+            forked_manifest: ManifestId,
+            new_lineage_id: LineageId,
+        ) -> Result<u64, CoordinatorError> {
+            self.inner
+                .fork(session, source_lineage, forked_manifest, new_lineage_id)
+        }
+        fn get_lineage(&self, _lineage_id: LineageId) -> Option<LineageSnapshot> {
+            None
+        }
+        fn fetch_lineage(
+            &mut self,
+            lineage_id: LineageId,
+        ) -> Result<Option<LineageSnapshot>, CoordinatorError> {
+            let n = self.fetch_calls.get() + 1;
+            self.fetch_calls.set(n);
+            let mut snap = self
+                .inner
+                .fetch_lineage(lineage_id)?
+                .expect("lineage exists");
+            snap.head = Some(self.stale_head);
+            // Call 1 returns epoch 1; any second call would return bumped epoch 2!
+            snap.writer_epoch = if n == 1 { 1 } else { 2 };
+            Ok(Some(snap))
+        }
+    }
+
+    let mut rng = TestRng(0x16B0_00F5);
+    let identity = BootIdentity::generate(&mut rng).unwrap();
+    let mut env = AttestEnv::new(&mut rng);
+    env.kms
+        .seed_dek("tenant-a", "dek-v1", [0x57u8; PACKFILE_DEK_LEN])
+        .unwrap();
+
+    let mut service = CheckpointService::from_identity(
+        CheckpointServiceConfig::with_tick_interval_ms(25).unwrap(),
+        &identity,
+    )
+    .unwrap();
+    let mut crypto = VolumeCrypto::new(TenantDekTable::new());
+    let mut ctx = WorkerContext::new(0, vec![1]).unwrap();
+    let mut frame = MockP0Frame::with_arena_size(0, 1, 0x10_000).unwrap();
+    let mut store = MockObjectStore::new();
+    let mut coordinator = MockCoordinator::new();
+    env.release_deks_into(
+        &identity,
+        &mut service,
+        &mut crypto,
+        &["tenant-a"],
+        false,
+        &mut rng,
+        [0xE1u8; 32],
+        1_000,
+    );
+    let coord_session = env.open_coord_session(&identity, &mut rng, [0xE2u8; 32], 1_000);
+    let lin = [0xE3u8; 16];
+    let ep1 = acquire_epoch_for(&mut coordinator, &identity, &coord_session, lin, &mut rng);
+    assert_eq!(ep1, 1);
+    let layout = test_layout(128);
+    service
+        .register_agent(
+            &ctx,
+            &mut crypto,
+            ServiceAgentConfig::new(
+                AgentId(1),
+                TenantId::new("tenant-a").unwrap(),
+                lin,
+                1,
+                layout,
+                "tenants/a/agent-1",
+                "tenants/a/manifests",
+                ep1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut fs = format_fs(layout, [0x63u8; 32]);
+    let mut step = new_step(lin, fs.pool().curr_txg());
+    let arena = frame.clone_agent_arena(1).unwrap();
+    let mut tail = 0u32;
+
+    write_file(&mut fs, b"doc", b"v0", 10);
+    let CheckpointAck::Committed { ack: a0, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 20, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc0 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 0, &a0);
+    let rep0 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc0.clone()),
+            &mut store,
+            &mut coordinator,
+            &coord_session,
+            &mut rng,
+            1_000,
+        )
+        .unwrap();
+    let m0 = rep0.published[0].manifest_id;
+    for r in drain_p2g_releases(&arena, &mut tail) {
+        step.apply_snap_release(r, fs.pool_mut()).unwrap();
+    }
+
+    write_file(&mut fs, b"doc", b"v1", 30);
+    let CheckpointAck::Committed { ack: a1, .. } = fs
+        .checkpoint_for_send_with_step(&mut step, 40, true)
+        .unwrap()
+    else {
+        panic!();
+    };
+    let enc1 = fs.io().encrypt_snapshot_with(&mut crypto, 1);
+    push_g2p_ack(&arena, 1, &a1);
+    let mut racing = RacingEpochCoordinator {
+        inner: &mut coordinator,
+        force_mismatch: Some(m0),
+        fetch_calls: Cell::new(0),
+        stale_head: m0,
+    };
+    let rep1 = service
+        .worker_tick(
+            &mut ctx,
+            &mut frame,
+            &mut crypto,
+            |_| Ok(enc1.clone()),
+            &mut store,
+            &mut racing,
+            &coord_session,
+            &mut rng,
+            1_050,
+        )
+        .unwrap();
+    assert_eq!(
+        racing.fetch_calls.get(),
+        1,
+        "HeadMismatch recovery must issue strictly 1 fetch_lineage RPC and reuse that snapshot"
+    );
+    assert!(rep1.agent_errors.is_empty());
+}
+
+#[test]
+fn failing_entropy_prevents_boot_identity() {
+    struct FailingEntropy;
+    impl EntropySource for FailingEntropy {
+        fn fill_bytes(&mut self, _dest: &mut [u8]) -> Result<(), partition0_io::IdentityError> {
+            Err(partition0_io::IdentityError::EntropyFailed)
+        }
+    }
+
+    let mut rng = FailingEntropy;
+    let err = BootIdentity::generate(&mut rng).expect_err("must fail closed when entropy fails");
+    assert_eq!(err, partition0_io::IdentityError::EntropyFailed);
+}

@@ -1348,15 +1348,31 @@ impl CheckpointService {
         coordinator: &mut dyn Coordinator,
         store: &mut dyn ObjectStore,
     ) -> Result<Option<(ManifestId, u64)>, CheckpointServiceError> {
+        let lineage_id = self
+            .agents
+            .get(&agent_id)
+            .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?
+            .lineage_id;
+        let Some(snapshot) = coordinator.fetch_lineage(lineage_id)? else {
+            return Ok(None);
+        };
+        self.reconcile_lineage_from_snapshot(agent_id, &snapshot, store)
+    }
+
+    /// Reconciles `agent_id`'s lineage head from a pre-fetched, epoch-checked
+    /// [`LineageSnapshot`] without issuing a second coordinator RPC.
+    pub fn reconcile_lineage_from_snapshot(
+        &mut self,
+        agent_id: AgentId,
+        snapshot: &crate::coordinator::LineageSnapshot,
+        store: &mut dyn ObjectStore,
+    ) -> Result<Option<(ManifestId, u64)>, CheckpointServiceError> {
         let (lineage_id, manifest_prefix) = {
             let state = self
                 .agents
                 .get(&agent_id)
                 .ok_or(CheckpointServiceError::UnknownAgent(agent_id))?;
             (state.lineage_id, state.manifest_prefix.clone())
-        };
-        let Some(snapshot) = coordinator.fetch_lineage(lineage_id)? else {
-            return Ok(None);
         };
         let Some(head) = snapshot.head else {
             return Ok(None);
@@ -1973,8 +1989,8 @@ impl CheckpointService {
                 }
                 // Check coordinator writer_epoch first: if another writer holds a
                 // higher epoch, fence this agent instead of reconciling over it (§6.5).
-                let coord_epoch = match coordinator.fetch_lineage(lineage_id) {
-                    Ok(Some(snap)) => snap.writer_epoch,
+                let snapshot = match coordinator.fetch_lineage(lineage_id) {
+                    Ok(Some(snap)) => snap,
                     Ok(None) => continue,
                     Err(err) => {
                         self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
@@ -1984,6 +2000,7 @@ impl CheckpointService {
                         continue;
                     }
                 };
+                let coord_epoch = snapshot.writer_epoch;
                 if coord_epoch > local_epoch {
                     if let Some(state) = self.agents.get_mut(&agent_id) {
                         state.fenced = true;
@@ -1997,7 +2014,7 @@ impl CheckpointService {
                     continue;
                 }
                 self.clear_stale_incremental_base(agent_id);
-                if let Err(err) = self.reconcile_lineage(agent_id, coordinator, store) {
+                if let Err(err) = self.reconcile_lineage_from_snapshot(agent_id, &snapshot, store) {
                     self.metrics.agent_errors = self.metrics.agent_errors.saturating_add(1);
                     report.agent_errors.push((agent_id, err));
                 }
