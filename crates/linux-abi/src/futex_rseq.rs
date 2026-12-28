@@ -293,6 +293,8 @@ pub enum FutexKey {
     Private { asid: u16, uaddr: u64 },
     /// Shared futex keyed by canonical `(backing_id, offset)` (e.g. `(gpa_page, page_off)`).
     Shared { backing_id: u64, offset: u64 },
+    /// Shared anonymous (`MAP_SHARED | MAP_ANONYMOUS`) futex keyed by `(backing_id, obj_offset)`.
+    SharedAnon { backing_id: u64, obj_offset: u64 },
 }
 
 impl FutexKey {
@@ -304,6 +306,14 @@ impl FutexKey {
     /// Constructs a shared futex key.
     pub const fn shared(backing_id: u64, offset: u64) -> Self {
         Self::Shared { backing_id, offset }
+    }
+
+    /// Constructs a shared-anonymous futex key.
+    pub const fn shared_anon(backing_id: u64, obj_offset: u64) -> Self {
+        Self::SharedAnon {
+            backing_id,
+            obj_offset,
+        }
     }
 
     /// Resolves a futex key from `(asid, uaddr, private)` using an optional shared backing lookup.
@@ -851,17 +861,54 @@ where
     F: VerifiedFrame,
     R: Fn(u16, u64) -> Option<(u64, u64)>,
 {
+    sys_futex_with_key_resolver(
+        futexes,
+        frame,
+        sched,
+        tid,
+        asid,
+        uaddr,
+        op,
+        val,
+        timeout_or_val2,
+        uaddr2,
+        val3,
+        |a, addr| resolve_shared(a, addr).map(|(b, o)| FutexKey::shared(b, o)),
+    )
+}
+
+/// Dispatches Linux `SYS_FUTEX` (202) with a caller-supplied [`FutexKey`] resolver for non-private
+/// mappings (e.g. [`FutexKey::SharedAnon`] for `MAP_SHARED | MAP_ANONYMOUS` VMAs).
+#[allow(clippy::too_many_arguments)]
+pub fn sys_futex_with_key_resolver<F, R>(
+    futexes: &mut FutexTable,
+    frame: &mut F,
+    sched: &mut Scheduler,
+    tid: TaskId,
+    asid: u16,
+    uaddr: u64,
+    op: u32,
+    val: u32,
+    timeout_or_val2: u64,
+    uaddr2: u64,
+    val3: u32,
+    resolve_key: R,
+) -> Result<SyscallOutcome, Errno>
+where
+    F: VerifiedFrame,
+    R: Fn(u16, u64) -> Option<FutexKey>,
+{
     let cmd = op & FUTEX_CMD_MASK;
     let private = (op & FUTEX_PRIVATE_FLAG) != 0;
     let use_realtime = (op & FUTEX_CLOCK_REALTIME) != 0;
 
     let key_for = |addr: u64| {
-        let shared = if private {
-            None
-        } else {
-            resolve_shared(asid, addr)
-        };
-        FutexKey::from_user(asid, addr, private, shared)
+        if !private {
+            if let Some(k) = resolve_key(asid, addr) {
+                return k;
+            }
+        }
+        FutexKey::private(asid, addr)
     };
 
     match cmd {

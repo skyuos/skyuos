@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::mem::size_of;
 
-use frame_api::VerifiedFrame;
+use frame_api::{VerifiedFrame, VmSpaceOps};
 use hv_abi::{UserRegs, PAGE_SIZE, USER_VA_LIMIT};
 
 use crate::errno::Errno;
@@ -1889,6 +1889,166 @@ pub fn sys_rt_sigprocmask<F: VerifiedFrame>(
     Ok(0)
 }
 
+/// Required alignment of Linux x86-64 `_fpstate_64` / XSAVE buffers on the user signal stack.
+pub const FPSTATE_ALIGN: usize = 64;
+/// Legacy FXSAVE prefix size inside `_fpstate_64`.
+pub const FPSTATE_FXSAVE_SIZE: usize = 512;
+/// Offset of the 64-byte XSAVE header inside `_fpstate_64`.
+pub const FPSTATE_XSAVE_HEADER_OFFSET: usize = 512;
+/// Size of the XSAVE header (`xstate_bv`, `xcomp_bv`, reserved).
+pub const FPSTATE_XSAVE_HEADER_SIZE: usize = 64;
+/// Minimum XSAVE area size (FXSAVE + XSAVE header).
+pub const FPSTATE_MIN_SIZE: usize = FPSTATE_FXSAVE_SIZE + FPSTATE_XSAVE_HEADER_SIZE;
+/// Maximum accepted XSAVE area size in a user signal frame.
+pub const FPSTATE_MAX_SIZE: usize = 4096;
+/// Offset of Linux `struct _fpx_sw_bytes` inside the 512-byte FXSAVE area (`0x1D0`).
+pub const FPSTATE_SW_RESERVED_OFFSET: usize = 464;
+/// Linux `FP_XSTATE_MAGIC1` stored in `_fpx_sw_bytes.magic1` (`"SXPF"`).
+pub const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
+/// Linux `FP_XSTATE_MAGIC2` stored immediately after the XSAVE region (`"EXPF"`).
+pub const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
+/// Default clean x87 control word (`FCW`).
+pub const DEFAULT_FCW: u16 = 0x037f;
+/// Default clean SSE `MXCSR` (all exceptions masked, round-to-nearest).
+pub const DEFAULT_MXCSR: u32 = 0x1f80;
+/// Fallback `MXCSR_MASK` when the FXSAVE region reports `0` (Intel SDM Vol. 1 §11.6.6).
+pub const FALLBACK_MXCSR_MASK: u32 = 0x0000_ffbf;
+/// Byte offset of `MXCSR` inside the FXSAVE region.
+pub const FXSAVE_MXCSR_OFFSET: usize = 0x18;
+/// Byte offset of `MXCSR_MASK` inside the FXSAVE region.
+pub const FXSAVE_MXCSR_MASK_OFFSET: usize = 0x1c;
+
+/// Validates `mxcsr` against `mxcsr_mask` (using [`FALLBACK_MXCSR_MASK`] when `mxcsr_mask == 0`).
+pub const fn validate_fpstate_mxcsr(mxcsr: u32, mxcsr_mask: u32) -> Result<u32, Errno> {
+    let eff_mask = if mxcsr_mask == 0 {
+        FALLBACK_MXCSR_MASK
+    } else {
+        mxcsr_mask
+    };
+    if (mxcsr & !eff_mask) != 0 {
+        Err(Errno::EINVAL)
+    } else {
+        Ok(mxcsr)
+    }
+}
+
+/// Encodes a raw task XSAVE buffer (`576..=4096` bytes) into a Linux x86-64 `_fpstate_64` user
+/// frame buffer (appending `SW_RESERVED` at offset 464 and trailing `FP_XSTATE_MAGIC2`).
+pub fn encode_fpstate_64(xsave: &[u8]) -> Result<Vec<u8>, Errno> {
+    if xsave.len() < FPSTATE_MIN_SIZE || xsave.len() > FPSTATE_MAX_SIZE {
+        return Err(Errno::EINVAL);
+    }
+    let mut out = alloc::vec![0u8; xsave.len() + 4];
+    out[..xsave.len()].copy_from_slice(xsave);
+
+    // Ensure MXCSR_MASK is sane and validate MXCSR before publishing to user space.
+    let mut mxcsr = u32::from_le_bytes([
+        out[FXSAVE_MXCSR_OFFSET],
+        out[FXSAVE_MXCSR_OFFSET + 1],
+        out[FXSAVE_MXCSR_OFFSET + 2],
+        out[FXSAVE_MXCSR_OFFSET + 3],
+    ]);
+    let mxcsr_mask = u32::from_le_bytes([
+        out[FXSAVE_MXCSR_MASK_OFFSET],
+        out[FXSAVE_MXCSR_MASK_OFFSET + 1],
+        out[FXSAVE_MXCSR_MASK_OFFSET + 2],
+        out[FXSAVE_MXCSR_MASK_OFFSET + 3],
+    ]);
+    let eff_mask = if mxcsr_mask == 0 {
+        FALLBACK_MXCSR_MASK
+    } else {
+        mxcsr_mask
+    };
+    mxcsr &= eff_mask;
+    out[FXSAVE_MXCSR_OFFSET..FXSAVE_MXCSR_OFFSET + 4].copy_from_slice(&mxcsr.to_le_bytes());
+
+    let xfeatures = u64::from_le_bytes([
+        out[FPSTATE_XSAVE_HEADER_OFFSET],
+        out[FPSTATE_XSAVE_HEADER_OFFSET + 1],
+        out[FPSTATE_XSAVE_HEADER_OFFSET + 2],
+        out[FPSTATE_XSAVE_HEADER_OFFSET + 3],
+        out[FPSTATE_XSAVE_HEADER_OFFSET + 4],
+        out[FPSTATE_XSAVE_HEADER_OFFSET + 5],
+        out[FPSTATE_XSAVE_HEADER_OFFSET + 6],
+        out[FPSTATE_XSAVE_HEADER_OFFSET + 7],
+    ]);
+    let extended_size = (xsave.len() + 4) as u32;
+    let xstate_size = xsave.len() as u32;
+
+    let sw = FPSTATE_SW_RESERVED_OFFSET;
+    out[sw..sw + 4].copy_from_slice(&FP_XSTATE_MAGIC1.to_le_bytes());
+    out[sw + 4..sw + 8].copy_from_slice(&extended_size.to_le_bytes());
+    out[sw + 8..sw + 16].copy_from_slice(&xfeatures.to_le_bytes());
+    out[sw + 16..sw + 20].copy_from_slice(&xstate_size.to_le_bytes());
+    out[sw + 20..FPSTATE_FXSAVE_SIZE].fill(0);
+
+    out[xsave.len()..xsave.len() + 4].copy_from_slice(&FP_XSTATE_MAGIC2.to_le_bytes());
+    Ok(out)
+}
+
+/// Validates and decodes a Linux x86-64 `_fpstate_64` user frame buffer back into raw XSAVE bytes.
+///
+/// Clears `_fpx_sw_bytes` (bytes `464..512`) so the restored area matches architectural XSAVE
+/// expectations cleanly, and validates `magic1`, `magic2`, `extended_size`, `xstate_size`, and
+/// `MXCSR` masking.
+pub fn decode_fpstate_64(user_buf: &[u8]) -> Result<Vec<u8>, Errno> {
+    if user_buf.len() < FPSTATE_MIN_SIZE + 4 || user_buf.len() > FPSTATE_MAX_SIZE + 4 {
+        return Err(Errno::EINVAL);
+    }
+    let sw = FPSTATE_SW_RESERVED_OFFSET;
+    let magic1 = u32::from_le_bytes([
+        user_buf[sw],
+        user_buf[sw + 1],
+        user_buf[sw + 2],
+        user_buf[sw + 3],
+    ]);
+    let extended_size = u32::from_le_bytes([
+        user_buf[sw + 4],
+        user_buf[sw + 5],
+        user_buf[sw + 6],
+        user_buf[sw + 7],
+    ]) as usize;
+    let xstate_size = u32::from_le_bytes([
+        user_buf[sw + 16],
+        user_buf[sw + 17],
+        user_buf[sw + 18],
+        user_buf[sw + 19],
+    ]) as usize;
+    if magic1 != FP_XSTATE_MAGIC1
+        || !(FPSTATE_MIN_SIZE..=FPSTATE_MAX_SIZE).contains(&xstate_size)
+        || extended_size != xstate_size + 4
+        || user_buf.len() < extended_size
+    {
+        return Err(Errno::EINVAL);
+    }
+    let magic2 = u32::from_le_bytes([
+        user_buf[xstate_size],
+        user_buf[xstate_size + 1],
+        user_buf[xstate_size + 2],
+        user_buf[xstate_size + 3],
+    ]);
+    if magic2 != FP_XSTATE_MAGIC2 {
+        return Err(Errno::EINVAL);
+    }
+    let mxcsr = u32::from_le_bytes([
+        user_buf[FXSAVE_MXCSR_OFFSET],
+        user_buf[FXSAVE_MXCSR_OFFSET + 1],
+        user_buf[FXSAVE_MXCSR_OFFSET + 2],
+        user_buf[FXSAVE_MXCSR_OFFSET + 3],
+    ]);
+    let mxcsr_mask = u32::from_le_bytes([
+        user_buf[FXSAVE_MXCSR_MASK_OFFSET],
+        user_buf[FXSAVE_MXCSR_MASK_OFFSET + 1],
+        user_buf[FXSAVE_MXCSR_MASK_OFFSET + 2],
+        user_buf[FXSAVE_MXCSR_MASK_OFFSET + 3],
+    ]);
+    let _ = validate_fpstate_mxcsr(mxcsr, mxcsr_mask)?;
+
+    let mut xsave = user_buf[..xstate_size].to_vec();
+    xsave[FPSTATE_SW_RESERVED_OFFSET..FPSTATE_FXSAVE_SIZE].fill(0);
+    Ok(xsave)
+}
+
 /// Restores task registers and signal mask from an [`RtSigFrame`] on the user stack (syscall 15).
 ///
 /// Leaves all task registers and signal mask completely unmodified if validation or copy fails.
@@ -1897,6 +2057,17 @@ pub fn sys_rt_sigreturn<F: VerifiedFrame>(
     frame: &mut F,
     procs: &mut ProcessTable,
     tid: TaskId,
+) -> Result<SigSet, SigreturnError> {
+    sys_rt_sigreturn_with_xsave(frame, procs, tid, 0)
+}
+
+/// Like [`sys_rt_sigreturn`], also validating and restoring `uc_mcontext.fpstate` into
+/// `xsave_ctx_id` when `fpstate != 0`.
+pub fn sys_rt_sigreturn_with_xsave<F: VerifiedFrame>(
+    frame: &mut F,
+    procs: &mut ProcessTable,
+    tid: TaskId,
+    xsave_ctx_id: u64,
 ) -> Result<SigSet, SigreturnError> {
     let (asid, cur_rsp) = {
         let rec = procs.process(tid).ok_or(SigreturnError::NoSuchTask)?;
@@ -1938,6 +2109,59 @@ pub fn sys_rt_sigreturn<F: VerifiedFrame>(
         ));
     }
 
+    // Validate and decode optional user-space `_fpstate_64` / XSAVE buffer before mutating state.
+    let decoded_xsave = if mctx.fpstate != 0 {
+        let fp_va = mctx.fpstate;
+        if (fp_va & (FPSTATE_ALIGN as u64 - 1)) != 0
+            || !is_valid_user_addr(fp_va)
+            || validate_user_range(fp_va, FPSTATE_MIN_SIZE + 4).is_err()
+        {
+            return Err(SigreturnError::BadFrame(
+                SignalFaultReason::InvalidRestoredContext,
+            ));
+        }
+        let mut hdr_buf = [0u8; FPSTATE_FXSAVE_SIZE];
+        copy_from_user_chunked(frame, asid, fp_va, &mut hdr_buf, |_, _| Ok(()))
+            .map_err(|e| SigreturnError::BadFrame(SignalFaultReason::FrameCopyFailed(e)))?;
+        let sw = FPSTATE_SW_RESERVED_OFFSET;
+        let magic1 = u32::from_le_bytes([
+            hdr_buf[sw],
+            hdr_buf[sw + 1],
+            hdr_buf[sw + 2],
+            hdr_buf[sw + 3],
+        ]);
+        let ext_size = u32::from_le_bytes([
+            hdr_buf[sw + 4],
+            hdr_buf[sw + 5],
+            hdr_buf[sw + 6],
+            hdr_buf[sw + 7],
+        ]) as usize;
+        if magic1 != FP_XSTATE_MAGIC1
+            || !(FPSTATE_MIN_SIZE + 4..=FPSTATE_MAX_SIZE + 4).contains(&ext_size)
+            || validate_user_range(fp_va, ext_size).is_err()
+        {
+            return Err(SigreturnError::BadFrame(
+                SignalFaultReason::InvalidRestoredContext,
+            ));
+        }
+        let mut full_buf = alloc::vec![0u8; ext_size];
+        copy_from_user_chunked(frame, asid, fp_va, &mut full_buf, |_, _| Ok(()))
+            .map_err(|e| SigreturnError::BadFrame(SignalFaultReason::FrameCopyFailed(e)))?;
+        let xsave = decode_fpstate_64(&full_buf)
+            .map_err(|_| SigreturnError::BadFrame(SignalFaultReason::InvalidRestoredContext))?;
+        Some(xsave)
+    } else {
+        None
+    };
+
+    if let Some(xsave) = decoded_xsave {
+        if xsave_ctx_id != 0 {
+            let _ = frame
+                .user_space_mut()
+                .write_task_xsave(xsave_ctx_id, &xsave);
+        }
+    }
+
     let restored_mask = sigframe.ucontext.uc_sigmask.with_blockable();
     let rec = procs.process_mut(tid).ok_or(SigreturnError::NoSuchTask)?;
     mctx.restore_into(&mut rec.task.regs);
@@ -1954,7 +2178,19 @@ pub fn sys_rt_sigreturn_or_kill<F: VerifiedFrame>(
     alloc: &mut FrameAllocator,
     ofd_hook: &mut impl OfdRefHook,
 ) -> Result<Option<ExitOutcome>, Errno> {
-    match sys_rt_sigreturn(frame, procs, tid) {
+    sys_rt_sigreturn_or_kill_with_xsave(frame, procs, tid, alloc, ofd_hook, 0)
+}
+
+/// Like [`sys_rt_sigreturn_or_kill`], also restoring `uc_mcontext.fpstate` into `xsave_ctx_id`.
+pub fn sys_rt_sigreturn_or_kill_with_xsave<F: VerifiedFrame>(
+    frame: &mut F,
+    procs: &mut ProcessTable,
+    tid: TaskId,
+    alloc: &mut FrameAllocator,
+    ofd_hook: &mut impl OfdRefHook,
+    xsave_ctx_id: u64,
+) -> Result<Option<ExitOutcome>, Errno> {
+    match sys_rt_sigreturn_with_xsave(frame, procs, tid, xsave_ctx_id) {
         Ok(_) => Ok(None),
         Err(SigreturnError::NoSuchTask) => Err(Errno::ESRCH),
         Err(SigreturnError::BadFrame(_)) => {
@@ -2343,6 +2579,7 @@ pub fn force_signal<F: VerifiedFrame>(
         ofd_hook,
         None,
         None,
+        0,
     )
 }
 
@@ -2428,7 +2665,7 @@ pub fn deliver_pending_signal<F: VerifiedFrame>(
     ofd_hook: &mut impl OfdRefHook,
 ) -> Result<SignalDelivery, Errno> {
     deliver_signal_inner(
-        frame, procs, signals, tid, None, alloc, ofd_hook, None, None,
+        frame, procs, signals, tid, None, alloc, ofd_hook, None, None, 0,
     )
 }
 
@@ -2456,6 +2693,36 @@ pub fn deliver_pending_signal_with_options<F: VerifiedFrame>(
         ofd_hook,
         alt_stack,
         saved_sigmask_override,
+        0,
+    )
+}
+
+/// Like [`deliver_pending_signal_with_options`], also serializing `xsave_ctx_id`'s XSAVE state
+/// into a 64-byte-aligned Linux `_fpstate_64` buffer on the signal stack when supported by the
+/// frame backend.
+#[allow(clippy::too_many_arguments)]
+pub fn deliver_pending_signal_with_xsave<F: VerifiedFrame>(
+    frame: &mut F,
+    procs: &mut ProcessTable,
+    signals: &mut SignalTable,
+    tid: TaskId,
+    alloc: &mut FrameAllocator,
+    ofd_hook: &mut impl OfdRefHook,
+    alt_stack: Option<SigStack>,
+    saved_sigmask_override: Option<u64>,
+    xsave_ctx_id: u64,
+) -> Result<SignalDelivery, Errno> {
+    deliver_signal_inner(
+        frame,
+        procs,
+        signals,
+        tid,
+        None,
+        alloc,
+        ofd_hook,
+        alt_stack,
+        saved_sigmask_override,
+        xsave_ctx_id,
     )
 }
 
@@ -2470,6 +2737,7 @@ fn deliver_signal_inner<F: VerifiedFrame>(
     ofd_hook: &mut impl OfdRefHook,
     alt_stack: Option<SigStack>,
     saved_sigmask_override: Option<u64>,
+    xsave_ctx_id: u64,
 ) -> Result<SignalDelivery, Errno> {
     let (tgid, asid, as_id, sighand, ppid, uid) = {
         let rec = procs.process(tid).ok_or(Errno::ESRCH)?;
@@ -2706,38 +2974,75 @@ fn deliver_signal_inner<F: VerifiedFrame>(
             && alt_stack.is_some_and(|ss| {
                 (ss.ss_flags & SS_DISABLE) == 0 && ss.ss_sp != 0 && ss.ss_size != 0
             });
-        let frame_va_opt = if use_alt_stack {
-            let ss = alt_stack.unwrap();
-            ss.ss_sp.checked_add(ss.ss_size).and_then(|top| {
-                // Place RtSigFrame at top of alt stack, 16-byte aligned with 8-byte return addr.
-                let aligned = top & !0xFu64;
-                let va = aligned.checked_sub(RT_SIGFRAME_SIZE as u64)?;
-                let va = (va & !0xFu64).checked_sub(8)?;
-                if va >= ss.ss_sp && va.checked_add(RT_SIGFRAME_SIZE as u64)? <= top {
-                    Some(va)
-                } else {
-                    None
-                }
-            })
-        } else if already_on_alt {
-            // Nested signal while already on alt stack: verify frame fits inside `[ss_sp, ss_end)`.
-            let ss = alt_stack.unwrap();
-            let ss_end = ss.ss_sp.checked_add(ss.ss_size);
-            match (compute_sigframe_va(saved_regs.rsp), ss_end) {
-                (Some(va), Some(top))
-                    if va >= ss.ss_sp
-                        && va
-                            .checked_add(RT_SIGFRAME_SIZE as u64)
-                            .is_some_and(|end| end <= top) =>
-                {
-                    Some(va)
+        // Read and encode optional XSAVE state if backend exposes per-task XSAVE slots.
+        let fpstate_bytes: Option<Vec<u8>> = if xsave_ctx_id != 0 {
+            let mut raw_xsave = alloc::vec![0u8; FPSTATE_MAX_SIZE];
+            match frame
+                .user_space_mut()
+                .read_task_xsave(xsave_ctx_id, &mut raw_xsave)
+            {
+                Ok(len) if (FPSTATE_MIN_SIZE..=FPSTATE_MAX_SIZE).contains(&len) => {
+                    encode_fpstate_64(&raw_xsave[..len]).ok()
                 }
                 _ => None,
             }
         } else {
-            compute_sigframe_va(saved_regs.rsp)
+            None
         };
-        let Some(frame_va) = frame_va_opt else {
+
+        let compute_frame_and_fp = |top_va: u64, min_va: u64| -> Option<(u64, u64)> {
+            if let Some(ref fpb) = fpstate_bytes {
+                let fp_va = top_va.checked_sub(fpb.len() as u64)? & !(FPSTATE_ALIGN as u64 - 1);
+                if fp_va < min_va || fp_va < PAGE_SIZE {
+                    return None;
+                }
+                let payload_size = (RT_SIGFRAME_SIZE - size_of::<u64>()) as u64;
+                let payload_va = fp_va.checked_sub(payload_size)? & !0xFu64;
+                let va = payload_va.checked_sub(size_of::<u64>() as u64)?;
+                if va >= min_va
+                    && va >= PAGE_SIZE
+                    && validate_user_range(va, RT_SIGFRAME_SIZE).is_ok()
+                    && validate_user_range(fp_va, fpb.len()).is_ok()
+                {
+                    Some((va, fp_va))
+                } else {
+                    None
+                }
+            } else {
+                let payload_size = (RT_SIGFRAME_SIZE - size_of::<u64>()) as u64;
+                let payload_va = top_va.checked_sub(payload_size)? & !0xFu64;
+                let va = payload_va.checked_sub(size_of::<u64>() as u64)?;
+                if va >= min_va
+                    && va >= PAGE_SIZE
+                    && validate_user_range(va, RT_SIGFRAME_SIZE).is_ok()
+                {
+                    Some((va, 0))
+                } else {
+                    None
+                }
+            }
+        };
+
+        let frame_fp_opt = if use_alt_stack {
+            let ss = alt_stack.unwrap();
+            ss.ss_sp
+                .checked_add(ss.ss_size)
+                .and_then(|top| compute_frame_and_fp(top & !0xFu64, ss.ss_sp))
+        } else if already_on_alt {
+            // Nested signal while already on alt stack: verify frame fits inside `[ss_sp, ss_end)`.
+            let ss = alt_stack.unwrap();
+            let ss_end = ss.ss_sp.checked_add(ss.ss_size);
+            match (saved_regs.rsp.checked_sub(RED_ZONE_SIZE), ss_end) {
+                (Some(sp), Some(top)) if sp <= top => compute_frame_and_fp(sp, ss.ss_sp),
+                _ => None,
+            }
+        } else {
+            saved_regs
+                .rsp
+                .checked_sub(RED_ZONE_SIZE)
+                .and_then(|sp| compute_frame_and_fp(sp, PAGE_SIZE))
+        };
+        let Some((frame_va, fpstate_va)) = frame_fp_opt else {
             return terminate_delivery_fault(
                 frame,
                 procs,
@@ -2756,6 +3061,7 @@ fn deliver_signal_inner<F: VerifiedFrame>(
             .unwrap_or(old_mask);
         let mut sigframe =
             RtSigFrame::new(action.sa_restorer, queued.info, &saved_regs, frame_sigmask);
+        sigframe.ucontext.uc_mcontext.fpstate = fpstate_va;
         if let Some(mut ss) = alt_stack {
             if use_alt_stack || already_on_alt {
                 ss.ss_flags |= 1; // SS_ONSTACK
@@ -2765,7 +3071,27 @@ fn deliver_signal_inner<F: VerifiedFrame>(
         let bytes = sigframe.to_le_bytes();
         let copy_res = {
             let (_, vmas, _) = procs.addr_space_mut(as_id).ok_or(Errno::EINVAL)?;
-            write_user_bytes_with_cow(frame.user_space_mut(), alloc, vmas, asid, frame_va, &bytes)
+            let mut r = write_user_bytes_with_cow(
+                frame.user_space_mut(),
+                alloc,
+                vmas,
+                asid,
+                frame_va,
+                &bytes,
+            );
+            if r.is_ok() {
+                if let Some(ref fpb) = fpstate_bytes {
+                    r = write_user_bytes_with_cow(
+                        frame.user_space_mut(),
+                        alloc,
+                        vmas,
+                        asid,
+                        fpstate_va,
+                        fpb,
+                    );
+                }
+            }
+            r
         };
         if let Err(err) = copy_res {
             return terminate_delivery_fault(
@@ -2842,18 +3168,6 @@ fn terminate_delivery_fault<F: VerifiedFrame>(
         reason,
         exit_outcome,
     })
-}
-
-/// Computes an aligned `frame_va` below `old_rsp - RED_ZONE_SIZE` such that `frame_va % 16 == 8`.
-fn compute_sigframe_va(old_rsp: u64) -> Option<u64> {
-    let sp = old_rsp.checked_sub(RED_ZONE_SIZE)?;
-    let payload_size = (RT_SIGFRAME_SIZE - size_of::<u64>()) as u64;
-    let payload_va = sp.checked_sub(payload_size)? & !0xFu64;
-    let frame_va = payload_va.checked_sub(size_of::<u64>() as u64)?;
-    if frame_va < PAGE_SIZE || validate_user_range(frame_va, RT_SIGFRAME_SIZE).is_err() {
-        return None;
-    }
-    Some(frame_va)
 }
 
 fn notify_parent_sigchld(
@@ -5253,5 +5567,182 @@ mod tests {
         assert!(!env.signals.is_group_stopped(init));
         assert!(init_cont.wake_tids.contains(&init));
         assert_eq!(env.procs.task(init).unwrap().state, TaskState::Runnable);
+    }
+
+    #[test]
+    fn fpstate_round_trip_preserves_xmm_ymm_and_rejects_corrupt_pointers() {
+        let mut env = TestEnv::new();
+        let init = env.add_process(1, 1, 1, Credentials::default());
+        let asid = env.procs.task(init).unwrap().asid();
+        let ctx_id = 7u64;
+
+        // Register SIGUSR1 handler with SA_RESTORER.
+        let sighand = env.procs.process(init).unwrap().sighand;
+        env.signals
+            .set_action(
+                sighand,
+                SIGUSR1,
+                SigAction {
+                    sa_handler: HANDLER_VA,
+                    sa_flags: SA_RESTORER,
+                    sa_restorer: RESTORER_VA,
+                    sa_mask: SigSet::EMPTY,
+                },
+            )
+            .unwrap();
+
+        // Seed task XSAVE slot (AVX 832-byte layout) with distinctive XMM0, YMM0 upper, and MXCSR.
+        let mut orig_xsave = alloc::vec![0u8; 832];
+        orig_xsave[0..2].copy_from_slice(&DEFAULT_FCW.to_le_bytes());
+        let custom_mxcsr: u32 = 0x1f80 | 0x20; // PE sticky bit set
+        orig_xsave[FXSAVE_MXCSR_OFFSET..FXSAVE_MXCSR_OFFSET + 4]
+            .copy_from_slice(&custom_mxcsr.to_le_bytes());
+        orig_xsave[FXSAVE_MXCSR_MASK_OFFSET..FXSAVE_MXCSR_MASK_OFFSET + 4]
+            .copy_from_slice(&0xffffu32.to_le_bytes());
+        // XMM0 sits at offset 160 in FXSAVE area.
+        let xmm0 = [
+            0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x01,
+        ];
+        orig_xsave[160..176].copy_from_slice(&xmm0);
+        // XSAVE header xstate_bv = X87 | SSE | AVX (0x7).
+        orig_xsave[FPSTATE_XSAVE_HEADER_OFFSET..FPSTATE_XSAVE_HEADER_OFFSET + 8]
+            .copy_from_slice(&0x7u64.to_le_bytes());
+        // YMM0_H sits at offset 576 in standard AVX layout.
+        let ymm0_hi = [0xa5u8; 16];
+        orig_xsave[576..592].copy_from_slice(&ymm0_hi);
+        env.frame
+            .user_space_mut()
+            .write_task_xsave(ctx_id, &orig_xsave)
+            .unwrap();
+
+        // Deliver SIGUSR1 with XSAVE context.
+        send_signal_task(
+            &mut env.procs,
+            &mut env.signals,
+            init,
+            SIGUSR1,
+            SigInfo::for_fault(SIGUSR1, SI_USER, 0),
+        )
+        .unwrap();
+        let frame_va = match deliver_pending_signal_with_xsave(
+            &mut env.frame,
+            &mut env.procs,
+            &mut env.signals,
+            init,
+            &mut env.alloc,
+            &mut NoopOfdRefHook,
+            None,
+            None,
+            ctx_id,
+        )
+        .unwrap()
+        {
+            SignalDelivery::HandlerInvoked { frame_va, .. } => frame_va,
+            other => panic!("expected HandlerInvoked, got {other:?}"),
+        };
+
+        // Inspect serialized frame and fpstate alignment/magic.
+        let mut raw_frame = [0u8; RT_SIGFRAME_SIZE];
+        env.frame
+            .user_space()
+            .copy_from_user(asid, frame_va, &mut raw_frame)
+            .unwrap();
+        let sf = RtSigFrame::from_le_bytes(&raw_frame);
+        let fp_va = sf.ucontext.uc_mcontext.fpstate;
+        assert_ne!(fp_va, 0);
+        assert_eq!(fp_va & (FPSTATE_ALIGN as u64 - 1), 0);
+
+        let mut fp_raw = alloc::vec![0u8; 832 + 4];
+        env.frame
+            .user_space()
+            .copy_from_user(asid, fp_va, &mut fp_raw)
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(
+                fp_raw[FPSTATE_SW_RESERVED_OFFSET..FPSTATE_SW_RESERVED_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            FP_XSTATE_MAGIC1
+        );
+        assert_eq!(
+            u32::from_le_bytes(fp_raw[832..836].try_into().unwrap()),
+            FP_XSTATE_MAGIC2
+        );
+
+        // Clobber live XSAVE slot to simulate signal handler modifying XMM/YMM/MXCSR.
+        let mut clobbered = orig_xsave.clone();
+        clobbered[160..176].fill(0xde);
+        clobbered[576..592].fill(0xad);
+        clobbered[FXSAVE_MXCSR_OFFSET..FXSAVE_MXCSR_OFFSET + 4]
+            .copy_from_slice(&DEFAULT_MXCSR.to_le_bytes());
+        env.frame
+            .user_space_mut()
+            .write_task_xsave(ctx_id, &clobbered)
+            .unwrap();
+
+        // Simulate ret-to-restorer advancing RSP by 8 before sys_rt_sigreturn.
+        env.procs.task_mut(init).unwrap().regs.rsp = frame_va + 8;
+
+        // First verify corrupt fpstate rejections (without mutating live state).
+        // 1. Unaligned pointer.
+        let mut bad_sf = sf;
+        bad_sf.ucontext.uc_mcontext.fpstate = fp_va + 8;
+        env.frame
+            .user_space_mut()
+            .copy_to_user(asid, frame_va, &bad_sf.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            sys_rt_sigreturn_with_xsave(&mut env.frame, &mut env.procs, init, ctx_id),
+            Err(SigreturnError::BadFrame(
+                SignalFaultReason::InvalidRestoredContext
+            ))
+        );
+
+        // 2. Out-of-bounds kernel pointer.
+        bad_sf.ucontext.uc_mcontext.fpstate = 0xffff_8000_0000_0000;
+        env.frame
+            .user_space_mut()
+            .copy_to_user(asid, frame_va, &bad_sf.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            sys_rt_sigreturn_with_xsave(&mut env.frame, &mut env.procs, init, ctx_id),
+            Err(SigreturnError::BadFrame(
+                SignalFaultReason::InvalidRestoredContext
+            ))
+        );
+
+        // 3. Corrupt magic2.
+        env.frame
+            .user_space_mut()
+            .copy_to_user(asid, frame_va, &raw_frame)
+            .unwrap();
+        env.frame
+            .user_space_mut()
+            .copy_to_user(asid, fp_va + 832, &0xdead_beefu32.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            sys_rt_sigreturn_with_xsave(&mut env.frame, &mut env.procs, init, ctx_id),
+            Err(SigreturnError::BadFrame(
+                SignalFaultReason::InvalidRestoredContext
+            ))
+        );
+
+        // Restore valid magic2 and perform real round-trip sigreturn.
+        env.frame
+            .user_space_mut()
+            .copy_to_user(asid, fp_va + 832, &FP_XSTATE_MAGIC2.to_le_bytes())
+            .unwrap();
+        sys_rt_sigreturn_with_xsave(&mut env.frame, &mut env.procs, init, ctx_id).unwrap();
+
+        let mut restored = alloc::vec![0u8; 832];
+        let n = env
+            .frame
+            .user_space_mut()
+            .read_task_xsave(ctx_id, &mut restored)
+            .unwrap();
+        assert_eq!(n, 832);
+        assert_eq!(restored, orig_xsave);
     }
 }

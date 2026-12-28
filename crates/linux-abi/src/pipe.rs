@@ -22,6 +22,9 @@ pub const DEFAULT_PIPE_CAPACITY: usize = 65_536;
 /// POSIX/Linux atomic pipe write threshold (`4_096` bytes).
 pub const PIPE_BUF: usize = 4_096;
 
+/// Global upper bound on total ring-buffer bytes allocated across all live pipes (8 MiB).
+pub const MAX_TOTAL_PIPE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Bitmask of valid flags accepted by `pipe2`.
 pub const PIPE_VALID_FLAGS: u32 = O_CLOEXEC | O_NONBLOCK | O_DIRECT;
 
@@ -143,8 +146,11 @@ impl Pipe {
         if capacity == 0 {
             return Err(Errno::EINVAL);
         }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(capacity).map_err(|_| Errno::ENOMEM)?;
+        buf.resize(capacity, 0u8);
         Ok(Self {
-            buf: vec![0u8; capacity],
+            buf,
             head: 0,
             len: 0,
             direct,
@@ -584,6 +590,7 @@ pub struct PipeTable {
     object_ids: ObjectIdAlloc,
     queue_ids: WaitQueueIdAlloc,
     default_capacity: usize,
+    total_bytes: usize,
 }
 
 impl Default for PipeTable {
@@ -600,6 +607,7 @@ impl PipeTable {
             object_ids: ObjectIdAlloc::new(),
             queue_ids: WaitQueueIdAlloc::for_kind(WaitQueueKind::Pipe),
             default_capacity: DEFAULT_PIPE_CAPACITY,
+            total_bytes: 0,
         }
     }
 
@@ -613,6 +621,7 @@ impl PipeTable {
             object_ids: ObjectIdAlloc::new(),
             queue_ids: WaitQueueIdAlloc::for_kind(WaitQueueKind::Pipe),
             default_capacity,
+            total_bytes: 0,
         })
     }
 
@@ -632,7 +641,13 @@ impl PipeTable {
             object_ids: ObjectIdAlloc::starting_at(object_start),
             queue_ids: WaitQueueIdAlloc::for_kind_starting_at(WaitQueueKind::Pipe, queue_start),
             default_capacity,
+            total_bytes: 0,
         })
+    }
+
+    /// Returns the total ring-buffer bytes currently allocated across all live pipes.
+    pub const fn total_allocated_bytes(&self) -> usize {
+        self.total_bytes
     }
 
     /// Returns the number of live pipes still referenced by at least one open end.
@@ -716,6 +731,11 @@ impl PipeTable {
             return Err(Errno::EEXIST);
         }
         let direct = parsed.contains(OpenFlags::DIRECT);
+        let new_total = self
+            .total_bytes
+            .checked_add(capacity)
+            .filter(|&t| t <= MAX_TOTAL_PIPE_BYTES)
+            .ok_or(Errno::ENOMEM)?;
         let pipe = Pipe::with_capacity(capacity, read_qid, write_qid, direct)?;
 
         let fd_flags = if parsed.contains(OpenFlags::CLOEXEC) {
@@ -736,6 +756,7 @@ impl PipeTable {
             }
         };
 
+        self.total_bytes = new_total;
         self.pipes.insert(id, pipe);
         Ok([rfd, wfd])
     }
@@ -807,7 +828,9 @@ impl PipeTable {
             pipe.is_dead()
         };
         if remove {
-            self.pipes.remove(&id);
+            if let Some(removed) = self.pipes.remove(&id) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.capacity());
+            }
         }
         woke_any.then_some(summary)
     }
@@ -1463,5 +1486,45 @@ mod tests {
             pipes.read_fd_for_task(&fds, r3, &mut buf, &mut sched),
             Err(Errno::EAGAIN)
         );
+    }
+
+    #[test]
+    fn pipe_table_enforces_max_total_pipe_bytes() {
+        let mut fds = FDTable::new(crate::fd_table::DEFAULT_MAX_FDS);
+        let mut pipes = PipeTable::new();
+        let mut sched = Scheduler::new(crate::scheduler::DEFAULT_QUANTUM_NS);
+        let cap = MAX_TOTAL_PIPE_BYTES / 2;
+
+        let [r1, w1] = pipes
+            .pipe2_with_capacity(&mut fds, ObjectId::new(1), cap, 0)
+            .unwrap();
+        let [r2, w2] = pipes
+            .pipe2_with_capacity(&mut fds, ObjectId::new(2), cap, 0)
+            .unwrap();
+        assert_eq!(pipes.total_allocated_bytes(), MAX_TOTAL_PIPE_BYTES);
+
+        // One more byte exceeds MAX_TOTAL_PIPE_BYTES -> ENOMEM.
+        assert_eq!(
+            pipes.pipe2_with_capacity(&mut fds, ObjectId::new(3), 1, 0),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(pipes.total_allocated_bytes(), MAX_TOTAL_PIPE_BYTES);
+
+        // Closing both ends of pipe 1 releases its capacity.
+        let _ = pipes.close_fd(&mut fds, r1, &mut sched).unwrap();
+        assert_eq!(pipes.total_allocated_bytes(), MAX_TOTAL_PIPE_BYTES);
+        let _ = pipes.close_fd(&mut fds, w1, &mut sched).unwrap();
+        assert_eq!(pipes.total_allocated_bytes(), cap);
+
+        // New pipe fits again cleanly.
+        let [r3, w3] = pipes
+            .pipe2_with_capacity(&mut fds, ObjectId::new(3), cap, 0)
+            .unwrap();
+        assert_eq!(pipes.total_allocated_bytes(), MAX_TOTAL_PIPE_BYTES);
+        let _ = pipes.close_fd(&mut fds, r2, &mut sched).unwrap();
+        let _ = pipes.close_fd(&mut fds, w2, &mut sched).unwrap();
+        let _ = pipes.close_fd(&mut fds, r3, &mut sched).unwrap();
+        let _ = pipes.close_fd(&mut fds, w3, &mut sched).unwrap();
+        assert_eq!(pipes.total_allocated_bytes(), 0);
     }
 }

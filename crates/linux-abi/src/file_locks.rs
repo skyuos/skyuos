@@ -188,6 +188,7 @@ pub fn flock_from_conflict(entry: FileLockEntry) -> FlockArg {
 struct LockWaiter {
     tid: TaskId,
     handle: ObjHandle,
+    req: Option<FileLockEntry>,
 }
 
 /// Per-agent table of active advisory file locks and blocked lock waiters.
@@ -576,14 +577,99 @@ impl FileLockTable {
 
     /// Registers `tid` as waiting for a lock release on `handle`.
     pub fn add_waiter(&mut self, tid: TaskId, handle: ObjHandle) -> Result<(), Errno> {
-        if self.waiters.iter().any(|w| w.tid == tid) {
+        self.add_waiter_inner(tid, handle, None)
+    }
+
+    /// Registers `tid` as waiting for `req` on `handle`, recording the request so POSIX
+    /// `F_SETLKW` deadlock detection can traverse the wait-for graph.
+    pub fn add_waiter_for_lock(
+        &mut self,
+        tid: TaskId,
+        handle: ObjHandle,
+        req: FileLockEntry,
+    ) -> Result<(), Errno> {
+        self.add_waiter_inner(tid, handle, Some(req))
+    }
+
+    fn add_waiter_inner(
+        &mut self,
+        tid: TaskId,
+        handle: ObjHandle,
+        req: Option<FileLockEntry>,
+    ) -> Result<(), Errno> {
+        if let Some(existing) = self.waiters.iter_mut().find(|w| w.tid == tid) {
+            existing.handle = handle;
+            existing.req = req;
             return Ok(());
         }
         if self.waiters.len() >= MAX_LOCK_WAITERS || self.waiters.try_reserve(1).is_err() {
             return Err(Errno::ENOLCK);
         }
-        self.waiters.push(LockWaiter { tid, handle });
+        self.waiters.push(LockWaiter { tid, handle, req });
         Ok(())
+    }
+
+    /// Returns `true` if blocking `req` (for POSIX [`LockOwner::Pid`]) on `handle` would form a
+    /// wait-for cycle with existing blocked POSIX lock waiters.
+    ///
+    /// Traversal is strictly bounded by [`MAX_LOCK_WAITERS`] with visited tracking.
+    pub fn would_deadlock(&self, handle: ObjHandle, req: &FileLockEntry) -> bool {
+        if req.is_flock {
+            return false;
+        }
+        let LockOwner::Pid(waiter_pid) = req.owner else {
+            return false;
+        };
+        let mut queue: Vec<TaskId> = Vec::new();
+        let mut visited: Vec<TaskId> = Vec::new();
+        let push_holders = |h: ObjHandle,
+                            probe: &FileLockEntry,
+                            q: &mut Vec<TaskId>,
+                            vis: &mut Vec<TaskId>|
+         -> bool {
+            let Some(entries) = self.locks.get(&h) else {
+                return false;
+            };
+            for existing in entries {
+                if !existing.conflicts_with(probe) {
+                    continue;
+                }
+                if let LockOwner::Pid(holder_pid) = existing.owner {
+                    if holder_pid == waiter_pid {
+                        return true;
+                    }
+                    if vis.len() < MAX_LOCK_WAITERS && !vis.contains(&holder_pid) {
+                        vis.push(holder_pid);
+                        q.push(holder_pid);
+                    }
+                }
+            }
+            false
+        };
+        if push_holders(handle, req, &mut queue, &mut visited) {
+            return true;
+        }
+        let mut steps = 0usize;
+        while let Some(cur_pid) = queue.pop() {
+            if steps >= MAX_LOCK_WAITERS {
+                break;
+            }
+            steps += 1;
+            for w in &self.waiters {
+                let Some(w_req) = w.req else {
+                    continue;
+                };
+                if w_req.is_flock {
+                    continue;
+                }
+                if w_req.owner == LockOwner::Pid(cur_pid)
+                    && push_holders(w.handle, &w_req, &mut queue, &mut visited)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Removes `tid` from the lock wait queue (e.g. on signal interrupt or exit).
@@ -603,5 +689,87 @@ impl FileLockTable {
         }
         self.waiters = keep;
         woken
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pid(n: u32) -> TaskId {
+        TaskId::new(n).unwrap()
+    }
+
+    fn posix_ex(owner: TaskId) -> FileLockEntry {
+        FileLockEntry {
+            owner: LockOwner::Pid(owner),
+            exclusive: true,
+            start: 0,
+            end: 9,
+            is_flock: false,
+        }
+    }
+
+    #[test]
+    fn deadlock_detection_abba_two_process() {
+        let mut tbl = FileLockTable::new();
+        let h_a = ObjHandle::new(snapfs_core::ObjectId::new(1), 1);
+        let h_b = ObjHandle::new(snapfs_core::ObjectId::new(2), 1);
+        let p1 = pid(1);
+        let p2 = pid(2);
+
+        tbl.try_set_lock(h_a, posix_ex(p1)).unwrap();
+        tbl.try_set_lock(h_b, posix_ex(p2)).unwrap();
+
+        // p1 tries to lock B (held by p2) -> no cycle yet, block p1.
+        let p1_want_b = posix_ex(p1);
+        assert!(tbl.try_set_lock(h_b, p1_want_b).is_err());
+        assert!(!tbl.would_deadlock(h_b, &p1_want_b));
+        tbl.add_waiter_for_lock(p1, h_b, p1_want_b).unwrap();
+
+        // p2 tries to lock A (held by p1, who waits on B held by p2) -> EDEADLK!
+        let p2_want_a = posix_ex(p2);
+        assert!(tbl.try_set_lock(h_a, p2_want_a).is_err());
+        assert!(tbl.would_deadlock(h_a, &p2_want_a));
+        // Table remains intact (no waiter added for p2).
+        assert_eq!(tbl.waiter_count(), 1);
+    }
+
+    #[test]
+    fn deadlock_detection_three_process_cycle() {
+        let mut tbl = FileLockTable::new();
+        let h_a = ObjHandle::new(snapfs_core::ObjectId::new(1), 1);
+        let h_b = ObjHandle::new(snapfs_core::ObjectId::new(2), 1);
+        let h_c = ObjHandle::new(snapfs_core::ObjectId::new(3), 1);
+        let p1 = pid(1);
+        let p2 = pid(2);
+        let p3 = pid(3);
+
+        tbl.try_set_lock(h_a, posix_ex(p1)).unwrap();
+        tbl.try_set_lock(h_b, posix_ex(p2)).unwrap();
+        tbl.try_set_lock(h_c, posix_ex(p3)).unwrap();
+
+        // p1 waits on B (held by p2).
+        let p1_want_b = posix_ex(p1);
+        assert!(!tbl.would_deadlock(h_b, &p1_want_b));
+        tbl.add_waiter_for_lock(p1, h_b, p1_want_b).unwrap();
+
+        // p2 waits on C (held by p3).
+        let p2_want_c = posix_ex(p2);
+        assert!(!tbl.would_deadlock(h_c, &p2_want_c));
+        tbl.add_waiter_for_lock(p2, h_c, p2_want_c).unwrap();
+
+        // p3 tries to lock A (held by p1 -> p2 -> p3) -> cycle!
+        let p3_want_a = posix_ex(p3);
+        assert!(tbl.would_deadlock(h_a, &p3_want_a));
+
+        // Unrelated p4 waiting on A is NOT in a cycle.
+        let p4 = pid(4);
+        let p4_want_a = posix_ex(p4);
+        assert!(!tbl.would_deadlock(h_a, &p4_want_a));
+
+        // Unlocking B breaks the cycle once p1 is woken/removed.
+        tbl.remove_waiter(p1);
+        assert!(!tbl.would_deadlock(h_a, &p3_want_a));
     }
 }

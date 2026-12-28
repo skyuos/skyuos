@@ -1078,6 +1078,47 @@ impl ProcessTable {
         }
     }
 
+    /// Terminates and removes all sibling threads in `caller_tid`'s thread group during a
+    /// successful multithreaded `execve`, releasing their `addr_space`, `fd_table`, and `sighand`
+    /// references while keeping `caller_tid` and the thread group itself alive.
+    ///
+    /// Works whether `caller_tid` is the thread-group leader (`tid == tgid`) or a non-leader
+    /// thread (`tid != tgid`). Returns the list of terminated sibling TIDs so the caller can
+    /// remove them from the scheduler, pending syscalls, wait queues, rseq, and XSAVE slots.
+    pub fn exec_de_thread<S: VmSpaceOps>(
+        &mut self,
+        space: &mut S,
+        alloc: &mut FrameAllocator,
+        caller_tid: TaskId,
+        ofd_hook: &mut impl OfdRefHook,
+    ) -> Result<Vec<TaskId>, Errno> {
+        let tgid = self.tasks.get(&caller_tid).ok_or(Errno::ESRCH)?.task.tgid;
+        let siblings: Vec<TaskId> = match self.thread_groups.get(&tgid) {
+            Some(tg) => tg
+                .threads
+                .iter()
+                .copied()
+                .filter(|&t| t != caller_tid)
+                .collect(),
+            None => return Ok(Vec::new()),
+        };
+        if siblings.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(tg) = self.thread_groups.get_mut(&tgid) {
+            tg.threads.clear();
+            tg.threads.insert(caller_tid);
+        }
+        for sib in &siblings {
+            if let Some(rec) = self.tasks.remove(sib) {
+                let _ = self.release_addr_space(space, alloc, rec.addr_space, false);
+                let _ = self.release_fd_table(rec.fd_table, ofd_hook);
+                self.release_sighand(rec.sighand);
+            }
+        }
+        Ok(siblings)
+    }
+
     /// Returns `(&FDTable, refcount)` for `id`.
     pub fn fd_table(&self, id: FdTableId) -> Option<(&FDTable<OfdKind>, usize)> {
         self.fd_tables

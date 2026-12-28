@@ -293,6 +293,39 @@ impl EpollSource for EventFdTable {
     }
 }
 
+impl EpollSource for crate::timerfd::TimerFdTable {
+    fn owns_kind(&self, kind: OfdKind) -> bool {
+        matches!(kind, OfdKind::TimerFd(id) if self.get(id).is_some())
+    }
+
+    fn readiness_for_fd(&self, fds: &FDTable, fd: i32) -> Result<PollEvents, Errno> {
+        crate::timerfd::TimerFdTable::readiness_for_fd(self, fds, fd)
+    }
+
+    fn attach_watcher(
+        &mut self,
+        fds: &FDTable,
+        fd: i32,
+        watcher_id: WatcherId,
+        interest: PollEvents,
+    ) -> Result<WaitQueueId, Errno> {
+        crate::timerfd::TimerFdTable::attach_watcher(self, fds, fd, watcher_id, interest)
+    }
+
+    fn detach_watcher(
+        &mut self,
+        fds: &FDTable,
+        fd: i32,
+        watcher_id: WatcherId,
+    ) -> Result<bool, Errno> {
+        crate::timerfd::TimerFdTable::detach_watcher(self, fds, fd, watcher_id)
+    }
+
+    fn detach_watcher_by_queue(&mut self, queue_id: WaitQueueId, watcher_id: WatcherId) -> bool {
+        crate::timerfd::TimerFdTable::detach_watcher_by_queue(self, queue_id, watcher_id)
+    }
+}
+
 impl<A: EpollSource + ?Sized, B: EpollSource + ?Sized> EpollSource for (&mut A, &mut B) {
     fn owns_kind(&self, kind: OfdKind) -> bool {
         self.0.owns_kind(kind) || self.1.owns_kind(kind)

@@ -29,6 +29,7 @@ pub mod signals;
 pub mod socket_syscalls;
 pub mod syscall;
 pub mod task;
+pub mod timerfd;
 pub mod user_copy;
 pub mod vm_mappings;
 pub mod wait_queue;
@@ -99,9 +100,9 @@ pub use futex_rseq::{
     read_user_timespec, read_user_u32, read_user_u64, release_clear_child_tid,
     release_clear_child_tid_with_cow, rseq_preempt_abort_if_in_cs,
     rseq_preempt_abort_if_in_cs_with_cow, sys_arch_prctl, sys_arch_prctl_with_cow, sys_futex,
-    sys_futex_with_resolver, sys_get_robust_list, sys_get_robust_list_from_table,
-    sys_get_robust_list_with_cow, sys_rseq, sys_rseq_with_cow, sys_set_robust_list,
-    sys_set_tid_address, validate_futex_addr, wake_cleared_child_tids,
+    sys_futex_with_key_resolver, sys_futex_with_resolver, sys_get_robust_list,
+    sys_get_robust_list_from_table, sys_get_robust_list_with_cow, sys_rseq, sys_rseq_with_cow,
+    sys_set_robust_list, sys_set_tid_address, validate_futex_addr, wake_cleared_child_tids,
     wake_cleared_child_tids_with_resolver, walk_robust_list_on_exit,
     walk_robust_list_on_exit_with_cow, walk_robust_list_on_exit_with_resolver, write_user_u32,
     write_user_u64, FutexKey, FutexTable, FutexWaitOutcome, FutexWaiter, RobustList,
@@ -135,12 +136,13 @@ pub use misc_syscalls::{
     SYSINFO_SIZE, S_IFCHR, UTSNAME_FIELD_LEN, UTSNAME_SIZE,
 };
 pub use page_fault::{
-    resolve_page_fault, PageFaultErrorCode, PageFaultOutcome, SingleSpaceFaultHandler,
-    PF_ERR_INSTR_FETCH, PF_ERR_PRESENT, PF_ERR_RESERVED, PF_ERR_USER, PF_ERR_WRITE,
+    resolve_page_fault, resolve_page_fault_with_rip, PageFaultErrorCode, PageFaultOutcome,
+    SingleSpaceFaultHandler, PF_ERR_INSTR_FETCH, PF_ERR_PRESENT, PF_ERR_RESERVED, PF_ERR_USER,
+    PF_ERR_WRITE,
 };
 pub use pipe::{
-    validate_pipe_flags, Pipe, PipeTable, PipeWriteError, DEFAULT_PIPE_CAPACITY, PIPE_BUF,
-    PIPE_VALID_FLAGS,
+    validate_pipe_flags, Pipe, PipeTable, PipeWriteError, DEFAULT_PIPE_CAPACITY,
+    MAX_TOTAL_PIPE_BYTES, PIPE_BUF, PIPE_VALID_FLAGS,
 };
 pub use process::{
     copy_clone_args_from_user, init_pid, w_exitcode, w_termsig, wcoredump, wexitstatus, wifexited,
@@ -175,14 +177,19 @@ pub use scheduler::{
     NSEC_PER_SEC,
 };
 pub use signals::{
-    default_action, deliver_pending_signal, deliver_pending_signal_with_options, force_signal,
-    is_rt_signal, is_uncatchable_signal, is_valid_signal, kill, kill_with_outcome, rt_sigaction,
-    rt_sigprocmask, sanitize_user_rflags, send_signal_group, send_signal_task,
-    should_auto_reap_child, sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn,
-    sys_rt_sigreturn_or_kill, tgkill, tgkill_with_outcome, DefaultAction, PendingSignals,
-    QueuedSignal, RtSigFrame, SigAction, SigContext, SigFlags, SigInfo, SigSet, SigStack,
-    SignalDelivery, SignalDispositions, SignalFaultReason, SignalSendOutcome, SignalTable,
-    SigreturnError, UContext, CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED,
+    decode_fpstate_64, default_action, deliver_pending_signal, deliver_pending_signal_with_options,
+    deliver_pending_signal_with_xsave, encode_fpstate_64, force_signal, is_rt_signal,
+    is_uncatchable_signal, is_valid_signal, kill, kill_with_outcome, rt_sigaction, rt_sigprocmask,
+    sanitize_user_rflags, send_signal_group, send_signal_task, should_auto_reap_child,
+    sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn, sys_rt_sigreturn_or_kill,
+    sys_rt_sigreturn_or_kill_with_xsave, sys_rt_sigreturn_with_xsave, tgkill, tgkill_with_outcome,
+    validate_fpstate_mxcsr, DefaultAction, PendingSignals, QueuedSignal, RtSigFrame, SigAction,
+    SigContext, SigFlags, SigInfo, SigSet, SigStack, SignalDelivery, SignalDispositions,
+    SignalFaultReason, SignalSendOutcome, SignalTable, SigreturnError, UContext, CLD_CONTINUED,
+    CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, DEFAULT_FCW, DEFAULT_MXCSR,
+    FALLBACK_MXCSR_MASK, FPSTATE_ALIGN, FPSTATE_FXSAVE_SIZE, FPSTATE_MAX_SIZE, FPSTATE_MIN_SIZE,
+    FPSTATE_SW_RESERVED_OFFSET, FPSTATE_XSAVE_HEADER_OFFSET, FPSTATE_XSAVE_HEADER_SIZE,
+    FP_XSTATE_MAGIC1, FP_XSTATE_MAGIC2, FXSAVE_MXCSR_MASK_OFFSET, FXSAVE_MXCSR_OFFSET,
     MAX_RT_SIGNALS_PER_TASK, RED_ZONE_SIZE, RT_SIGFRAME_MAGIC, RT_SIGFRAME_SIGINFO_OFFSET,
     RT_SIGFRAME_SIZE, RT_SIGFRAME_UCONTEXT_OFFSET, SA_NOCLDSTOP, SA_NOCLDWAIT, SA_NODEFER,
     SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SA_SIGINFO, SIGABRT, SIGACTION_SIZE,
@@ -207,11 +214,19 @@ pub use socket_syscalls::{
 };
 pub use syscall::*;
 pub use task::{is_valid_user_asid, Task, TaskId, TaskState};
+pub use timerfd::{
+    validate_timerfd_clock, ITimerSpec, TimerFd, TimerFdFlags, TimerFdTable, CLOCK_BOOTTIME,
+    ITIMERSPEC_SIZE, MAX_TIMERFDS, TFD_CLOEXEC, TFD_CREATE_VALID_FLAGS, TFD_NONBLOCK,
+    TFD_SETTIME_VALID_FLAGS, TFD_TIMER_ABSTIME, TIMERFD_VALUE_SIZE,
+};
 pub use user_copy::{
     copy_cstr_from_user, copy_from_user_chunked, copy_to_user_chunked, validate_user_range,
     PREEMPT_COPY_CHUNK,
 };
-pub use vm_mappings::{MmapFlags, PageSlot, VmMapSet, VmMapping, DEFAULT_MMAP_BASE, USER_MMAP_MIN};
+pub use vm_mappings::{
+    MmapFlags, PageSlot, RwxPageMode, VmMapSet, VmMapping, DEFAULT_MMAP_BASE, MAX_VMAS_PER_AS,
+    USER_MMAP_MIN,
+};
 pub use wait_queue::{
     IoResult, IpcIdAlloc, NoopReadinessHook, ObjectIdAlloc, PollEvents, ReadinessHook,
     ReadyNotification, ReadyWatcher, WaitQueue, WaitQueueId, WaitQueueIdAlloc, WaitQueueKind,

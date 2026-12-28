@@ -57,9 +57,9 @@ use crate::file_syscalls::{
 use crate::frame_alloc::FrameAllocator;
 use crate::futex_rseq::{
     read_user_timespec, read_user_u64, rseq_preempt_abort_if_in_cs_with_cow,
-    sys_arch_prctl_with_cow, sys_futex_with_resolver, sys_get_robust_list_with_cow,
+    sys_arch_prctl_with_cow, sys_futex_with_key_resolver, sys_get_robust_list_with_cow,
     sys_rseq_with_cow, sys_set_robust_list, sys_set_tid_address, wake_cleared_child_tids,
-    walk_robust_list_on_exit_with_cow, FutexTable, RseqTable, SYS_GET_ROBUST_LIST,
+    walk_robust_list_on_exit_with_cow, FutexKey, FutexTable, RseqTable, SYS_GET_ROBUST_LIST,
     SYS_SET_ROBUST_LIST,
 };
 use crate::local_socket::NoNicSocketOps;
@@ -70,7 +70,7 @@ use crate::misc_syscalls::{
     sys_sysinfo, sys_umask, sys_uname, EntropyError, EntropyIoOutcome, EntropyMode, EntropySource,
     MiscProcessState, ProcSnapshot, PseudoFs, PseudoPathMatch, UtsName,
 };
-use crate::page_fault::{resolve_page_fault, PageFaultOutcome};
+use crate::page_fault::{resolve_page_fault, resolve_page_fault_with_rip, PageFaultOutcome};
 use crate::pipe::PipeTable;
 use crate::process::{
     copy_clone_args_from_user, ensure_user_writable_with_cow, init_pid, AddrSpaceId, CloneArgs,
@@ -92,9 +92,9 @@ use crate::scheduler::{
     DEFAULT_QUANTUM_NS, NSEC_PER_SEC,
 };
 use crate::signals::{
-    deliver_pending_signal_with_options, kill_with_outcome, sys_rt_sigaction, sys_rt_sigprocmask,
-    sys_rt_sigreturn_or_kill, tgkill_with_outcome, SignalDelivery, SignalSendOutcome, SignalTable,
-    SIGBUS, SIGSET_SIZE,
+    deliver_pending_signal_with_xsave, kill_with_outcome, sys_rt_sigaction, sys_rt_sigprocmask,
+    sys_rt_sigreturn_or_kill_with_xsave, tgkill_with_outcome, SignalDelivery, SignalSendOutcome,
+    SignalTable, SIGBUS, SIGSET_SIZE,
 };
 use crate::socket_syscalls::{
     BoxedSocketStack, MsgHdr, SockAddrIn, SocketOpOutcome, SocketPollOps, SocketTable, MAX_MSG_IOV,
@@ -119,11 +119,12 @@ use crate::syscall::{
     SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK,
     SYS_RT_SIGRETURN, SYS_SCHED_GETAFFINITY, SYS_SCHED_YIELD, SYS_SELECT, SYS_SENDMSG, SYS_SENDTO,
     SYS_SETRLIMIT, SYS_SETSID, SYS_SETSOCKOPT, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SIGALTSTACK,
-    SYS_SOCKET, SYS_SOCKETPAIR, SYS_STATX, SYS_SYSINFO, SYS_TGKILL, SYS_TRUNCATE, SYS_UMASK,
-    SYS_UNAME, SYS_UNLINK, SYS_UNLINKAT, SYS_UTIMENSAT, SYS_VFORK, SYS_WAIT4, SYS_WRITE,
-    SYS_WRITEV,
+    SYS_SOCKET, SYS_SOCKETPAIR, SYS_STATX, SYS_SYSINFO, SYS_TGKILL, SYS_TIMERFD_CREATE,
+    SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TRUNCATE, SYS_UMASK, SYS_UNAME, SYS_UNLINK,
+    SYS_UNLINKAT, SYS_UTIMENSAT, SYS_VFORK, SYS_WAIT4, SYS_WRITE, SYS_WRITEV,
 };
 use crate::task::{Task, TaskId, TaskState};
+use crate::timerfd::{ITimerSpec, TimerFdTable, ITIMERSPEC_SIZE};
 use crate::user_copy::{
     copy_cstr_from_user, copy_from_user_chunked, copy_to_user_chunked, validate_user_range,
 };
@@ -610,6 +611,10 @@ enum PendingSyscall {
         fd: i32,
         buf_va: u64,
     },
+    TimerFdRead {
+        fd: i32,
+        buf_va: u64,
+    },
     Wait4 {
         pid: i32,
         wstatus_ptr: u64,
@@ -684,6 +689,7 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     signals: SignalTable,
     pipes: PipeTable,
     eventfds: EventFdTable,
+    timerfds: TimerFdTable,
     epolls: EpollTable,
     sockets: Option<SocketTable<BoxedSocketStack>>,
     net_poll_deadline_ns: Option<u64>,
@@ -869,6 +875,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             signals: SignalTable::new(),
             pipes: PipeTable::new(),
             eventfds: EventFdTable::new(),
+            timerfds: TimerFdTable::new(),
             epolls: EpollTable::new(),
             sockets: Some(SocketTable::new(BoxedSocketStack::new(NoNicSocketOps))),
             net_poll_deadline_ns: None,
@@ -906,10 +913,20 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let notify = table.fill_rx();
         self.sockets = Some(table);
         self.net_poll_deadline_ns = None;
-        self.sched.set_extra_timer_deadline(None);
+        self.sync_extra_timer_deadline();
         if notify {
             self.frame.dma_notify(EventMask::VIRTIO_NET.bits());
         }
+    }
+
+    fn sync_extra_timer_deadline(&mut self) {
+        let dl = match (self.net_poll_deadline_ns, self.timerfds.next_deadline_ns()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        self.sched.set_extra_timer_deadline(dl);
     }
 
     /// Borrows the attached [`SocketTable`], if guest networking is configured.
@@ -945,9 +962,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 None
             };
             self.net_poll_deadline_ns = dl;
-            self.sched.set_extra_timer_deadline(dl);
             outcome
         };
+        self.sync_extra_timer_deadline();
         if outcome.rx_notify || outcome.tx_notify {
             self.frame.dma_notify(EventMask::VIRTIO_NET.bits());
         }
@@ -1436,6 +1453,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             let now_ns = self.frame.monotonic_ns();
             let _ = self.futexes.expire_timeouts(now_ns, &mut self.sched);
             let _ = self.sched.wake_expired(now_ns);
+            let _ = self
+                .timerfds
+                .expire_due_with_hook(now_ns, &mut self.sched, &mut self.epolls);
+            let _ = self.epolls.flush_wakeups(&mut self.sched);
+            self.sync_extra_timer_deadline();
             let net_active = self
                 .sockets
                 .as_ref()
@@ -1445,7 +1467,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 let _ = self.poll_network();
             } else if self.net_poll_deadline_ns.is_some() {
                 self.net_poll_deadline_ns = None;
-                self.sched.set_extra_timer_deadline(None);
+                self.sync_extra_timer_deadline();
             }
 
             let tid = if let Some(current) = self.sched.current_id() {
@@ -1455,12 +1477,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 match picked {
                     Some(tid) => tid,
                     None => {
-                        if self.procs.thread_group(init_pid()).is_none()
-                            || self
-                                .procs
-                                .process(init_pid())
-                                .is_none_or(|r| r.task.is_terminal())
-                        {
+                        let init_alive = self.procs.thread_group(init_pid()).is_some_and(|g| {
+                            !g.zombie
+                                && g.threads.iter().any(|&t| {
+                                    self.procs.process(t).is_some_and(|r| !r.task.is_terminal())
+                                })
+                        });
+                        if !init_alive {
                             let code = self.init_exit_code.unwrap_or(0);
                             self.publish_init_exit_once(code);
                             return Ok(code);
@@ -1486,7 +1509,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                                 let _ = self.service_snap_doorbell();
                             }
                             if pending.contains(EventMask::TIMER) {
-                                let _ = self.sched.wake_expired(self.frame.monotonic_ns());
+                                let t_now = self.frame.monotonic_ns();
+                                let _ = self.sched.wake_expired(t_now);
+                                let _ = self.timerfds.expire_due_with_hook(
+                                    t_now,
+                                    &mut self.sched,
+                                    &mut self.epolls,
+                                );
+                                let _ = self.epolls.flush_wakeups(&mut self.sched);
+                                self.sync_extra_timer_deadline();
                             }
                             let _ = self.poll_network();
                             if self.sched.runnable_count() > 0 {
@@ -1506,13 +1537,23 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                                 .saturating_add(MIN_NET_POLL_DELAY_NS);
                             let dl = self.net_poll_deadline_ns.map_or(dl, |d| d.min(dl));
                             self.net_poll_deadline_ns = Some(dl);
-                            self.sched.set_extra_timer_deadline(Some(dl));
+                            self.sync_extra_timer_deadline();
                         }
                         if let IdleResult::Woken { events, .. } =
                             self.sched.idle_step(&mut self.frame)
                         {
                             if events.contains(EventMask::SNAP_DOORBELL) {
                                 let _ = self.service_snap_doorbell();
+                            }
+                            if events.contains(EventMask::TIMER) {
+                                let t_now = self.frame.monotonic_ns();
+                                let _ = self.timerfds.expire_due_with_hook(
+                                    t_now,
+                                    &mut self.sched,
+                                    &mut self.epolls,
+                                );
+                                let _ = self.epolls.flush_wakeups(&mut self.sched);
+                                self.sync_extra_timer_deadline();
                             }
                             if events.contains(EventMask::VIRTIO_NET)
                                 || (events.contains(EventMask::TIMER)
@@ -1610,6 +1651,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         // cannot spuriously wake `tid` while it sleeps elsewhere.
                         self.pipes.remove_waiter(tid);
                         self.eventfds.remove_waiter(tid);
+                        self.timerfds.remove_waiter(tid);
                         self.epolls.remove_waiter(tid);
                         if let Some(sockets) = self.sockets.as_mut() {
                             sockets.remove_waiter(tid);
@@ -1921,6 +1963,59 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         }
                         self.pending_syscall
                             .insert(tid, PendingSyscall::EventFdRead { fd, buf_va });
+                        task.state = TaskState::Blocked;
+                        Ok(None)
+                    }
+                }
+            }
+            PendingSyscall::TimerFdRead { fd, buf_va } => {
+                ensure_user_writable_any(
+                    &mut self.frame,
+                    &mut self.procs,
+                    &mut self.frame_alloc,
+                    &mut self.file_cache,
+                    &mut self.fs,
+                    as_id,
+                    asid,
+                    buf_va,
+                    8,
+                )?;
+                let now_ns = self.frame.monotonic_ns();
+                let mut kbuf = [0u8; 8];
+                let res = {
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    self.timerfds.read_fd_for_task_with_hook(
+                        fds,
+                        fd,
+                        &mut kbuf,
+                        now_ns,
+                        &mut self.sched,
+                        &mut self.epolls,
+                    )?
+                };
+                let _ = self.epolls.flush_wakeups(&mut self.sched);
+                self.sync_extra_timer_deadline();
+                match res.0 {
+                    IoResult::Completed(got) => {
+                        let mut latch = EventLatchingFrame {
+                            inner: &mut self.frame,
+                            deferred_events: &mut self.deferred_events,
+                        };
+                        copy_to_user_chunked(
+                            &mut latch,
+                            asid,
+                            buf_va,
+                            &kbuf[..got],
+                            |_, _| Ok(()),
+                        )?;
+                        Ok(Some(got as u64))
+                    }
+                    IoResult::Blocked => {
+                        if has_signal {
+                            return Err(Errno::EINTR);
+                        }
+                        self.pending_syscall
+                            .insert(tid, PendingSyscall::TimerFdRead { fd, buf_va });
                         task.state = TaskState::Blocked;
                         Ok(None)
                     }
@@ -2866,6 +2961,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             let mut src = CombinedEpollSource {
                 pipes: &mut self.pipes,
                 eventfds: &mut self.eventfds,
+                timerfds: &mut self.timerfds,
                 sockets: self.sockets.as_mut(),
             };
             self.epolls.epoll_pwait(
@@ -2924,6 +3020,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 let mut src = CombinedEpollSource {
                     pipes: &mut self.pipes,
                     eventfds: &mut self.eventfds,
+                    timerfds: &mut self.timerfds,
                     sockets: self.sockets.as_mut(),
                 };
                 let reblock = self.epolls.epoll_pwait(
@@ -3076,6 +3173,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             pseudo_fs: &mut self.pseudo_fs,
             pipes: &mut self.pipes,
             eventfds: &mut self.eventfds,
+            timerfds: &mut self.timerfds,
             epolls: &mut self.epolls,
             sockets: self.sockets.as_mut(),
             sched: &mut self.sched,
@@ -3261,6 +3359,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             pseudo_fs: &mut self.pseudo_fs,
             pipes: &mut self.pipes,
             eventfds: &mut self.eventfds,
+            timerfds: &mut self.timerfds,
             epolls: &mut self.epolls,
             sockets: self.sockets.as_mut(),
             sched: &mut self.sched,
@@ -3305,6 +3404,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 fds,
                 &mut self.pipes,
                 &mut self.eventfds,
+                &mut self.timerfds,
                 &mut self.epolls,
                 self.sockets.as_mut(),
                 tid,
@@ -3335,6 +3435,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 fds,
                 &self.pipes,
                 &self.eventfds,
+                &self.timerfds,
                 &self.epolls,
                 self.sockets.as_ref(),
                 &mut pfds,
@@ -3407,6 +3508,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 fds,
                 &mut self.pipes,
                 &mut self.eventfds,
+                &mut self.timerfds,
                 &mut self.epolls,
                 self.sockets.as_mut(),
                 &pfds,
@@ -3449,6 +3551,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 fds,
                 &mut self.pipes,
                 &mut self.eventfds,
+                &mut self.timerfds,
                 &mut self.epolls,
                 self.sockets.as_mut(),
                 tid,
@@ -3500,6 +3603,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 fds,
                 &self.pipes,
                 &self.eventfds,
+                &self.timerfds,
                 &self.epolls,
                 self.sockets.as_ref(),
                 &mut pfds,
@@ -3546,6 +3650,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 fds,
                 &mut self.pipes,
                 &mut self.eventfds,
+                &mut self.timerfds,
                 &mut self.epolls,
                 self.sockets.as_mut(),
                 &pfds,
@@ -3611,12 +3716,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             .get_mut(&tid)
             .and_then(|rt| rt.pending_sigmask_restore.take());
         let alt_stack = self.task_runtime.get(&tid).map(|rt| rt.alt_stack);
+        let xsave_ctx_id = self.task_runtime.get(&tid).map_or(0, |rt| rt.xsave_ctx_id);
         if (pending & (!sigmask | uncatchable)) != 0 && self.check_rseq_abort(tid).is_err() {
             let mut hook = KernelOfdHook {
                 fs_ctx: &mut self.fs_ctx,
                 pseudo_fs: &mut self.pseudo_fs,
                 pipes: &mut self.pipes,
                 eventfds: &mut self.eventfds,
+                timerfds: &mut self.timerfds,
                 epolls: &mut self.epolls,
                 sockets: self.sockets.as_mut(),
                 sched: &mut self.sched,
@@ -3642,12 +3749,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             pseudo_fs: &mut self.pseudo_fs,
             pipes: &mut self.pipes,
             eventfds: &mut self.eventfds,
+            timerfds: &mut self.timerfds,
             epolls: &mut self.epolls,
             sockets: self.sockets.as_mut(),
             sched: &mut self.sched,
             file_locks: &mut self.file_locks,
         };
-        let delivered = deliver_pending_signal_with_options(
+        let delivered = deliver_pending_signal_with_xsave(
             &mut self.frame,
             &mut self.procs,
             &mut self.signals,
@@ -3656,6 +3764,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             &mut hook,
             alt_stack,
             saved_override,
+            xsave_ctx_id,
         )
         .ok();
         // If no user handler was invoked, restore any deferred `ppoll` signal mask immediately.
@@ -3698,6 +3807,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     signals: &mut self.signals,
                     pipes: &mut self.pipes,
                     eventfds: &mut self.eventfds,
+                    timerfds: &mut self.timerfds,
                     epolls: &mut self.epolls,
                     sockets: self.sockets.as_mut(),
                     net_poll_deadline_ns: &mut self.net_poll_deadline_ns,
@@ -3902,13 +4012,14 @@ fn resolve_fault_with_state<F: VerifiedFrame, B: BlockIo>(
             Err(e) => Err(e),
         }
     } else {
-        match resolve_page_fault(
+        match resolve_page_fault_with_rip(
             frame.user_space_mut(),
             frame_alloc,
             vmas,
             asid,
             fault_addr,
             error_code,
+            Some(task.regs.rip),
         ) {
             Ok(
                 PageFaultOutcome::DemandZero { .. }
@@ -4178,6 +4289,7 @@ fn eval_poll_fds(
     fds: &FDTable,
     pipes: &PipeTable,
     eventfds: &EventFdTable,
+    timerfds: &TimerFdTable,
     epolls: &EpollTable,
     sockets: Option<&SocketTable<BoxedSocketStack>>,
     pfds: &mut [PollFd],
@@ -4205,6 +4317,9 @@ fn eval_poll_fds(
             OfdKind::EventFd(_) => eventfds
                 .readiness_for_fd(fds, pfd.fd)
                 .unwrap_or(PollEvents::from_bits_truncate(POLLERR)),
+            OfdKind::TimerFd(_) => timerfds
+                .readiness_for_fd(fds, pfd.fd)
+                .unwrap_or(PollEvents::from_bits_truncate(POLLERR)),
             OfdKind::Epoll(_) => epolls
                 .readiness_for_fd(fds, pfd.fd)
                 .unwrap_or(PollEvents::from_bits_truncate(POLLERR)),
@@ -4225,10 +4340,12 @@ fn eval_poll_fds(
     ready_count
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_poll_waiters(
     fds: &FDTable,
     pipes: &mut PipeTable,
     eventfds: &mut EventFdTable,
+    timerfds: &mut TimerFdTable,
     epolls: &mut EpollTable,
     sockets: Option<&mut SocketTable<BoxedSocketStack>>,
     pfds: &[PollFd],
@@ -4255,6 +4372,11 @@ fn attach_poll_waiters(
                     q.add_waiter(tid, interest);
                 }
             }
+            OfdKind::TimerFd(_) => {
+                if let Ok(q) = timerfds.wait_queue_mut_for_fd(fds, pfd.fd) {
+                    q.add_waiter(tid, interest);
+                }
+            }
             OfdKind::Epoll(_) => {
                 if let Ok(q) = epolls.wait_queue_mut_for_fd(fds, pfd.fd) {
                     q.add_waiter(tid, interest);
@@ -4276,12 +4398,14 @@ fn detach_poll_waiters(
     _fds: &FDTable,
     pipes: &mut PipeTable,
     eventfds: &mut EventFdTable,
+    timerfds: &mut TimerFdTable,
     epolls: &mut EpollTable,
     sockets: Option<&mut SocketTable<BoxedSocketStack>>,
     tid: TaskId,
 ) {
     pipes.remove_waiter(tid);
     eventfds.remove_waiter(tid);
+    timerfds.remove_waiter(tid);
     epolls.remove_waiter(tid);
     if let Some(s) = sockets {
         s.remove_waiter(tid);
@@ -4293,6 +4417,7 @@ struct KernelOfdHook<'a> {
     pseudo_fs: &'a mut PseudoFs,
     pipes: &'a mut PipeTable,
     eventfds: &'a mut EventFdTable,
+    timerfds: &'a mut TimerFdTable,
     epolls: &'a mut EpollTable,
     sockets: Option<&'a mut SocketTable<BoxedSocketStack>>,
     sched: &'a mut Scheduler,
@@ -4304,6 +4429,7 @@ impl OfdRefHook for KernelOfdHook<'_> {
         match ofd.kind {
             OfdKind::Pipe(_) => self.pipes.retain_ofd(ofd),
             OfdKind::EventFd(_) => self.eventfds.retain_ofd(ofd),
+            OfdKind::TimerFd(_) => self.timerfds.retain_ofd(ofd),
             OfdKind::Epoll(_) => self.epolls.retain_ofd(ofd),
             OfdKind::Socket(_) => {
                 let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
@@ -4329,10 +4455,14 @@ impl OfdRefHook for KernelOfdHook<'_> {
             OfdKind::EventFd(_) => {
                 let _ = self.eventfds.release_ofd(ofd);
             }
+            OfdKind::TimerFd(_) => {
+                let _ = self.timerfds.release_ofd(ofd);
+            }
             OfdKind::Epoll(_) => {
                 let mut src = CombinedEpollSource {
                     pipes: self.pipes,
                     eventfds: self.eventfds,
+                    timerfds: self.timerfds,
                     sockets: self.sockets.as_deref_mut(),
                 };
                 let _ = self.epolls.release_ofd(ofd, &mut src);
@@ -4360,20 +4490,24 @@ impl OfdRefHook for KernelOfdHook<'_> {
 struct CombinedEpollSource<'a> {
     pipes: &'a mut PipeTable,
     eventfds: &'a mut EventFdTable,
+    timerfds: &'a mut TimerFdTable,
     sockets: Option<&'a mut SocketTable<BoxedSocketStack>>,
 }
 
 impl EpollSource for CombinedEpollSource<'_> {
     fn owns_kind(&self, kind: OfdKind) -> bool {
-        matches!(kind, OfdKind::Pipe(_) | OfdKind::EventFd(_))
-            || (matches!(kind, OfdKind::Socket(_))
-                && self.sockets.as_ref().is_some_and(|s| s.owns_kind(kind)))
+        matches!(
+            kind,
+            OfdKind::Pipe(_) | OfdKind::EventFd(_) | OfdKind::TimerFd(_)
+        ) || (matches!(kind, OfdKind::Socket(_))
+            && self.sockets.as_ref().is_some_and(|s| s.owns_kind(kind)))
     }
 
     fn readiness_for_fd(&self, fds: &FDTable, fd: i32) -> Result<PollEvents, Errno> {
         match fds.get(fd)?.kind {
             OfdKind::Pipe(_) => self.pipes.readiness_for_fd(fds, fd),
             OfdKind::EventFd(_) => self.eventfds.readiness_for_fd(fds, fd),
+            OfdKind::TimerFd(_) => self.timerfds.readiness_for_fd(fds, fd),
             OfdKind::Socket(_) => self
                 .sockets
                 .as_ref()
@@ -4393,6 +4527,7 @@ impl EpollSource for CombinedEpollSource<'_> {
         match fds.get(fd)?.kind {
             OfdKind::Pipe(_) => self.pipes.attach_watcher(fds, fd, watcher_id, interest),
             OfdKind::EventFd(_) => self.eventfds.attach_watcher(fds, fd, watcher_id, interest),
+            OfdKind::TimerFd(_) => self.timerfds.attach_watcher(fds, fd, watcher_id, interest),
             OfdKind::Socket(_) => self
                 .sockets
                 .as_deref_mut()
@@ -4411,6 +4546,7 @@ impl EpollSource for CombinedEpollSource<'_> {
         match fds.get(fd)?.kind {
             OfdKind::Pipe(_) => self.pipes.detach_watcher(fds, fd, watcher_id),
             OfdKind::EventFd(_) => self.eventfds.detach_watcher(fds, fd, watcher_id),
+            OfdKind::TimerFd(_) => self.timerfds.detach_watcher(fds, fd, watcher_id),
             OfdKind::Socket(_) => self
                 .sockets
                 .as_deref_mut()
@@ -4423,6 +4559,7 @@ impl EpollSource for CombinedEpollSource<'_> {
     fn detach_watcher_by_queue(&mut self, queue_id: WaitQueueId, watcher_id: WatcherId) -> bool {
         self.pipes.detach_watcher_by_queue(queue_id, watcher_id)
             || self.eventfds.detach_watcher_by_queue(queue_id, watcher_id)
+            || self.timerfds.detach_watcher_by_queue(queue_id, watcher_id)
             || self
                 .sockets
                 .as_deref_mut()
@@ -4578,7 +4715,7 @@ fn ensure_user_writable_any<F: VerifiedFrame, B: BlockIo>(
                         page_va,
                         0x07, // present | write | user
                     )? {
-                        return Err(Errno::EIO);
+                        return Err(Errno::EFAULT);
                     }
                 }
                 crate::vm_mappings::PageSlot::DemandZero => {
@@ -4592,7 +4729,7 @@ fn ensure_user_writable_any<F: VerifiedFrame, B: BlockIo>(
                         page_va,
                         0x06, // write | user
                     )? {
-                        return Err(Errno::EIO);
+                        return Err(Errno::EFAULT);
                     }
                 }
             }
@@ -4735,6 +4872,7 @@ struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
     signals: &'a mut SignalTable,
     pipes: &'a mut PipeTable,
     eventfds: &'a mut EventFdTable,
+    timerfds: &'a mut TimerFdTable,
     epolls: &'a mut EpollTable,
     sockets: Option<&'a mut SocketTable<BoxedSocketStack>>,
     net_poll_deadline_ns: &'a mut Option<u64>,
@@ -4933,6 +5071,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             pseudo_fs: self.pseudo_fs,
             pipes: self.pipes,
             eventfds: self.eventfds,
+            timerfds: self.timerfds,
             epolls: self.epolls,
             sockets: self.sockets.as_deref_mut(),
             sched: self.sched,
@@ -5119,10 +5258,21 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             OfdKind::EventFd(_) => {
                 let _ = self.eventfds.close_fd(fds, fd)?;
             }
+            OfdKind::TimerFd(_) => {
+                let _ = self.timerfds.close_fd(fds, fd)?;
+                let dl = match (*self.net_poll_deadline_ns, self.timerfds.next_deadline_ns()) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                self.sched.set_extra_timer_deadline(dl);
+            }
             OfdKind::Epoll(_) => {
                 let mut src = CombinedEpollSource {
                     pipes: self.pipes,
                     eventfds: self.eventfds,
+                    timerfds: self.timerfds,
                     sockets: self.sockets.as_deref_mut(),
                 };
                 let _ = self.epolls.close_fd(fds, fd, &mut src)?;
@@ -5455,6 +5605,48 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             }
                         }
                     }
+                    OfdKind::TimerFd(_) => {
+                        if len < 8 {
+                            return Err(Errno::EINVAL);
+                        }
+                        self.ensure_writable(frame, as_id, asid, buf_va, 8)?;
+                        let now_ns = frame.monotonic_ns();
+                        let mut kbuf = [0u8; 8];
+                        let res = {
+                            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                            self.timerfds.read_fd_for_task_with_hook(
+                                fds,
+                                fd,
+                                &mut kbuf,
+                                now_ns,
+                                self.sched,
+                                self.epolls,
+                            )?
+                        };
+                        let _ = self.epolls.flush_wakeups(self.sched);
+                        let dl =
+                            match (*self.net_poll_deadline_ns, self.timerfds.next_deadline_ns()) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            };
+                        self.sched.set_extra_timer_deadline(dl);
+                        match res.0 {
+                            IoResult::Completed(got) => {
+                                copy_to_user_chunked(frame, asid, buf_va, &kbuf[..got], |_, _| {
+                                    Ok(())
+                                })?;
+                                got as u64
+                            }
+                            IoResult::Blocked => {
+                                self.pending_syscall
+                                    .insert(tid, PendingSyscall::TimerFdRead { fd, buf_va });
+                                task.state = TaskState::Blocked;
+                                return Ok(SyscallOutcome::Yield(0));
+                            }
+                        }
+                    }
                     OfdKind::Custom(_) => {
                         let now = frame.monotonic_ns();
                         let pgid = self
@@ -5743,7 +5935,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         }
                     }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
-                    OfdKind::Stdin | OfdKind::Epoll(_) => return Err(Errno::EBADF),
+                    OfdKind::Stdin | OfdKind::Epoll(_) | OfdKind::TimerFd(_) => {
+                        return Err(Errno::EBADF)
+                    }
                 };
                 Ok(SyscallOutcome::Return(n))
             }
@@ -5819,6 +6013,45 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         self.ensure_writable(frame, as_id, asid, target.iov_base, 8)?;
                         let mut kbuf = [0u8; 8];
                         let got = self.eventfd_read_wake(fd_id, fd, &mut kbuf)?;
+                        copy_to_user_chunked(
+                            frame,
+                            asid,
+                            target.iov_base,
+                            &kbuf[..got],
+                            |_, _| Ok(()),
+                        )?;
+                        got as u64
+                    }
+                    OfdKind::TimerFd(_) => {
+                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                        let target = iovs.iter().find(|v| v.iov_len > 0).ok_or(Errno::EINVAL)?;
+                        if target.iov_len < 8 {
+                            return Err(Errno::EINVAL);
+                        }
+                        self.ensure_writable(frame, as_id, asid, target.iov_base, 8)?;
+                        let now_ns = frame.monotonic_ns();
+                        let mut kbuf = [0u8; 8];
+                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                        let res = self.timerfds.read_fd_for_task_with_hook(
+                            fds,
+                            fd,
+                            &mut kbuf,
+                            now_ns,
+                            self.sched,
+                            self.epolls,
+                        )?;
+                        let _ = self.epolls.flush_wakeups(self.sched);
+                        let IoResult::Completed(got) = res.0 else {
+                            self.pending_syscall.insert(
+                                tid,
+                                PendingSyscall::TimerFdRead {
+                                    fd,
+                                    buf_va: target.iov_base,
+                                },
+                            );
+                            task.state = TaskState::Blocked;
+                            return Ok(SyscallOutcome::Yield(0));
+                        };
                         copy_to_user_chunked(
                             frame,
                             asid,
@@ -6123,7 +6356,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         }
                     }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
-                    OfdKind::Stdin | OfdKind::Epoll(_) => return Err(Errno::EBADF),
+                    OfdKind::Stdin | OfdKind::Epoll(_) | OfdKind::TimerFd(_) => {
+                        return Err(Errno::EBADF)
+                    }
                 };
                 Ok(SyscallOutcome::Return(n))
             }
@@ -7123,7 +7358,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                                 }
                                 Err(SetLockError::NoLocks) => Err(Errno::ENOLCK),
                                 Err(SetLockError::Conflict(_)) if is_wait => {
-                                    self.file_locks.add_waiter(tid, handle)?;
+                                    if self.file_locks.would_deadlock(handle, &req) {
+                                        return Err(Errno::EDEADLK);
+                                    }
+                                    self.file_locks.add_waiter_for_lock(tid, handle, req)?;
                                     self.pending_syscall.insert(
                                         tid,
                                         PendingSyscall::FileLock {
@@ -7246,6 +7484,70 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     .eventfd2(fds, args.args[0] as u32, args.args[1] as u32)?;
                 Ok(SyscallOutcome::Return(fd as u64))
             }
+            SYS_TIMERFD_CREATE => {
+                let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                let fd =
+                    self.timerfds
+                        .timerfd_create(fds, args.args[0] as i32, args.args[1] as u32)?;
+                Ok(SyscallOutcome::Return(fd as u64))
+            }
+            SYS_TIMERFD_SETTIME => {
+                let fd = args.args[0] as i32;
+                let flags = args.args[1] as u32;
+                let new_va = args.args[2];
+                let old_va = args.args[3];
+                self.ensure_readable(frame, as_id, asid, new_va, ITIMERSPEC_SIZE)?;
+                let mut raw = [0u8; ITIMERSPEC_SIZE];
+                copy_from_user_chunked(frame, asid, new_va, &mut raw, |_, _| Ok(()))?;
+                let new_spec = ITimerSpec::from_le_bytes(&raw);
+                if old_va != 0 {
+                    self.ensure_writable(frame, as_id, asid, old_va, ITIMERSPEC_SIZE)?;
+                }
+                let now_ns = frame.monotonic_ns();
+                let rt_ns = clock_gettime(frame, CLOCK_REALTIME)?
+                    .to_ns_u128()
+                    .unwrap_or(now_ns as u128);
+                let wall_offset_ns = (rt_ns as i128 - now_ns as i128) as i64;
+                let (old_spec, _) = {
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    self.timerfds.timerfd_settime_with_hook(
+                        fds,
+                        fd,
+                        flags,
+                        new_spec,
+                        now_ns,
+                        wall_offset_ns,
+                        self.sched,
+                        self.epolls,
+                    )?
+                };
+                let _ = self.epolls.flush_wakeups(self.sched);
+                let dl = match (*self.net_poll_deadline_ns, self.timerfds.next_deadline_ns()) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                self.sched.set_extra_timer_deadline(dl);
+                if old_va != 0 {
+                    copy_to_user_chunked(frame, asid, old_va, &old_spec.to_le_bytes(), |_, _| {
+                        Ok(())
+                    })?;
+                }
+                Ok(SyscallOutcome::Return(0))
+            }
+            SYS_TIMERFD_GETTIME => {
+                let fd = args.args[0] as i32;
+                let cur_va = args.args[1];
+                self.ensure_writable(frame, as_id, asid, cur_va, ITIMERSPEC_SIZE)?;
+                let now_ns = frame.monotonic_ns();
+                let cur_spec = {
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    self.timerfds.timerfd_gettime(fds, fd, now_ns)?
+                };
+                copy_to_user_chunked(frame, asid, cur_va, &cur_spec.to_le_bytes(), |_, _| Ok(()))?;
+                Ok(SyscallOutcome::Return(0))
+            }
             SYS_EPOLL_CREATE1 => {
                 let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
                 let fd = self.epolls.epoll_create1(fds, args.args[0] as u32)?;
@@ -7263,6 +7565,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let mut src = CombinedEpollSource {
                     pipes: self.pipes,
                     eventfds: self.eventfds,
+                    timerfds: self.timerfds,
                     sockets: self.sockets.as_deref_mut(),
                 };
                 self.epolls.epoll_ctl(
@@ -7295,6 +7598,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     let mut src = CombinedEpollSource {
                         pipes: self.pipes,
                         eventfds: self.eventfds,
+                        timerfds: self.timerfds,
                         sockets: self.sockets.as_deref_mut(),
                     };
                     self.epolls.epoll_pwait(
@@ -7992,6 +8296,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     pseudo_fs: self.pseudo_fs,
                     pipes: self.pipes,
                     eventfds: self.eventfds,
+                    timerfds: self.timerfds,
                     epolls: self.epolls,
                     sockets: self.sockets.as_deref_mut(),
                     sched: self.sched,
@@ -8076,6 +8381,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     pseudo_fs: self.pseudo_fs,
                     pipes: self.pipes,
                     eventfds: self.eventfds,
+                    timerfds: self.timerfds,
                     epolls: self.epolls,
                     sockets: self.sockets.as_deref_mut(),
                     sched: self.sched,
@@ -8154,6 +8460,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     pseudo_fs: self.pseudo_fs,
                     pipes: self.pipes,
                     eventfds: self.eventfds,
+                    timerfds: self.timerfds,
                     epolls: self.epolls,
                     sockets: self.sockets.as_deref_mut(),
                     sched: self.sched,
@@ -8311,6 +8618,46 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     let _ =
                         pending_vmas.teardown(frame.user_space_mut(), self.frame_alloc, old_asid);
                 }
+                // Multithreaded `execve` sibling teardown: terminate and reap all sibling threads
+                // in the same `tgid` (works from both group leader and non-leader threads).
+                let de_thread_tids = {
+                    let mut hook = KernelOfdHook {
+                        fs_ctx: self.fs_ctx,
+                        pseudo_fs: self.pseudo_fs,
+                        pipes: self.pipes,
+                        eventfds: self.eventfds,
+                        timerfds: self.timerfds,
+                        epolls: self.epolls,
+                        sockets: self.sockets.as_deref_mut(),
+                        sched: self.sched,
+                        file_locks: self.file_locks,
+                    };
+                    self.procs
+                        .exec_de_thread(frame.user_space_mut(), self.frame_alloc, tid, &mut hook)
+                        .unwrap_or_default()
+                };
+                for sib in de_thread_tids {
+                    let _ = self.sched.remove_task(sib);
+                    self.pending_syscall.remove(&sib);
+                    let _ = self.futexes.interrupt_waiter(sib, self.sched);
+                    self.pipes.remove_waiter(sib);
+                    self.eventfds.remove_waiter(sib);
+                    self.timerfds.remove_waiter(sib);
+                    self.epolls.remove_waiter(sib);
+                    if let Some(sockets) = self.sockets.as_deref_mut() {
+                        sockets.remove_waiter(sib);
+                    }
+                    self.file_locks.remove_waiter(sib);
+                    self.procs.cancel_waiter(sib);
+                    self.rseqs.remove_task(sib);
+                    self.signals.release_task(sib);
+                    if let Some(sib_rt) = self.task_runtime.remove(&sib) {
+                        frame
+                            .user_space_mut()
+                            .release_task_xsave(sib_rt.xsave_ctx_id);
+                        self.fs_infos.release(sib_rt.fs_info);
+                    }
+                }
                 for h in cloexec_files {
                     for wtid in self.file_locks.release_pid(h, task.tgid) {
                         let _ = self.sched.enqueue(wtid);
@@ -8386,20 +8733,47 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 task,
                 args.args[0],
             ))),
-            SYS_FUTEX => sys_futex_with_resolver(
-                self.futexes,
-                frame,
-                self.sched,
-                tid,
-                asid,
-                args.args[0],
-                args.args[1] as u32,
-                args.args[2] as u32,
-                args.args[3],
-                args.args[4],
-                args.args[5] as u32,
-                |_, _| None,
-            ),
+            SYS_FUTEX => {
+                let uaddr = args.args[0];
+                let op = args.args[1] as u32;
+                let uaddr2 = args.args[4];
+                let private = (op & crate::futex_rseq::FUTEX_PRIVATE_FLAG) != 0;
+                let (k1, k2) = if private {
+                    (None, None)
+                } else {
+                    let vmas_opt = self.procs.addr_space(as_id).map(|(_, v, _)| v);
+                    (
+                        vmas_opt
+                            .and_then(|v| v.shared_anon_futex_key(uaddr))
+                            .map(|(b, o)| FutexKey::shared_anon(b, o)),
+                        vmas_opt
+                            .and_then(|v| v.shared_anon_futex_key(uaddr2))
+                            .map(|(b, o)| FutexKey::shared_anon(b, o)),
+                    )
+                };
+                sys_futex_with_key_resolver(
+                    self.futexes,
+                    frame,
+                    self.sched,
+                    tid,
+                    asid,
+                    uaddr,
+                    op,
+                    args.args[2] as u32,
+                    args.args[3],
+                    uaddr2,
+                    args.args[5] as u32,
+                    |_, addr| {
+                        if addr == uaddr {
+                            k1
+                        } else if addr == uaddr2 {
+                            k2
+                        } else {
+                            None
+                        }
+                    },
+                )
+            }
             SYS_ARCH_PRCTL => {
                 let (_, vmas, _) = self.procs.addr_space_mut(as_id).ok_or(Errno::EINVAL)?;
                 let ret = sys_arch_prctl_with_cow(
@@ -8484,19 +8858,26 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_RT_SIGRETURN => {
                 let group_tgid = task.tgid;
+                let xsave_ctx_id = self.task_runtime.get(&tid).map_or(0, |rt| rt.xsave_ctx_id);
                 let mut hook = KernelOfdHook {
                     fs_ctx: self.fs_ctx,
                     pseudo_fs: self.pseudo_fs,
                     pipes: self.pipes,
                     eventfds: self.eventfds,
+                    timerfds: self.timerfds,
                     epolls: self.epolls,
                     sockets: self.sockets.as_deref_mut(),
                     sched: self.sched,
                     file_locks: self.file_locks,
                 };
-                if let Some(exit_outcome) =
-                    sys_rt_sigreturn_or_kill(frame, self.procs, tid, self.frame_alloc, &mut hook)?
-                {
+                if let Some(exit_outcome) = sys_rt_sigreturn_or_kill_with_xsave(
+                    frame,
+                    self.procs,
+                    tid,
+                    self.frame_alloc,
+                    &mut hook,
+                    xsave_ctx_id,
+                )? {
                     *self.pending_exit = Some((exit_outcome, Some(ppid), group_tgid));
                     return Ok(SyscallOutcome::Return(0));
                 }
@@ -9642,6 +10023,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         fds,
                         self.pipes,
                         self.eventfds,
+                        self.timerfds,
                         self.epolls,
                         self.sockets.as_deref(),
                         &mut pfds,
@@ -9696,6 +10078,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         fds,
                         self.pipes,
                         self.eventfds,
+                        self.timerfds,
                         self.epolls,
                         self.sockets.as_deref_mut(),
                         &pfds,
@@ -9835,6 +10218,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         fds,
                         self.pipes,
                         self.eventfds,
+                        self.timerfds,
                         self.epolls,
                         self.sockets.as_deref(),
                         &mut pfds,
@@ -9892,6 +10276,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         fds,
                         self.pipes,
                         self.eventfds,
+                        self.timerfds,
                         self.epolls,
                         self.sockets.as_deref_mut(),
                         &pfds,
@@ -15307,6 +15692,268 @@ mod tests {
                 names.iter().any(|nm| nm == expected),
                 "/proc/self/fd missing {expected:?} in {names:?}"
             );
+        }
+    }
+
+    #[test]
+    fn shared_anon_fork_futex_wait_wake_requeue_and_private_isolation() {
+        use crate::futex_rseq::{FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAKE};
+        let elf = make_static_elf64(&[0x90; 16], &[], 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &elf)]);
+        let (blk, _notify) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let mut frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+
+        let shared_va = TEST_SCRATCH_VA;
+        let futex_a = shared_va;
+        let futex_b = shared_va + 4;
+        let map_shared_anon =
+            (MmapFlags::SHARED | MmapFlags::ANONYMOUS | MmapFlags::FIXED).bits() as u64;
+
+        let p_step = Arc::new(AtomicUsize::new(0));
+        let c_step = Arc::new(AtomicUsize::new(0));
+        let p_step_cb = Arc::clone(&p_step);
+        let c_step_cb = Arc::clone(&c_step);
+        let priv_woken = Arc::new(core::sync::atomic::AtomicU64::new(99));
+        let priv_woken_cb = Arc::clone(&priv_woken);
+        let shared_woken = Arc::new(core::sync::atomic::AtomicU64::new(99));
+        let shared_woken_cb = Arc::clone(&shared_woken);
+        let requeued = Arc::new(core::sync::atomic::AtomicU64::new(99));
+        let requeued_cb = Arc::clone(&requeued);
+        let woke_on_b = Arc::new(core::sync::atomic::AtomicU64::new(99));
+        let woke_on_b_cb = Arc::clone(&woke_on_b);
+        let child_wait1_ret = Arc::new(core::sync::atomic::AtomicU64::new(99));
+        let child_wait1_ret_cb = Arc::clone(&child_wait1_ret);
+        let child_wait2_ret = Arc::new(core::sync::atomic::AtomicU64::new(99));
+        let child_wait2_ret_cb = Arc::clone(&child_wait2_ret);
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |asid, regs| {
+                if asid == 1 {
+                    let s = p_step_cb.fetch_add(1, Ordering::SeqCst);
+                    match s {
+                        // 0. Map shared anonymous page.
+                        0 => syscall_exit(
+                            SYS_MMAP,
+                            shared_va,
+                            PAGE_SIZE,
+                            3,
+                            map_shared_anon,
+                            0,
+                            regs,
+                        ),
+                        // 1. Fork child (gets asid 2 sharing the SharedAnonBacking).
+                        1 => {
+                            assert_eq!(regs.rax, shared_va);
+                            syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, regs)
+                        }
+                        // 2. Yield so child parks on FUTEX_WAIT (non-private) at futex_a.
+                        2 => syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, regs),
+                        // 3. FUTEX_WAKE | FUTEX_PRIVATE_FLAG must NOT wake child in another ASID.
+                        3 => syscall_exit(
+                            SYS_FUTEX,
+                            futex_a,
+                            u64::from(FUTEX_WAKE | FUTEX_PRIVATE_FLAG),
+                            1,
+                            0,
+                            0,
+                            regs,
+                        ),
+                        // 4. Non-private FUTEX_WAKE MUST wake child on SharedAnon.
+                        4 => {
+                            priv_woken_cb.store(regs.rax, Ordering::SeqCst);
+                            syscall_exit(SYS_FUTEX, futex_a, u64::from(FUTEX_WAKE), 1, 0, 0, regs)
+                        }
+                        // 5. Yield so child parks on futex_a a second time for FUTEX_REQUEUE test.
+                        5 => {
+                            shared_woken_cb.store(regs.rax, Ordering::SeqCst);
+                            syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, regs)
+                        }
+                        // 6. Requeue 1 waiter from futex_a to futex_b (val=0, val2=1).
+                        6 => syscall_exit(
+                            SYS_FUTEX,
+                            futex_a,
+                            u64::from(FUTEX_REQUEUE),
+                            0,
+                            1,
+                            futex_b,
+                            regs,
+                        ),
+                        // 7. Wake 1 waiter on futex_b (should wake the requeued child).
+                        7 => {
+                            requeued_cb.store(regs.rax, Ordering::SeqCst);
+                            syscall_exit(SYS_FUTEX, futex_b, u64::from(FUTEX_WAKE), 1, 0, 0, regs)
+                        }
+                        // 8. Wait for child to exit.
+                        8 => {
+                            woke_on_b_cb.store(regs.rax, Ordering::SeqCst);
+                            syscall_exit(SYS_WAIT4, u64::MAX, 0, 0, 0, 0, regs)
+                        }
+                        9 => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs),
+                        _ => syscall_exit(SYS_EXIT_GROUP, 99, 0, 0, 0, 0, regs),
+                    }
+                } else {
+                    let s = c_step_cb.fetch_add(1, Ordering::SeqCst);
+                    match s {
+                        // 0. Wait (non-private) on futex_a == 0.
+                        0 => syscall_exit(SYS_FUTEX, futex_a, u64::from(FUTEX_WAIT), 0, 0, 0, regs),
+                        // 1. Woken by parent's shared FUTEX_WAKE; wait again for FUTEX_REQUEUE.
+                        1 => {
+                            child_wait1_ret_cb.store(regs.rax, Ordering::SeqCst);
+                            syscall_exit(SYS_FUTEX, futex_a, u64::from(FUTEX_WAIT), 0, 0, 0, regs)
+                        }
+                        // 2. Woken by parent's FUTEX_WAKE on futex_b after requeue.
+                        2 => {
+                            child_wait2_ret_cb.store(regs.rax, Ordering::SeqCst);
+                            syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs)
+                        }
+                        _ => syscall_exit(SYS_EXIT_GROUP, 99, 0, 0, 0, 0, regs),
+                    }
+                }
+            })));
+
+        let cfg = AgentKernelConfig {
+            log_blocks: TEST_LOG_BLOCKS,
+            max_steps: Some(200),
+            ..AgentKernelConfig::default()
+        };
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            cfg,
+            DeterministicEntropySource::from_u64(0x5A16),
+        )
+        .unwrap();
+        assert_eq!(kernel.run().unwrap(), 0);
+        assert_eq!(priv_woken.load(Ordering::SeqCst), 0);
+        assert_eq!(shared_woken.load(Ordering::SeqCst), 1);
+        assert_eq!(requeued.load(Ordering::SeqCst), 1);
+        assert_eq!(woke_on_b.load(Ordering::SeqCst), 1);
+        assert_eq!(child_wait1_ret.load(Ordering::SeqCst), 0);
+        assert_eq!(child_wait2_ret.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn multithreaded_execve_tears_down_siblings_leader_and_non_leader() {
+        use crate::futex_rseq::{FUTEX_PRIVATE_FLAG, FUTEX_WAIT};
+        use crate::process::{CLONE_FILES, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM};
+
+        for non_leader_execs in [false, true] {
+            let init_data = b"/bin/next\0";
+            let next_path_va = 0x40_2000u64;
+            let init_elf = make_static_elf64(&[0x90; 16], init_data, 0);
+            let next_code = [0x91u8; 16];
+            let next_elf = make_static_elf64(&next_code, &[], 0);
+            let (disk, _layout) =
+                build_root_snapfs_image(&[("/bin/init", &init_elf), ("/bin/next", &next_elf)]);
+            let (blk, _notify) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+            let mut frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+
+            let scratch = TEST_SCRATCH_VA;
+            let futex_va = scratch;
+            let child_stack = scratch + PAGE_SIZE;
+            let thread_flags = CLONE_VM | CLONE_THREAD | CLONE_SIGHAND | CLONE_FILES;
+            let exec_exit_code = if non_leader_execs { 43u64 } else { 42u64 };
+
+            let l_step = Arc::new(AtomicUsize::new(0));
+            let s_step = Arc::new(AtomicUsize::new(0));
+            let exec_done = Arc::new(core::sync::atomic::AtomicBool::new(false));
+            let l_step_cb = Arc::clone(&l_step);
+            let s_step_cb = Arc::clone(&s_step);
+            let exec_done_cb = Arc::clone(&exec_done);
+            let sib_tid = Arc::new(core::sync::atomic::AtomicU64::new(0));
+            let sib_tid_cb = Arc::clone(&sib_tid);
+
+            frame
+                .user_space_mut()
+                .set_run_user_callback(Some(Box::new(move |_asid, regs| {
+                    if exec_done_cb.load(Ordering::SeqCst) {
+                        return syscall_exit(SYS_EXIT_GROUP, exec_exit_code, 0, 0, 0, 0, regs);
+                    }
+                    // Identify whether this invocation is the spawned sibling thread (its RSP starts
+                    // at child_stack).
+                    let is_sibling = regs.rsp == child_stack;
+                    if is_sibling || s_step_cb.load(Ordering::SeqCst) > 0 && regs.r12 == 0xbeef {
+                        let s = s_step_cb.fetch_add(1, Ordering::SeqCst);
+                        regs.r12 = 0xbeef;
+                        if non_leader_execs {
+                            if s == 0 {
+                                exec_done_cb.store(true, Ordering::SeqCst);
+                                return syscall_exit(SYS_EXECVE, next_path_va, 0, 0, 0, 0, regs);
+                            }
+                            return syscall_exit(SYS_EXIT_GROUP, 98, 0, 0, 0, 0, regs);
+                        } else {
+                            // Sibling parks in FUTEX_WAIT until leader execs and tears it down.
+                            return syscall_exit(
+                                SYS_FUTEX,
+                                futex_va,
+                                u64::from(FUTEX_WAIT | FUTEX_PRIVATE_FLAG),
+                                0,
+                                0,
+                                0,
+                                regs,
+                            );
+                        }
+                    }
+
+                    let l = l_step_cb.fetch_add(1, Ordering::SeqCst);
+                    match l {
+                        0 => syscall_exit(
+                            SYS_MMAP,
+                            scratch,
+                            2 * PAGE_SIZE,
+                            3,
+                            MAP_PRIVATE_ANON_FIXED,
+                            0,
+                            regs,
+                        ),
+                        1 => syscall_exit(SYS_CLONE, thread_flags, child_stack, 0, 0, 0, regs),
+                        2 => {
+                            sib_tid_cb.store(regs.rax, Ordering::SeqCst);
+                            if non_leader_execs {
+                                // Leader parks in FUTEX_WAIT; non-leader will exec and reap leader.
+                                syscall_exit(
+                                    SYS_FUTEX,
+                                    futex_va,
+                                    u64::from(FUTEX_WAIT | FUTEX_PRIVATE_FLAG),
+                                    0,
+                                    0,
+                                    0,
+                                    regs,
+                                )
+                            } else {
+                                // Yield once so sibling parks in FUTEX_WAIT, then leader execs.
+                                syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, regs)
+                            }
+                        }
+                        3 if !non_leader_execs => {
+                            exec_done_cb.store(true, Ordering::SeqCst);
+                            syscall_exit(SYS_EXECVE, next_path_va, 0, 0, 0, 0, regs)
+                        }
+                        _ => syscall_exit(SYS_EXIT_GROUP, 97, 0, 0, 0, 0, regs),
+                    }
+                })));
+
+            let cfg = AgentKernelConfig {
+                log_blocks: TEST_LOG_BLOCKS,
+                max_steps: Some(200),
+                ..AgentKernelConfig::default()
+            };
+            let mut kernel = AgentKernel::boot(
+                frame,
+                blk,
+                cfg,
+                DeterministicEntropySource::from_u64(0x5A17),
+            )
+            .unwrap();
+            let code = kernel.run().unwrap();
+            assert_eq!(
+                code, exec_exit_code as i32,
+                "non_leader_execs={non_leader_execs}"
+            );
+            let stid = TaskId::new(sib_tid.load(Ordering::SeqCst) as u32).unwrap();
+            assert!(kernel.procs.process(stid).is_none());
+            assert!(kernel.sched.task(stid).is_none());
         }
     }
 }
