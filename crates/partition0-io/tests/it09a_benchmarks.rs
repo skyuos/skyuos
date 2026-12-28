@@ -599,6 +599,8 @@ fn it09a_row4_cloud_block_fsync_group_commit() {
 struct Row5Run {
     total_bytes: usize,
     elapsed_ms: f64,
+    max_worker_end_ns: u64,
+    coordinator_wall_ms: f64,
     ready_count: usize,
     overlap_ns: u64,
 }
@@ -606,19 +608,26 @@ struct Row5Run {
 /// Identical harness for 1-worker and 2-worker runs:
 /// 1. All workers complete key/buffer setup and wait at `ready`.
 /// 2. Coordinator records `t0 = Instant::now()` **strictly before** releasing
-///    the separate `go` signal (`Mutex<bool>` + `Condvar::notify_all()`).
+///    the separate `go` signal (`Mutex<Option<Instant>>` + `Condvar::notify_all()`).
 /// 3. Each worker records `(start_ns, end_ns)` relative to `t0` strictly around
-///    its encryption loop; coordinator waits on `done` and captures `t1`.
+///    its encryption loop and waits at `done` so verification waits for all
+///    encryption to complete.
 /// 4. Every worker decrypts its **entire** timed ciphertext buffer back to
-///    `original` strictly outside `[t0, t1]`.
-fn run_volume_crypto_symmetric(num_workers: usize, blocks_per_worker: usize) -> Row5Run {
+///    `original` strictly outside the measured span.
+/// 5. After joining all workers, `elapsed_ms` is computed strictly from
+///    `max(end_ns) / 1e6` (never from coordinator `t0.elapsed()` after `done.wait()`).
+fn run_volume_crypto_symmetric_with_delay(
+    num_workers: usize,
+    blocks_per_worker: usize,
+    post_done_delay: Option<std::time::Duration>,
+) -> Row5Run {
     let chunk_blocks = 16usize.min(blocks_per_worker);
     let buf_len = blocks_per_worker * VIRTIO_BLK_BLOCK_SIZE;
     let ready = Arc::new(Barrier::new(num_workers + 1));
     let done = Arc::new(Barrier::new(num_workers + 1));
     let go = Arc::new((Mutex::new(None::<WallInstant>), Condvar::new()));
 
-    let (elapsed_ms, total_bytes, intervals) = std::thread::scope(|s| {
+    let (coordinator_wall_ms, total_bytes, intervals) = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(num_workers);
         for w in 0..num_workers {
             let ready = Arc::clone(&ready);
@@ -668,7 +677,7 @@ fn run_volume_crypto_symmetric(num_workers: usize, blocks_per_worker: usize) -> 
 
                 done.wait();
 
-                // Verify the entire timed ciphertext buffer outside [t0, t1]
+                // Verify the entire timed ciphertext buffer after all encryption finishes
                 // so any skipped chunk causes an immediate failure.
                 assert_ne!(timed_buf, original);
                 let mut check_off = 0usize;
@@ -696,7 +705,10 @@ fn run_volume_crypto_symmetric(num_workers: usize, blocks_per_worker: usize) -> 
             cv.notify_all();
         }
         done.wait();
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        if let Some(delay) = post_done_delay {
+            std::thread::sleep(delay);
+        }
+        let coordinator_wall_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let mut bytes = 0usize;
         let mut intervals = Vec::with_capacity(num_workers);
@@ -705,9 +717,11 @@ fn run_volume_crypto_symmetric(num_workers: usize, blocks_per_worker: usize) -> 
             bytes += b;
             intervals.push(iv);
         }
-        (elapsed_ms, bytes, intervals)
+        (coordinator_wall_ms, bytes, intervals)
     });
 
+    let max_worker_end_ns = intervals.iter().map(|&(_, end)| end).max().unwrap_or(0);
+    let elapsed_ms = max_worker_end_ns as f64 / 1e6;
     let overlap_ns = if intervals.len() == 2 {
         compute_overlap_ns(intervals[0], intervals[1])
     } else {
@@ -717,9 +731,39 @@ fn run_volume_crypto_symmetric(num_workers: usize, blocks_per_worker: usize) -> 
     Row5Run {
         total_bytes,
         elapsed_ms,
+        max_worker_end_ns,
+        coordinator_wall_ms,
         ready_count: intervals.len(),
         overlap_ns,
     }
+}
+
+fn run_volume_crypto_symmetric(num_workers: usize, blocks_per_worker: usize) -> Row5Run {
+    run_volume_crypto_symmetric_with_delay(num_workers, blocks_per_worker, None)
+}
+
+#[test]
+fn it09a_row5_elapsed_excludes_coordinator_post_done_delay() {
+    let delay = std::time::Duration::from_millis(100);
+    let r = run_volume_crypto_symmetric_with_delay(2, 16, Some(delay));
+    let expected_ms = r.max_worker_end_ns as f64 / 1e6;
+    assert_eq!(r.ready_count, 2);
+    assert!(
+        (r.elapsed_ms - expected_ms).abs() < f64::EPSILON,
+        "elapsed_ms ({}) must equal max_worker_end_ns / 1e6 ({expected_ms})",
+        r.elapsed_ms
+    );
+    assert!(
+        r.coordinator_wall_ms >= 100.0,
+        "expected coordinator post-done delay >= 100 ms, got {}",
+        r.coordinator_wall_ms
+    );
+    assert!(
+        r.elapsed_ms + 50.0 < r.coordinator_wall_ms,
+        "elapsed_ms ({:.3} ms) must not include 100 ms post-done coordinator delay (wall={:.3} ms)",
+        r.elapsed_ms,
+        r.coordinator_wall_ms
+    );
 }
 
 #[test]

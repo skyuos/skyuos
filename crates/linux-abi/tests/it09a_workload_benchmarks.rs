@@ -1,5 +1,6 @@
-//! `IT09a-benchmarks-plain-vm`: Guest & full-stack workload benchmarks covering
-//! `docs/skyuos-design.md` §7.2 (rows 1, 2, 3, and 6) and §7.3 (64-agent layout):
+//! `IT09a-benchmarks-plain-vm`: Host component microbenchmarks covering
+//! `docs/skyuos-design.md` §7.2 (rows 1, 2, 3, and 6) and §7.3 (64-agent layout,
+//! owner approval A8):
 //!
 //! - **§7.3 Layout (`it09a_layout_64_agent_section_7_3`):** Verifies
 //!   `cvm_hv::StaticPartitionMap::reference_64_agent_layout(0)` core, RAM,

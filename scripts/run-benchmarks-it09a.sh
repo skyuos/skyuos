@@ -29,7 +29,7 @@ for arg in "$@"; do
 done
 
 echo "=================================================================="
-echo "SkyuOS IT09a Plain-VM Benchmark Suite"
+echo "SkyuOS IT09a Host Component Microbenchmark Suite (A8)"
 echo "=================================================================="
 echo "Date:     $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 echo "Commit:   $(git rev-parse HEAD)"
@@ -118,7 +118,7 @@ fn run_symmetric(num_workers: usize, blocks_per_worker: usize) -> RunResult {
     let done = Arc::new(Barrier::new(num_workers + 1));
     let go = Arc::new((Mutex::new(None::<Instant>), Condvar::new()));
 
-    let (elapsed_ms, total_bytes, intervals) = std::thread::scope(|s| {
+    let (total_bytes, intervals) = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(num_workers);
         for w in 0..num_workers {
             let ready = Arc::clone(&ready);
@@ -161,7 +161,7 @@ fn run_symmetric(num_workers: usize, blocks_per_worker: usize) -> RunResult {
 
                 done.wait();
 
-                // Verify the entire timed buffer outside [t0, t1] so any skipped block fails.
+                // Verify the entire timed buffer after all encryption finishes.
                 assert_ne!(timed_buf, original);
                 for lba in 0..blocks_per_worker {
                     let off = lba * XTS_DATA_UNIT_SIZE;
@@ -185,7 +185,6 @@ fn run_symmetric(num_workers: usize, blocks_per_worker: usize) -> RunResult {
             cv.notify_all();
         }
         done.wait();
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let mut bytes = 0usize;
         let mut intervals = Vec::with_capacity(num_workers);
@@ -194,9 +193,11 @@ fn run_symmetric(num_workers: usize, blocks_per_worker: usize) -> RunResult {
             bytes += b;
             intervals.push(iv);
         }
-        (elapsed_ms, bytes, intervals)
+        (bytes, intervals)
     });
 
+    let max_worker_end_ns = intervals.iter().map(|&(_, end)| end).max().unwrap_or(0);
+    let elapsed_ms = max_worker_end_ns as f64 / 1e6;
     let overlap_ns = if intervals.len() == 2 {
         compute_overlap_ns(intervals[0], intervals[1])
     } else {
