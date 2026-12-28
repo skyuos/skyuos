@@ -108,6 +108,54 @@ pub unsafe fn raw_hypercall(_regs: [u64; 5]) -> [u64; 4] {
     [HvStatus::Enosys.as_u64(), 0, 0, 0]
 }
 
+/// Synchronously reads or writes a task's `XSAVE_SYNC_BYTES`-byte XSAVE slot via
+/// `HvCallNumber::RunUserAsid` with `asid == KERNEL_ASID (0)` and `RunUserXsaveSyncOp` flags.
+///
+/// # Safety
+///
+/// `buf_gpa` must be a 64-byte-aligned guest physical address inside `[KERNEL_TYPED_MEM]`
+/// pointing to an exclusively owned buffer of at least `hv_abi::XSAVE_SYNC_BYTES` bytes.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[inline(never)]
+pub unsafe fn hv_sync_task_xsave(op: hv_abi::RunUserXsaveSyncOp, buf_gpa: u64) -> HvStatus {
+    let mut rax = hv_abi::HvCallNumber::RunUserAsid.as_u64();
+    let rdi = hv_abi::KERNEL_ASID as u64;
+    let rsi = buf_gpa;
+    let rdx = 0u64;
+    let r10 = op.encode_r10();
+    let r8 = 0u64;
+    let r9 = 0u64;
+
+    // SAFETY: Caller guarantees `buf_gpa` alignment, ownership, and length.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inout("rax") rax,
+            inlateout("rdi") rdi => _,
+            inlateout("rsi") rsi => _,
+            inlateout("rdx") rdx => _,
+            inlateout("r10") r10 => _,
+            inlateout("r8") r8 => _,
+            inlateout("r9") r9 => _,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+
+    HvStatus::try_from(rax as u32).unwrap_or(HvStatus::Einval)
+}
+
+/// Host stub for [`hv_sync_task_xsave`].
+///
+/// # Safety
+///
+/// Same contract as the bare-metal `x86_64-unknown-none` implementation.
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub unsafe fn hv_sync_task_xsave(_op: hv_abi::RunUserXsaveSyncOp, _buf_gpa: u64) -> HvStatus {
+    HvStatus::Enosys
+}
+
 fn call_mmu_with(
     call: HvCall,
     transport: impl FnOnce([u64; 5]) -> [u64; 4],

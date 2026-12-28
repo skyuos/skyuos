@@ -385,6 +385,32 @@ Shared implementation notes for Milestone M4 (*Agent workloads*). Each task owns
   5. **PR `#164` (`LX31b`) follow-ups tracked in `LX31c`:** (1) coalescing adjacent `shared_anon` VMAs (`vm_mappings.rs`), (2) charging `StreamBuf` chunk capacity rather than queued byte count (`local_socket.rs`), (3) cross-process futex wakeups on `MAP_SHARED | MAP_ANONYMOUS`, (4) per-AS VMA mapping-count limit, (5) split-offset mutation test in `stream_buf_partial_commit_and_first_chunk_enobufs`, and (6) pre-existing pipes heap cap, opt-in `run-qemu-lx31b.sh` CI wiring, and investigating the transient `node22` `SIGBUS`.
   6. **PR `#165` (`LX32`) follow-ups tracked in `LX31c`:** multithreaded `execve` sibling teardown, `run-qemu-lx32.sh` CI/toolchain pinning, `p0-kernel` >24-segment TSO support, and `flock`/`fcntl` AB-BA `EDEADLK` deadlock detection.
 
+## LX31c
+
+- Branch: `gemini/LX31c-runtime-musl-net-fpstate` (zero `Cargo.toml` / `Cargo.lock` edits, `#![forbid(unsafe_code)]` preserved across all 11 safe crates).
+- **Formalized `hv-abi` XSAVE ABI & bare-metal `SigContext.fpstate` (`XSAVE`/`XRSTOR`):**
+  - `HvCallNumber` (`0..=7`) and `HvCall::from_raw_regs` remain unchanged (`docs/skyuos-design.md` §3.2 updated).
+  - Added `RUN_USER_XSAVE_{CTX_ID_MASK, RESET_BIT, SYNC_READ_BIT, SYNC_WRITE_BIT, CLONE_SHIFT, CLONE_MASK}`, `XSAVE_SYNC_BYTES = 832`, `RunUserXsaveTag`, and `RunUserXsaveSyncOp` in `crates/hv-abi/src/hypercall.rs` (with unit tests proving `asid == 0, r10 == 0` stays non-sync and malformed sync registers fail with `HvStatus::Einval`).
+  - Wired `hv_sync_task_xsave` (`ostd-hv/src/hypercalls.rs`), `FullShadowUserSpace::{read_task_xsave, write_task_xsave}` (`ostd-hv/src/bin/agent-kernel.rs` via stack-local 64-byte-aligned `AlignedXsaveBuf`), and `cvm-hv/src/it02_runner.rs` (handling `Read`/`Write` before `dispatch_unified_hypercall`, staging into `XsaveArea::new_clean()` and validating strictly via `XsaveArea::validate(&xsave_cfg)` so `XRSTOR` can never `#GP` the hypervisor; unit tests in `cvm-hv/src/context_switch.rs`).
+  - `frame-api` / `frame-mock` / `linux-abi/src/signals.rs`: Linux `_fpstate_64` encode/decode (`FP_XSTATE_MAGIC1`/`MAGIC2`, 64-byte align, `MXCSR` validation), `deliver_pending_signal_with_xsave`, `sys_rt_sigreturn_with_xsave` / `sys_rt_sigreturn_or_kill_with_xsave`, plus host XMM/YMM/`MXCSR` round-trip and corrupt/unaligned/OOB rejection tests.
+- **`timerfd_*` and `#164`/`LX32` follow-ups:**
+  - `crates/linux-abi/src/timerfd.rs`: `SYS_TIMERFD_CREATE` (`283`), `SETTIME` (`286`), `GETTIME` (`287`) for `CLOCK_REALTIME`/`CLOCK_MONOTONIC`/`CLOCK_BOOTTIME` with `TFD_CLOEXEC`/`TFD_NONBLOCK`/`TFD_TIMER_ABSTIME`, `old_value`, `MAX_TIMERFDS = 256` (`ENFILE`), blocking/nonblocking `read`/`readv`, `poll`/`ppoll`/`select`/`pselect6`/`epoll`, and `sync_extra_timer_deadline()` folded into `Scheduler`.
+  - `vm_mappings.rs`: coalescing adjacent `shared_anon` VMAs (`SharedAnonBacking::{is_contiguous_with, merge_with_right}`), atomic `backing_id`, and `MAX_VMAS_PER_AS = 4096` enforced pre-mutation across `mmap`/`mmap_demand_zero`/`mmap_file_reserved`/`munmap`/`mprotect`.
+  - `local_socket.rs`: `StreamBuf` charged by `heap_capacity()` delta across `sendto`/`recvfrom`/`reclaim_sock_mem`, plus split-offset mutation test (updated 3 partial-drain assertions in `tests/lx31b_runtime_prereqs.rs`).
+  - `futex_rseq.rs` + `agent_kernel.rs`: `FutexKey::SharedAnon { backing_id, obj_offset }` and `sys_futex_with_key_resolver` wired to `VmMapSet::shared_anon_futex_key`, keeping `FUTEX_PRIVATE_FLAG` ASID-scoped; cross-process `fork` `FUTEX_WAIT`/`FUTEX_WAKE`/`FUTEX_REQUEUE` test.
+  - `pipe.rs`: `MAX_TOTAL_PIPE_BYTES = 8 MiB` enforced with fallible `Vec::try_reserve_exact`.
+  - `SIGBUS` audit (`file_mmap.rs`, `agent_kernel.rs`): aligned `ensure_user_writable_any` to return `Errno::EFAULT` on `FileFaultOutcome::Sigbus` (matching `ensure_user_readable_any`; CPU faults return `EIO -> SIGBUS`) + partial-tail/fault-around/truncate regression test.
+  - `page_fault.rs`: `RwxPageMode` / `last_rwx_fault` + `resolve_page_fault_with_rip` so cross-page JIT toggles `RW <-> RX` cleanly under strict hardware `W^X` (`HV08`) while same-page SMC terminates deterministically with `EACCES` (`SIGSEGV`).
+  - `process.rs` + `agent_kernel.rs`: `ProcessTable::exec_de_thread` tearing down siblings on multithreaded `execve` (both leader and non-leader, fixing `init_alive` check in run loop) with full cleanup; integration test covering both cases.
+  - `errno.rs` + `file_locks.rs` + `agent_kernel.rs`: `Errno::EDEADLK` (`35`) and bounded wait-for-graph cycle detection (`would_deadlock`, `add_waiter_for_lock`) on POSIX `F_SETLKW` with 2-process AB-BA and 3-process cycle tests.
+  - `p0-kernel.rs`: raised `drv_cfg.max_in_flight_descs = 64` and `drv_cfg.max_batch_descs = 64` for >24-segment TSO (`8 RX + 45 max 64 KiB TSO = 53 <= 64`).
+  - `musl` runtime bring-up fixes discovered live in QEMU: wired legacy x86-64 `SYS_OPEN` (`2`), `SYS_STAT` (`4`), and `SYS_LSTAT` (`6`) onto `SYS_OPENAT`/`SYS_NEWFSTATAT` (used by `ld-musl-x86_64.so.1`), and accepted legacy no-op `CLONE_DETACHED` (`0x0040_0000`) in `CLONE_SUPPORTED_FLAGS` (passed by `musl` `pthread_create`).
+- **Live QEMU results (`./scripts/run-qemu-lx31c-musl.sh --release`, TCG, `-m 1536M`, live `virtio-net-pci`, pinned Alpine v3.21 SHA-256 lockfile `tests/lx31c-musl/alpine-v3.21-x86_64.sha256`):**
+  - `fpstate_signal_probe` (`16M` image): `LX31C_FPSTATE_SUMMARY: PASS` (`xmm0..xmm7` + `MXCSR` across `SIGUSR1` + `rt_sigreturn`, `timerfd`, cross-process `fork` `MAP_SHARED | MAP_ANONYMOUS` futex), exit `42` (QEMU `33`), **8s**.
+  - Unmodified Alpine v3.21 `musl-1.2.5-r12` + `python3-3.12.16-r0` (`192M` image, 933 files, 104 dirs, 34 symlinks): `LX31C_PY_MUSL_SUMMARY: 5/5 TPASS` (incl. `timerfd` and live `virtio-net-pci` HTTP GET), exit `42` (QEMU `33`), **43s**.
+  - Unmodified Alpine v3.21 `musl-1.2.5-r12` + `nodejs-22.23.5-r0` (`256M` image, 933 files, 104 dirs, 33 symlinks): `LX31C_NODE_MUSL_SUMMARY: 5/5 TPASS` (incl. `worker_threads` and live `virtio-net-pci` HTTP GET), exit `42` (QEMU `33`), **66s**.
+- **CI / toolchain pinning:** printed pinned toolchain versions in `scripts/run-qemu-lx31b.sh` and `scripts/run-qemu-lx32.sh`, and added opt-in `workflow_dispatch` job `lx31-lx32-runtimes` in `.github/workflows/qemu.yml` (default PR `qemu-hv-boot` untouched).
+
 ## IT03
 
 - Branch: `gemini/IT03-multi-agent`

@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
 
 jobs:
   qemu-hv-boot:
@@ -52,3 +53,29 @@ jobs:
 
       - name: IT07a confidential bare-metal build gate (no test-console)
         run: ./scripts/verify-it07a-confidential-build.sh
+
+  lx31-lx32-runtimes:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install QEMU and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 gcc libc6-dev
+
+      - name: LX31b glibc runtimes under QEMU
+        run: ./scripts/run-qemu-lx31b.sh --release
+
+      - name: LX31c fpstate probe + Alpine musl Python/Node + live virtio-net-pci under QEMU
+        run: ./scripts/run-qemu-lx31c-musl.sh --release
+
+      - name: LX32 gcc build smoke under QEMU
+        run: ./scripts/run-qemu-lx32.sh --release --only gcc

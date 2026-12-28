@@ -2455,4 +2455,54 @@ mod tests {
         assert_eq!(tbl.live_count(), 64);
         assert!(tbl.select_or_alloc(2000, false).is_none());
     }
+
+    #[test]
+    fn xsave_sync_write_validates_untrusted_guest_buffers() {
+        let sse_cfg = XsaveConfig::sse_default();
+        let avx_cfg = XsaveConfig::avx_default();
+
+        // 1. Valid SSE clean area passes on both SSE-only and AVX configs.
+        let mut area = XsaveArea::new_clean();
+        area.as_bytes_mut()[XSAVE_OFF_XSTATE_BV..XSAVE_OFF_XSTATE_BV + 8]
+            .copy_from_slice(&(XCR0_X87 | XCR0_SSE).to_le_bytes());
+        assert_eq!(area.validate(&sse_cfg), Ok(()));
+        assert_eq!(area.validate(&avx_cfg), Ok(()));
+
+        // 2. Valid AVX area passes on AVX config but fails on SSE-only config (unsupported xstate_bv).
+        let mut avx_area = area;
+        avx_area.as_bytes_mut()[XSAVE_OFF_XSTATE_BV..XSAVE_OFF_XSTATE_BV + 8]
+            .copy_from_slice(&(XCR0_X87 | XCR0_SSE | XCR0_AVX).to_le_bytes());
+        assert_eq!(avx_area.validate(&avx_cfg), Ok(()));
+        assert!(matches!(
+            avx_area.validate(&sse_cfg),
+            Err(ContextSwitchError::InvalidXstateBv { .. })
+        ));
+
+        // 3. Nonzero xcomp_bv rejected fail-closed.
+        let mut bad_xcomp = area;
+        bad_xcomp.as_bytes_mut()[XSAVE_OFF_XCOMP_BV..XSAVE_OFF_XCOMP_BV + 8]
+            .copy_from_slice(&1u64.to_le_bytes());
+        assert!(matches!(
+            bad_xcomp.validate(&avx_cfg),
+            Err(ContextSwitchError::InvalidXcompBv { xcomp_bv: 1 })
+        ));
+
+        // 4. Nonzero reserved XSAVE header byte rejected fail-closed.
+        let mut bad_hdr = area;
+        bad_hdr.as_bytes_mut()[XSAVE_OFF_HEADER_RESERVED] = 0x01;
+        assert_eq!(
+            bad_hdr.validate(&avx_cfg),
+            Err(ContextSwitchError::ReservedXsaveHeaderBytes)
+        );
+
+        // 5. Reserved MXCSR bit outside mxcsr_mask rejected fail-closed.
+        let mut bad_mxcsr = area;
+        let illegal_mxcsr = DEFAULT_MXCSR | 0x0001_0000;
+        bad_mxcsr.as_bytes_mut()[FXSAVE_OFF_MXCSR..FXSAVE_OFF_MXCSR + 4]
+            .copy_from_slice(&illegal_mxcsr.to_le_bytes());
+        assert!(matches!(
+            bad_mxcsr.validate(&avx_cfg),
+            Err(ContextSwitchError::InvalidMxcsr { .. })
+        ));
+    }
 }

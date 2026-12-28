@@ -77,6 +77,8 @@ pub const CLONE_SETTLS: u64 = 0x0008_0000;
 pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 /// Clear child TID to `0` at `CloneArgs::child_tid` on exit (and report for futex wake).
 pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+/// Obsolete Linux flag accepted as a no-op (still passed by musl `pthread_create`).
+pub const CLONE_DETACHED: u64 = 0x0040_0000;
 /// Store child TID in child memory at `CloneArgs::child_tid`.
 pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 /// Reset all caught signal handlers to `SIG_DFL` in child (incompatible with [`CLONE_SIGHAND`]).
@@ -96,6 +98,7 @@ pub const CLONE_SUPPORTED_FLAGS: u64 = CLONE_VM
     | CLONE_SETTLS
     | CLONE_PARENT_SETTID
     | CLONE_CHILD_CLEARTID
+    | CLONE_DETACHED
     | CLONE_CHILD_SETTID
     | CLONE_CLEAR_SIGHAND;
 

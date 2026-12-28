@@ -30,7 +30,7 @@ pub use events_time::{
 };
 pub use hypercalls::{
     hv_dma_notify, hv_mmu_batch, hv_mmu_map, hv_mmu_unmap, hv_poll_or_halt, hv_run_user_asid,
-    hv_set_timer, hv_snap_commit_ack, raw_hypercall, set_next_run_user_ctx,
+    hv_set_timer, hv_snap_commit_ack, hv_sync_task_xsave, raw_hypercall, set_next_run_user_ctx,
     set_next_run_user_ctx_with_clone,
 };
 pub use layout::{FrameBootError, GpaSplit};

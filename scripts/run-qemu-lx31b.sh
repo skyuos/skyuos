@@ -229,6 +229,7 @@ run_qemu_case() {
 }
 
 # 3. Python 3.12 unmodified glibc rootfs + QEMU run.
+echo "==> Toolchain: cc=$(${CC} --version | head -n1) qemu=$(qemu-system-x86_64 --version | head -n1)"
 PYTHON_BIN="${LX31B_PYTHON_BIN:-$(if [[ -x /usr/bin/python3.12 ]]; then echo /usr/bin/python3.12; else command -v python3.12 || command -v python3 || true; fi)}"
 NODE_BIN="${LX31B_NODE_BIN:-$(command -v node || echo /opt/nvm/current/bin/node)}"
 if [[ "${RUN_PYTHON}" -eq 1 ]]; then

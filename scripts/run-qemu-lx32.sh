@@ -205,6 +205,7 @@ if printf 'void _start(void){}\n' | "${CC}" -x c - -static -nostdlib -no-pie -We
 fi
 rm -f "${CC_PROBE}"
 "${CC}" "${CFLAGS[@]}" "${REPO_ROOT}/tests/lx32-builds/init_launcher.c" -o "${WORK_DIR}/init"
+echo "==> Toolchain: cc=$(${CC} --version | head -n1) rustc=$(rustc --version) qemu=$(qemu-system-x86_64 --version | head -n1)"
 
 # 2. Build p0-kernel, agent-kernel, cvm-hv (lx32-build-guest), and it02-fixture.
 echo "==> Building p0-kernel (${PROFILE}, x86_64-unknown-none)"
