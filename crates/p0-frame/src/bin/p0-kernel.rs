@@ -731,7 +731,7 @@ mod p0_entry {
             }
             #[cfg(feature = "test-console")]
             {
-                return Some(Self(fallback));
+                Some(Self(fallback))
             }
             #[cfg(not(feature = "test-console"))]
             {
