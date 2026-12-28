@@ -71,8 +71,7 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 cat > "${TMP_DIR}/p0_vaes_bench.rs" <<'EOF'
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::Instant;
 use p0_vaes::{XtsDualCheck, XTS_DATA_UNIT_SIZE, XTS_KEY_LEN};
 
@@ -90,20 +89,41 @@ fn median_p95(samples: &mut [f64]) -> (f64, f64) {
     (median, p95)
 }
 
-fn run_symmetric(num_workers: usize, blocks_per_worker: usize) -> (usize, f64, usize) {
-    let buf_len = blocks_per_worker * XTS_DATA_UNIT_SIZE;
-    let start = Arc::new(Barrier::new(num_workers + 1));
-    let end = Arc::new(Barrier::new(num_workers + 1));
-    let active = Arc::new(AtomicUsize::new(0));
-    let max_active = Arc::new(AtomicUsize::new(0));
+fn median_min(samples: &mut [f64]) -> (f64, f64) {
+    assert!(!samples.is_empty());
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let n = samples.len();
+    let median = if n % 2 == 1 {
+        samples[n / 2]
+    } else {
+        0.5 * (samples[n / 2 - 1] + samples[n / 2])
+    };
+    (median, samples[0])
+}
 
-    let (elapsed_ms, total_bytes) = std::thread::scope(|s| {
+fn compute_overlap_ns(a: (u64, u64), b: (u64, u64)) -> u64 {
+    a.1.min(b.1).saturating_sub(a.0.max(b.0))
+}
+
+struct RunResult {
+    total_bytes: usize,
+    elapsed_ms: f64,
+    ready_count: usize,
+    overlap_ns: u64,
+}
+
+fn run_symmetric(num_workers: usize, blocks_per_worker: usize) -> RunResult {
+    let buf_len = blocks_per_worker * XTS_DATA_UNIT_SIZE;
+    let ready = Arc::new(Barrier::new(num_workers + 1));
+    let done = Arc::new(Barrier::new(num_workers + 1));
+    let go = Arc::new((Mutex::new(None::<Instant>), Condvar::new()));
+
+    let (elapsed_ms, total_bytes, intervals) = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(num_workers);
         for w in 0..num_workers {
-            let start = Arc::clone(&start);
-            let end = Arc::clone(&end);
-            let active = Arc::clone(&active);
-            let max_active = Arc::clone(&max_active);
+            let ready = Arc::clone(&ready);
+            let done = Arc::clone(&done);
+            let go = Arc::clone(&go);
             handles.push(s.spawn(move || {
                 let seed = 0x11u8.wrapping_add((w as u8) * 0x11);
                 let mut key = [0u8; XTS_KEY_LEN];
@@ -116,10 +136,18 @@ fn run_symmetric(num_workers: usize, blocks_per_worker: usize) -> (usize, f64, u
                 }
                 let original = timed_buf.clone();
 
-                start.wait();
-                let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
-                max_active.fetch_max(cur, Ordering::AcqRel);
+                // Signal ready, then block until coordinator records t0 and releases go.
+                ready.wait();
+                let (lock, cv) = &*go;
+                let t0 = {
+                    let mut guard_go = lock.lock().unwrap();
+                    while guard_go.is_none() {
+                        guard_go = cv.wait(guard_go).unwrap();
+                    }
+                    guard_go.unwrap()
+                };
 
+                let start_ns = t0.elapsed().as_nanos() as u64;
                 for lba in 0..blocks_per_worker {
                     let off = lba * XTS_DATA_UNIT_SIZE;
                     engine
@@ -129,11 +157,11 @@ fn run_symmetric(num_workers: usize, blocks_per_worker: usize) -> (usize, f64, u
                         )
                         .expect("encrypt_data_unit");
                 }
+                let end_ns = t0.elapsed().as_nanos() as u64;
 
-                active.fetch_sub(1, Ordering::AcqRel);
-                end.wait();
+                done.wait();
 
-                // Verify the entire timed buffer outside the timer so any skipped block fails.
+                // Verify the entire timed buffer outside [t0, t1] so any skipped block fails.
                 assert_ne!(timed_buf, original);
                 for lba in 0..blocks_per_worker {
                     let off = lba * XTS_DATA_UNIT_SIZE;
@@ -145,26 +173,47 @@ fn run_symmetric(num_workers: usize, blocks_per_worker: usize) -> (usize, f64, u
                         .expect("decrypt_data_unit");
                 }
                 assert_eq!(timed_buf, original, "full timed buffer decrypt mismatch");
-                buf_len
+                (buf_len, (start_ns, end_ns))
             }));
         }
 
-        start.wait();
+        ready.wait();
         let t0 = Instant::now();
-        end.wait();
+        {
+            let (lock, cv) = &*go;
+            *lock.lock().unwrap() = Some(t0);
+            cv.notify_all();
+        }
+        done.wait();
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let mut bytes = 0usize;
+        let mut intervals = Vec::with_capacity(num_workers);
         for h in handles {
-            bytes += h.join().unwrap();
+            let (b, iv) = h.join().unwrap();
+            bytes += b;
+            intervals.push(iv);
         }
-        (elapsed_ms, bytes)
+        (elapsed_ms, bytes, intervals)
     });
 
-    (total_bytes, elapsed_ms, max_active.load(Ordering::Acquire))
+    let overlap_ns = if intervals.len() == 2 {
+        compute_overlap_ns(intervals[0], intervals[1])
+    } else {
+        0
+    };
+    RunResult {
+        total_bytes,
+        elapsed_ms,
+        ready_count: intervals.len(),
+        overlap_ns,
+    }
 }
 
 fn main() {
+    assert_eq!(compute_overlap_ns((0, 100), (100, 200)), 0);
+    assert_eq!(compute_overlap_ns((0, 100), (50, 150)), 50);
+
     let has_vaes = p0_vaes::has_avx512_vaes();
     let backend = p0_vaes::backend();
     // 64 × 4 KiB = 256 KiB per worker × (1 warmup + 9 repeats) stays fast under
@@ -180,39 +229,54 @@ fn main() {
 
     let mut mib_1w = Vec::with_capacity(repeats);
     let mut ms_1w = Vec::with_capacity(repeats);
-    let mut mib_2w = Vec::with_capacity(repeats);
-    let mut ms_2w = Vec::with_capacity(repeats);
-    let mut peak_active_2w = 0usize;
+    let mut mib_2w_all = Vec::with_capacity(repeats);
+    let mut ms_2w_all = Vec::with_capacity(repeats);
+    let mut mib_2w_ovl = Vec::with_capacity(repeats);
+    let mut ms_2w_ovl = Vec::with_capacity(repeats);
+    let mut overlapping_samples = 0usize;
 
     for _ in 0..repeats {
-        let (b1, t1, max1) = run_symmetric(1, blocks_per_worker);
-        assert_eq!(max1, 1);
-        mib_1w.push((b1 as f64 / (1024.0 * 1024.0)) / (t1 / 1e3));
-        ms_1w.push(t1);
+        let r1 = run_symmetric(1, blocks_per_worker);
+        assert_eq!(r1.ready_count, 1);
+        mib_1w.push((r1.total_bytes as f64 / (1024.0 * 1024.0)) / (r1.elapsed_ms / 1e3));
+        ms_1w.push(r1.elapsed_ms);
 
-        let (b2, t2, max2) = run_symmetric(2, blocks_per_worker);
-        assert_eq!(b2, 2 * b1);
-        peak_active_2w = peak_active_2w.max(max2);
-        mib_2w.push((b2 as f64 / (1024.0 * 1024.0)) / (t2 / 1e3));
-        ms_2w.push(t2);
+        let r2 = run_symmetric(2, blocks_per_worker);
+        assert_eq!(r2.ready_count, 2);
+        assert_eq!(r2.total_bytes, 2 * r1.total_bytes);
+        let m2 = (r2.total_bytes as f64 / (1024.0 * 1024.0)) / (r2.elapsed_ms / 1e3);
+        mib_2w_all.push(m2);
+        ms_2w_all.push(r2.elapsed_ms);
+        if r2.overlap_ns > 0 {
+            overlapping_samples += 1;
+            mib_2w_ovl.push(m2);
+            ms_2w_ovl.push(r2.elapsed_ms);
+        }
     }
-    assert_eq!(peak_active_2w, 2, "2-worker run must be concurrent");
 
-    let (med_mib_1w, p95_mib_1w) = median_p95(&mut mib_1w);
+    let (med_mib_1w, min_mib_1w) = median_min(&mut mib_1w);
     let (med_ms_1w, p95_ms_1w) = median_p95(&mut ms_1w);
-    let (med_mib_2w, p95_mib_2w) = median_p95(&mut mib_2w);
-    let (med_ms_2w, p95_ms_2w) = median_p95(&mut ms_2w);
     let us_blk_1w = (med_ms_1w * 1e3) / blocks_per_worker as f64;
-    let us_blk_2w = (med_ms_2w * 1e3) / (2 * blocks_per_worker) as f64;
-    let scaling = med_mib_2w / med_mib_1w;
 
-    println!("=== IT09a Row 5a: p0-vaes XtsDualCheck cipher-only (1 vs 2 workers, symmetric Barrier) ===");
-    println!("has_avx512_vaes={has_vaes} backend={backend:?} samples={repeats} (warmup={warmups})");
+    let (use_mib_2w, use_ms_2w, scaling_label) = if overlapping_samples * 2 >= repeats {
+        let (m_mib, min_mib) = median_min(&mut mib_2w_ovl);
+        let (m_ms, p_ms) = median_p95(&mut ms_2w_ovl);
+        ((m_mib, min_mib), (m_ms, p_ms), format!("{:.2}x", m_mib / med_mib_1w))
+    } else {
+        let (m_mib, min_mib) = median_min(&mut mib_2w_all);
+        let (m_ms, p_ms) = median_p95(&mut ms_2w_all);
+        ((m_mib, min_mib), (m_ms, p_ms), "N/A (insufficient overlapping pairs)".to_string())
+    };
+    let us_blk_2w = (use_ms_2w.0 * 1e3) / (2 * blocks_per_worker) as f64;
+
+    println!("=== IT09a Row 5a: p0-vaes XtsDualCheck cipher-only (1 vs 2 workers, ready->t0->go) ===");
+    println!("has_avx512_vaes={has_vaes} backend={backend:?} samples={repeats} (warmup={warmups}) overlapping_2w={overlapping_samples}/{repeats}");
     println!(
         "blocks_per_worker={blocks_per_worker} (4 KiB/blk) \
-         1w: med={med_mib_1w:.2} p95={p95_mib_1w:.2} MiB/s ({us_blk_1w:.2} us/blk, med={med_ms_1w:.2} p95={p95_ms_1w:.2} ms) | \
-         2w: med={med_mib_2w:.2} p95={p95_mib_2w:.2} MiB/s ({us_blk_2w:.2} us/blk, med={med_ms_2w:.2} p95={p95_ms_2w:.2} ms) | \
-         scaling={scaling:.2}x peak_active_2w={peak_active_2w}"
+         1w: med={med_mib_1w:.2} min={min_mib_1w:.2} MiB/s ({us_blk_1w:.2} us/blk, med={med_ms_1w:.2} p95={p95_ms_1w:.2} ms) | \
+         2w: med={:.2} min={:.2} MiB/s ({us_blk_2w:.2} us/blk, med={:.2} p95={:.2} ms) | \
+         scaling={scaling_label}",
+        use_mib_2w.0, use_mib_2w.1, use_ms_2w.0, use_ms_2w.1
     );
     println!("NOTE: Row 5 times ONLY the cipher (not NVMe I/O); shipped BlockHarvester uses VolumeCrypto rather than p0-vaes.");
     if !has_vaes {

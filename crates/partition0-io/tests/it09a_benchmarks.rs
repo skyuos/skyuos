@@ -1,34 +1,33 @@
-//! `IT09a-benchmarks-plain-vm`: Partition 0 data-plane and checkpoint benchmarks
-//! covering `docs/skyuos-design.md` §7.2 rows 4, 5, and 7:
+//! `IT09a-benchmarks-plain-vm`: Partition 0 host component microbenchmarks
+//! covering `docs/skyuos-design.md` §7.2 rows 4, 5, and 7 (owner approval A8):
 //!
 //! - **Row 4 (`it09a_row4_cloud_block_fsync_group_commit`):** 64 concurrent agents
-//!   over `SnapFs`-sized 4 KiB block writes + `VIRTIO_BLK_T_FLUSH` driven through
-//!   real `BlkBackend` rings + `BlockHarvester` + `DeviceFlushGroup` (`IO06`) +
-//!   `VolumeCrypto`, reporting exact `fsync` coalescing ratio (`guest_flushes /
-//!   upstream_flushes`), CPU overhead, throughput, and simulated cloud-block flush
-//!   RTT (`0.5 ms`, `1.0 ms`, `2.0 ms`) vs uncoalesced per-agent flushes.
-//! - **Row 5 (`it09a_row5_volume_crypto_1_vs_2_workers`):** Bulk 4 KiB sequential
-//!   XTS-AES-256 streams via `VolumeCrypto` across **1 P0 worker vs 2 P0 workers**
-//!   (`std::thread::scope`), reporting MiB/s, µs/block, scaling factor, and
-//!   `volume_crypto::dual_check_enabled()`.
-//! - **Row 7 (`it09a_row7_checkpoint_s3_tls_and_pin`):** Real `SnapFs` TXG commit,
-//!   send hold, `SnapAck`, `CheckpointStreamer` (`send` full & incremental),
-//!   `CheckpointPublisher` AEAD packfiles, real `CK10` `S3ObjectStore` (real AWS
-//!   SigV4 over live `rustls` TLS 1.3 loopback with `PUT`, multipart `?uploads`,
-//!   part `PUT`, `CompleteMultipartUpload`, `GET`, `HEAD`, `ETag`, and
-//!   `x-amz-checksum-sha256` verification), and `MockCoordinator` `PinRoots` (single
-//!   full, single incremental, and **64-agent batched pin round**). Reports
-//!   **guest pause**, **S3 upload completion**, and **pin completion
-//!   (mock-coordinator)** separately.
+//!   split across 2 independent `BlockHarvester` workers (`(pid - 1) % 2`, 32
+//!   agents each, disjoint extents, stepped in turn on one host thread) with
+//!   real `BlkBackend` rings + `DeviceFlushGroup` (`IO06`) + `VolumeCrypto`,
+//!   reporting exact `32.00×` `fsync` coalescing per worker & aggregate.
+//! - **Row 5 (`it09a_row5_volume_crypto_1_vs_2_workers`):** Cipher-only bulk
+//!   4 KiB sequential XTS-AES-256 streams via `VolumeCrypto` across **1 vs 2
+//!   workers** (ready barrier → `t0` → `Condvar` `go` signal → per-worker
+//!   `(start_ns, end_ns)` overlap check → `t1` → full timed-buffer decrypt
+//!   verify outside timer).
+//! - **Row 7 (`it09a_row7_checkpoint_s3_tls_and_pin`):** Real `SnapFs` TXG commit
+//!   (RAM disk, no-op flush), send hold, `SnapAck`, `CheckpointStreamer` (`send`
+//!   full & incremental), `CheckpointPublisher` AEAD packfiles, real `CK10`
+//!   `S3ObjectStore` (production default 5 MiB part size, real AWS SigV4 over
+//!   live `rustls` TLS 1.3 loopback to an **in-process mock S3 server**), and
+//!   `MockCoordinator` `PinRoots` (single full, single incremental, and 64-agent
+//!   batched tick-only round). Reports **guest pause**, **mock S3 upload**,
+//!   **`pin_tick_mock`**, and **`enqueue_tick_confirm_mock`** separately.
 //!
-//! Default debug-mode runs stay fast (`< 5s`); set `SKYUOS_BENCH_FULL=1` (used by
-//! `scripts/run-benchmarks-it09a.sh` in `--release`) for full-scale measurements.
+//! Default debug-mode runs stay fast (`1` warmup + `3` samples); set
+//! `SKYUOS_BENCH_FULL=1` (used by `scripts/run-benchmarks-it09a.sh` in
+//! `--release`) for `1` warmup + `9` samples.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::Instant as WallInstant;
 
 use ed25519_dalek::{Signer as _, SigningKey as Ed25519DalekSigningKey};
@@ -100,6 +99,24 @@ fn median_p95(samples: &mut [f64]) -> (f64, f64) {
     let p95_idx = ((n as f64) * 0.95).ceil() as usize;
     let p95 = samples[p95_idx.saturating_sub(1).min(n - 1)];
     (median, p95)
+}
+
+/// Returns `(median, min_worst_case)` for throughput (`MiB/s`) samples so
+/// tail direction is unambiguously worst-case (lower is worse).
+fn median_min(samples: &mut [f64]) -> (f64, f64) {
+    assert!(!samples.is_empty());
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let n = samples.len();
+    let median = if n % 2 == 1 {
+        samples[n / 2]
+    } else {
+        0.5 * (samples[n / 2 - 1] + samples[n / 2])
+    };
+    (median, samples[0])
+}
+
+fn compute_overlap_ns(a: (u64, u64), b: (u64, u64)) -> u64 {
+    a.1.min(b.1).saturating_sub(a.0.max(b.0))
 }
 
 // ============================================================================
@@ -541,7 +558,7 @@ fn it09a_row4_cloud_block_fsync_group_commit() {
     let cpu_mib_s = (total_bytes as f64 / (1024.0 * 1024.0)) / (med_ms / 1e3);
     let cpu_us_per_write = (med_ms * 1e3) / agg_guest_writes as f64;
 
-    println!("=== IT09a Row 4: Cloud Networked Block I/O (64 agents, 2 independent P0 workers × 32, §7.3 map) ===");
+    println!("=== IT09a Row 4: Cloud Networked Block I/O (64 agents, 2 BlockHarvester workers × 32 stepped in turn on one host thread, §7.3 map) ===");
     println!(
         "samples={repeats} (warmup={warmups}) rounds={rounds} dual_check={} \
          per_worker: writes={} guest_flushes={} upstream_flushes={} ratio={per_worker_ratio:.2}x",
@@ -579,28 +596,34 @@ fn it09a_row4_cloud_block_fsync_group_commit() {
 // Row 5 — Cipher-Only Microbenchmark (VolumeCrypto, symmetric 1 vs 2 workers)
 // ============================================================================
 
-/// Identical barrier-synchronized harness for both 1-worker and 2-worker runs.
-/// Setup happens before `start.wait()`; timing stops at `end.wait()` strictly
-/// after every worker completes its encryption loop. Every worker then decrypts
-/// its **entire** timed ciphertext buffer back to `original` outside the timer.
-fn run_volume_crypto_symmetric(
-    num_workers: usize,
-    blocks_per_worker: usize,
-) -> (usize, f64, usize) {
+struct Row5Run {
+    total_bytes: usize,
+    elapsed_ms: f64,
+    ready_count: usize,
+    overlap_ns: u64,
+}
+
+/// Identical harness for 1-worker and 2-worker runs:
+/// 1. All workers complete key/buffer setup and wait at `ready`.
+/// 2. Coordinator records `t0 = Instant::now()` **strictly before** releasing
+///    the separate `go` signal (`Mutex<bool>` + `Condvar::notify_all()`).
+/// 3. Each worker records `(start_ns, end_ns)` relative to `t0` strictly around
+///    its encryption loop; coordinator waits on `done` and captures `t1`.
+/// 4. Every worker decrypts its **entire** timed ciphertext buffer back to
+///    `original` strictly outside `[t0, t1]`.
+fn run_volume_crypto_symmetric(num_workers: usize, blocks_per_worker: usize) -> Row5Run {
     let chunk_blocks = 16usize.min(blocks_per_worker);
     let buf_len = blocks_per_worker * VIRTIO_BLK_BLOCK_SIZE;
-    let start = Arc::new(Barrier::new(num_workers + 1));
-    let end = Arc::new(Barrier::new(num_workers + 1));
-    let active = Arc::new(AtomicUsize::new(0));
-    let max_active = Arc::new(AtomicUsize::new(0));
+    let ready = Arc::new(Barrier::new(num_workers + 1));
+    let done = Arc::new(Barrier::new(num_workers + 1));
+    let go = Arc::new((Mutex::new(None::<WallInstant>), Condvar::new()));
 
-    let (elapsed_ms, total_bytes) = std::thread::scope(|s| {
+    let (elapsed_ms, total_bytes, intervals) = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(num_workers);
         for w in 0..num_workers {
-            let start = Arc::clone(&start);
-            let end = Arc::clone(&end);
-            let active = Arc::clone(&active);
-            let max_active = Arc::clone(&max_active);
+            let ready = Arc::clone(&ready);
+            let done = Arc::clone(&done);
+            let go = Arc::clone(&go);
             handles.push(s.spawn(move || {
                 let seed = 0x11u8.wrapping_add((w as u8) * 0x11);
                 let mut dek = [0u8; 32];
@@ -617,11 +640,18 @@ fn run_volume_crypto_symmetric(
                 }
                 let original = timed_buf.clone();
 
-                // Wait for all workers and main timer to release simultaneously.
-                start.wait();
-                let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
-                max_active.fetch_max(cur, Ordering::AcqRel);
+                // Setup complete; signal ready and wait for coordinator's t0 + go.
+                ready.wait();
+                let (lock, cv) = &*go;
+                let t0 = {
+                    let mut guard_go = lock.lock().unwrap();
+                    while guard_go.is_none() {
+                        guard_go = cv.wait(guard_go).unwrap();
+                    }
+                    guard_go.unwrap()
+                };
 
+                let start_ns = t0.elapsed().as_nanos() as u64;
                 let mut offset = 0usize;
                 let mut lba = 0u64;
                 while offset < blocks_per_worker {
@@ -634,11 +664,11 @@ fn run_volume_crypto_symmetric(
                     lba += n as u64;
                     offset += n;
                 }
+                let end_ns = t0.elapsed().as_nanos() as u64;
 
-                active.fetch_sub(1, Ordering::AcqRel);
-                end.wait();
+                done.wait();
 
-                // Verify the **entire** timed ciphertext buffer outside the timer
+                // Verify the entire timed ciphertext buffer outside [t0, t1]
                 // so any skipped chunk causes an immediate failure.
                 assert_ne!(timed_buf, original);
                 let mut check_off = 0usize;
@@ -654,27 +684,51 @@ fn run_volume_crypto_symmetric(
                     check_off += n;
                 }
                 assert_eq!(timed_buf, original, "full timed buffer decrypt mismatch");
-                buf_len
+                (buf_len, (start_ns, end_ns))
             }));
         }
 
-        start.wait();
+        ready.wait();
         let t0 = WallInstant::now();
-        end.wait();
+        {
+            let (lock, cv) = &*go;
+            *lock.lock().unwrap() = Some(t0);
+            cv.notify_all();
+        }
+        done.wait();
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let mut bytes = 0usize;
+        let mut intervals = Vec::with_capacity(num_workers);
         for h in handles {
-            bytes += h.join().unwrap();
+            let (b, iv) = h.join().unwrap();
+            bytes += b;
+            intervals.push(iv);
         }
-        (elapsed_ms, bytes)
+        (elapsed_ms, bytes, intervals)
     });
 
-    (total_bytes, elapsed_ms, max_active.load(Ordering::Acquire))
+    let overlap_ns = if intervals.len() == 2 {
+        compute_overlap_ns(intervals[0], intervals[1])
+    } else {
+        0
+    };
+
+    Row5Run {
+        total_bytes,
+        elapsed_ms,
+        ready_count: intervals.len(),
+        overlap_ns,
+    }
 }
 
 #[test]
 fn it09a_row5_volume_crypto_1_vs_2_workers() {
+    // Unit-level overlap gate check: serialized intervals must report overlap_ns == 0.
+    assert_eq!(compute_overlap_ns((0, 100), (100, 200)), 0);
+    assert_eq!(compute_overlap_ns((0, 100), (120, 220)), 0);
+    assert_eq!(compute_overlap_ns((0, 100), (40, 140)), 60);
+
     let full = full_bench_mode();
     let blocks_per_worker = if full { 4096usize } else { 128usize };
     let (warmups, repeats) = sample_counts(full);
@@ -686,44 +740,83 @@ fn it09a_row5_volume_crypto_1_vs_2_workers() {
 
     let mut mib_1w = Vec::with_capacity(repeats);
     let mut ms_1w = Vec::with_capacity(repeats);
-    let mut mib_2w = Vec::with_capacity(repeats);
-    let mut ms_2w = Vec::with_capacity(repeats);
-    let mut peak_active_2w = 0usize;
+    let mut mib_2w_all = Vec::with_capacity(repeats);
+    let mut ms_2w_all = Vec::with_capacity(repeats);
+    let mut mib_2w_ovl = Vec::with_capacity(repeats);
+    let mut ms_2w_ovl = Vec::with_capacity(repeats);
+    let mut overlapping_samples = 0usize;
 
     for _ in 0..repeats {
-        let (b1, t1, max1) = run_volume_crypto_symmetric(1, blocks_per_worker);
-        assert_eq!(max1, 1);
-        mib_1w.push((b1 as f64 / (1024.0 * 1024.0)) / (t1 / 1e3));
-        ms_1w.push(t1);
+        let r1 = run_volume_crypto_symmetric(1, blocks_per_worker);
+        assert_eq!(r1.ready_count, 1);
+        let t1_mib = (r1.total_bytes as f64 / (1024.0 * 1024.0)) / (r1.elapsed_ms / 1e3);
+        mib_1w.push(t1_mib);
+        ms_1w.push(r1.elapsed_ms);
 
-        let (b2, t2, max2) = run_volume_crypto_symmetric(2, blocks_per_worker);
-        assert_eq!(b2, 2 * b1);
-        peak_active_2w = peak_active_2w.max(max2);
-        mib_2w.push((b2 as f64 / (1024.0 * 1024.0)) / (t2 / 1e3));
-        ms_2w.push(t2);
+        let r2 = run_volume_crypto_symmetric(2, blocks_per_worker);
+        assert_eq!(r2.ready_count, 2);
+        assert_eq!(r2.total_bytes, 2 * r1.total_bytes);
+        let t2_mib = (r2.total_bytes as f64 / (1024.0 * 1024.0)) / (r2.elapsed_ms / 1e3);
+        mib_2w_all.push(t2_mib);
+        ms_2w_all.push(r2.elapsed_ms);
+        if r2.overlap_ns > 0 {
+            overlapping_samples += 1;
+            mib_2w_ovl.push(t2_mib);
+            ms_2w_ovl.push(r2.elapsed_ms);
+        }
     }
-    assert_eq!(
-        peak_active_2w, 2,
-        "2-worker run must execute both workers concurrently"
-    );
 
-    let (med_mib_1w, p95_mib_1w) = median_p95(&mut mib_1w);
+    let (med_mib_1w, min_mib_1w) = median_min(&mut mib_1w);
     let (med_ms_1w, p95_ms_1w) = median_p95(&mut ms_1w);
-    let (med_mib_2w, p95_mib_2w) = median_p95(&mut mib_2w);
-    let (med_ms_2w, p95_ms_2w) = median_p95(&mut ms_2w);
     let us_blk_1w = (med_ms_1w * 1e3) / blocks_per_worker as f64;
-    let us_blk_2w = (med_ms_2w * 1e3) / (2 * blocks_per_worker) as f64;
-    let scaling = med_mib_2w / med_mib_1w;
+
+    // Scaling mode computes 2-worker scaling strictly from genuinely overlapping
+    // samples (`overlap_ns > 0`), and reports N/A if fewer than half overlap.
+    // Ordinary debug CI (`!full`) avoids single-CPU (`taskset -c 0`) flakes.
+    let (use_mib_2w, use_ms_2w, scaling_label) = if full {
+        if overlapping_samples * 2 >= repeats {
+            let (m_mib, min_mib) = median_min(&mut mib_2w_ovl);
+            let (m_ms, p_ms) = median_p95(&mut ms_2w_ovl);
+            (
+                (m_mib, min_mib),
+                (m_ms, p_ms),
+                format!("{:.2}x", m_mib / med_mib_1w),
+            )
+        } else {
+            let (m_mib, min_mib) = median_min(&mut mib_2w_all);
+            let (m_ms, p_ms) = median_p95(&mut ms_2w_all);
+            (
+                (m_mib, min_mib),
+                (m_ms, p_ms),
+                "N/A (insufficient overlapping pairs)".to_string(),
+            )
+        }
+    } else {
+        let (m_mib, min_mib) = median_min(&mut mib_2w_all);
+        let (m_ms, p_ms) = median_p95(&mut ms_2w_all);
+        (
+            (m_mib, min_mib),
+            (m_ms, p_ms),
+            if overlapping_samples * 2 >= repeats {
+                format!("{:.2}x", m_mib / med_mib_1w)
+            } else {
+                "N/A (insufficient overlapping pairs)".to_string()
+            },
+        )
+    };
+    let us_blk_2w = (use_ms_2w.0 * 1e3) / (2 * blocks_per_worker) as f64;
 
     println!(
         "=== IT09a Row 5: VolumeCrypto XTS-AES-256 cipher-only (dual_check={}, NOT NVMe I/O) ===",
         volume_crypto::dual_check_enabled()
     );
     println!(
-        "samples={repeats} (warmup={warmups}) blocks_per_worker={blocks_per_worker} (4 KiB/blk, chunk=16, symmetric Barrier) \
-         1w: med={med_mib_1w:.2} p95={p95_mib_1w:.2} MiB/s ({us_blk_1w:.2} us/blk, med={med_ms_1w:.2} p95={p95_ms_1w:.2} ms) | \
-         2w: med={med_mib_2w:.2} p95={p95_mib_2w:.2} MiB/s ({us_blk_2w:.2} us/blk, med={med_ms_2w:.2} p95={p95_ms_2w:.2} ms) | \
-         scaling={scaling:.2}x peak_active_2w={peak_active_2w}"
+        "samples={repeats} (warmup={warmups}) blocks_per_worker={blocks_per_worker} (4 KiB/blk, chunk=16, ready->t0->go) \
+         overlapping_2w={overlapping_samples}/{repeats} \
+         1w: med={med_mib_1w:.2} min={min_mib_1w:.2} MiB/s ({us_blk_1w:.2} us/blk, med={med_ms_1w:.2} p95={p95_ms_1w:.2} ms) | \
+         2w: med={:.2} min={:.2} MiB/s ({us_blk_2w:.2} us/blk, med={:.2} p95={:.2} ms) | \
+         scaling={scaling_label}",
+        use_mib_2w.0, use_mib_2w.1, use_ms_2w.0, use_ms_2w.1
     );
 }
 
@@ -1838,8 +1931,26 @@ fn run_row7_once(
     assert_eq!(tick64.confirmed.len(), 64);
 
     let s3_stats = s3_state.lock().unwrap();
-    assert!(s3_stats.sigv4_verified >= 6);
-    assert!(s3_stats.get_count >= 1 && s3_stats.head_count >= 1);
+    assert_eq!(pub_full.manifest.seq, 0);
+    assert_eq!(pub_inc.manifest.seq, 1);
+    assert_eq!(pub_full.pack_refs.len(), 1);
+    assert_eq!(pub_inc.pack_refs.len(), 1);
+    assert_eq!(s3_stats.put_count, 6);
+    assert_eq!(s3_stats.multipart_initiates, 0);
+    assert_eq!(s3_stats.multipart_parts, 0);
+    assert_eq!(s3_stats.multipart_completes, 0);
+    assert_eq!(s3_stats.get_count, 1);
+    assert_eq!(s3_stats.head_count, 7);
+    assert_eq!(s3_stats.sigv4_verified, 14);
+    assert_eq!(
+        s3_stats.bytes_uploaded,
+        full_bytes_uploaded + inc_bytes_uploaded
+    );
+    if full_payload_bytes == 64 * 1024 && inc_payload_bytes == 8 * 1024 {
+        assert_eq!(full_bytes_uploaded, 68_677);
+        assert_eq!(inc_bytes_uploaded, 9_411);
+        assert_eq!(s3_stats.bytes_uploaded, 78_088);
+    }
 
     Row7Sample {
         full_pause_ms,

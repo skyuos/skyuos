@@ -1639,16 +1639,19 @@ fn it09a_row6_intra_vpc_tcp_tso_on_vs_off() {
             on.digest, off.digest,
             "TSO ON and TSO OFF must match byte-for-byte"
         );
-        assert!(on.tso_passthrough > 0, "TSO ON must use Tso4PassThrough");
-        assert_eq!(on.sw_gso, 0, "TSO ON must not software-segment");
-        assert!(off.sw_gso > 0, "TSO OFF must use SwGsoTcp4");
-        assert_eq!(off.tso_passthrough, 0, "TSO OFF must not pass through TSO");
-        assert!(
-            off.upstream_frames > on.upstream_frames,
-            "TSO OFF must emit more upstream frames than TSO ON ({} vs {})",
-            off.upstream_frames,
-            on.upstream_frames
-        );
+        let expected_super = payload_bytes.div_ceil(32 * 1024);
+        let segs_per_super = (32 * 1024usize).div_ceil(EXT_MSS as usize);
+        let expected_wire_segs = expected_super * segs_per_super + 1; // +1 for FIN
+        assert_eq!(on.super_frames, expected_super);
+        assert_eq!(off.super_frames, expected_super);
+        assert_eq!(on.tso_passthrough, expected_super);
+        assert_eq!(on.sw_gso, 0);
+        assert_eq!(off.sw_gso, expected_super);
+        assert_eq!(off.tso_passthrough, 0);
+        assert_eq!(on.upstream_frames, expected_super + 1); // +1 for FIN
+        assert_eq!(off.upstream_frames, expected_wire_segs);
+        assert_eq!(on.wire_segments, expected_wire_segs);
+        assert_eq!(off.wire_segments, expected_wire_segs);
         on_e2e.push(on.elapsed_ms);
         on_fwd.push(on.fwd_out_ms);
         on_sub.push(on.submit_tx_ms);
