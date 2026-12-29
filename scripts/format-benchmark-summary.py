@@ -379,11 +379,12 @@ def parse_suite_status_args(entries: List[str]) -> Dict[str, str]:
         key, sep, val = entry.partition("=")
         key = key.strip()
         val = val.strip()
-        if not sep or key not in valid_keys or not val:
+        if not sep or key not in valid_keys:
             raise ValueError(
                 f"invalid --suite-status {entry!r}; expected NAME=STATUS with NAME in {sorted(valid_keys)}"
             )
-        out[key] = val
+        if val:
+            out[key] = val
     return out
 
 

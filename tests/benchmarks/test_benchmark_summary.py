@@ -244,7 +244,7 @@ class FormatBenchmarkSummaryTests(unittest.TestCase):
                 "### Measured Summary (Native Linux vs gVisor systrap)\n\n| A | B |\n\nIdle per-sandbox memory: PSS Total=`29.00 MiB`\n",
             )
             res = subprocess.run(
-                [sys.executable, self.script, "--bench-dir", td],
+                [sys.executable, self.script, "--bench-dir", td, "--suite-status", "it09a="],
                 text=True,
                 capture_output=True,
             )
