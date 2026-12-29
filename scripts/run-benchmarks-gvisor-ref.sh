@@ -138,6 +138,83 @@ else:
 PY
 }
 
+measure_startup() {
+  local warmups="$1"
+  local samples="$2"
+  local timeout_s="$3"
+  local label="$4"
+  shift 4
+  python3 - "${warmups}" "${samples}" "${timeout_s}" "${label}" "$@" <<'PY'
+import math, os, select, subprocess, sys, time
+
+warmups = int(sys.argv[1])
+samples = int(sys.argv[2])
+timeout_s = float(sys.argv[3])
+label = sys.argv[4]
+cmd = sys.argv[5:]
+
+if warmups < 0 or samples < 1 or timeout_s <= 0 or not cmd:
+    print("error: invalid arguments to measure_startup", file=sys.stderr, flush=True)
+    sys.exit(2)
+
+
+def run_with_deadline(argv, deadline_s):
+    proc = subprocess.Popen(argv)
+    pidfd = None
+    try:
+        pidfd = os.pidfd_open(proc.pid, 0)
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+        deadline = time.monotonic() + deadline_s
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                proc.wait()
+                return None
+            timeout_ms = max(1, math.ceil(remaining * 1000.0))
+            if poller.poll(timeout_ms):
+                return proc.wait()
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        raise
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
+
+
+def run_checked(phase_desc):
+    rc = run_with_deadline(cmd, timeout_s)
+    if rc is None:
+        print(
+            f"error: {label} timed out ({phase_desc}, timeout={timeout_s:g}s)",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(124)
+    if rc != 0:
+        print(
+            f"error: {label} failed ({phase_desc}, exit={rc})",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(rc if rc > 0 else 128 - rc)
+
+
+for i in range(warmups):
+    run_checked(f"warmup={i + 1}/{warmups}")
+
+vals = []
+for i in range(samples):
+    t0 = time.monotonic_ns()
+    run_checked(f"sample={i + 1}/{samples}")
+    vals.append(time.monotonic_ns() - t0)
+print(" ".join(str(v) for v in vals))
+PY
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --render-report)
@@ -147,6 +224,20 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       render_report "$1" "$2" "$3" "$4" "$5" "$6"
+      exit 0
+      ;;
+    --measure-startup)
+      shift
+      if [[ $# -lt 6 || "$5" != "--" ]]; then
+        echo "error: --measure-startup requires <warmup> <samples> <timeout_s> <label> -- <cmd...>" >&2
+        exit 2
+      fi
+      w="$1"
+      s="$2"
+      t="$3"
+      lbl="$4"
+      shift 5
+      measure_startup "${w}" "${s}" "${t}" "${lbl}" "$@"
       exit 0
       ;;
     -h|--help)
@@ -614,63 +705,12 @@ echo "Samples:  ${WARMUP} warmup + ${SAMPLES} measured (latency: median/p95, thr
 echo "=================================================================="
 echo
 
-# 1. Measure cold startup / spawn latency.
+# 1. Measure cold startup / spawn latency (exit-driven wait for both native and gVisor).
 echo "[1/3] cold startup (platform=${PLATFORM}, warmup=${WARMUP}, samples=${SAMPLES}, timeout=${CMD_TIMEOUT}s)" >&2
-NATIVE_STARTUP_NS="$(python3 - "${WORK_DIR}/rootfs/probe" "${WARMUP}" "${SAMPLES}" <<'PY'
-import subprocess, sys, time
-bin_path, warmups, samples = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-for _ in range(warmups):
-    subprocess.run([bin_path, "noop"], check=True)
-vals = []
-for _ in range(samples):
-    t0 = time.monotonic_ns()
-    subprocess.run([bin_path, "noop"], check=True)
-    vals.append(time.monotonic_ns() - t0)
-print(" ".join(str(v) for v in vals))
-PY
-)"
+NATIVE_STARTUP_NS="$(measure_startup "${WARMUP}" "${SAMPLES}" "${CMD_TIMEOUT}" "native cold startup" "${WORK_DIR}/rootfs/probe" noop)"
 
 write_config "${WORK_DIR}/config.json" '["/probe", "noop"]' "${WORK_DIR}/fs-gvisor"
-GVISOR_STARTUP_NS="$(python3 - "${RUNSC_BIN}" "${WORK_DIR}/state" "${WORK_DIR}" "${SANDBOX_ID}" "${WARMUP}" "${SAMPLES}" "${CMD_TIMEOUT}" "${PLATFORM}" "${RUNSC_FLAGS[@]}" <<'PY'
-import subprocess, sys, time
-runsc, state, bundle, cid, warmups, samples, cmd_timeout, platform = (
-    sys.argv[1],
-    sys.argv[2],
-    sys.argv[3],
-    sys.argv[4],
-    int(sys.argv[5]),
-    int(sys.argv[6]),
-    int(sys.argv[7]),
-    sys.argv[8],
-)
-flags = sys.argv[9:]
-cmd = [runsc, "--root", state, *flags, "run", "--bundle", bundle, cid]
-for i in range(warmups):
-    try:
-        subprocess.run(cmd, check=True, timeout=cmd_timeout)
-    except subprocess.TimeoutExpired:
-        print(
-            f"error: runsc cold startup timed out (platform={platform}, warmup={i + 1}/{warmups}, timeout={cmd_timeout}s)",
-            file=sys.stderr,
-            flush=True,
-        )
-        sys.exit(124)
-vals = []
-for i in range(samples):
-    t0 = time.monotonic_ns()
-    try:
-        subprocess.run(cmd, check=True, timeout=cmd_timeout)
-    except subprocess.TimeoutExpired:
-        print(
-            f"error: runsc cold startup timed out (platform={platform}, sample={i + 1}/{samples}, timeout={cmd_timeout}s)",
-            file=sys.stderr,
-            flush=True,
-        )
-        sys.exit(124)
-    vals.append(time.monotonic_ns() - t0)
-print(" ".join(str(v) for v in vals))
-PY
-)"
+GVISOR_STARTUP_NS="$(measure_startup "${WARMUP}" "${SAMPLES}" "${CMD_TIMEOUT}" "runsc cold startup (platform=${PLATFORM})" "${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" run --bundle "${WORK_DIR}" "${SANDBOX_ID}")"
 
 # 2. Run in-process steady-state suites (identical static binary).
 echo "[2/3] steady-state suite (platform=${PLATFORM}, timeout=${CMD_TIMEOUT}s)" >&2
