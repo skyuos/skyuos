@@ -58,9 +58,12 @@ advance() {
 # `publish BRANCH [JSON [LOG]]` publishes figures for $sha. $rc is the result.
 publish() {
     rc=0
-    BADGES_ATTEMPTS=3 sh "$here/publish-badges.sh" "$1" "$sha" \
+    : > "$tmp/output"
+    GITHUB_OUTPUT="$tmp/output" BADGES_ATTEMPTS=3 sh "$here/publish-badges.sh" "$1" "$sha" \
         "${2:-$tmp/good.json}" "${3:-$tmp/good.log}" > "$tmp/out" 2>&1 || rc=$?
 }
+superseded() { grep -qx 'superseded=true' "$tmp/output"; }
+not_superseded() { ! superseded; }
 published() { git -C "$tmp/remote.git" show "badges:$1"; }
 no_badges() { ! git -C "$tmp/remote.git" rev-parse -q --verify refs/heads/badges; }
 summary_is() {
@@ -72,6 +75,7 @@ summary_is() {
 setup main
 publish main
 check "first publication succeeds" test "$rc" -eq 0
+check "first publication is to be verified" not_superseded
 check "first publication writes the summary" summary_is main
 check "first publication writes the coverage badge" sh -c \
     'git -C "$1" show badges:main/coverage.svg | grep -qF "91.3%"' - "$tmp/remote.git"
@@ -80,6 +84,7 @@ check "first publication writes the tests badge" sh -c \
 
 publish main
 check "same figures again change nothing" says "badges unchanged"
+check "unchanged badges are to be verified" not_superseded
 
 setup main
 echo '// more' >> main.rs
@@ -87,12 +92,14 @@ advance main
 publish main
 check "a newer commit supersedes" says "superseded"
 check "a newer commit publishes nothing" no_badges
+check "a newer commit skips verification" superseded
 check "being superseded is not an error" test "$rc" -eq 0
 
 setup main
 git push -q origin :refs/heads/main
 publish main
 check "a deleted branch supersedes" says "branch gone"
+check "a deleted branch skips verification" superseded
 
 for branch in 'demo"branch' 'fix/#123' "it's/50%-\$HOME&co"; do
     setup "$branch"

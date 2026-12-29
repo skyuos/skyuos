@@ -31,6 +31,9 @@
 #   BADGES_BRANCH    branch that holds the badges (default: badges)
 #   BADGES_ATTEMPTS  push attempts before giving up (default: 5)
 #   GIT_AUTHOR_NAME / GIT_AUTHOR_EMAIL (and COMMITTER) for the commit
+#   GITHUB_OUTPUT    if set, gets `superseded=true` when nothing was
+#                    published for that reason, as there may be no badges to
+#                    verify then
 set -eu
 
 branch=${1:?branch}
@@ -56,6 +59,9 @@ source_is_current() {
         return 0
     fi
     echo "publish-badges: $branch advanced from $source_sha to ${current:-nothing (branch gone)}; superseded, not publishing"
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+        echo "superseded=true" >> "$GITHUB_OUTPUT"
+    fi
     exit 0
 }
 source_is_current
