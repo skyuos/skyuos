@@ -3446,7 +3446,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let outcome = self.procs.terminate_by_signal(
             self.frame.user_space_mut(),
             &mut self.frame_alloc,
-            tid,
+            group_tgid,
             sig,
             false,
             &mut hook,
@@ -3819,7 +3819,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             if let Ok(exit_outcome) = self.procs.terminate_by_signal(
                 self.frame.user_space_mut(),
                 &mut self.frame_alloc,
-                tid,
+                tgid,
                 SIGSEGV,
                 false,
                 &mut hook,
@@ -17064,5 +17064,222 @@ mod tests {
         .unwrap();
         assert_eq!(kernel.run().unwrap(), 0);
         assert_eq!(read_ret.load(Ordering::SeqCst), 8);
+    }
+
+    #[test]
+    fn non_leader_terminate_by_signal_kills_group_and_wakes_robust_waiter() {
+        use crate::futex_rseq::{FUTEX_OWNER_DIED, FUTEX_WAITERS, ROBUST_LIST_HEAD_SIZE};
+        use crate::process::{CLONE_FILES, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM};
+        let elf = make_static_elf64(&[0x90; 16], &[], 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &elf)]);
+        let (blk, _notify) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+
+        let shared_va = TEST_SCRATCH_VA;
+        let head_va = shared_va;
+        let node_va = shared_va + 64;
+        let word_va = node_va + 8;
+
+        let cfg = AgentKernelConfig {
+            log_blocks: TEST_LOG_BLOCKS,
+            max_steps: Some(200),
+            ..AgentKernelConfig::default()
+        };
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            cfg,
+            DeterministicEntropySource::from_u64(0x5A24),
+        )
+        .unwrap();
+
+        let init_tid = init_pid();
+        let init_as_id = kernel.procs.process(init_tid).unwrap().addr_space;
+        {
+            let (_, vmas, _) = kernel.procs.addr_space_mut(init_as_id).unwrap();
+            vmas.mmap(
+                kernel.frame.user_space_mut(),
+                &mut kernel.frame_alloc,
+                1,
+                shared_va,
+                PAGE_SIZE,
+                ProtFlags::READ.union(ProtFlags::WRITE),
+                MmapFlags::SHARED | MmapFlags::ANONYMOUS | MmapFlags::FIXED,
+            )
+            .unwrap();
+        }
+        ensure_user_writable_any(
+            &mut kernel.frame,
+            &mut kernel.procs,
+            &mut kernel.frame_alloc,
+            &mut kernel.file_cache,
+            &mut kernel.fs,
+            init_as_id,
+            1,
+            shared_va,
+            PAGE_SIZE as usize,
+        )
+        .unwrap();
+
+        // Fork child group leader.
+        let child_leader = {
+            let mut hook = KernelOfdHook {
+                fs_ctx: &mut kernel.fs_ctx,
+                pseudo_fs: &mut kernel.pseudo_fs,
+                pipes: &mut kernel.pipes,
+                eventfds: &mut kernel.eventfds,
+                timerfds: &mut kernel.timerfds,
+                epolls: &mut kernel.epolls,
+                sockets: kernel.sockets.as_mut(),
+                sched: &mut kernel.sched,
+                file_locks: &mut kernel.file_locks,
+            };
+            kernel
+                .procs
+                .clone3_with_hooks(
+                    kernel.frame.user_space_mut(),
+                    &mut kernel.frame_alloc,
+                    init_tid,
+                    &CloneArgs::fork(),
+                    &mut hook,
+                )
+                .unwrap()
+        };
+        let child_leader_task = kernel.procs.process(child_leader).unwrap().task.clone();
+        let child_asid = child_leader_task.asid();
+        let child_as_id = kernel.procs.process(child_leader).unwrap().addr_space;
+        kernel.sched.spawn(child_leader_task).unwrap();
+
+        // Spawn non-leader worker thread in the child's thread group.
+        let thread_args = CloneArgs {
+            flags: CLONE_VM | CLONE_THREAD | CLONE_SIGHAND | CLONE_FILES,
+            pidfd: 0,
+            child_tid: 0,
+            parent_tid: 0,
+            exit_signal: 0,
+            stack: 0,
+            stack_size: 0,
+            tls: 0,
+            set_tid: 0,
+            set_tid_size: 0,
+            cgroup: 0,
+        };
+        let child_worker = {
+            let mut hook = KernelOfdHook {
+                fs_ctx: &mut kernel.fs_ctx,
+                pseudo_fs: &mut kernel.pseudo_fs,
+                pipes: &mut kernel.pipes,
+                eventfds: &mut kernel.eventfds,
+                timerfds: &mut kernel.timerfds,
+                epolls: &mut kernel.epolls,
+                sockets: kernel.sockets.as_mut(),
+                sched: &mut kernel.sched,
+                file_locks: &mut kernel.file_locks,
+            };
+            kernel
+                .procs
+                .clone3_with_hooks(
+                    kernel.frame.user_space_mut(),
+                    &mut kernel.frame_alloc,
+                    child_leader,
+                    &thread_args,
+                    &mut hook,
+                )
+                .unwrap()
+        };
+        let worker_task = kernel.procs.process(child_worker).unwrap().task.clone();
+        kernel.sched.spawn(worker_task).unwrap();
+
+        // Child LEADER holds the shared-anon robust mutex.
+        let mut head_bytes = [0u8; ROBUST_LIST_HEAD_SIZE];
+        head_bytes[0..8].copy_from_slice(&node_va.to_le_bytes());
+        head_bytes[8..16].copy_from_slice(&8i64.to_le_bytes());
+        let mut node_bytes = [0u8; 16];
+        node_bytes[0..8].copy_from_slice(&head_va.to_le_bytes());
+        let lock_val = (child_leader.get() & 0x3FFF_FFFF) | FUTEX_WAITERS;
+        node_bytes[8..12].copy_from_slice(&lock_val.to_le_bytes());
+        ensure_user_writable_any(
+            &mut kernel.frame,
+            &mut kernel.procs,
+            &mut kernel.frame_alloc,
+            &mut kernel.file_cache,
+            &mut kernel.fs,
+            child_as_id,
+            child_asid,
+            shared_va,
+            PAGE_SIZE as usize,
+        )
+        .unwrap();
+        kernel
+            .frame
+            .user_space_mut()
+            .copy_to_user(child_asid, head_va, &head_bytes)
+            .unwrap();
+        kernel
+            .frame
+            .user_space_mut()
+            .copy_to_user(child_asid, node_va, &node_bytes)
+            .unwrap();
+        kernel
+            .procs
+            .process_mut(child_leader)
+            .unwrap()
+            .task
+            .robust_list_head = head_va;
+
+        // Park parent (asid=1) on non-private FUTEX_WAIT(word_va, lock_val).
+        let parent_key = {
+            let (_, vmas, _) = kernel.procs.addr_space(init_as_id).unwrap();
+            let (b, o) = vmas.shared_anon_futex_key(word_va).unwrap();
+            FutexKey::shared_anon(b, o)
+        };
+        assert_eq!(kernel.sched.pick_next(&mut kernel.frame), Some(init_tid));
+        kernel
+            .futexes
+            .wait(
+                &mut kernel.frame,
+                &mut kernel.sched,
+                init_tid,
+                1,
+                word_va,
+                parent_key,
+                lock_val,
+                crate::futex_rseq::FUTEX_BITSET_MATCH_ANY,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            kernel.sched.task(init_tid).unwrap().state,
+            TaskState::Blocked
+        );
+
+        // Fatal SIGSEGV on the NON-LEADER worker must terminate the entire child thread group!
+        kernel.terminate_task_by_signal(child_worker, SIGSEGV);
+
+        // (a) Child thread group is dead/zombie (leader and worker removed from live scheduler/tasks).
+        assert!(kernel.sched.task(child_leader).is_none());
+        assert!(kernel.sched.task(child_worker).is_none());
+        assert!(kernel.procs.process(child_leader).is_none());
+        assert!(kernel.procs.process(child_worker).is_none());
+
+        // (b) Shared-anon robust mutex word is 0xc000_0000.
+        let mut after_word = [0u8; 4];
+        kernel
+            .frame
+            .user_space()
+            .copy_from_user(1, word_va, &mut after_word)
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(after_word),
+            FUTEX_OWNER_DIED | FUTEX_WAITERS
+        );
+
+        // (c) Parent waiter is Runnable.
+        assert_eq!(
+            kernel.sched.task(init_tid).unwrap().state,
+            TaskState::Runnable
+        );
     }
 }
