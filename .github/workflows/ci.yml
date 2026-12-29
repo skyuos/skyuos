@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -57,6 +58,7 @@ jobs:
           python3 -m unittest tests/benchmarks/test_gvisor_ref_report.py
           python3 -m unittest tests/benchmarks/test_benchmark_summary.py
           python3 -m unittest tests/benchmarks/test_lx32_pip_staging.py
+          sh scripts/ci/test-badges.sh
 
       - name: Check unsafe boundary
         run: python3 scripts/check-unsafe.py --self-test && python3 scripts/check-unsafe.py
@@ -66,3 +68,75 @@ jobs:
           cargo check -p hv-abi -p frame-api -p ckpt-types -p snapfs-core -p virtio-guest -p net-core -p linux-abi -p ostd-hv -p cvm-hv -p p0-frame -p p0-vaes -p partition0-io --target x86_64-unknown-none
           cargo check -p frame-mock --no-default-features --target x86_64-unknown-none
           ./scripts/build-agent-kernel.sh
+
+  # Line coverage and test count of the host tests, for the README badges.
+  # Guest code that only runs under QEMU, and the Verus and Kani proofs, are
+  # not counted. The features match the extra test runs in the job above.
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-llvm-cov@0.9.2
+
+      - name: Run tests with coverage
+        run: |
+          set -o pipefail
+          mkdir -p target/coverage
+          cargo llvm-cov --locked --workspace --features ostd-hv/test-util,snapfs-tools/fixture \
+            --json --summary-only --output-path target/coverage/coverage.json 2>&1 \
+            | tee target/coverage/coverage.log
+
+      - name: Coverage summary
+        run: cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage reports
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: target/coverage/
+          if-no-files-found: error
+
+  # Publishes the badges for the pushed branch to the `badges` branch as SVG
+  # files, which the README embeds. A separate job, so that only this one,
+  # which runs no project code, holds a token that can write.
+  publish-badges:
+    name: publish-badges
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    needs: coverage
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: coverage
+          path: target/coverage
+
+      - name: Publish
+        env:
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: sh scripts/ci/publish-badges.sh "$GITHUB_REF_NAME" "$GITHUB_SHA" target/coverage/coverage.json target/coverage/coverage.log
+
+      - name: Verify the README badges render
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/ci/verify-badges-render.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
