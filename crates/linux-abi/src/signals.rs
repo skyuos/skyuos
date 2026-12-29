@@ -2596,6 +2596,7 @@ pub fn force_signal<F: VerifiedFrame>(
         None,
         None,
         0,
+        &mut |_, _, _, _, _| {},
     )
 }
 
@@ -2681,7 +2682,17 @@ pub fn deliver_pending_signal<F: VerifiedFrame>(
     ofd_hook: &mut impl OfdRefHook,
 ) -> Result<SignalDelivery, Errno> {
     deliver_signal_inner(
-        frame, procs, signals, tid, None, alloc, ofd_hook, None, None, 0,
+        frame,
+        procs,
+        signals,
+        tid,
+        None,
+        alloc,
+        ofd_hook,
+        None,
+        None,
+        0,
+        &mut |_, _, _, _, _| {},
     )
 }
 
@@ -2710,6 +2721,7 @@ pub fn deliver_pending_signal_with_options<F: VerifiedFrame>(
         alt_stack,
         saved_sigmask_override,
         0,
+        &mut |_, _, _, _, _| {},
     )
 }
 
@@ -2728,6 +2740,37 @@ pub fn deliver_pending_signal_with_xsave<F: VerifiedFrame>(
     saved_sigmask_override: Option<u64>,
     xsave_ctx_id: u64,
 ) -> Result<SignalDelivery, Errno> {
+    deliver_pending_signal_with_xsave_and_hook(
+        frame,
+        procs,
+        signals,
+        tid,
+        alloc,
+        ofd_hook,
+        alt_stack,
+        saved_sigmask_override,
+        xsave_ctx_id,
+        |_, _, _, _, _| {},
+    )
+}
+
+/// Like [`deliver_pending_signal_with_xsave`], invoking `before_terminate` strictly before any
+/// fatal `procs.terminate_by_signal(...)` teardown (including default fatal signals like `SIGKILL`
+/// and frame-fault fatal `SIGSEGV`) so callers can walk robust futex lists while user VMAs are
+/// still live.
+#[allow(clippy::too_many_arguments)]
+pub fn deliver_pending_signal_with_xsave_and_hook<F: VerifiedFrame, H: OfdRefHook>(
+    frame: &mut F,
+    procs: &mut ProcessTable,
+    signals: &mut SignalTable,
+    tid: TaskId,
+    alloc: &mut FrameAllocator,
+    ofd_hook: &mut H,
+    alt_stack: Option<SigStack>,
+    saved_sigmask_override: Option<u64>,
+    xsave_ctx_id: u64,
+    mut before_terminate: impl FnMut(&mut ProcessTable, &mut F, &mut FrameAllocator, &mut H, TaskId),
+) -> Result<SignalDelivery, Errno> {
     deliver_signal_inner(
         frame,
         procs,
@@ -2739,21 +2782,23 @@ pub fn deliver_pending_signal_with_xsave<F: VerifiedFrame>(
         alt_stack,
         saved_sigmask_override,
         xsave_ctx_id,
+        &mut before_terminate,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn deliver_signal_inner<F: VerifiedFrame>(
+fn deliver_signal_inner<F: VerifiedFrame, H: OfdRefHook>(
     frame: &mut F,
     procs: &mut ProcessTable,
     signals: &mut SignalTable,
     tid: TaskId,
     mut forced: Option<QueuedSignal>,
     alloc: &mut FrameAllocator,
-    ofd_hook: &mut impl OfdRefHook,
+    ofd_hook: &mut H,
     alt_stack: Option<SigStack>,
     saved_sigmask_override: Option<u64>,
     xsave_ctx_id: u64,
+    before_terminate: &mut impl FnMut(&mut ProcessTable, &mut F, &mut FrameAllocator, &mut H, TaskId),
 ) -> Result<SignalDelivery, Errno> {
     let (tgid, asid, as_id, sighand, ppid, uid) = {
         let rec = procs.process(tid).ok_or(Errno::ESRCH)?;
@@ -2812,6 +2857,7 @@ fn deliver_signal_inner<F: VerifiedFrame>(
 
         // Uncatchable signals bypass user dispositions unconditionally.
         if sig == SIGKILL {
+            before_terminate(procs, frame, alloc, ofd_hook, tgid);
             let exit_outcome = procs.terminate_by_signal(
                 frame.user_space_mut(),
                 alloc,
@@ -2880,6 +2926,7 @@ fn deliver_signal_inner<F: VerifiedFrame>(
                     });
                 }
                 DefaultAction::Terminate => {
+                    before_terminate(procs, frame, alloc, ofd_hook, tgid);
                     let exit_outcome = procs.terminate_by_signal(
                         frame.user_space_mut(),
                         alloc,
@@ -2906,6 +2953,7 @@ fn deliver_signal_inner<F: VerifiedFrame>(
                     });
                 }
                 DefaultAction::TerminateCore => {
+                    before_terminate(procs, frame, alloc, ofd_hook, tgid);
                     let exit_outcome = procs.terminate_by_signal(
                         frame.user_space_mut(),
                         alloc,
@@ -2947,6 +2995,7 @@ fn deliver_signal_inner<F: VerifiedFrame>(
                 SignalFaultReason::MissingRestorer,
                 alloc,
                 ofd_hook,
+                before_terminate,
             );
         }
         if !is_valid_user_addr(action.sa_handler) {
@@ -2960,6 +3009,7 @@ fn deliver_signal_inner<F: VerifiedFrame>(
                 SignalFaultReason::InvalidHandlerAddress,
                 alloc,
                 ofd_hook,
+                before_terminate,
             );
         }
         if !is_valid_user_addr(action.sa_restorer) {
@@ -2973,6 +3023,7 @@ fn deliver_signal_inner<F: VerifiedFrame>(
                 SignalFaultReason::InvalidRestorerAddress,
                 alloc,
                 ofd_hook,
+                before_terminate,
             );
         }
 
@@ -3069,6 +3120,7 @@ fn deliver_signal_inner<F: VerifiedFrame>(
                 SignalFaultReason::StackOverflowOrUnaligned,
                 alloc,
                 ofd_hook,
+                before_terminate,
             );
         };
 
@@ -3120,6 +3172,7 @@ fn deliver_signal_inner<F: VerifiedFrame>(
                 SignalFaultReason::FrameCopyFailed(err),
                 alloc,
                 ofd_hook,
+                before_terminate,
             );
         }
 
@@ -3155,7 +3208,7 @@ fn deliver_signal_inner<F: VerifiedFrame>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn terminate_delivery_fault<F: VerifiedFrame>(
+fn terminate_delivery_fault<F: VerifiedFrame, H: OfdRefHook>(
     frame: &mut F,
     procs: &mut ProcessTable,
     signals: &mut SignalTable,
@@ -3164,8 +3217,10 @@ fn terminate_delivery_fault<F: VerifiedFrame>(
     sig: u32,
     reason: SignalFaultReason,
     alloc: &mut FrameAllocator,
-    ofd_hook: &mut impl OfdRefHook,
+    ofd_hook: &mut H,
+    before_terminate: &mut impl FnMut(&mut ProcessTable, &mut F, &mut FrameAllocator, &mut H, TaskId),
 ) -> Result<SignalDelivery, Errno> {
+    before_terminate(procs, frame, alloc, ofd_hook, tgid);
     let exit_outcome =
         procs.terminate_by_signal(frame.user_space_mut(), alloc, tgid, SIGSEGV, true, ofd_hook)?;
     if let Some((notify_ppid, SIGCHLD)) = exit_outcome.parent_notify_signal {

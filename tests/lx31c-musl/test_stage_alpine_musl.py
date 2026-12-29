@@ -104,6 +104,49 @@ class StageAlpineMuslTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("no data payload", res.stderr)
 
+    def test_stage_only_preserves_dir_when_stage_dir_unset(self):
+        import shutil
+
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        wrapper = os.path.join(repo_root, "scripts", "run-qemu-lx31c-musl.sh")
+        with tempfile.TemporaryDirectory() as td:
+            cache = os.path.join(td, "cache")
+            os.makedirs(cache)
+            apk_bytes = make_apk_bytes("usr/bin/tool", b"#!/bin/sh\necho ok\n")
+            apk_name = "stage-test-1.0.apk"
+            with open(os.path.join(cache, apk_name), "wb") as f:
+                f.write(apk_bytes)
+            lockfile = os.path.join(td, "lock.sha256")
+            with open(lockfile, "w", encoding="utf-8") as f:
+                f.write(f"{hashlib.sha256(apk_bytes).hexdigest()}  {apk_name}\n")
+
+            env = os.environ.copy()
+            env.pop("LX31C_STAGE_DIR", None)
+            env["LX31C_LOCKFILE"] = lockfile
+            env["LX31C_CACHE_DIR"] = cache
+            res = subprocess.run(
+                [wrapper, "--stage-only"],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stderr={res.stderr}\nstdout={res.stdout}")
+            prefix = "LX31c Alpine musl staging ready at "
+            stage_dir = None
+            for line in res.stdout.splitlines():
+                if line.startswith(prefix):
+                    stage_dir = line[len(prefix) :].strip()
+                    break
+            self.assertIsNotNone(stage_dir, f"missing staging line in stdout={res.stdout}")
+            try:
+                tool = os.path.join(stage_dir, "usr", "bin", "tool")
+                self.assertTrue(os.path.isfile(tool), f"expected {tool} to persist after exit 0")
+                with open(tool, "rb") as f:
+                    self.assertEqual(f.read(), b"#!/bin/sh\necho ok\n")
+            finally:
+                if stage_dir and os.path.isdir(stage_dir):
+                    shutil.rmtree(stage_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

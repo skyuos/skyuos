@@ -3,7 +3,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MANIFEST_PATH="${REPO_ROOT}/Cargo.toml"
-LOCKFILE="${REPO_ROOT}/tests/lx31c-musl/alpine-v3.21-x86_64.sha256"
+LOCKFILE="${LX31C_LOCKFILE:-${REPO_ROOT}/tests/lx31c-musl/alpine-v3.21-x86_64.sha256}"
+MIRROR_OVERRIDE="${LX31C_MIRROR:-}"
 CACHE_DIR="${LX31C_CACHE_DIR:-/tmp/lx31c-alpine-cache}"
 EXPLICIT_STAGE_DIR="${LX31C_STAGE_DIR:-}"
 EXPECTED_MARKER="IT02_FIRST_BOOT_MARKER"
@@ -60,10 +61,15 @@ done
 
 WORK_DIR="$(mktemp -d)"
 HTTP_PID=""
+STAGE_CREATED_OUTSIDE_WORK=0
+STAGE_SUCCEEDED=0
 cleanup() {
   if [[ -n "${HTTP_PID}" ]]; then
     kill "${HTTP_PID}" >/dev/null 2>&1 || true
     wait "${HTTP_PID}" >/dev/null 2>&1 || true
+  fi
+  if [[ "${STAGE_CREATED_OUTSIDE_WORK}" -eq 1 && "${STAGE_SUCCEEDED}" -eq 0 && -n "${STAGE_DIR:-}" ]]; then
+    rm -rf "${STAGE_DIR}"
   fi
   rm -rf "${WORK_DIR}"
 }
@@ -72,6 +78,9 @@ trap cleanup EXIT
 if [[ -n "${EXPLICIT_STAGE_DIR}" ]]; then
   STAGE_DIR="${EXPLICIT_STAGE_DIR}"
   mkdir -p "${STAGE_DIR}"
+elif [[ "${MODE}" == "stage" ]]; then
+  STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lx31c-alpine-rootfs.XXXXXX")"
+  STAGE_CREATED_OUTSIDE_WORK=1
 else
   STAGE_DIR="${WORK_DIR}/alpine-rootfs"
   mkdir -p "${STAGE_DIR}"
@@ -84,6 +93,9 @@ STAGE_ARGS=(
   --cache-dir "${CACHE_DIR}"
   --out-root "${STAGE_DIR}"
 )
+if [[ -n "${MIRROR_OVERRIDE}" ]]; then
+  STAGE_ARGS+=(--mirror "${MIRROR_OVERRIDE}")
+fi
 if [[ "${MODE}" == "verify" ]]; then
   STAGE_ARGS+=(--verify-only)
   python3 -m unittest "${REPO_ROOT}/tests/lx31c-musl/test_stage_alpine_musl.py"
@@ -93,6 +105,7 @@ python3 "${REPO_ROOT}/tests/lx31c-musl/stage_alpine_musl.py" "${STAGE_ARGS[@]}"
 cp "${REPO_ROOT}/tests/lx31c-musl/py_musl_smoke.py" "${STAGE_DIR}/py_musl_smoke.py"
 cp "${REPO_ROOT}/tests/lx31c-musl/node_musl_smoke.js" "${STAGE_DIR}/node_musl_smoke.js"
 if [[ "${MODE}" != "run" ]]; then
+  STAGE_SUCCEEDED=1
   echo "LX31c Alpine musl staging ready at ${STAGE_DIR}"
   exit 0
 fi

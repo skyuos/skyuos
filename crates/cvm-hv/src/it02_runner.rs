@@ -1280,7 +1280,7 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
                     r8: exit.gprs.r8,
                     r9: exit.gprs.r9,
                 };
-                if current_partition != 0 {
+                if cvm_hv::context_switch::xsave_sync_caller_allowed(current_partition).is_ok() {
                     if let Some(sync_res) = match hv_abi::RunUserXsaveSyncOp::decode_regs(
                         regs.rax, regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9,
                     ) {
@@ -1295,23 +1295,26 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
                             } else {
                                 match op {
                                     hv_abi::RunUserXsaveSyncOp::Read { ctx_id } => {
-                                        let clean = XsaveArea::new_clean();
-                                        let src_area: &XsaveArea =
-                                            if let Some(idx) = user_xsave_table.slot_of(ctx_id) {
+                                        let mut tmp = [0u8; hv_abi::XSAVE_SYNC_BYTES];
+                                        user_xsave_table.read_sync_bytes(
+                                            ctx_id,
+                                            &mut tmp,
+                                            |idx, dst| {
                                                 // SAFETY: single-core IT02 runner; slot initialized on alloc/reset/clone/write.
                                                 unsafe {
-                                                    (*IT02_USER_XSAVE_SLOTS[idx].0.get())
-                                                        .assume_init_ref()
+                                                    let src = (*IT02_USER_XSAVE_SLOTS[idx].0.get())
+                                                        .assume_init_ref();
+                                                    dst.copy_from_slice(
+                                                        &src.as_bytes()[..hv_abi::XSAVE_SYNC_BYTES],
+                                                    );
                                                 }
-                                            } else {
-                                                // Never fall back to slot 0 (which may hold PID 1's live XSAVE).
-                                                &clean
-                                            };
+                                            },
+                                        );
                                         // SAFETY: `buf_gpa..buf_gpa + XSAVE_SYNC_BYTES` verified inside agent kernel RAM.
                                         unsafe {
                                             let dst = (agent_hpa + buf_gpa) as *mut u8;
                                             core::ptr::copy_nonoverlapping(
-                                                src_area.as_bytes().as_ptr(),
+                                                tmp.as_ptr(),
                                                 dst,
                                                 hv_abi::XSAVE_SYNC_BYTES,
                                             );

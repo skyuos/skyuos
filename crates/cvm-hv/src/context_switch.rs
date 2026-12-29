@@ -1486,6 +1486,22 @@ impl<const N: usize> UserXsaveSlotTable<N> {
             .position(|(&u, &k)| u && k == ctx_id)
     }
 
+    /// Reads `hv_abi::XSAVE_SYNC_BYTES` for `ctx_id` into `dst`, falling back to a clean
+    /// [`XsaveArea::new_clean`] when `ctx_id` has no live slot (never leaking slot 0).
+    pub fn read_sync_bytes(
+        &self,
+        ctx_id: u64,
+        dst: &mut [u8; hv_abi::XSAVE_SYNC_BYTES],
+        copy_slot: impl FnOnce(usize, &mut [u8; hv_abi::XSAVE_SYNC_BYTES]),
+    ) {
+        if let Some(idx) = self.slot_of(ctx_id) {
+            copy_slot(idx, dst);
+        } else {
+            let clean = XsaveArea::new_clean();
+            dst.copy_from_slice(&clean.as_bytes()[..hv_abi::XSAVE_SYNC_BYTES]);
+        }
+    }
+
     /// Applies packed hypercall XSAVE tags in strict order:
     /// 1. Eager clone snapshot (`clone_pair = (parent << 32) | child`) **before** any release
     ///    or resuming the parent/caller.
@@ -1538,6 +1554,18 @@ impl<const N: usize> UserXsaveSlotTable<N> {
         self.used[idx] = true;
         self.keys[idx] = ctx_id;
         Some((idx, true))
+    }
+}
+
+/// Authorizes a caller partition to invoke synchronous `RunUserAsid` XSAVE sync operations.
+///
+/// Only agent partitions (`caller_partition_id != 0`) are permitted; Partition 0 (`0`) is denied
+/// with [`hv_abi::HvStatus::Eperm`].
+pub const fn xsave_sync_caller_allowed(caller_partition_id: u16) -> Result<(), hv_abi::HvStatus> {
+    if caller_partition_id == 0 {
+        Err(hv_abi::HvStatus::Eperm)
+    } else {
+        Ok(())
     }
 }
 
@@ -2526,16 +2554,12 @@ mod tests {
 
     #[test]
     fn xsave_sync_rejects_p0_and_returns_clean_for_unallocated_slot() {
-        // Mirror it02_runner.rs invariants:
-        // 1. current_partition == 0 must never be dispatched as XSAVE sync.
-        let p0_allowed = |part: u16, op: Option<(hv_abi::RunUserXsaveSyncOp, u64)>| -> bool {
-            part != 0 && op.is_some()
-        };
-        let sync_read = hv_abi::RunUserXsaveSyncOp::Read { ctx_id: 2 };
-        assert!(!p0_allowed(0, Some((sync_read, 0x2000))));
-        assert!(p0_allowed(1, Some((sync_read, 0x2000))));
+        // 1. Shared caller gate denies Partition 0 (Eperm) and allows agent partitions.
+        assert_eq!(xsave_sync_caller_allowed(0), Err(hv_abi::HvStatus::Eperm));
+        assert_eq!(xsave_sync_caller_allowed(1), Ok(()));
 
-        // 2. Unallocated ctx_id must read clean XsaveArea::new_clean(), never slot 0 (PID 1).
+        // 2. Shared read_sync_bytes returns clean XsaveArea::new_clean() for unallocated ctx_id
+        //    and copies the live slot for allocated ctx_id (never leaking slot 0 / PID 1).
         let mut tbl: UserXsaveSlotTable<64> = UserXsaveSlotTable::new();
         let mut slots = [XsaveArea::new_clean(); 64];
         let (slot0, _) = tbl.select_or_alloc(1, false).unwrap();
@@ -2545,23 +2569,31 @@ mod tests {
             .copy_from_slice(&0x1fa0u32.to_le_bytes());
         slots[0].as_bytes_mut()[160] = 0xAA;
 
-        let clean = XsaveArea::new_clean();
-        let lookup = |cid: u64| -> &XsaveArea {
-            if let Some(idx) = tbl.slot_of(cid) {
-                &slots[idx]
-            } else {
-                &clean
-            }
-        };
-        let got = lookup(2);
-        assert_eq!(got.as_bytes()[160], 0);
+        let mut got = [0u8; hv_abi::XSAVE_SYNC_BYTES];
+        tbl.read_sync_bytes(2, &mut got, |idx, dst| {
+            dst.copy_from_slice(&slots[idx].as_bytes()[..hv_abi::XSAVE_SYNC_BYTES]);
+        });
+        assert_eq!(got[160], 0);
         assert_eq!(
             u32::from_le_bytes(
-                got.as_bytes()[FXSAVE_OFF_MXCSR..FXSAVE_OFF_MXCSR + 4]
+                got[FXSAVE_OFF_MXCSR..FXSAVE_OFF_MXCSR + 4]
                     .try_into()
                     .unwrap()
             ),
             DEFAULT_MXCSR
+        );
+
+        tbl.read_sync_bytes(1, &mut got, |idx, dst| {
+            dst.copy_from_slice(&slots[idx].as_bytes()[..hv_abi::XSAVE_SYNC_BYTES]);
+        });
+        assert_eq!(got[160], 0xAA);
+        assert_eq!(
+            u32::from_le_bytes(
+                got[FXSAVE_OFF_MXCSR..FXSAVE_OFF_MXCSR + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            0x1fa0
         );
     }
 }
