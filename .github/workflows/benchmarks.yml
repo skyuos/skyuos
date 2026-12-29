@@ -1,0 +1,175 @@
+name: Benchmarks (KVM)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_it09a:
+        description: "Run IT09a host component microbenchmarks"
+        type: boolean
+        default: true
+      run_qemu_lx32:
+        description: "Run live KVM QEMU LX32 build suite (gcc/pip/npm/cargo)"
+        type: boolean
+        default: true
+      run_gvisor:
+        description: "Run Native Linux vs gVisor (systrap + kvm) benchmarks"
+        type: boolean
+        default: true
+      gvisor_samples:
+        description: "Measured samples per gVisor benchmark"
+        type: string
+        default: "9"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  benchmarks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up upstream Python 3.12
+        id: setup_python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install benchmark dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 gcc libc6-dev runsc
+
+      - name: Enable /dev/kvm via udev rule and record host info
+        run: |
+          set -euo pipefail
+          mkdir -p bench-out
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle --timeout=10
+          ls -la /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          APPARMOR_USERNS="n/a"
+          if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            APPARMOR_BEFORE="$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)"
+            echo "AppArmor unprivileged userns before: ${APPARMOR_BEFORE}"
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            APPARMOR_USERNS="${APPARMOR_BEFORE} -> $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)"
+          fi
+          {
+            echo "Date: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo "Commit: $(git rev-parse HEAD)"
+            echo "Kernel: $(uname -srmo)"
+            echo "CPU: $(lscpu | awk -F: '/Model name/ {gsub(/^ +/,"",$2); print $2; exit}')"
+            echo "vCPUs: $(nproc)"
+            echo "Flags: $(grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx|avx2|avx512f|vaes|aes|pclmulqdq|vpclmulqdq|sse4_2|vmx|svm)$' | sort -u | tr '\n' ' ' || true)"
+            echo "Memory: $(free -h | awk '/^Mem:/ {print $2 " total, " $7 " available"}')"
+            echo "AppArmor userns: ${APPARMOR_USERNS}"
+            echo "Python: $(python3 --version) ($(command -v python3))"
+            echo "QEMU: $(qemu-system-x86_64 --version | head -n1)"
+            echo "runsc: $(runsc --version | tr '\n' ' ')"
+          } | tee bench-out/host-info.txt
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run IT09a host component microbenchmarks
+        id: it09a
+        if: inputs.run_it09a
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          ./scripts/run-benchmarks-it09a.sh 2>&1 | tee bench-out/it09a.log
+
+      - name: Run live KVM QEMU LX32 build suite
+        id: lx32
+        if: inputs.run_qemu_lx32
+        continue-on-error: true
+        env:
+          LX32_PYTHON_BIN: ${{ steps.setup_python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          ./scripts/run-qemu-lx32.sh --release 2>&1 | tee bench-out/qemu-lx32-kvm.log
+          grep -qF "Running QEMU with KVM acceleration" bench-out/qemu-lx32-kvm.log
+          grep -qF "LX32_PIP_PASS" bench-out/qemu-lx32-kvm.log
+          grep -qF "Verified HTTP 200 registry hits for pip" bench-out/qemu-lx32-kvm.log
+
+      - name: Run Native Linux vs gVisor (systrap) benchmarks
+        id: gvisor_systrap
+        if: inputs.run_gvisor
+        continue-on-error: true
+        env:
+          GVISOR_SAMPLES: ${{ inputs.gvisor_samples }}
+        run: |
+          set -euo pipefail
+          SKYUOS_GVISOR_PLATFORM=systrap SKYUOS_GVISOR_SAMPLES="${GVISOR_SAMPLES}" \
+            ./scripts/run-benchmarks-gvisor-ref.sh 2>&1 | tee bench-out/gvisor-systrap.log
+
+      - name: Run Native Linux vs gVisor (kvm) benchmarks
+        id: gvisor_kvm
+        if: inputs.run_gvisor
+        continue-on-error: true
+        env:
+          GVISOR_SAMPLES: ${{ inputs.gvisor_samples }}
+        run: |
+          set -euo pipefail
+          SKYUOS_GVISOR_PLATFORM=kvm SKYUOS_GVISOR_SAMPLES="${GVISOR_SAMPLES}" \
+            ./scripts/run-benchmarks-gvisor-ref.sh 2>&1 | tee bench-out/gvisor-kvm.log
+
+      - name: Publish benchmark summary
+        if: always()
+        env:
+          OUTCOME_IT09A: ${{ steps.it09a.outcome }}
+          OUTCOME_LX32: ${{ steps.lx32.outcome }}
+          OUTCOME_GVISOR_SYSTRAP: ${{ steps.gvisor_systrap.outcome }}
+          OUTCOME_GVISOR_KVM: ${{ steps.gvisor_kvm.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ -d bench-out ]]; then
+            python3 scripts/format-benchmark-summary.py \
+              --bench-dir bench-out \
+              --suite-status "it09a=${OUTCOME_IT09A}" \
+              --suite-status "lx32=${OUTCOME_LX32}" \
+              --suite-status "gvisor_systrap=${OUTCOME_GVISOR_SYSTRAP}" \
+              --suite-status "gvisor_kvm=${OUTCOME_GVISOR_KVM}" \
+              | tee bench-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: skyuos-benchmarks-${{ github.run_id }}
+          path: bench-out/
+          retention-days: 14
+
+      - name: Fail job if any benchmark suite failed
+        if: always()
+        env:
+          OUTCOME_IT09A: ${{ steps.it09a.outcome }}
+          OUTCOME_LX32: ${{ steps.lx32.outcome }}
+          OUTCOME_GVISOR_SYSTRAP: ${{ steps.gvisor_systrap.outcome }}
+          OUTCOME_GVISOR_KVM: ${{ steps.gvisor_kvm.outcome }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for pair in \
+            "it09a=${OUTCOME_IT09A}" \
+            "lx32=${OUTCOME_LX32}" \
+            "gvisor_systrap=${OUTCOME_GVISOR_SYSTRAP}" \
+            "gvisor_kvm=${OUTCOME_GVISOR_KVM}"; do
+            val="${pair#*=}"
+            if [[ "${val}" == "failure" || "${val}" == "cancelled" ]]; then
+              echo "error: benchmark suite failed: ${pair}" >&2
+              failed=1
+            fi
+          done
+          exit "${failed}"

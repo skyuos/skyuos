@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/format-benchmark-summary.py."""
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+def write(path: str, content: str) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
+class FormatBenchmarkSummaryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        self.script = os.path.join(repo_root, "scripts", "format-benchmark-summary.py")
+
+    def test_full_bench_dir_renders_all_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            write(
+                os.path.join(td, "host-info.txt"),
+                "Date: 2026-12-29T10:00:00Z\nKernel: Linux 6.8 x86_64\nCPU: AMD EPYC\nFlags: avx2 avx512f vaes\n",
+            )
+            write(
+                os.path.join(td, "it09a.log"),
+                "\n".join(
+                    [
+                        ">>> Building p0-vaes (release)...",
+                        "=== IT09a Row 5a: p0-vaes XtsDualCheck cipher-only (1 vs 2 workers, ready->t0->go) ===",
+                        "has_avx512_vaes=true backend=Avx512Vaes samples=9 (warmup=1) overlapping_2w=9/9",
+                        "blocks_per_worker=16384 1w: med=1200.00 MiB/s | 2w: med=2350.00 MiB/s | scaling=1.96x",
+                        "",
+                        "=== IT09a §7.3: 64-Agent Reference Layout Verification (total=65488MiB, 2MiB-align slack=48MiB) ===",
+                        "cores=16 (p0=2 cores[0..2], agent=14 cores[2..16])",
+                        "test it09a_layout_64_agent_section_7_3 ... ok",
+                        "=== IT09a Row 1: Pure Userspace Compute ===",
+                        "native=6.50ms frame_mock=6.90ms ratio=1.06x",
+                        "=== IT09a Row 2: LLM / Tool-Use Agent Loop ===",
+                        "p0_l3_fwd_rtt_overhead=0.0056%",
+                        "=== IT09a Row 3: Build & Package Storms ===",
+                        "batched=144 unbatched=6144 reduction=42.67x",
+                        "=== IT09a Row 4: Cloud Networked Block I/O ===",
+                        "coalescing=32.00x",
+                        "=== IT09a Row 6: High-Rate Intra-VPC TCP Bulk Transfer ===",
+                        "TSO_ON_submit_tx=3.38ms TSO_OFF_submit_tx=5.32ms",
+                        "=== IT09a Row 7: Sub-Minute Agent Checkpoint ===",
+                        "guest_pause_full=0.060ms guest_pause_inc=0.067ms",
+                        "IT09a benchmark run completed successfully.",
+                    ]
+                ),
+            )
+            write(
+                os.path.join(td, "qemu-lx32-kvm.log"),
+                "\n".join(
+                    [
+                        "==> Running QEMU with KVM acceleration",
+                        "--- QEMU COM1 output (gcc) ---",
+                        "LX32_C_APP_RESULT=5.0",
+                        "LX32_GCC_PASS",
+                        "LX32_SUITE_OK",
+                        "--- end QEMU COM1 output (gcc, exit=33, elapsed=12s) ---",
+                        "--- QEMU COM1 output (pip) ---",
+                        "Successfully installed skyu-pkg-0.1.0",
+                        "LX32_PIP_PASS",
+                        "LX32_SUITE_OK",
+                        "--- end QEMU COM1 output (pip, exit=33, elapsed=19s) ---",
+                        "--- QEMU COM1 output (npm) ---",
+                        "added 1 package in 8s",
+                        "LX32_NPM_PASS",
+                        "LX32_SUITE_OK",
+                        "--- end QEMU COM1 output (npm, exit=33, elapsed=15s) ---",
+                        "--- QEMU COM1 output (cargo) ---",
+                        "Finished `dev` profile [unoptimized + debuginfo] target(s) in 42s",
+                        "LX32_CARGO_PASS",
+                        "LX32_SUITE_OK",
+                        "--- end QEMU COM1 output (cargo, exit=33, elapsed=51s) ---",
+                        "LX32-runtime-builds QEMU checks passed (release).",
+                    ]
+                ),
+            )
+            for plat in ("systrap", "kvm"):
+                write(
+                    os.path.join(td, f"gvisor-{plat}.log"),
+                    "\n".join(
+                        [
+                            "runsc:    runsc version 0.0~20230807.0 spec: 1.1.0",
+                            f"Flags:    --rootless --platform={plat} --ignore-cgroups --network=none",
+                            "Samples:  1 warmup + 9 measured",
+                            f"### Measured Summary (Native Linux vs gVisor {plat})",
+                            "",
+                            f"| Workload | Native Linux (`med` / `p95`) | gVisor `{plat}` (`med` / `p95`) | Ratio (`gVisor / Native`) | Checksum / Note |",
+                            "| :--- | :--- | :--- | :--- | :--- |",
+                            "| **Cold startup** | `1.500` / `1.600 ms` | `100.000` / `110.000 ms` | **`66.67×`** | ok |",
+                            "",
+                            "Idle per-sandbox memory: PSS Sentry=`18.00 MiB`, Gofer=`11.00 MiB`, Total=`29.00 MiB`",
+                        ]
+                    ),
+                )
+
+            res = subprocess.run(
+                [sys.executable, self.script, "--bench-dir", td],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stderr={res.stderr}")
+            md = res.stdout
+            for needle in (
+                "## SkyuOS Benchmark Results",
+                "### Suite Status",
+                "| IT09a Host Component Microbenchmarks | **`PASS`** |",
+                "| Live QEMU LX32 Build Suite | **`PASS`** |",
+                "| Native Linux vs gVisor (systrap) | **`PASS`** |",
+                "| Native Linux vs gVisor (kvm) | **`PASS`** |",
+                "### Host & Environment",
+                "has_avx512_vaes=true",
+                "=== IT09a §7.3:",
+                "=== IT09a Row 1:",
+                "=== IT09a Row 2:",
+                "=== IT09a Row 3:",
+                "=== IT09a Row 4:",
+                "=== IT09a Row 6:",
+                "=== IT09a Row 7:",
+                "### Live QEMU LX32 Build Suite (KVM)",
+                "| `gcc` | `KVM` | **`PASS`** | `12s` | `33` | `LX32_C_APP_RESULT=5.0; LX32_SUITE_OK` |",
+                "| `pip` | `KVM` | **`PASS`** | `19s` | `33` | `Successfully installed skyu-pkg-0.1.0; LX32_SUITE_OK` |",
+                "| `npm` | `KVM` | **`PASS`** | `15s` | `33` | `added 1 package in 8s; LX32_SUITE_OK` |",
+                "| `cargo` | `KVM` | **`PASS`** | `51s` | `33` | `Finished `dev` profile [unoptimized + debuginfo] target(s) in 42s; LX32_SUITE_OK` |",
+                "### Native Linux vs gVisor (`systrap`)",
+                "gVisor `systrap` (`med` / `p95`)",
+                "### Native Linux vs gVisor (`kvm`)",
+                "gVisor `kvm` (`med` / `p95`)",
+                "Idle per-sandbox memory: PSS Sentry=`18.00 MiB`",
+            ):
+                self.assertIn(needle, md, f"missing {needle!r} in:\n{md}")
+
+    def test_it09a_mixed_libtest_prefixed_and_bare_reference(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            write(
+                os.path.join(td, "it09a.log"),
+                "\n".join(
+                    [
+                        "running 5 tests",
+                        "test it09a_layout_64_agent_section_7_3 ... === IT09a §7.3: 64-Agent Reference Layout Verification ===",
+                        "cores=16 (p0=2 cores[0..2], agent=14 cores[2..16])",
+                        "ok",
+                        "test it09a_row1_pure_userspace_compute ... === IT09a Row 1: Pure Userspace Compute ===",
+                        "native=6.50ms frame_mock=6.90ms ratio=1.06x",
+                        "ok",
+                        "test it09a_row2_llm_tool_use_agent_loop ... === IT09a Row 2: LLM / Tool-Use Agent Loop ===",
+                        "p0_l3_fwd_rtt_overhead=0.0056%",
+                        "ok",
+                        "test it09a_row3_build_fork_exec_mmu_batching ... === IT09a Row 3: Build & Package Storms ===",
+                        "batched=144 unbatched=6144 reduction=42.67x",
+                        "ok",
+                        "test it09a_row6_intra_vpc_tcp_tso_on_vs_off ... === IT09a Row 6: High-Rate Intra-VPC TCP Bulk Transfer ===",
+                        "TSO_ON_submit_tx=3.38ms TSO_OFF_submit_tx=5.32ms",
+                        "ok",
+                        "test result: ok. 5 passed; 0 failed; 0 ignored",
+                        "=== IT09a Row 3 (QEMU TCG Plain-VM Reference from LX32, docs/skyuos-m4-notes.md) ===",
+                        "  NOTE: Measured under QEMU TCG (no /dev/kvm)",
+                        "IT09a benchmark run completed successfully.",
+                    ]
+                ),
+            )
+            res = subprocess.run(
+                [sys.executable, self.script, "--bench-dir", td],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stderr={res.stderr}")
+            md = res.stdout
+            ref_idx = md.find("#### Static Historical QEMU TCG Reference (Not Measured in This Run)")
+            self.assertNotEqual(ref_idx, -1, f"missing reference subsection in:\n{md}")
+            live_part = md[:ref_idx]
+            ref_part = md[ref_idx:]
+            for needle in (
+                "=== IT09a §7.3: 64-Agent Reference Layout Verification ===",
+                "cores=16 (p0=2 cores[0..2], agent=14 cores[2..16])",
+                "=== IT09a Row 1: Pure Userspace Compute ===",
+                "native=6.50ms frame_mock=6.90ms ratio=1.06x",
+                "=== IT09a Row 2: LLM / Tool-Use Agent Loop ===",
+                "=== IT09a Row 3: Build & Package Storms ===",
+                "=== IT09a Row 6: High-Rate Intra-VPC TCP Bulk Transfer ===",
+            ):
+                self.assertIn(needle, live_part, f"missing {needle!r} in live section:\n{live_part}")
+            self.assertNotIn("\nok\n", live_part)
+            self.assertIn("=== IT09a Row 3 (QEMU TCG Plain-VM Reference from LX32", ref_part)
+            self.assertNotIn("QEMU TCG Plain-VM Reference", live_part)
+
+    def test_failed_lx32_case_and_missing_suites_reported_clearly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            write(
+                os.path.join(td, "qemu-lx32-kvm.log"),
+                "\n".join(
+                    [
+                        "==> Running QEMU with KVM acceleration",
+                        "--- QEMU COM1 output (gcc) ---",
+                        "agent-kernel: panic at src/foo.rs:42",
+                        "--- end QEMU COM1 output (gcc, exit=124, elapsed=600s) ---",
+                        "--- QEMU COM1 output (pip) ---",
+                        "LX32_SUITE_FAIL pip",
+                        "--- end QEMU COM1 output (pip, exit=1, elapsed=5s) ---",
+                        "--- QEMU COM1 output (npm) ---",
+                        "booting...",
+                    ]
+                ),
+            )
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    self.script,
+                    "--bench-dir",
+                    td,
+                    "--suite-status",
+                    "it09a=skipped",
+                    "--suite-status",
+                    "lx32=failure",
+                ],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stderr={res.stderr}")
+            md = res.stdout
+            self.assertIn("| IT09a Host Component Microbenchmarks | **`SKIPPED`** |", md)
+            self.assertIn("| Live QEMU LX32 Build Suite | **`FAIL`** |", md)
+            self.assertIn("| Native Linux vs gVisor (systrap) | **`NOT RUN`** |", md)
+            self.assertIn("| Native Linux vs gVisor (kvm) | **`NOT RUN`** |", md)
+            self.assertIn("**Status: FAIL**", md)
+            self.assertIn("TIMEOUT (exit=124)", md)
+            self.assertIn("agent-kernel panic", md)
+            self.assertIn("LX32_SUITE_FAIL", md)
+            self.assertIn("truncated / no end marker", md)
+            lx32_part = md[md.find("### Live QEMU LX32 Build Suite") :]
+            self.assertNotIn("**`PASS`**", lx32_part)
+
+    def test_partial_bench_dir_exits_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            write(os.path.join(td, "host-info.txt"), "CPU: Test CPU\n")
+            write(
+                os.path.join(td, "gvisor-systrap.log"),
+                "### Measured Summary (Native Linux vs gVisor systrap)\n\n| A | B |\n\nIdle per-sandbox memory: PSS Total=`29.00 MiB`\n",
+            )
+            res = subprocess.run(
+                [sys.executable, self.script, "--bench-dir", td, "--suite-status", "it09a="],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stderr={res.stderr}")
+            self.assertIn("### Host & Environment", res.stdout)
+            self.assertIn("### Native Linux vs gVisor (`systrap`)", res.stdout)
+            self.assertIn("| IT09a Host Component Microbenchmarks | **`NOT RUN`** |", res.stdout)
+            self.assertIn("| Live QEMU LX32 Build Suite | **`NOT RUN`** |", res.stdout)
+            self.assertIn("| Native Linux vs gVisor (kvm) | **`NOT RUN`** |", res.stdout)
+            self.assertNotIn("### Live QEMU LX32 Build Suite (", res.stdout)
+
+    def test_it09a_failure_tail_and_lx32_skipped_and_authoritative_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            write(
+                os.path.join(td, "it09a.log"),
+                "\n".join(
+                    [
+                        "=== IT09a Row 1: Pure Userspace Compute ===",
+                        "native=6.50ms frame_mock=6.90ms ratio=1.06x",
+                        "",
+                        "thread 'it09a_row2' panicked at src/bench.rs:12: assertion failed",
+                        "test result: FAILED. 1 passed; 1 failed",
+                    ]
+                ),
+            )
+            write(
+                os.path.join(td, "qemu-lx32-kvm.log"),
+                "\n".join(
+                    [
+                        "==> Running QEMU with KVM acceleration",
+                        "--- QEMU COM1 output (gcc) ---",
+                        "LX32_C_APP_RESULT=5.0",
+                        "--- end QEMU COM1 output (gcc, exit=33, elapsed=10s) ---",
+                        "==> LX32 case passed (gcc, exit=33, elapsed=10s, marker=LX32_GCC_PASS)",
+                        "--- QEMU COM1 output (pip) ---",
+                        "No module named pip",
+                        "--- end QEMU COM1 output (pip, exit=1, elapsed=4s) ---",
+                    ]
+                ),
+            )
+            res = subprocess.run(
+                [sys.executable, self.script, "--bench-dir", td],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stderr={res.stderr}")
+            md = res.stdout
+            self.assertIn("#### Failure Tail", md)
+            self.assertIn("panicked at src/bench.rs:12", md)
+            self.assertIn("| `gcc` | `KVM` | **`PASS`** | `10s` | `33` | `LX32_GCC_PASS; LX32_SUITE_OK` |", md)
+            self.assertIn("| `pip` | `KVM` | **`FAIL`** | `4s` | `1` |", md)
+            self.assertIn("| `npm` | `KVM` | **`NOT RUN`** | `n/a` | `n/a` | `skipped after earlier failure` |", md)
+            self.assertIn("| `cargo` | `KVM` | **`NOT RUN`** | `n/a` | `n/a` | `skipped after earlier failure` |", md)
+
+
+if __name__ == "__main__":
+    unittest.main()
