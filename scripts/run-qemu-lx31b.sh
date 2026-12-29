@@ -1,6 +1,57 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Helper to copy a shared library and its symlink chain into a staging rootfs.
+copy_with_symlinks() {
+  local src="$1"
+  local root="$2"
+  [[ -e "${src}" || -L "${src}" ]] || return 0
+  local cur="${src}"
+  while [[ -L "${cur}" ]]; do
+    local dst="${root}${cur}"
+    mkdir -p "$(dirname "${dst}")"
+    local link_target
+    link_target="$(readlink "${cur}")"
+    ln -sf "${link_target}" "${dst}"
+    if [[ "${link_target}" == /* ]]; then
+      cur="${link_target}"
+    else
+      cur="$(dirname "${cur}")/${link_target}"
+    fi
+  done
+  local dst="${root}${cur}"
+  mkdir -p "$(dirname "${dst}")"
+  cp -a "${cur}" "${dst}"
+}
+
+copy_ldd_deps() {
+  local bin="$1"
+  local root="$2"
+  ldd "${bin}" 2>/dev/null | awk '/=> \// {print $3} /^[[:space:]]*\// {print $1}' | sort -u | while read -r lib; do
+    copy_with_symlinks "${lib}" "${root}"
+  done
+}
+
+# Copy Python stdlib subset (pure .py sources and extension modules) while pruning
+# third-party package directories, bytecode caches, and the test suite (launcher runs python3 -S).
+copy_python_stdlib() {
+  local src_dir="$1"
+  local dst_dir="$2"
+  [[ -d "${src_dir}" ]] || return 0
+  mkdir -p "${dst_dir}"
+  (
+    cd "${src_dir}"
+    find . -maxdepth 4 \
+      \( -name 'site-packages' -o -name 'dist-packages' -o -name '__pycache__' -o -path './test' \) -prune \
+      -o \( -type f -o -type l \) \( -name '*.py' -o -name '*.so' \) \
+      -exec cp --parents -a {} "${dst_dir}/" \;
+  )
+}
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MANIFEST_PATH="${REPO_ROOT}/Cargo.toml"
 EXPECTED_MARKER="IT02_FIRST_BOOT_MARKER"
@@ -68,26 +119,19 @@ PY
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
-# Helper to copy a shared library and its symlink chain into a staging rootfs.
-copy_with_symlinks() {
-  local src="$1"
-  local root="$2"
-  local cur="${src}"
-  while [[ -L "${cur}" ]]; do
-    local dst="${root}${cur}"
-    mkdir -p "$(dirname "${dst}")"
-    local link_target
-    link_target="$(readlink "${cur}")"
-    ln -sf "${link_target}" "${dst}"
-    if [[ "${link_target}" == /* ]]; then
-      cur="${link_target}"
-    else
-      cur="$(dirname "${cur}")/${link_target}"
-    fi
-  done
-  local dst="${root}${cur}"
-  mkdir -p "$(dirname "${dst}")"
-  cp -a "${cur}" "${dst}"
+# Compute SnapFS size dynamically from staged directory with headroom.
+pack_fixture() {
+  local stage="$1"
+  local img="$2"
+  local min_mb="$3"
+  local used_mb
+  used_mb="$(du -sm "${stage}" | awk '{print $1}')"
+  local size_mb=$(( used_mb * 3 / 2 + 32 ))
+  if (( size_mb < min_mb )); then
+    size_mb="${min_mb}"
+  fi
+  echo "==> Packing encrypted FS28 SnapFS image ${img} (${size_mb}M, payload ${used_mb}M)"
+  "${FIXTURE_BIN}" "${img}" --size "${size_mb}M" --root-dir "${stage}" --force
 }
 
 # 1. Compile static freestanding x86-64 C /init launcher.
@@ -230,58 +274,68 @@ run_qemu_case() {
   done
 }
 
-# 3. Python 3.12 unmodified glibc rootfs + QEMU run.
+# 3. Python unmodified glibc rootfs + QEMU run.
 echo "==> Toolchain: cc=$(${CC} --version | head -n1) qemu=$(qemu-system-x86_64 --version | head -n1)"
 PYTHON_BIN="${LX31B_PYTHON_BIN:-$(if [[ -x /usr/bin/python3.12 ]]; then echo /usr/bin/python3.12; else command -v python3.12 || command -v python3 || true; fi)}"
 NODE_BIN="${LX31B_NODE_BIN:-$(command -v node || echo /opt/nvm/current/bin/node)}"
 if [[ "${RUN_PYTHON}" -eq 1 ]]; then
+  if [[ -z "${PYTHON_BIN}" || ! -x "${PYTHON_BIN}" ]]; then
+    echo "error: executable python3 binary not found: '${PYTHON_BIN}'" >&2
+    exit 1
+  fi
   echo "==> Python binary: ${PYTHON_BIN} ($("${PYTHON_BIN}" --version 2>&1))"
+  PY_MM="$("${PYTHON_BIN}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+  PY_STDLIB="$("${PYTHON_BIN}" -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')"
+  PY_PLATSTDLIB="$("${PYTHON_BIN}" -c 'import sysconfig; print(sysconfig.get_path("platstdlib"))')"
+  echo "==> Python ${PY_MM} stdlib=${PY_STDLIB} platstdlib=${PY_PLATSTDLIB}"
   PY_STAGE="${WORK_DIR}/py-root"
-  mkdir -p "${PY_STAGE}/usr/bin" "${PY_STAGE}/usr/lib/python3.12" "${PY_STAGE}/smoke"
+  mkdir -p "${PY_STAGE}/usr/bin" "${PY_STAGE}/usr/lib/python${PY_MM}" "${PY_STAGE}/smoke"
   cp "${WORK_DIR}/init" "${PY_STAGE}/init"
-  cp -aL "${PYTHON_BIN}" "${PY_STAGE}/usr/bin/python3.12"
+  cp -aL "${PYTHON_BIN}" "${PY_STAGE}/usr/bin/python${PY_MM}"
+  ln -sf "python${PY_MM}" "${PY_STAGE}/usr/bin/python3"
   cp "${REPO_ROOT}/tests/lx31b-runtime/py_smoke.py" "${PY_STAGE}/smoke/py_smoke.py"
-  # Copy interpreter + glibc shared libraries (preserving real symlinks).
+  # Copy interpreter + shared library deps (preserving real symlinks).
+  copy_ldd_deps "${PYTHON_BIN}" "${PY_STAGE}"
   for lib in \
     /lib64/ld-linux-x86-64.so.2 \
-    /lib/x86_64-linux-gnu/libc.so.6 \
-    /lib/x86_64-linux-gnu/libm.so.6 \
     /lib/x86_64-linux-gnu/libz.so.1 \
-    /lib/x86_64-linux-gnu/libexpat.so.1; do
+    /lib/x86_64-linux-gnu/libexpat.so.1 \
+    /lib/x86_64-linux-gnu/libbz2.so.1.0 \
+    /lib/x86_64-linux-gnu/liblzma.so.5 \
+    /lib/x86_64-linux-gnu/libffi.so.8 \
+    /lib/x86_64-linux-gnu/libzstd.so.1; do
     copy_with_symlinks "${lib}" "${PY_STAGE}"
   done
-  # Copy Python 3.12 stdlib subset (pure .py sources without __pycache__).
-  (
-    cd /usr/lib/python3.12
-    find . -maxdepth 3 \( -name '*.py' -o -name '*.so' \) ! -path '*/__pycache__/*' ! -path './test/*' \
-      -exec cp --parents -a {} "${PY_STAGE}/usr/lib/python3.12/" \;
-  )
-  echo "==> Packing Python 3.12 encrypted FS28 SnapFS image (64M)"
-  "${FIXTURE_BIN}" "${WORK_DIR}/lx31b-python.img" --size 64M --root-dir "${PY_STAGE}" --force
-  run_qemu_case "python3.12" "${WORK_DIR}/lx31b-python.img" "LX31B_PY_SUMMARY: 5/5 TPASS"
+  # Copy Python stdlib subset (pure .py sources and extension modules without site-packages/__pycache__/test).
+  copy_python_stdlib "${PY_STDLIB}" "${PY_STAGE}/usr/lib/python${PY_MM}"
+  if [[ -d "${PY_PLATSTDLIB}" && "${PY_PLATSTDLIB}" != "${PY_STDLIB}" ]]; then
+    copy_python_stdlib "${PY_PLATSTDLIB}" "${PY_STAGE}/usr/lib/python${PY_MM}"
+  fi
+  for sock_so in "${PY_STAGE}/usr/lib/python${PY_MM}/lib-dynload"/_socket*.so; do
+    if [[ -e "${sock_so}" ]]; then
+      copy_ldd_deps "${sock_so}" "${PY_STAGE}"
+    fi
+  done
+  pack_fixture "${PY_STAGE}" "${WORK_DIR}/lx31b-python.img" 64
+  run_qemu_case "python${PY_MM}" "${WORK_DIR}/lx31b-python.img" "LX31B_PY_SUMMARY: 5/5 TPASS"
 fi
 
-# 4. Node.js 22 unmodified glibc rootfs + QEMU run.
+# 4. Node.js unmodified glibc rootfs + QEMU run.
 if [[ "${RUN_NODE}" -eq 1 ]]; then
+  if [[ -z "${NODE_BIN}" || ! -x "${NODE_BIN}" ]]; then
+    echo "error: executable node binary not found: '${NODE_BIN}'" >&2
+    exit 1
+  fi
   echo "==> Node binary: ${NODE_BIN} ($("${NODE_BIN}" --version 2>&1))"
   NODE_STAGE="${WORK_DIR}/node-root"
   mkdir -p "${NODE_STAGE}/usr/bin" "${NODE_STAGE}/smoke"
   cp "${WORK_DIR}/init" "${NODE_STAGE}/init"
   cp -aL "${NODE_BIN}" "${NODE_STAGE}/usr/bin/node"
   cp "${REPO_ROOT}/tests/lx31b-runtime/node_smoke.js" "${NODE_STAGE}/smoke/node_smoke.js"
-  for lib in \
-    /lib64/ld-linux-x86-64.so.2 \
-    /lib/x86_64-linux-gnu/libdl.so.2 \
-    /lib/x86_64-linux-gnu/libstdc++.so.6 \
-    /lib/x86_64-linux-gnu/libm.so.6 \
-    /lib/x86_64-linux-gnu/libgcc_s.so.1 \
-    /lib/x86_64-linux-gnu/libpthread.so.0 \
-    /lib/x86_64-linux-gnu/libc.so.6; do
-    copy_with_symlinks "${lib}" "${NODE_STAGE}"
-  done
-  echo "==> Packing Node.js 22 encrypted FS28 SnapFS image (256M)"
-  "${FIXTURE_BIN}" "${WORK_DIR}/lx31b-node.img" --size 256M --root-dir "${NODE_STAGE}" --force
-  run_qemu_case "node22" "${WORK_DIR}/lx31b-node.img" "LX31B_NODE_SUMMARY: 5/5 TPASS"
+  copy_ldd_deps "${NODE_BIN}" "${NODE_STAGE}"
+  copy_with_symlinks /lib64/ld-linux-x86-64.so.2 "${NODE_STAGE}"
+  pack_fixture "${NODE_STAGE}" "${WORK_DIR}/lx31b-node.img" 256
+  run_qemu_case "node" "${WORK_DIR}/lx31b-node.img" "LX31B_NODE_SUMMARY: 5/5 TPASS"
 fi
 
 echo "LX31b-runtime-python-node QEMU checks passed (${PROFILE})."

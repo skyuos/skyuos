@@ -2554,4 +2554,37 @@ mod tests {
             Err(DirError::NonCanonicalSize { .. })
         ));
     }
+
+    #[test]
+    fn streaming_dir_decoder_rejects_invalid_entry_names() {
+        for bad_name in [b"a/b".as_slice(), b"a\0b", b".", b".."] {
+            let total_size = DIR_HEADER_LEN + DIR_ENTRY_HEADER_LEN + bad_name.len();
+            let mut blk = [0u8; BLOCK_SIZE];
+            blk[0..8].copy_from_slice(&DIR_MAGIC);
+            blk[8..12].copy_from_slice(&DIR_VERSION.to_le_bytes());
+            blk[12..16].copy_from_slice(&1u32.to_le_bytes());
+            let off = DIR_HEADER_LEN;
+            blk[off..off + 8].copy_from_slice(&10u64.to_le_bytes());
+            blk[off + 8..off + 16].copy_from_slice(&1u64.to_le_bytes());
+            blk[off + 16] = DirEntryKind::FileData.as_u8();
+            blk[off + 17] = bad_name.len() as u8;
+            blk[off + DIR_ENTRY_HEADER_LEN..off + DIR_ENTRY_HEADER_LEN + bad_name.len()]
+                .copy_from_slice(bad_name);
+
+            assert_eq!(
+                decode_dir_entries(&blk[..total_size]),
+                Err(DirError::InvalidName),
+                "batch decoder should reject {bad_name:?}"
+            );
+            let mut dec = StreamingDirDecoder::new(total_size as u64).unwrap();
+            let err = dec
+                .feed_block(&blk, total_size, true, |_, _| Ok::<(), ()>(()))
+                .unwrap_err();
+            assert_eq!(
+                err,
+                StreamingDirError::Dir(DirError::InvalidName),
+                "streaming decoder should reject {bad_name:?}"
+            );
+        }
+    }
 }
