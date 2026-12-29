@@ -485,12 +485,13 @@ _Pending._
 ### IT09a gVisor Comparison (`gemini/IT09a-gvisor-comparison`)
 
 - Added architectural comparison §2.3 in `docs/skyuos-design.md`, reproducible native-CPU reference script `scripts/run-benchmarks-gvisor-ref.sh` (`1` warmup + `9` measured samples, identical static C binary, zero `Cargo.toml`/`Cargo.lock` or `unsafe` crate edits), §5 reference baseline in `docs/benchmarks-it09a.md` (explicitly caveated as NOT apples-to-apples against `frame-mock` or QEMU TCG because `/dev/kvm` is absent), and head-to-head KVM/SEV-SNP vs gVisor (`systrap` & `kvm`) scope in `IT09b-benchmarks-snp` (`docs/skyuos-task-pr-plan.md`).
-- Measured on devbox (`2026-12-29T08:29:07Z`, `runsc version 0.0~20230807.0`, `--rootless --platform=systrap --ignore-cgroups --network=none`, quoted `RUNSC_FLAGS` array, `WARMUP`/`SAMPLES` validation, `WARMUP=0`-safe checksums, isolated `t0..t1` windows excluding setup/handshake/FNV hashing):
-  - Cold startup (`/probe noop`): `1.430` vs `193.699 ms` (`135.47×`)
-  - Pure compute (`4.00 MiB` FNV-1a + JSON, `check=11936001056595729408`): `8.342` vs `11.565 ms` (`1.39×`, shared vCPU jitter)
-  - Tight syscall (`100,000 × getpid`): `888.6` vs `5,653.1 ns/call` (`6.36×`)
-  - `fork`/`exec` storm (`64` sequential): `100.251` vs `1,213.674 ms` (`12.11×`)
-  - `4 KiB` write + `fsync` (`256` blocks, `1.00 MiB`): `1,436.824` vs `1,568.930 ms` (`1.09×`)
-  - Loopback TCP (`4.00 MiB`, post-handshake, `check=16243840396510241573`): `6.048` vs `11.640 ms` (`1.92×`)
-  - Idle RSS: Sentry `28.75 MiB` (`29,444 KiB`) + Gofer `20.33 MiB` (`20,816 KiB`) = **`49.08 MiB`** (`50,260 KiB`)
-- Verification: `git diff origin/main -- Cargo.toml Cargo.lock` empty, `bash -n scripts/run-benchmarks-gvisor-ref.sh`, `SKYUOS_GVISOR_WARMUP=0 SKYUOS_GVISOR_SAMPLES=1 ./scripts/run-benchmarks-gvisor-ref.sh` (exit `0`), `./scripts/run-benchmarks-gvisor-ref.sh` (exit `0`), `python3 scripts/check-unsafe.py`, `cargo fmt --all -- --check`.
+- Measured on devbox (`2026-12-29T09:42:52Z`, `runsc version 0.0~20230807.0`, `--rootless --platform=systrap --ignore-cgroups --network=none`, quoted `RUNSC_FLAGS` array, `WARMUP`/`SAMPLES` validation, `WARMUP=0`-safe checksums, isolated `t0..t1` windows with TCP `'R'` sender-ready sync before `t0`, platform-aware `--render-report` + `tests/benchmarks/test_gvisor_ref_report.py` wired into CI):
+  - Cold startup (`/probe noop`): `1.680` vs `212.675 ms` (`126.57×`)
+  - Pure compute (`4.00 MiB` FNV-1a + JSON, `check=11936001056595729408`): `8.767` vs `8.791 ms` (`1.00×`)
+  - Tight syscall (`100,000 × getpid`): `935.5` vs `5,679.6 ns/call` (`6.07×`)
+  - `fork`/`exec` storm (`64` sequential): `113.826` vs `1,489.686 ms` (`13.09×`)
+  - `4 KiB` write + `fsync` (`256` blocks, `1.00 MiB`): `1,511.814` vs `1,722.945 ms` (`1.14×`)
+  - Loopback TCP (`4.00 MiB`, post-handshake + `'R'` ready, `check=16243840396510241573`): `5.882` vs `17.620 ms` (`3.00×`)
+  - Idle RSS: Sentry `27.91 MiB` (`28,576 KiB`) + Gofer `20.48 MiB` (`20,972 KiB`) = **`48.39 MiB`** (`49,548 KiB`)
+- Added dispatch-only KVM benchmark workflow `.github/workflows/benchmarks.yml` (`ubuntu-24.04` with `99-kvm4all.rules` udev fix, optional `run_it09a`, `run_qemu_lx32` asserting KVM accel, and `run_gvisor` `systrap`+`kvm`, uploading `bench-out/` artifacts + `$GITHUB_STEP_SUMMARY`).
+- Verification: `git diff origin/main -- Cargo.toml Cargo.lock` empty, `bash -n scripts/run-benchmarks-gvisor-ref.sh`, `python3 -m unittest tests/benchmarks/test_gvisor_ref_report.py` (`2/2`), scratch 150 ms TCP sender delay test (`[6.28, 5.466, 5.265] ms`), `SKYUOS_GVISOR_WARMUP=0 SKYUOS_GVISOR_SAMPLES=1 ./scripts/run-benchmarks-gvisor-ref.sh` (exit `0`), `./scripts/run-benchmarks-gvisor-ref.sh` (exit `0`), `python3 scripts/check-unsafe.py`, `cargo fmt --all -- --check`.

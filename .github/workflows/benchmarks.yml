@@ -1,0 +1,124 @@
+name: Benchmarks (KVM)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_it09a:
+        description: "Run IT09a host component microbenchmarks"
+        type: boolean
+        default: true
+      run_qemu_lx32:
+        description: "Run live KVM QEMU LX32 build suite (gcc/pip/npm/cargo)"
+        type: boolean
+        default: true
+      run_gvisor:
+        description: "Run Native Linux vs gVisor (systrap + kvm) benchmarks"
+        type: boolean
+        default: true
+      gvisor_samples:
+        description: "Measured samples per gVisor benchmark"
+        type: string
+        default: "9"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  benchmarks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install benchmark dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 gcc libc6-dev runsc
+
+      - name: Enable /dev/kvm via udev rule and record host info
+        run: |
+          set -euo pipefail
+          mkdir -p bench-out
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          {
+            echo "Date: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo "Kernel: $(uname -srmo)"
+            echo "CPU: $(lscpu | awk -F: '/Model name/ {gsub(/^ +/,"",$2); print $2; exit}')"
+            echo "vCPUs: $(nproc)"
+            echo "Flags: $(grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx|avx2|avx512f|vaes|aes|pclmulqdq|vpclmulqdq|sse4_2|vmx|svm)$' | sort -u | tr '\n' ' ' || true)"
+            echo "Memory: $(free -h | awk '/^Mem:/ {print $2 " total, " $7 " available"}')"
+            echo "QEMU: $(qemu-system-x86_64 --version | head -n1)"
+            echo "runsc: $(runsc --version | tr '\n' ' ')"
+          } | tee bench-out/host-info.txt
+          {
+            echo "## SkyuOS Benchmark Run (GitHub Actions KVM)"
+            echo '```'
+            cat bench-out/host-info.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run IT09a host component microbenchmarks
+        if: inputs.run_it09a
+        run: |
+          set -euo pipefail
+          ./scripts/run-benchmarks-it09a.sh 2>&1 | tee bench-out/it09a.log
+          {
+            echo "### IT09a Host Microbenchmarks"
+            echo '```'
+            grep -E '^(=== IT09a|blocks_per_worker=|  Row |    (gcc|pip|npm|cargo):|IT09a )' bench-out/it09a.log || tail -n 30 bench-out/it09a.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run live KVM QEMU LX32 build suite
+        if: inputs.run_qemu_lx32
+        run: |
+          set -euo pipefail
+          SECONDS=0
+          ./scripts/run-qemu-lx32.sh --release 2>&1 | tee bench-out/qemu-lx32-kvm.log
+          elapsed="${SECONDS}"
+          grep -qF "Running QEMU with KVM acceleration" bench-out/qemu-lx32-kvm.log
+          {
+            echo "### Live KVM QEMU LX32 Build Suite (${elapsed}s total)"
+            echo '```'
+            grep -E '(Running QEMU with KVM acceleration|LX32_C_APP_RESULT|Successfully installed|added 1 package|Finished |LX32_SUITE_OK)' bench-out/qemu-lx32-kvm.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run Native Linux vs gVisor (systrap and kvm) benchmarks
+        if: inputs.run_gvisor
+        env:
+          GVISOR_SAMPLES: ${{ inputs.gvisor_samples }}
+        run: |
+          set -euo pipefail
+          SKYUOS_GVISOR_PLATFORM=systrap SKYUOS_GVISOR_SAMPLES="${GVISOR_SAMPLES}" \
+            ./scripts/run-benchmarks-gvisor-ref.sh 2>&1 | tee bench-out/gvisor-systrap.log
+          SKYUOS_GVISOR_PLATFORM=kvm SKYUOS_GVISOR_SAMPLES="${GVISOR_SAMPLES}" \
+            ./scripts/run-benchmarks-gvisor-ref.sh 2>&1 | tee bench-out/gvisor-kvm.log
+          {
+            echo "### gVisor Reference Benchmarks"
+            echo
+            sed -n '/^### Measured Summary/,$p' bench-out/gvisor-systrap.log
+            echo
+            sed -n '/^### Measured Summary/,$p' bench-out/gvisor-kvm.log
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: skyuos-benchmarks-${{ github.run_id }}
+          path: bench-out/
+          retention-days: 14

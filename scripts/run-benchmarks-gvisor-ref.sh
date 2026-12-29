@@ -15,8 +15,118 @@ SAMPLES="${SKYUOS_GVISOR_SAMPLES:-9}"
 RUNSC_BIN="${RUNSC_BIN:-runsc}"
 PLATFORM="${SKYUOS_GVISOR_PLATFORM:-systrap}"
 
+render_report() {
+  local platform="$1"
+  local nat_start_ns="$2"
+  local gv_start_ns="$3"
+  local nat_out="$4"
+  local gv_out="$5"
+  local rss_report="$6"
+  python3 - "${platform}" "${nat_start_ns}" "${gv_start_ns}" "${nat_out}" "${gv_out}" "${rss_report}" <<'PY'
+import math, sys
+
+def parse_ns_list(s):
+    return [int(x) for x in s.strip().split()]
+
+def parse_suite(text):
+    out = {}
+    for line in text.strip().splitlines():
+        parts = line.split()
+        if not parts or parts[0] != "BENCH":
+            continue
+        name = parts[1]
+        check = parts[2].split("=", 1)[1]
+        vals = [int(x) for x in parts[3:]]
+        out[name] = (check, vals)
+    return out
+
+def med_p95(vals):
+    s = sorted(vals)
+    n = len(s)
+    med = s[n // 2] if n % 2 == 1 else 0.5 * (s[n // 2 - 1] + s[n // 2])
+    idx = max(0, min(n - 1, math.ceil(n * 0.95) - 1))
+    return med, s[idx]
+
+def med_min(vals):
+    s = sorted(vals)
+    n = len(s)
+    med = s[n // 2] if n % 2 == 1 else 0.5 * (s[n // 2 - 1] + s[n // 2])
+    return med, s[0]
+
+platform = sys.argv[1]
+nat_start = parse_ns_list(sys.argv[2])
+gv_start = parse_ns_list(sys.argv[3])
+nat = parse_suite(sys.argv[4])
+gv = parse_suite(sys.argv[5])
+rss_raw = sys.argv[6]
+
+for key in ("compute", "getpid", "forkexec", "fsync", "tcp"):
+    assert key in nat and key in gv, f"missing benchmark {key}"
+    if key in ("compute", "fsync", "tcp", "forkexec"):
+        assert nat[key][0] == gv[key][0], f"checksum mismatch for {key}: native={nat[key][0]} gvisor={gv[key][0]}"
+
+print(f"### Measured Summary (Native Linux vs gVisor {platform})")
+print()
+print(f"| Workload | Native Linux (`med` / `p95`) | gVisor `{platform}` (`med` / `p95`) | Ratio (`gVisor / Native`) | Checksum / Note |")
+print("| :--- | :--- | :--- | :--- | :--- |")
+
+nm, np = med_p95(nat_start)
+gm, gp = med_p95(gv_start)
+print(f"| **Cold startup / spawn** (`/probe noop`) | `{nm/1e6:.3f}` / `{np/1e6:.3f} ms` | `{gm/1e6:.3f}` / `{gp/1e6:.3f} ms` | **`{gm/nm:.2f}×`** | fresh `runsc run` vs direct exec |")
+
+# Compute (4.00 MiB)
+nm, np = med_p95(nat["compute"][1])
+gm, gp = med_p95(gv["compute"][1])
+nt = [4.0 / (v / 1e9) for v in nat["compute"][1]]
+gt = [4.0 / (v / 1e9) for v in gv["compute"][1]]
+ntm, ntmin = med_min(nt)
+gtm, gtmin = med_min(gt)
+print(f"| **Row 1 equiv: Pure userspace compute** (`4.00 MiB` FNV-1a + JSON) | `{nm/1e6:.3f}` / `{np/1e6:.3f} ms` (`{ntm:.1f}` / `{ntmin:.1f} MiB/s`) | `{gm/1e6:.3f}` / `{gp/1e6:.3f} ms` (`{gtm:.1f}` / `{gtmin:.1f} MiB/s`) | **`{gm/nm:.2f}×`** | check=`{nat['compute'][0]}` match |")
+
+# getpid (100,000 raw syscalls)
+nm, np = med_p95(nat["getpid"][1])
+gm, gp = med_p95(gv["getpid"][1])
+print(f"| **Tight syscall latency** (`100,000 × getpid`) | `{nm/1e5:.1f}` / `{np/1e5:.1f} ns/call` | `{gm/1e5:.1f}` / `{gp/1e5:.1f} ns/call` | **`{gm/nm:.2f}×`** | raw `syscall(SYS_getpid)` |")
+
+# fork/exec (64 sequential)
+nm, np = med_p95(nat["forkexec"][1])
+gm, gp = med_p95(gv["forkexec"][1])
+print(f"| **Row 3 equiv: `fork`/`exec` storm** (`64` sequential) | `{nm/1e6:.3f}` / `{np/1e6:.3f} ms` (`{nm/64/1e3:.1f} µs/spawn`) | `{gm/1e6:.3f}` / `{gp/1e6:.3f} ms` (`{gm/64/1e3:.1f} µs/spawn`) | **`{gm/nm:.2f}×`** | `64/64` exit `0` |")
+
+# fsync (256 x 4 KiB = 1.00 MiB)
+nm, np = med_p95(nat["fsync"][1])
+gm, gp = med_p95(gv["fsync"][1])
+ntm, ntmin = med_min([1.0 / (v / 1e9) for v in nat["fsync"][1]])
+gtm, gtmin = med_min([1.0 / (v / 1e9) for v in gv["fsync"][1]])
+print(f"| **Row 4 equiv: `4 KiB` write + `fsync`** (`256` blocks, `1.00 MiB`) | `{nm/1e6:.3f}` / `{np/1e6:.3f} ms` (`{ntm:.2f}` / `{ntmin:.2f} MiB/s`) | `{gm/1e6:.3f}` / `{gp/1e6:.3f} ms` (`{gtm:.2f}` / `{gtmin:.2f} MiB/s`) | **`{gm/nm:.2f}×`** | `1,048,576 B` verified |")
+
+# TCP loopback (4.00 MiB)
+nm, np = med_p95(nat["tcp"][1])
+gm, gp = med_p95(gv["tcp"][1])
+ntm, ntmin = med_min([4.0 / (v / 1e9) for v in nat["tcp"][1]])
+gtm, gtmin = med_min([4.0 / (v / 1e9) for v in gv["tcp"][1]])
+print(f"| **Row 6 equiv: Loopback TCP** (`4.00 MiB`, `127.0.0.1`) | `{nm/1e6:.3f}` / `{np/1e6:.3f} ms` (`{ntm:.1f}` / `{ntmin:.1f} MiB/s`) | `{gm/1e6:.3f}` / `{gp/1e6:.3f} ms` (`{gtm:.1f}` / `{gtmin:.1f} MiB/s`) | **`{gm/nm:.2f}×`** | check=`{nat['tcp'][0]}` match |")
+
+print()
+kv = dict(item.split("=", 1) for item in rss_raw.split() if "=" in item and not item.startswith("sentry_pids") and not item.startswith("gofer_pids"))
+s_mb = int(kv.get("sentry_kb", 0)) / 1024.0
+g_mb = int(kv.get("gofer_kb", 0)) / 1024.0
+t_mb = int(kv.get("total_kb", 0)) / 1024.0
+print(f"Idle per-sandbox RSS: Sentry=`{s_mb:.2f} MiB` (`{kv.get('sentry_kb', 0)} KiB`), Gofer=`{g_mb:.2f} MiB` (`{kv.get('gofer_kb', 0)} KiB`), Total=`{t_mb:.2f} MiB` ({rss_raw})")
+PY
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --render-report)
+      shift
+      if [[ $# -ne 6 ]]; then
+        echo "error: --render-report requires 6 arguments: <platform> <nat_start_ns> <gv_start_ns> <nat_out> <gv_out> <rss_report>" >&2
+        exit 2
+      fi
+      render_report "$1" "$2" "$3" "$4" "$5" "$6"
+      exit 0
+      ;;
     -h|--help)
       echo "Usage: $0"
       echo "Environment overrides:"
@@ -261,8 +371,10 @@ static uint64_t run_tcp_loopback(uint64_t *out_check) {
         uint8_t *sbuf = (uint8_t *)malloc(chunk);
         if (!sbuf) _exit(22);
         for (size_t i = 0; i < chunk; i++) sbuf[i] = (uint8_t)((i * 37 + 13) & 0xff);
+        const char ready = 'R';
+        if (write(cli, &ready, 1) != 1) _exit(25);
         char go = 0;
-        if (read(cli, &go, 1) != 1 || go != 'G') _exit(25);
+        if (read(cli, &go, 1) != 1 || go != 'G') _exit(26);
         size_t sent = 0;
         while (sent < total_bytes) {
             size_t want = total_bytes - sent;
@@ -283,7 +395,12 @@ static uint64_t run_tcp_loopback(uint64_t *out_check) {
     int conn = accept(srv, NULL, NULL);
     if (conn < 0) { perror("accept"); exit(16); }
 
-    // Post-handshake sync token so fork/connect/accept are excluded from t0..t1.
+    // Wait for sender initialization ('R') before starting t0, then release sender ('G').
+    char ready = 0;
+    if (read(conn, &ready, 1) != 1 || ready != 'R') {
+        fprintf(stderr, "tcp sender ready mismatch ready=%d\n", (int)ready);
+        exit(25);
+    }
     const char go = 'G';
     uint64_t t0 = now_ns();
     if (write(conn, &go, 1) != 1) { perror("write go"); exit(26); }
@@ -558,94 +675,4 @@ sleep 0.2
 "${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" delete --force "${RSS_ID}" >/dev/null 2>&1 || true
 
 # 4. Verify checksums and print formatted summary table.
-python3 - "${NATIVE_STARTUP_NS}" "${GVISOR_STARTUP_NS}" "${NATIVE_OUT}" "${GVISOR_OUT}" "${RSS_REPORT}" <<'PY'
-import math, sys
-
-def parse_ns_list(s):
-    return [int(x) for x in s.strip().split()]
-
-def parse_suite(text):
-    out = {}
-    for line in text.strip().splitlines():
-        parts = line.split()
-        if not parts or parts[0] != "BENCH":
-            continue
-        name = parts[1]
-        check = parts[2].split("=", 1)[1]
-        vals = [int(x) for x in parts[3:]]
-        out[name] = (check, vals)
-    return out
-
-def med_p95(vals):
-    s = sorted(vals)
-    n = len(s)
-    med = s[n // 2] if n % 2 == 1 else 0.5 * (s[n // 2 - 1] + s[n // 2])
-    idx = max(0, min(n - 1, math.ceil(n * 0.95) - 1))
-    return med, s[idx]
-
-def med_min(vals):
-    s = sorted(vals)
-    n = len(s)
-    med = s[n // 2] if n % 2 == 1 else 0.5 * (s[n // 2 - 1] + s[n // 2])
-    return med, s[0]
-
-nat_start = parse_ns_list(sys.argv[1])
-gv_start = parse_ns_list(sys.argv[2])
-nat = parse_suite(sys.argv[3])
-gv = parse_suite(sys.argv[4])
-rss_raw = sys.argv[5]
-
-for key in ("compute", "getpid", "forkexec", "fsync", "tcp"):
-    assert key in nat and key in gv, f"missing benchmark {key}"
-    if key in ("compute", "fsync", "tcp", "forkexec"):
-        assert nat[key][0] == gv[key][0], f"checksum mismatch for {key}: native={nat[key][0]} gvisor={gv[key][0]}"
-
-print("### Measured Summary (Native Linux vs gVisor systrap)")
-print()
-print("| Workload | Native Linux (`med` / `p95`) | gVisor `systrap` (`med` / `p95`) | Ratio (`gVisor / Native`) | Checksum / Note |")
-print("| :--- | :--- | :--- | :--- | :--- |")
-
-nm, np = med_p95(nat_start)
-gm, gp = med_p95(gv_start)
-print(f"| **Cold startup / spawn** (`/probe noop`) | `{nm/1e6:.3f}` / `{np/1e6:.3f} ms` | `{gm/1e6:.3f}` / `{gp/1e6:.3f} ms` | **`{gm/nm:.2f}×`** | fresh `runsc run` vs direct exec |")
-
-# Compute (4.00 MiB)
-nm, np = med_p95(nat["compute"][1])
-gm, gp = med_p95(gv["compute"][1])
-nt = [4.0 / (v / 1e9) for v in nat["compute"][1]]
-gt = [4.0 / (v / 1e9) for v in gv["compute"][1]]
-ntm, ntmin = med_min(nt)
-gtm, gtmin = med_min(gt)
-print(f"| **Row 1 equiv: Pure userspace compute** (`4.00 MiB` FNV-1a + JSON) | `{nm/1e6:.3f}` / `{np/1e6:.3f} ms` (`{ntm:.1f}` / `{ntmin:.1f} MiB/s`) | `{gm/1e6:.3f}` / `{gp/1e6:.3f} ms` (`{gtm:.1f}` / `{gtmin:.1f} MiB/s`) | **`{gm/nm:.2f}×`** | check=`{nat['compute'][0]}` match |")
-
-# getpid (100,000 raw syscalls)
-nm, np = med_p95(nat["getpid"][1])
-gm, gp = med_p95(gv["getpid"][1])
-print(f"| **Tight syscall latency** (`100,000 × getpid`) | `{nm/1e5:.1f}` / `{np/1e5:.1f} ns/call` | `{gm/1e5:.1f}` / `{gp/1e5:.1f} ns/call` | **`{gm/nm:.2f}×`** | raw `syscall(SYS_getpid)` |")
-
-# fork/exec (64 sequential)
-nm, np = med_p95(nat["forkexec"][1])
-gm, gp = med_p95(gv["forkexec"][1])
-print(f"| **Row 3 equiv: `fork`/`exec` storm** (`64` sequential) | `{nm/1e6:.3f}` / `{np/1e6:.3f} ms` (`{nm/64/1e3:.1f} µs/spawn`) | `{gm/1e6:.3f}` / `{gp/1e6:.3f} ms` (`{gm/64/1e3:.1f} µs/spawn`) | **`{gm/nm:.2f}×`** | `64/64` exit `0` |")
-
-# fsync (256 x 4 KiB = 1.00 MiB)
-nm, np = med_p95(nat["fsync"][1])
-gm, gp = med_p95(gv["fsync"][1])
-ntm, ntmin = med_min([1.0 / (v / 1e9) for v in nat["fsync"][1]])
-gtm, gtmin = med_min([1.0 / (v / 1e9) for v in gv["fsync"][1]])
-print(f"| **Row 4 equiv: `4 KiB` write + `fsync`** (`256` blocks, `1.00 MiB`) | `{nm/1e6:.3f}` / `{np/1e6:.3f} ms` (`{ntm:.2f}` / `{ntmin:.2f} MiB/s`) | `{gm/1e6:.3f}` / `{gp/1e6:.3f} ms` (`{gtm:.2f}` / `{gtmin:.2f} MiB/s`) | **`{gm/nm:.2f}×`** | `1,048,576 B` verified |")
-
-# TCP loopback (4.00 MiB)
-nm, np = med_p95(nat["tcp"][1])
-gm, gp = med_p95(gv["tcp"][1])
-ntm, ntmin = med_min([4.0 / (v / 1e9) for v in nat["tcp"][1]])
-gtm, gtmin = med_min([4.0 / (v / 1e9) for v in gv["tcp"][1]])
-print(f"| **Row 6 equiv: Loopback TCP** (`4.00 MiB`, `127.0.0.1`) | `{nm/1e6:.3f}` / `{np/1e6:.3f} ms` (`{ntm:.1f}` / `{ntmin:.1f} MiB/s`) | `{gm/1e6:.3f}` / `{gp/1e6:.3f} ms` (`{gtm:.1f}` / `{gtmin:.1f} MiB/s`) | **`{gm/nm:.2f}×`** | check=`{nat['tcp'][0]}` match |")
-
-print()
-kv = dict(item.split("=", 1) for item in rss_raw.split() if "=" in item and not item.startswith("sentry_pids") and not item.startswith("gofer_pids"))
-s_mb = int(kv.get("sentry_kb", 0)) / 1024.0
-g_mb = int(kv.get("gofer_kb", 0)) / 1024.0
-t_mb = int(kv.get("total_kb", 0)) / 1024.0
-print(f"Idle per-sandbox RSS: Sentry=`{s_mb:.2f} MiB` (`{kv.get('sentry_kb', 0)} KiB`), Gofer=`{g_mb:.2f} MiB` (`{kv.get('gofer_kb', 0)} KiB`), Total=`{t_mb:.2f} MiB` ({rss_raw})")
-PY
+render_report "${PLATFORM}" "${NATIVE_STARTUP_NS}" "${GVISOR_STARTUP_NS}" "${NATIVE_OUT}" "${GVISOR_OUT}" "${RSS_REPORT}"
