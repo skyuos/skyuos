@@ -74,12 +74,25 @@ class GvisorRefReportTests(unittest.TestCase):
         )
         self.assertEqual(legacy.returncode, 0, f"stderr={legacy.stderr}")
         self.assertIn("Idle per-sandbox RSS: Sentry=`28.75 MiB`", legacy.stdout)
+        self.assertIn("PSS unavailable;", legacy.stdout)
         self.assertIn("double-counts shared pages", legacy.stdout)
 
     def test_render_report_rejects_checksum_mismatch(self) -> None:
         bad = render(self.script, "kvm", nat_compute_check="123", gv_compute_check="999")
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("checksum mismatch", bad.stderr)
+
+    def test_cmd_timeout_validation_and_help(self) -> None:
+        help_res = subprocess.run([self.script, "--help"], text=True, capture_output=True)
+        self.assertEqual(help_res.returncode, 0)
+        self.assertIn("SKYUOS_GVISOR_CMD_TIMEOUT", help_res.stdout)
+
+        for bad_val in ("0", "abc", "-5"):
+            env = dict(os.environ)
+            env["SKYUOS_GVISOR_CMD_TIMEOUT"] = bad_val
+            res = subprocess.run([self.script], env=env, text=True, capture_output=True)
+            self.assertEqual(res.returncode, 2, f"val={bad_val} stderr={res.stderr}")
+            self.assertIn("SKYUOS_GVISOR_CMD_TIMEOUT", res.stderr)
 
 
 if __name__ == "__main__":

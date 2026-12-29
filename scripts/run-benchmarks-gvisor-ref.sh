@@ -14,6 +14,7 @@ WARMUP="${SKYUOS_GVISOR_WARMUP:-1}"
 SAMPLES="${SKYUOS_GVISOR_SAMPLES:-9}"
 RUNSC_BIN="${RUNSC_BIN:-runsc}"
 PLATFORM="${SKYUOS_GVISOR_PLATFORM:-systrap}"
+CMD_TIMEOUT="${SKYUOS_GVISOR_CMD_TIMEOUT:-120}"
 
 render_report() {
   local platform="$1"
@@ -131,7 +132,7 @@ else:
     print(
         f"Idle per-sandbox RSS: Sentry=`{s_mb:.2f} MiB` (`{s_kb} KiB`), "
         f"Gofer=`{g_mb:.2f} MiB` (`{g_kb} KiB`), Total=`{t_mb:.2f} MiB` "
-        "(note: summing two VmRSS values double-counts shared pages of the same `runsc` binary) "
+        "(PSS unavailable; note: summing two VmRSS values double-counts shared pages of the same `runsc` binary) "
         f"({rss_raw})"
     )
 PY
@@ -153,8 +154,9 @@ while [[ $# -gt 0 ]]; do
       echo "Environment overrides:"
       echo "  SKYUOS_GVISOR_WARMUP    Warmup iterations per benchmark (default: 1, >= 0)"
       echo "  SKYUOS_GVISOR_SAMPLES   Measured samples per benchmark (default: 9, >= 1)"
-      echo "  SKYUOS_GVISOR_PLATFORM  runsc platform (default: systrap)"
-      echo "  RUNSC_BIN               Path to runsc binary (default: runsc)"
+      echo "  SKYUOS_GVISOR_PLATFORM    runsc platform (default: systrap)"
+      echo "  SKYUOS_GVISOR_CMD_TIMEOUT Per-command timeout in seconds (default: 120, >= 1)"
+      echo "  RUNSC_BIN                 Path to runsc binary (default: runsc)"
       exit 0
       ;;
     *)
@@ -170,6 +172,10 @@ if ! [[ "${WARMUP}" =~ ^[0-9]+$ ]]; then
 fi
 if ! [[ "${SAMPLES}" =~ ^[1-9][0-9]*$ ]]; then
   echo "error: SKYUOS_GVISOR_SAMPLES must be a positive integer, got '${SAMPLES}'" >&2
+  exit 2
+fi
+if ! [[ "${CMD_TIMEOUT}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "error: SKYUOS_GVISOR_CMD_TIMEOUT must be a positive integer, got '${CMD_TIMEOUT}'" >&2
   exit 2
 fi
 if ! command -v "${RUNSC_BIN}" >/dev/null 2>&1; then
@@ -193,9 +199,9 @@ SANDBOX_ID="skyuos-gvisor-ref-$$"
 
 WORK_DIR="$(mktemp -d)"
 cleanup() {
-  "${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" kill "${SANDBOX_ID}-rss" KILL >/dev/null 2>&1 || true
-  "${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" delete --force "${SANDBOX_ID}-rss" >/dev/null 2>&1 || true
-  "${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" delete --force "${SANDBOX_ID}" >/dev/null 2>&1 || true
+  timeout --kill-after=5 15 "${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" kill "${SANDBOX_ID}-rss" KILL >/dev/null 2>&1 || true
+  timeout --kill-after=5 15 "${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" delete --force "${SANDBOX_ID}-rss" >/dev/null 2>&1 || true
+  timeout --kill-after=5 15 "${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" delete --force "${SANDBOX_ID}" >/dev/null 2>&1 || true
   rm -rf "${WORK_DIR}"
 }
 trap cleanup EXIT
@@ -609,6 +615,7 @@ echo "=================================================================="
 echo
 
 # 1. Measure cold startup / spawn latency.
+echo "[1/3] cold startup (platform=${PLATFORM}, warmup=${WARMUP}, samples=${SAMPLES}, timeout=${CMD_TIMEOUT}s)" >&2
 NATIVE_STARTUP_NS="$(python3 - "${WORK_DIR}/rootfs/probe" "${WARMUP}" "${SAMPLES}" <<'PY'
 import subprocess, sys, time
 bin_path, warmups, samples = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
@@ -624,31 +631,78 @@ PY
 )"
 
 write_config "${WORK_DIR}/config.json" '["/probe", "noop"]' "${WORK_DIR}/fs-gvisor"
-GVISOR_STARTUP_NS="$(python3 - "${RUNSC_BIN}" "${WORK_DIR}/state" "${WORK_DIR}" "${SANDBOX_ID}" "${WARMUP}" "${SAMPLES}" "${RUNSC_FLAGS[@]}" <<'PY'
+GVISOR_STARTUP_NS="$(python3 - "${RUNSC_BIN}" "${WORK_DIR}/state" "${WORK_DIR}" "${SANDBOX_ID}" "${WARMUP}" "${SAMPLES}" "${CMD_TIMEOUT}" "${PLATFORM}" "${RUNSC_FLAGS[@]}" <<'PY'
 import subprocess, sys, time
-runsc, state, bundle, cid, warmups, samples = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), int(sys.argv[6])
-flags = sys.argv[7:]
+runsc, state, bundle, cid, warmups, samples, cmd_timeout, platform = (
+    sys.argv[1],
+    sys.argv[2],
+    sys.argv[3],
+    sys.argv[4],
+    int(sys.argv[5]),
+    int(sys.argv[6]),
+    int(sys.argv[7]),
+    sys.argv[8],
+)
+flags = sys.argv[9:]
 cmd = [runsc, "--root", state, *flags, "run", "--bundle", bundle, cid]
-for _ in range(warmups):
-    subprocess.run(cmd, check=True)
+for i in range(warmups):
+    try:
+        subprocess.run(cmd, check=True, timeout=cmd_timeout)
+    except subprocess.TimeoutExpired:
+        print(
+            f"error: runsc cold startup timed out (platform={platform}, warmup={i + 1}/{warmups}, timeout={cmd_timeout}s)",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(124)
 vals = []
-for _ in range(samples):
+for i in range(samples):
     t0 = time.monotonic_ns()
-    subprocess.run(cmd, check=True)
+    try:
+        subprocess.run(cmd, check=True, timeout=cmd_timeout)
+    except subprocess.TimeoutExpired:
+        print(
+            f"error: runsc cold startup timed out (platform={platform}, sample={i + 1}/{samples}, timeout={cmd_timeout}s)",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(124)
     vals.append(time.monotonic_ns() - t0)
 print(" ".join(str(v) for v in vals))
 PY
 )"
 
 # 2. Run in-process steady-state suites (identical static binary).
+echo "[2/3] steady-state suite (platform=${PLATFORM}, timeout=${CMD_TIMEOUT}s)" >&2
 NATIVE_OUT="$("${WORK_DIR}/rootfs/probe" suite "${WARMUP}" "${SAMPLES}" "${WORK_DIR}/fs-native")"
 write_config "${WORK_DIR}/config.json" "[\"/probe\", \"suite\", \"${WARMUP}\", \"${SAMPLES}\", \"/ws\"]" "${WORK_DIR}/fs-gvisor"
-GVISOR_OUT="$("${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" run --bundle "${WORK_DIR}" "${SANDBOX_ID}")"
+set +e
+GVISOR_OUT="$(timeout --kill-after=10 "${CMD_TIMEOUT}" "${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" run --bundle "${WORK_DIR}" "${SANDBOX_ID}")"
+GV_SUITE_RC=$?
+set -e
+if [[ "${GV_SUITE_RC}" -eq 124 || "${GV_SUITE_RC}" -eq 137 ]]; then
+  echo "error: runsc steady-state suite timed out (platform=${PLATFORM}, timeout=${CMD_TIMEOUT}s)" >&2
+  exit 124
+elif [[ "${GV_SUITE_RC}" -ne 0 ]]; then
+  echo "error: runsc steady-state suite failed (platform=${PLATFORM}, exit=${GV_SUITE_RC})" >&2
+  exit "${GV_SUITE_RC}"
+fi
 
-# 3. Measure idle per-sandbox RSS (Sentry + Gofer).
+# 3. Measure idle per-sandbox RSS/PSS (Sentry + Gofer).
+echo "[3/3] idle memory (platform=${PLATFORM}, timeout=${CMD_TIMEOUT}s)" >&2
 RSS_ID="${SANDBOX_ID}-rss"
 write_config "${WORK_DIR}/config.json" '["/probe", "sleep"]' "${WORK_DIR}/fs-gvisor"
-"${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" run --detach --bundle "${WORK_DIR}" "${RSS_ID}" >/dev/null
+set +e
+timeout --kill-after=10 "${CMD_TIMEOUT}" "${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" run --detach --bundle "${WORK_DIR}" "${RSS_ID}" >/dev/null
+GV_RSS_RC=$?
+set -e
+if [[ "${GV_RSS_RC}" -eq 124 || "${GV_RSS_RC}" -eq 137 ]]; then
+  echo "error: runsc detached idle sandbox timed out (platform=${PLATFORM}, timeout=${CMD_TIMEOUT}s)" >&2
+  exit 124
+elif [[ "${GV_RSS_RC}" -ne 0 ]]; then
+  echo "error: runsc detached idle sandbox failed (platform=${PLATFORM}, exit=${GV_RSS_RC})" >&2
+  exit "${GV_RSS_RC}"
+fi
 sleep 1
 RSS_REPORT="$(python3 - "${WORK_DIR}/state" "${RSS_ID}" <<'PY'
 import os, sys
@@ -661,18 +715,26 @@ gofer_pss_kb = 0
 pss_ok = True
 sentry_pids = []
 gofer_pids = []
+matching_cmds = []
 for entry in os.listdir("/proc"):
     if not entry.isdigit():
         continue
     pid = int(entry)
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
-            cmd = f.read().replace(b"\x00", b" ").decode("utf-8", "replace")
+            raw_parts = [p.decode("utf-8", "replace") for p in f.read().split(b"\x00") if p]
     except OSError:
         continue
+    if not raw_parts:
+        continue
+    cmd = " ".join(raw_parts)
     if root_arg not in cmd and cid not in cmd:
         continue
-    if "runsc-sandbox" not in cmd and "runsc-gofer" not in cmd:
+    matching_cmds.append(f"{pid}: {cmd}")
+    basename = os.path.basename(raw_parts[0])
+    is_sentry = "runsc-sandbox" in cmd or basename in ("runsc-sandbox", "sentry")
+    is_gofer = "runsc-gofer" in cmd or basename in ("runsc-gofer", "gofer")
+    if not is_sentry and not is_gofer:
         continue
     rss_kb = 0
     try:
@@ -694,17 +756,20 @@ for entry in os.listdir("/proc"):
         pid_pss = None
     if pid_pss is None:
         pss_ok = False
-    if "runsc-sandbox" in cmd:
+    if is_sentry:
         sentry_kb += rss_kb
         if pid_pss is not None:
             sentry_pss_kb += pid_pss
         sentry_pids.append(pid)
-    elif "runsc-gofer" in cmd:
+    elif is_gofer:
         gofer_kb += rss_kb
         if pid_pss is not None:
             gofer_pss_kb += pid_pss
         gofer_pids.append(pid)
-assert sentry_pids and gofer_pids, f"missing runsc processes: sentry={sentry_pids} gofer={gofer_pids}"
+assert sentry_pids and gofer_pids, (
+    f"missing runsc processes: sentry={sentry_pids} gofer={gofer_pids}; "
+    f"matching_cmds={matching_cmds}"
+)
 if pss_ok:
     print(
         f"sentry_kb={sentry_kb} gofer_kb={gofer_kb} total_kb={sentry_kb + gofer_kb} "
@@ -718,10 +783,11 @@ else:
     )
 PY
 )"
-"${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" kill "${RSS_ID}" TERM >/dev/null 2>&1 || true
+timeout --kill-after=5 15 "${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" kill "${RSS_ID}" TERM >/dev/null 2>&1 || true
 sleep 0.2
-"${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" kill "${RSS_ID}" KILL >/dev/null 2>&1 || true
-"${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" delete --force "${RSS_ID}" >/dev/null 2>&1 || true
+timeout --kill-after=5 15 "${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" kill "${RSS_ID}" KILL >/dev/null 2>&1 || true
+timeout --kill-after=5 15 "${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" delete --force "${RSS_ID}" >/dev/null 2>&1 || true
 
 # 4. Verify checksums and print formatted summary table.
 render_report "${PLATFORM}" "${NATIVE_STARTUP_NS}" "${GVISOR_STARTUP_NS}" "${NATIVE_OUT}" "${GVISOR_OUT}" "${RSS_REPORT}"
+echo "done (platform=${PLATFORM})" >&2

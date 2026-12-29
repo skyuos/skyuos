@@ -1991,9 +1991,12 @@ fn run_row7_once(
         full_bytes_uploaded + inc_bytes_uploaded
     );
     if full_payload_bytes == 64 * 1024 && inc_payload_bytes == 8 * 1024 {
+        // IT06b (PR #167) switched CheckpointStreamer to target-only
+        // `send_incremental_from_base_record_with_next_gen`, emitting one extra
+        // `StreamRecord::Object` (+64 B raw, +59 B zstd-compressed: 9,411 -> 9,470).
         assert_eq!(full_bytes_uploaded, 68_677);
-        assert_eq!(inc_bytes_uploaded, 9_411);
-        assert_eq!(s3_stats.bytes_uploaded, 78_088);
+        assert_eq!(inc_bytes_uploaded, 9_470);
+        assert_eq!(s3_stats.bytes_uploaded, 78_147);
     }
 
     Row7Sample {

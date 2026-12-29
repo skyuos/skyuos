@@ -149,7 +149,7 @@ Identical harness for 1-worker and 2-worker runs: workers complete setup and wai
 
 Real `SnapFs` TXG commit + send hold + `SnapAck` (**RAM disk with no-op flush**) + `CheckpointStreamer` (`send` full & incremental) + `CheckpointPublisher` AEAD packfiles + real `CK10` `S3ObjectStore` with **production default `5 MiB` multipart threshold / `5 MiB` part size** (`allow_non_standard_part_sizes = false`) talking real AWS SigV4 over live `rustls` TLS 1.3 loopback to an **in-process mock S3 TLS 1.3 HTTP/1.1 server** + `PinBatcher` / **`MockCoordinator`** `PinRoots`.
 
-Both the `64 KiB` full payload and the `8 KiB` incremental delta are incompressible pseudo-random bytes. Exact deterministic counts asserted: `puts=6`, `multipart_init=0`, `multipart_parts=0`, `multipart_complete=0`, `gets=1`, `heads=7`, `sigv4_verified=14`, `manifest.seq=0`/`1`, `pack_refs.len()=1`, `full_bytes_uploaded=68,677 B`, `inc_bytes_uploaded=9,411 B`, `total_bytes_uploaded=78,088 B`.
+Both the `64 KiB` full payload and the `8 KiB` incremental delta are incompressible pseudo-random bytes. Exact deterministic counts asserted: `puts=6`, `multipart_init=0`, `multipart_parts=0`, `multipart_complete=0`, `gets=1`, `heads=7`, `sigv4_verified=14`, `manifest.seq=0`/`1`, `pack_refs.len()=1`, `full_bytes_uploaded=68,677 B`, `inc_bytes_uploaded=9,470 B`, `total_bytes_uploaded=78,147 B`.
 
 | Scenario | Guest Pause (`med` / `p95`, no-op RAM flush) | Mock S3 Upload (`med` / `p95`) | `pin_tick_mock` (`med` / `p95`, `tick` only) | `enqueue_tick_confirm_mock` (`med` / `p95`) |
 | :--- | :--- | :--- | :--- | :--- |

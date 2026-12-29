@@ -46,7 +46,7 @@
 use core::fmt;
 use core::mem::{align_of, size_of};
 use core::ptr::write_volatile;
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{fence, Ordering};
 
 use hv_abi::{BounceIoComp, BounceIoDesc, BounceIoOp, HvStatus, P0Call, PAGE_SIZE};
 
@@ -572,6 +572,59 @@ pub trait BounceMem {
     fn write_swiotlb(&mut self, swiotlb_offset: usize, src: &[u8]) -> Result<(), HvStatus>;
     /// Zeroizes `len` bytes starting at `swiotlb_offset`.
     fn zero_swiotlb(&mut self, swiotlb_offset: usize, len: usize) -> Result<(), HvStatus>;
+
+    /// Reads a 2-byte-aligned little-endian `u16` with `Acquire` ordering.
+    ///
+    /// Bare-metal `arch::VolatileBounceMem` overrides this with a single
+    /// `AtomicU16::load(Ordering::Acquire)` so concurrent device updates on
+    /// multi-threaded KVM never tear across byte boundaries.
+    fn load_u16_acquire(&self, swiotlb_offset: usize) -> Result<u16, HvStatus> {
+        if !swiotlb_offset.is_multiple_of(align_of::<u16>()) {
+            return Err(HvStatus::Einval);
+        }
+        let mut buf = [0u8; 2];
+        self.read_swiotlb(swiotlb_offset, &mut buf)?;
+        fence(Ordering::Acquire);
+        Ok(u16::from_le_bytes(buf))
+    }
+
+    /// Writes a 2-byte-aligned little-endian `u16` with `Release` ordering.
+    ///
+    /// Bare-metal `arch::VolatileBounceMem` overrides this with a single
+    /// `AtomicU16::store(val, Ordering::Release)`.
+    fn store_u16_release(&mut self, swiotlb_offset: usize, val: u16) -> Result<(), HvStatus> {
+        if !swiotlb_offset.is_multiple_of(align_of::<u16>()) {
+            return Err(HvStatus::Einval);
+        }
+        fence(Ordering::Release);
+        self.write_swiotlb(swiotlb_offset, &val.to_le_bytes())
+    }
+
+    /// Reads a 4-byte-aligned little-endian `u32` with `Acquire` ordering.
+    ///
+    /// Bare-metal `arch::VolatileBounceMem` overrides this with a single
+    /// `AtomicU32::load(Ordering::Acquire)`.
+    fn load_u32_acquire(&self, swiotlb_offset: usize) -> Result<u32, HvStatus> {
+        if !swiotlb_offset.is_multiple_of(align_of::<u32>()) {
+            return Err(HvStatus::Einval);
+        }
+        let mut buf = [0u8; 4];
+        self.read_swiotlb(swiotlb_offset, &mut buf)?;
+        fence(Ordering::Acquire);
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    /// Writes a 4-byte-aligned little-endian `u32` with `Release` ordering.
+    ///
+    /// Bare-metal `arch::VolatileBounceMem` overrides this with a single
+    /// `AtomicU32::store(val, Ordering::Release)`.
+    fn store_u32_release(&mut self, swiotlb_offset: usize, val: u32) -> Result<(), HvStatus> {
+        if !swiotlb_offset.is_multiple_of(align_of::<u32>()) {
+            return Err(HvStatus::Einval);
+        }
+        fence(Ordering::Release);
+        self.write_swiotlb(swiotlb_offset, &val.to_le_bytes())
+    }
 }
 
 /// Returns `true` iff `[addr, addr + len)` is non-empty, does not overflow, and
@@ -4072,9 +4125,9 @@ impl SplitVirtqueue {
     ) -> Result<Self, BounceIoError> {
         let layout = SplitVirtqueueLayout::compute(queue_size)?;
         let ring_extent = arena.alloc_extent(layout.total_bytes, mem)?;
-        if let Err(err) = mem.write_swiotlb(
+        if let Err(err) = mem.store_u16_release(
             ring_extent.swiotlb_offset() + layout.avail_offset,
-            &VRING_AVAIL_F_NO_INTERRUPT.to_le_bytes(),
+            VRING_AVAIL_F_NO_INTERRUPT,
         ) {
             let _ = arena.free_extent(ring_extent, mem);
             return Err(err.into());
@@ -4231,14 +4284,15 @@ impl SplitVirtqueue {
         let qmask = self.layout.queue_size - 1;
         let avail_slot = usize::from(self.avail_idx & qmask);
         let avail_ring_off = base + self.layout.avail_offset + 4 + avail_slot * 2;
-        mem.write_swiotlb(avail_ring_off, &head.to_le_bytes())?;
+        mem.store_u16_release(avail_ring_off, head)?;
 
-        // Prevent compiler reordering of descriptor/avail.ring writes past avail.idx
-        // (x86-64 TSO guarantees store ordering in hardware).
-        compiler_fence(Ordering::Release);
+        // Publish `avail.idx` with a single aligned Release store followed by a
+        // full SeqCst barrier so descriptor/ring writes and the updated index are
+        // globally visible before the subsequent MMIO doorbell write (Virtio 1.2 §2.7.13.1).
         let next_avail_idx = self.avail_idx.wrapping_add(1);
         let avail_idx_off = base + self.layout.avail_offset + 2;
-        mem.write_swiotlb(avail_idx_off, &next_avail_idx.to_le_bytes())?;
+        mem.store_u16_release(avail_idx_off, next_avail_idx)?;
+        fence(Ordering::SeqCst);
 
         // Commit state strictly after all writes succeeded.
         for i in 0..(segs.len() - 1) {
@@ -4257,20 +4311,18 @@ impl SplitVirtqueue {
     }
 
     /// Pops one completed chain from `used.ring`, strictly validating `used.idx`,
-    /// descriptor ID uniqueness/bounds, and `len <= max_writable` from single reads.
+    /// descriptor ID uniqueness/bounds, and `len <= max_writable` from single
+    /// aligned atomic reads.
     pub fn pop_used<B: BounceMem + ?Sized>(
         &mut self,
         mem: &B,
     ) -> Result<Option<UsedCompletion>, BounceIoError> {
         let base = self.ring_extent.swiotlb_offset();
-        let mut idx_bytes = [0u8; 2];
-        mem.read_swiotlb(base + self.layout.used_offset + 2, &mut idx_bytes)?;
-        let used_idx = u16::from_le_bytes(idx_bytes);
+        let used_idx = mem.load_u16_acquire(base + self.layout.used_offset + 2)?;
         let delta = used_idx.wrapping_sub(self.last_used_idx);
         if delta == 0 {
             return Ok(None);
         }
-        compiler_fence(Ordering::Acquire);
         if delta > self.in_flight_count {
             return Err(BounceIoError::InvalidUsedIdx {
                 used_idx,
@@ -4281,10 +4333,8 @@ impl SplitVirtqueue {
         let qmask = self.layout.queue_size - 1;
         let used_slot = usize::from(self.last_used_idx & qmask);
         let elem_off = base + self.layout.used_offset + 4 + used_slot * VIRTQ_USED_ELEM_LEN;
-        let mut elem = [0u8; VIRTQ_USED_ELEM_LEN];
-        mem.read_swiotlb(elem_off, &mut elem)?;
-        let id = u32::from_le_bytes([elem[0], elem[1], elem[2], elem[3]]);
-        let len = u32::from_le_bytes([elem[4], elem[5], elem[6], elem[7]]);
+        let id = mem.load_u32_acquire(elem_off)?;
+        let len = mem.load_u32_acquire(elem_off + 4)?;
 
         if id >= u32::from(self.layout.queue_size) {
             return Err(BounceIoError::InvalidUsedDescId { id });
@@ -4348,15 +4398,19 @@ impl SplitVirtqueue {
 }
 
 /// Bare-metal volatile `L0_SWIOTLB` and MMIO backends.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 pub mod arch {
+    use core::mem::align_of;
     use core::ptr::{read_volatile, write_volatile};
+    use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
     use hv_abi::HvStatus;
 
     use super::{BounceMem, MmioBus};
 
-    /// Volatile byte-by-byte [`BounceMem`] over an identity-mapped `L0_SWIOTLB` region.
+    /// Volatile byte-by-byte [`BounceMem`] over an identity-mapped `L0_SWIOTLB`
+    /// region, with single-instruction same-width atomic `u16`/`u32` ring
+    /// accessors so concurrent device updates on multi-threaded KVM never tear.
     pub struct VolatileBounceMem {
         base_va: *mut u8,
         len: usize,
@@ -4367,11 +4421,33 @@ pub mod arch {
         ///
         /// # Safety
         ///
-        /// `base_va` must be valid for volatile reads and writes across
-        /// `[base_va, base_va + len)` for the lifetime of `self`, and must map
-        /// exclusively to the validated `L0_SWIOTLB` physical range.
+        /// - `base_va` must be valid for volatile reads and writes across
+        ///   `[base_va, base_va + len)` for the lifetime of `self`, and must map
+        ///   exclusively to the validated `L0_SWIOTLB` physical range.
+        /// - Concurrent accesses from upstream devices or other CPUs to
+        ///   virtqueue indices/elements must use same-width aligned accesses
+        ///   (matching `AtomicU16`/`AtomicU32`).
         pub const unsafe fn new(base_va: *mut u8, len: usize) -> Self {
             Self { base_va, len }
+        }
+
+        fn checked_aligned_ptr(
+            &self,
+            swiotlb_offset: usize,
+            width: usize,
+        ) -> Result<*mut u8, HvStatus> {
+            let end = swiotlb_offset.checked_add(width).ok_or(HvStatus::Einval)?;
+            if end > self.len {
+                return Err(HvStatus::Einval);
+            }
+            let addr = (self.base_va as usize)
+                .checked_add(swiotlb_offset)
+                .ok_or(HvStatus::Einval)?;
+            if !addr.is_multiple_of(width) {
+                return Err(HvStatus::Einval);
+            }
+            // Safety: `end <= self.len` guarantees the offset lies within `[base_va, base_va + len)`.
+            Ok(unsafe { self.base_va.add(swiotlb_offset) })
         }
     }
 
@@ -4413,6 +4489,36 @@ pub mod arch {
                 // Safety: bounds checked above against `[base_va, base_va + len)`.
                 unsafe { write_volatile(self.base_va.add(swiotlb_offset + i), 0) };
             }
+            Ok(())
+        }
+
+        fn load_u16_acquire(&self, swiotlb_offset: usize) -> Result<u16, HvStatus> {
+            let ptr = self.checked_aligned_ptr(swiotlb_offset, align_of::<u16>())?;
+            // Safety: `ptr` is in bounds and 2-byte aligned inside `L0_SWIOTLB`.
+            Ok(u16::from_le(unsafe {
+                AtomicU16::from_ptr(ptr.cast::<u16>()).load(Ordering::Acquire)
+            }))
+        }
+
+        fn store_u16_release(&mut self, swiotlb_offset: usize, val: u16) -> Result<(), HvStatus> {
+            let ptr = self.checked_aligned_ptr(swiotlb_offset, align_of::<u16>())?;
+            // Safety: `ptr` is in bounds and 2-byte aligned inside `L0_SWIOTLB`.
+            unsafe { AtomicU16::from_ptr(ptr.cast::<u16>()).store(val.to_le(), Ordering::Release) };
+            Ok(())
+        }
+
+        fn load_u32_acquire(&self, swiotlb_offset: usize) -> Result<u32, HvStatus> {
+            let ptr = self.checked_aligned_ptr(swiotlb_offset, align_of::<u32>())?;
+            // Safety: `ptr` is in bounds and 4-byte aligned inside `L0_SWIOTLB`.
+            Ok(u32::from_le(unsafe {
+                AtomicU32::from_ptr(ptr.cast::<u32>()).load(Ordering::Acquire)
+            }))
+        }
+
+        fn store_u32_release(&mut self, swiotlb_offset: usize, val: u32) -> Result<(), HvStatus> {
+            let ptr = self.checked_aligned_ptr(swiotlb_offset, align_of::<u32>())?;
+            // Safety: `ptr` is in bounds and 4-byte aligned inside `L0_SWIOTLB`.
+            unsafe { AtomicU32::from_ptr(ptr.cast::<u32>()).store(val.to_le(), Ordering::Release) };
             Ok(())
         }
     }
@@ -6293,5 +6399,209 @@ mod tests {
             ),
             Err(BounceIoError::DeviceInitFailed)
         ));
+    }
+
+    #[test]
+    fn split_virtqueue_uses_atomic_u16_and_u32_ring_ops() {
+        extern crate std;
+        use std::vec;
+        use std::vec::Vec;
+
+        struct RefSpyBounceMem {
+            inner: MemBuf,
+            u16_loads: core::cell::RefCell<Vec<usize>>,
+            u16_stores: Vec<(usize, u16)>,
+            u32_loads: core::cell::RefCell<Vec<usize>>,
+            raw_reads: core::cell::RefCell<Vec<(usize, usize)>>,
+            raw_writes: Vec<(usize, usize)>,
+        }
+
+        impl RefSpyBounceMem {
+            fn new() -> Self {
+                Self {
+                    inner: MemBuf::new(0),
+                    u16_loads: core::cell::RefCell::new(Vec::new()),
+                    u16_stores: Vec::new(),
+                    u32_loads: core::cell::RefCell::new(Vec::new()),
+                    raw_reads: core::cell::RefCell::new(Vec::new()),
+                    raw_writes: Vec::new(),
+                }
+            }
+
+            fn clear_logs(&mut self) {
+                self.u16_loads.borrow_mut().clear();
+                self.u16_stores.clear();
+                self.u32_loads.borrow_mut().clear();
+                self.raw_reads.borrow_mut().clear();
+                self.raw_writes.clear();
+            }
+        }
+
+        impl BounceMem for RefSpyBounceMem {
+            fn read_swiotlb(&self, swiotlb_offset: usize, dst: &mut [u8]) -> Result<(), HvStatus> {
+                self.raw_reads
+                    .borrow_mut()
+                    .push((swiotlb_offset, dst.len()));
+                self.inner.read_swiotlb(swiotlb_offset, dst)
+            }
+            fn write_swiotlb(&mut self, swiotlb_offset: usize, src: &[u8]) -> Result<(), HvStatus> {
+                self.raw_writes.push((swiotlb_offset, src.len()));
+                self.inner.write_swiotlb(swiotlb_offset, src)
+            }
+            fn zero_swiotlb(&mut self, swiotlb_offset: usize, len: usize) -> Result<(), HvStatus> {
+                self.inner.zero_swiotlb(swiotlb_offset, len)
+            }
+            fn load_u16_acquire(&self, swiotlb_offset: usize) -> Result<u16, HvStatus> {
+                self.u16_loads.borrow_mut().push(swiotlb_offset);
+                self.inner.load_u16_acquire(swiotlb_offset)
+            }
+            fn store_u16_release(
+                &mut self,
+                swiotlb_offset: usize,
+                val: u16,
+            ) -> Result<(), HvStatus> {
+                self.u16_stores.push((swiotlb_offset, val));
+                self.inner.store_u16_release(swiotlb_offset, val)
+            }
+            fn load_u32_acquire(&self, swiotlb_offset: usize) -> Result<u32, HvStatus> {
+                self.u32_loads.borrow_mut().push(swiotlb_offset);
+                self.inner.load_u32_acquire(swiotlb_offset)
+            }
+        }
+
+        let map = test_map();
+        let mut arena = BounceArena::from_partition_map(&map).unwrap();
+        let mut spy = RefSpyBounceMem::new();
+        let mut vq = SplitVirtqueue::init_in_swiotlb(&mut arena, 8, &mut spy).unwrap();
+        let base = vq.ring_extent().swiotlb_offset();
+        let layout = vq.layout();
+        assert_eq!(
+            spy.u16_stores,
+            vec![(base + layout.avail_offset, VRING_AVAIL_F_NO_INTERRUPT)]
+        );
+        assert!(spy.raw_writes.is_empty());
+
+        spy.clear_logs();
+        let data_ext = arena.alloc_extent(512, &mut spy).unwrap();
+        let segs = [VirtqSegment {
+            hpa: data_ext.hpa,
+            len: 512,
+            device_writable: true,
+        }];
+        let head = vq.push_chain(&arena, &segs, &mut spy).unwrap();
+        let avail_ring_off = base + layout.avail_offset + 4;
+        let avail_idx_off = base + layout.avail_offset + 2;
+        assert_eq!(
+            spy.u16_stores,
+            vec![(avail_ring_off, head), (avail_idx_off, 1)]
+        );
+        assert!(
+            spy.raw_writes
+                .iter()
+                .all(|&(off, _)| off != avail_ring_off && off != avail_idx_off),
+            "push_chain must not write avail ring/idx via raw write_swiotlb: {:?}",
+            spy.raw_writes
+        );
+
+        let used_idx_off = base + layout.used_offset + 2;
+        let used_elem_off = base + layout.used_offset + 4;
+        spy.inner.data[used_elem_off..used_elem_off + 4]
+            .copy_from_slice(&u32::from(head).to_le_bytes());
+        spy.inner.data[used_elem_off + 4..used_elem_off + 8].copy_from_slice(&512u32.to_le_bytes());
+        spy.inner.data[used_idx_off..used_idx_off + 2].copy_from_slice(&1u16.to_le_bytes());
+
+        spy.clear_logs();
+        let comp = vq.pop_used(&spy).unwrap().expect("one completion");
+        assert_eq!(
+            comp,
+            UsedCompletion {
+                head_desc: head,
+                bytes_written: 512,
+            }
+        );
+        assert_eq!(*spy.u16_loads.borrow(), vec![used_idx_off]);
+        assert_eq!(
+            *spy.u32_loads.borrow(),
+            vec![used_elem_off, used_elem_off + 4]
+        );
+        assert!(
+            spy.raw_reads.borrow().is_empty(),
+            "pop_used must not use raw read_swiotlb: {:?}",
+            *spy.raw_reads.borrow()
+        );
+    }
+
+    #[test]
+    fn volatile_bounce_mem_atomic_u16_no_tear_across_byte_carry() {
+        extern crate std;
+        use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        #[repr(align(16))]
+        struct AtomicWords([AtomicU32; 16]);
+
+        #[repr(align(16))]
+        struct AtomicHalfwords([AtomicU16; 32]);
+
+        // Misalignment, OOB, and u32 round-trip validation on VolatileBounceMem atomic helpers.
+        {
+            let words = AtomicWords([const { AtomicU32::new(0) }; 16]);
+            // SAFETY: `words.0` is 16-byte aligned, 64 bytes long, and exclusively accessed here.
+            let mut vmem = unsafe {
+                arch::VolatileBounceMem::new(words.0.as_ptr().cast::<u8>().cast_mut(), 64)
+            };
+            assert_eq!(vmem.load_u16_acquire(1), Err(HvStatus::Einval));
+            assert_eq!(vmem.store_u16_release(1, 0x1234), Err(HvStatus::Einval));
+            assert_eq!(vmem.load_u16_acquire(63), Err(HvStatus::Einval));
+            assert_eq!(vmem.store_u16_release(64, 0), Err(HvStatus::Einval));
+            assert_eq!(vmem.load_u32_acquire(2), Err(HvStatus::Einval));
+            assert_eq!(
+                vmem.store_u32_release(2, 0x1234_5678),
+                Err(HvStatus::Einval)
+            );
+            assert_eq!(vmem.load_u32_acquire(61), Err(HvStatus::Einval));
+            assert_eq!(vmem.store_u32_release(64, 0), Err(HvStatus::Einval));
+            assert_eq!(vmem.store_u32_release(8, 0xDEAD_BEEF), Ok(()));
+            assert_eq!(vmem.load_u32_acquire(8), Ok(0xDEAD_BEEF));
+        }
+
+        let buf = Arc::new(AtomicHalfwords(
+            [const { AtomicU16::new(0x00FFu16.to_le()) }; 32],
+        ));
+        let writer_buf = Arc::clone(&buf);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_writer = Arc::clone(&done);
+
+        let writer = thread::spawn(move || {
+            for step in 0u32..50_000 {
+                // Every pair flips BOTH bytes across a carry boundary:
+                // even high byte always has low byte 0xFF; odd high byte always has low byte 0x00.
+                let hi = (step & 0xFF) as u16;
+                let lo = if (hi & 1) == 0 { 0x00FF } else { 0x0000 };
+                let val = (hi << 8) | lo;
+                writer_buf.0[0].store(val.to_le(), Ordering::Release);
+            }
+            done_writer.store(true, Ordering::Release);
+        });
+
+        // SAFETY: `buf` stays allocated inside `Arc` until `writer.join()`, and both sides
+        // access slot 0 as an aligned `AtomicU16`.
+        let vmem =
+            unsafe { arch::VolatileBounceMem::new(buf.0.as_ptr().cast::<u8>().cast_mut(), 64) };
+        let mut reads = 0usize;
+        while !done.load(Ordering::Acquire) || reads < 1_000 {
+            let val = vmem.load_u16_acquire(0).expect("aligned u16 load");
+            let hi = (val >> 8) & 0xFF;
+            let lo = val & 0xFF;
+            let expected_lo = if (hi & 1) == 0 { 0xFF } else { 0x00 };
+            assert_eq!(
+                lo, expected_lo,
+                "observed torn u16 value {val:#06x} (hi={hi:#04x}, lo={lo:#04x})"
+            );
+            reads += 1;
+        }
+        writer.join().expect("writer thread panicked");
+        assert!(reads >= 1_000);
     }
 }
