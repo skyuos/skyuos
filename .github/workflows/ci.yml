@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -99,7 +99,13 @@ jobs:
             | tee target/coverage/coverage.log
 
       - name: Coverage summary
-        run: cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          set -o pipefail
+          {
+            echo '```text'
+            cargo llvm-cov report --summary-only
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload coverage reports
         uses: actions/upload-artifact@v7
@@ -118,6 +124,9 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/main')
     needs: coverage
     runs-on: ubuntu-latest
+    concurrency:
+      group: badges-${{ github.ref_name }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
