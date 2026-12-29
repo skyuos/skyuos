@@ -61,6 +61,9 @@ def download_verified(mirror, cache_dir, filename, expected_sha):
 
 def extract_apk_payload(apk_path, out_root):
     """Extracts the data tar stream from an APK v2 concatenated gzip archive."""
+    import gzip
+    import zlib
+
     with open(apk_path, "rb") as f:
         raw = f.read()
     # APK v2 archives concatenate signature, control, and data gzip members.
@@ -72,38 +75,46 @@ def extract_apk_payload(apk_path, out_root):
         if idx < 0:
             break
         try:
-            with tarfile.open(fileobj=io.BytesIO(raw[idx:]), mode="r:gz") as tf:
+            tf = tarfile.open(fileobj=io.BytesIO(raw[idx:]), mode="r:gz")
+            try:
                 members = tf.getmembers()
-                if any(m.name == ".PKGINFO" for m in members):
-                    # Control stream; skip ahead past this gzip header.
-                    pos = idx + 3
-                    continue
-                if any(m.name.startswith(".SIGN.") for m in members):
-                    pos = idx + 3
-                    continue
-                for m in members:
-                    if m.name.startswith("."):
-                        continue
-                    target = os.path.normpath(os.path.join(out_root, m.name))
-                    if not target.startswith(os.path.abspath(out_root)):
-                        raise RuntimeError(f"path traversal in {apk_path}: {m.name}")
-                    if m.isdir():
-                        os.makedirs(target, exist_ok=True)
-                    elif m.issym():
-                        os.makedirs(os.path.dirname(target), exist_ok=True)
-                        if os.path.lexists(target):
-                            os.unlink(target)
-                        os.symlink(m.linkname, target)
-                    elif m.isreg():
-                        os.makedirs(os.path.dirname(target), exist_ok=True)
-                        src = tf.extractfile(m)
-                        if src is not None:
-                            with open(target, "wb") as out:
-                                out.write(src.read())
-                            os.chmod(target, m.mode & 0o777)
-                return
-        except (tarfile.TarError, EOFError, OSError):
+            except BaseException:
+                tf.close()
+                raise
+        except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile):
             pos = idx + 3
+            continue
+
+        with tf:
+            if any(m.name == ".PKGINFO" or m.name.startswith(".SIGN.") for m in members):
+                pos = idx + 3
+                continue
+            # Extract strictly OUTSIDE the header-recovery try/except so any destination
+            # OSError / path-traversal error fails fast with a nonzero exit code.
+            abs_root = os.path.abspath(out_root)
+            for m in members:
+                if m.name.startswith("."):
+                    continue
+                target = os.path.normpath(os.path.join(out_root, m.name))
+                if target != abs_root and not target.startswith(abs_root + os.sep):
+                    raise RuntimeError(f"path traversal in {apk_path}: {m.name}")
+                if m.isdir():
+                    os.makedirs(target, exist_ok=True)
+                elif m.issym():
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    if os.path.lexists(target):
+                        os.unlink(target)
+                    os.symlink(m.linkname, target)
+                elif m.isreg():
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    src = tf.extractfile(m)
+                    if src is not None:
+                        with open(target, "wb") as out:
+                            out.write(src.read())
+                        os.chmod(target, m.mode & 0o777)
+            return
+
+    raise RuntimeError(f"no data payload found in {apk_path}")
 
 
 def main():

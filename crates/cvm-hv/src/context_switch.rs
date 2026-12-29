@@ -2523,4 +2523,45 @@ mod tests {
             Err(ContextSwitchError::InvalidMxcsr { .. })
         ));
     }
+
+    #[test]
+    fn xsave_sync_rejects_p0_and_returns_clean_for_unallocated_slot() {
+        // Mirror it02_runner.rs invariants:
+        // 1. current_partition == 0 must never be dispatched as XSAVE sync.
+        let p0_allowed = |part: u16, op: Option<(hv_abi::RunUserXsaveSyncOp, u64)>| -> bool {
+            part != 0 && op.is_some()
+        };
+        let sync_read = hv_abi::RunUserXsaveSyncOp::Read { ctx_id: 2 };
+        assert!(!p0_allowed(0, Some((sync_read, 0x2000))));
+        assert!(p0_allowed(1, Some((sync_read, 0x2000))));
+
+        // 2. Unallocated ctx_id must read clean XsaveArea::new_clean(), never slot 0 (PID 1).
+        let mut tbl: UserXsaveSlotTable<64> = UserXsaveSlotTable::new();
+        let mut slots = [XsaveArea::new_clean(); 64];
+        let (slot0, _) = tbl.select_or_alloc(1, false).unwrap();
+        assert_eq!(slot0, 0);
+        // Dirty PID 1's slot 0 XMM0/MXCSR.
+        slots[0].as_bytes_mut()[FXSAVE_OFF_MXCSR..FXSAVE_OFF_MXCSR + 4]
+            .copy_from_slice(&0x1fa0u32.to_le_bytes());
+        slots[0].as_bytes_mut()[160] = 0xAA;
+
+        let clean = XsaveArea::new_clean();
+        let lookup = |cid: u64| -> &XsaveArea {
+            if let Some(idx) = tbl.slot_of(cid) {
+                &slots[idx]
+            } else {
+                &clean
+            }
+        };
+        let got = lookup(2);
+        assert_eq!(got.as_bytes()[160], 0);
+        assert_eq!(
+            u32::from_le_bytes(
+                got.as_bytes()[FXSAVE_OFF_MXCSR..FXSAVE_OFF_MXCSR + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            DEFAULT_MXCSR
+        );
+    }
 }

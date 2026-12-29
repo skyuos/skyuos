@@ -5,7 +5,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MANIFEST_PATH="${REPO_ROOT}/Cargo.toml"
 LOCKFILE="${REPO_ROOT}/tests/lx31c-musl/alpine-v3.21-x86_64.sha256"
 CACHE_DIR="${LX31C_CACHE_DIR:-/tmp/lx31c-alpine-cache}"
-STAGE_DIR="${LX31C_STAGE_DIR:-/tmp/lx31c-alpine-rootfs}"
+EXPLICIT_STAGE_DIR="${LX31C_STAGE_DIR:-}"
 EXPECTED_MARKER="IT02_FIRST_BOOT_MARKER"
 EXPECTED_BANNER="cvm-hv: IT02 first boot ok"
 EXPECTED_EXIT=33 # (EXIT_SUCCESS (0x10) << 1) | 1
@@ -58,6 +58,25 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+WORK_DIR="$(mktemp -d)"
+HTTP_PID=""
+cleanup() {
+  if [[ -n "${HTTP_PID}" ]]; then
+    kill "${HTTP_PID}" >/dev/null 2>&1 || true
+    wait "${HTTP_PID}" >/dev/null 2>&1 || true
+  fi
+  rm -rf "${WORK_DIR}"
+}
+trap cleanup EXIT
+
+if [[ -n "${EXPLICIT_STAGE_DIR}" ]]; then
+  STAGE_DIR="${EXPLICIT_STAGE_DIR}"
+  mkdir -p "${STAGE_DIR}"
+else
+  STAGE_DIR="${WORK_DIR}/alpine-rootfs"
+  mkdir -p "${STAGE_DIR}"
+fi
+
 echo "==> LX31c Alpine musl pin: ${PINNED_ALPINE}"
 
 STAGE_ARGS=(
@@ -67,6 +86,7 @@ STAGE_ARGS=(
 )
 if [[ "${MODE}" == "verify" ]]; then
   STAGE_ARGS+=(--verify-only)
+  python3 -m unittest "${REPO_ROOT}/tests/lx31c-musl/test_stage_alpine_musl.py"
 fi
 
 python3 "${REPO_ROOT}/tests/lx31c-musl/stage_alpine_musl.py" "${STAGE_ARGS[@]}"
@@ -94,20 +114,10 @@ print(meta["target_directory"])
 PY
 )"
 
-WORK_DIR="$(mktemp -d)"
-HTTP_PID=""
-cleanup() {
-  if [[ -n "${HTTP_PID}" ]]; then
-    kill "${HTTP_PID}" >/dev/null 2>&1 || true
-    wait "${HTTP_PID}" >/dev/null 2>&1 || true
-  fi
-  rm -rf "${WORK_DIR}"
-}
-trap cleanup EXIT
-
 # 1. Compile freestanding /init launcher and static fpstate/timerfd/futex probe.
 echo "==> Compiling LX31c /init launcher and fpstate_signal_probe"
 CC="${CC:-gcc}"
+CC_PROBE="${WORK_DIR}/cc-probe"
 CFLAGS=(
   -march=x86-64 -mtune=generic
   -static -nostdlib -ffreestanding -fno-pic -fno-pie
@@ -117,12 +127,13 @@ CFLAGS=(
   -Wl,-z,noexecstack -Wl,-z,separate-code -Wl,-z,max-page-size=4096
   -Wl,--build-id=none -Wl,-T,"${REPO_ROOT}/tests/lx30-ltp/user.ld"
 )
-if printf '' | "${CC}" -x c -c - -fno-tree-loop-distribute-patterns -o /dev/null 2>/dev/null; then
+if printf '' | "${CC}" -x c -c - -fno-tree-loop-distribute-patterns -o "${CC_PROBE}.o" 2>/dev/null; then
   CFLAGS+=(-fno-tree-loop-distribute-patterns)
 fi
-if printf 'void _start(void){}\n' | "${CC}" -x c - -static -nostdlib -no-pie -Werror -o /dev/null 2>/dev/null; then
+if printf 'void _start(void){}\n' | "${CC}" -x c - -static -nostdlib -no-pie -Werror -o "${CC_PROBE}" 2>/dev/null; then
   CFLAGS+=(-no-pie)
 fi
+rm -f "${CC_PROBE}" "${CC_PROBE}.o"
 "${CC}" "${CFLAGS[@]}" "${REPO_ROOT}/tests/lx31c-musl/init_launcher.c" -o "${WORK_DIR}/init"
 "${CC}" -O2 -Wall -Wextra -Werror -static "${REPO_ROOT}/tests/lx31c-musl/fpstate_signal_probe.c" \
   -o "${WORK_DIR}/fpstate_signal_probe"

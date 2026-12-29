@@ -91,14 +91,16 @@ CFLAGS=(
   -Wl,-z,noexecstack -Wl,-z,separate-code -Wl,-z,max-page-size=4096
   -Wl,--build-id=none -Wl,-T,"${REPO_ROOT}/tests/lx30-ltp/user.ld"
 )
+CC_PROBE="${WORK_DIR}/cc-probe"
 # Only pass GCC's loop-distribution flag when supported so CC=clang also works.
-if printf '' | "${CC}" -x c -c - -fno-tree-loop-distribute-patterns -o /dev/null 2>/dev/null; then
+if printf '' | "${CC}" -x c -c - -fno-tree-loop-distribute-patterns -o "${CC_PROBE}.o" 2>/dev/null; then
   CFLAGS+=(-fno-tree-loop-distribute-patterns)
 fi
 # Clang rejects -no-pie as unused with -static + -Werror.
-if printf 'void _start(void){}\n' | "${CC}" -x c - -static -nostdlib -no-pie -Werror -o /dev/null 2>/dev/null; then
+if printf 'void _start(void){}\n' | "${CC}" -x c - -static -nostdlib -no-pie -Werror -o "${CC_PROBE}" 2>/dev/null; then
   CFLAGS+=(-no-pie)
 fi
+rm -f "${CC_PROBE}" "${CC_PROBE}.o"
 "${CC}" "${CFLAGS[@]}" "${REPO_ROOT}/tests/lx30-ltp/echo_exit.c" -o "${WORK_DIR}/echo_exit"
 "${CC}" "${CFLAGS[@]}" "${REPO_ROOT}/tests/lx30-ltp/ltp_subset.c" -o "${WORK_DIR}/init"
 

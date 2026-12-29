@@ -458,11 +458,13 @@ if [[ "${RUN_PIP}" -eq 1 ]]; then
       -exec cp --parents -a {} "${PY_STAGE}/usr/lib/python3.12/" \;
   )
   # Stage pip package (+ dist-info) cleanly from its actual parent dir (supports dist-packages too).
+  PY_MM="$("${PY_BIN}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+  mkdir -p "${PY_STAGE}/usr/lib/python${PY_MM}/site-packages"
   PIP_DIR="$("${PY_BIN}" -c "import os, pip; print(os.path.dirname(pip.__file__))" 2>/dev/null || echo "${PY_STDLIB}/site-packages/pip")"
   PIP_PARENT="$(dirname "${PIP_DIR}")"
   for item in "${PIP_DIR}" "${PIP_PARENT}"/pip-*.dist-info; do
     if [[ -e "${item}" ]]; then
-      cp -a "${item}" "${PY_STAGE}/usr/lib/python3.12/site-packages/"
+      cp -a "${item}" "${PY_STAGE}/usr/lib/python${PY_MM}/site-packages/"
     fi
   done
   # Ensure SSL/zlib/expat deps of python lib-dynload extensions exist.

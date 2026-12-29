@@ -22,8 +22,9 @@ pub const DEFAULT_PIPE_CAPACITY: usize = 65_536;
 /// POSIX/Linux atomic pipe write threshold (`4_096` bytes).
 pub const PIPE_BUF: usize = 4_096;
 
-/// Global upper bound on total ring-buffer bytes allocated across all live pipes (8 MiB).
-pub const MAX_TOTAL_PIPE_BYTES: usize = 8 * 1024 * 1024;
+/// Global upper bound on total ring-buffer bytes allocated across all live pipes (1 MiB =
+/// 16 × 64 KiB pipes, keeping default usage <= 25% of the smallest 4 MiB agent heap).
+pub const MAX_TOTAL_PIPE_BYTES: usize = 1024 * 1024;
 
 /// Bitmask of valid flags accepted by `pipe2`.
 pub const PIPE_VALID_FLAGS: u32 = O_CLOEXEC | O_NONBLOCK | O_DIRECT;
@@ -591,6 +592,7 @@ pub struct PipeTable {
     queue_ids: WaitQueueIdAlloc,
     default_capacity: usize,
     total_bytes: usize,
+    max_total_bytes: usize,
 }
 
 impl Default for PipeTable {
@@ -600,7 +602,8 @@ impl Default for PipeTable {
 }
 
 impl PipeTable {
-    /// Creates an empty [`PipeTable`] using [`DEFAULT_PIPE_CAPACITY`] (64 KiB).
+    /// Creates an empty [`PipeTable`] using [`DEFAULT_PIPE_CAPACITY`] (64 KiB) and
+    /// [`MAX_TOTAL_PIPE_BYTES`] (1 MiB).
     pub const fn new() -> Self {
         Self {
             pipes: BTreeMap::new(),
@@ -608,6 +611,19 @@ impl PipeTable {
             queue_ids: WaitQueueIdAlloc::for_kind(WaitQueueKind::Pipe),
             default_capacity: DEFAULT_PIPE_CAPACITY,
             total_bytes: 0,
+            max_total_bytes: MAX_TOTAL_PIPE_BYTES,
+        }
+    }
+
+    /// Creates an empty [`PipeTable`] with a custom global pipe ring-buffer byte budget.
+    pub const fn with_max_total_bytes(max_total_bytes: usize) -> Self {
+        Self {
+            pipes: BTreeMap::new(),
+            object_ids: ObjectIdAlloc::new(),
+            queue_ids: WaitQueueIdAlloc::for_kind(WaitQueueKind::Pipe),
+            default_capacity: DEFAULT_PIPE_CAPACITY,
+            total_bytes: 0,
+            max_total_bytes,
         }
     }
 
@@ -622,6 +638,7 @@ impl PipeTable {
             queue_ids: WaitQueueIdAlloc::for_kind(WaitQueueKind::Pipe),
             default_capacity,
             total_bytes: 0,
+            max_total_bytes: MAX_TOTAL_PIPE_BYTES,
         })
     }
 
@@ -642,6 +659,7 @@ impl PipeTable {
             queue_ids: WaitQueueIdAlloc::for_kind_starting_at(WaitQueueKind::Pipe, queue_start),
             default_capacity,
             total_bytes: 0,
+            max_total_bytes: MAX_TOTAL_PIPE_BYTES,
         })
     }
 
@@ -734,7 +752,7 @@ impl PipeTable {
         let new_total = self
             .total_bytes
             .checked_add(capacity)
-            .filter(|&t| t <= MAX_TOTAL_PIPE_BYTES)
+            .filter(|&t| t <= self.max_total_bytes)
             .ok_or(Errno::ENOMEM)?;
         let pipe = Pipe::with_capacity(capacity, read_qid, write_qid, direct)?;
 
@@ -1526,5 +1544,22 @@ mod tests {
         let _ = pipes.close_fd(&mut fds, r3, &mut sched).unwrap();
         let _ = pipes.close_fd(&mut fds, w3, &mut sched).unwrap();
         assert_eq!(pipes.total_allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn pipe_table_default_1mib_rejects_17th_and_custom_budget_works() {
+        let mut fds = FDTable::new(crate::fd_table::DEFAULT_MAX_FDS);
+        let mut pipes = PipeTable::new();
+        assert_eq!(MAX_TOTAL_PIPE_BYTES, 1024 * 1024);
+        for _ in 1..=16u64 {
+            assert!(pipes.pipe2(&mut fds, 0).is_ok());
+        }
+        assert_eq!(pipes.pipe2(&mut fds, 0), Err(Errno::ENOMEM));
+
+        let mut custom = PipeTable::with_max_total_bytes(2 * DEFAULT_PIPE_CAPACITY);
+        let mut fds2 = FDTable::new(crate::fd_table::DEFAULT_MAX_FDS);
+        assert!(custom.pipe2(&mut fds2, 0).is_ok());
+        assert!(custom.pipe2(&mut fds2, 0).is_ok());
+        assert_eq!(custom.pipe2(&mut fds2, 0), Err(Errno::ENOMEM));
     }
 }

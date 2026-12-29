@@ -75,12 +75,14 @@ CFLAGS=(
   -Wl,-z,noexecstack -Wl,-z,separate-code -Wl,-z,max-page-size=4096
   -Wl,--build-id=none -Wl,-T,"${REPO_ROOT}/tests/lx30-ltp/user.ld"
 )
-if printf '' | "${CC}" -x c -c - -fno-tree-loop-distribute-patterns -o /dev/null 2>/dev/null; then
+CC_PROBE="${WORK_DIR}/cc-probe"
+if printf '' | "${CC}" -x c -c - -fno-tree-loop-distribute-patterns -o "${CC_PROBE}.o" 2>/dev/null; then
   CFLAGS+=(-fno-tree-loop-distribute-patterns)
 fi
-if printf 'void _start(void){}\n' | "${CC}" -x c - -static -nostdlib -no-pie -Werror -o /dev/null 2>/dev/null; then
+if printf 'void _start(void){}\n' | "${CC}" -x c - -static -nostdlib -no-pie -Werror -o "${CC_PROBE}" 2>/dev/null; then
   CFLAGS+=(-no-pie)
 fi
+rm -f "${CC_PROBE}" "${CC_PROBE}.o"
 "${CC}" "${CFLAGS[@]}" "${REPO_ROOT}/tests/lx31-runtime/runtime_smoke.c" -o "${WORK_DIR}/init"
 
 phdrs_file="${WORK_DIR}/init.phdrs"

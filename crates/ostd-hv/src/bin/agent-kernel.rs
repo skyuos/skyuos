@@ -575,8 +575,15 @@ mod kernel_entry {
                     dma: dma_region,
                     vcpu_state,
                 };
+                #[cfg(not(feature = "large-heap"))]
+                let heap_bytes = DEFAULT_AGENT_HEAP_SIZE;
+                #[cfg(all(feature = "large-heap", not(feature = "xl-heap")))]
+                let heap_bytes = 8 * 1024 * 1024;
+                #[cfg(feature = "xl-heap")]
+                let heap_bytes = 32 * 1024 * 1024;
                 let cfg = linux_abi::agent_kernel::AgentKernelConfig {
                     lineage_id: boot_info.lineage_id,
+                    max_total_pipe_bytes: heap_bytes / 4,
                     #[cfg(feature = "xl-heap")]
                     snapfs_cache_capacity: 1024,
                     #[cfg(feature = "xl-heap")]
