@@ -34,6 +34,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Set up upstream Python 3.12
+        id: setup_python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
       - name: Install benchmark dependencies
         run: |
           sudo apt-get update
@@ -65,6 +71,7 @@ jobs:
             echo "Flags: $(grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx|avx2|avx512f|vaes|aes|pclmulqdq|vpclmulqdq|sse4_2|vmx|svm)$' | sort -u | tr '\n' ' ' || true)"
             echo "Memory: $(free -h | awk '/^Mem:/ {print $2 " total, " $7 " available"}')"
             echo "AppArmor userns: ${APPARMOR_USERNS}"
+            echo "Python: $(python3 --version) ($(command -v python3))"
             echo "QEMU: $(qemu-system-x86_64 --version | head -n1)"
             echo "runsc: $(runsc --version | tr '\n' ' ')"
           } | tee bench-out/host-info.txt
@@ -86,10 +93,14 @@ jobs:
         id: lx32
         if: inputs.run_qemu_lx32
         continue-on-error: true
+        env:
+          LX32_PYTHON_BIN: ${{ steps.setup_python.outputs.python-path }}
         run: |
           set -euo pipefail
           ./scripts/run-qemu-lx32.sh --release 2>&1 | tee bench-out/qemu-lx32-kvm.log
           grep -qF "Running QEMU with KVM acceleration" bench-out/qemu-lx32-kvm.log
+          grep -qF "LX32_PIP_PASS" bench-out/qemu-lx32-kvm.log
+          grep -qF "Verified HTTP 200 registry hits for pip" bench-out/qemu-lx32-kvm.log
 
       - name: Run Native Linux vs gVisor (systrap) benchmarks
         id: gvisor_systrap

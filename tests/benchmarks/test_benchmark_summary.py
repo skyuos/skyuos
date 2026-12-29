@@ -256,6 +256,49 @@ class FormatBenchmarkSummaryTests(unittest.TestCase):
             self.assertIn("| Native Linux vs gVisor (kvm) | **`NOT RUN`** |", res.stdout)
             self.assertNotIn("### Live QEMU LX32 Build Suite (", res.stdout)
 
+    def test_it09a_failure_tail_and_lx32_skipped_and_authoritative_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            write(
+                os.path.join(td, "it09a.log"),
+                "\n".join(
+                    [
+                        "=== IT09a Row 1: Pure Userspace Compute ===",
+                        "native=6.50ms frame_mock=6.90ms ratio=1.06x",
+                        "",
+                        "thread 'it09a_row2' panicked at src/bench.rs:12: assertion failed",
+                        "test result: FAILED. 1 passed; 1 failed",
+                    ]
+                ),
+            )
+            write(
+                os.path.join(td, "qemu-lx32-kvm.log"),
+                "\n".join(
+                    [
+                        "==> Running QEMU with KVM acceleration",
+                        "--- QEMU COM1 output (gcc) ---",
+                        "LX32_C_APP_RESULT=5.0",
+                        "--- end QEMU COM1 output (gcc, exit=33, elapsed=10s) ---",
+                        "==> LX32 case passed (gcc, exit=33, elapsed=10s, marker=LX32_GCC_PASS)",
+                        "--- QEMU COM1 output (pip) ---",
+                        "No module named pip",
+                        "--- end QEMU COM1 output (pip, exit=1, elapsed=4s) ---",
+                    ]
+                ),
+            )
+            res = subprocess.run(
+                [sys.executable, self.script, "--bench-dir", td],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stderr={res.stderr}")
+            md = res.stdout
+            self.assertIn("#### Failure Tail", md)
+            self.assertIn("panicked at src/bench.rs:12", md)
+            self.assertIn("| `gcc` | `KVM` | **`PASS`** | `10s` | `33` | `LX32_GCC_PASS; LX32_SUITE_OK` |", md)
+            self.assertIn("| `pip` | `KVM` | **`FAIL`** | `4s` | `1` |", md)
+            self.assertIn("| `npm` | `KVM` | **`NOT RUN`** | `n/a` | `n/a` | `skipped after earlier failure` |", md)
+            self.assertIn("| `cargo` | `KVM` | **`NOT RUN`** | `n/a` | `n/a` | `skipped after earlier failure` |", md)
+
 
 if __name__ == "__main__":
     unittest.main()

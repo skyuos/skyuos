@@ -93,6 +93,9 @@ def format_it09a(text: str, status_override: Optional[str] = None) -> str:
         out.append("```text")
         out.append("\n\n".join(measured))
         out.append("```")
+        if not passed:
+            tail = "\n".join(text.strip().splitlines()[-25:])
+            out.extend(["", "#### Failure Tail", "", "```text", tail, "```"])
     else:
         tail = "\n".join(text.strip().splitlines()[-30:])
         out.extend(["```text", tail, "```"])
@@ -189,9 +192,21 @@ def parse_lx32_cases(text: str) -> Tuple[str, List[Tuple[str, str, str, str, str
     end_re = re.compile(
         r"^--- end QEMU COM1 output \(([^,]+),\s*exit=([0-9-]+)(?:,\s*elapsed=([^)]+))?\) ---$"
     )
+    authoritative_pass_re = re.compile(
+        r"^==> LX32 case passed \(([^,]+),\s*exit=([0-9-]+),\s*elapsed=([^,]+),\s*marker=([^)]+)\)$"
+    )
 
     for raw_line in text.splitlines():
         line = raw_line.replace("\r", "").strip()
+        m_auth = authoritative_pass_re.match(line)
+        if m_auth:
+            auth_label, auth_exit, auth_elapsed, auth_marker = m_auth.groups()
+            if auth_exit == "33" and rows and rows[-1][0] == auth_label and rows[-1][1] == "FAIL":
+                prev_exit = rows[-1][3]
+                prev_result = rows[-1][4]
+                if prev_exit == "33" and "agent-kernel panic" not in prev_result and "LX32_SUITE_FAIL" not in prev_result:
+                    rows[-1] = (auth_label, "PASS", auth_elapsed, auth_exit, f"{auth_marker}; LX32_SUITE_OK")
+            continue
         m_start = start_re.match(line)
         if m_start:
             if in_case:
@@ -249,10 +264,18 @@ def format_lx32(text: str, status_override: Optional[str] = None) -> str:
         return "\n".join(out)
     out.append("| Workload | Acceleration | Status | Elapsed | Exit | Result |")
     out.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
+    seen = set()
     for label, status, elapsed, exit_code, result in rows:
+        seen.add(label)
         out.append(
             f"| `{label}` | `{accel}` | **`{status}`** | `{elapsed}` | `{exit_code}` | `{result}` |"
         )
+    if not passed:
+        for workload in ("gcc", "pip", "npm", "cargo"):
+            if workload not in seen:
+                out.append(
+                    f"| `{workload}` | `{accel}` | **`NOT RUN`** | `n/a` | `n/a` | `skipped after earlier failure` |"
+                )
     return "\n".join(out)
 
 

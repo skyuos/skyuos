@@ -342,6 +342,7 @@ run_qemu_case() {
       fi
       sleep 0.5
     done
+    sleep 0.2
   )
   wait "${qemu_pid}"
   local qemu_exit=$?
@@ -376,6 +377,7 @@ run_qemu_case() {
       exit 1
     fi
   done
+  echo "==> LX32 case passed (${label}, exit=${qemu_exit}, elapsed=${case_elapsed}s, marker=${pass_marker})"
 }
 
 verify_registry_hits() {
@@ -441,8 +443,12 @@ if [[ "${RUN_PIP}" -eq 1 ]]; then
   fi
   echo "==> Python binary: ${PY_BIN} ($("${PY_BIN}" --version 2>&1))"
   PY_PREFIX="$(dirname "$(dirname "${PY_BIN}")")"
+  PY_MM="$("${PY_BIN}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+  PY_STDLIB="$("${PY_BIN}" -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')"
+  PY_PLATSTDLIB="$("${PY_BIN}" -c 'import sysconfig; print(sysconfig.get_path("platstdlib"))')"
   PY_STAGE="${WORK_DIR}/pip-root"
-  mkdir -p "${PY_STAGE}/usr/bin" "${PY_STAGE}/usr/lib/python3.12/site-packages" "${PY_STAGE}/work" "${PY_STAGE}/tmp" "${PY_STAGE}/root"
+  PY_SITE="${PY_STAGE}/usr/lib/python${PY_MM}/site-packages"
+  mkdir -p "${PY_STAGE}/usr/bin" "${PY_SITE}" "${PY_STAGE}/usr/local/lib/python${PY_MM}/dist-packages" "${PY_STAGE}/work" "${PY_STAGE}/tmp" "${PY_STAGE}/root"
   cp "${WORK_DIR}/init" "${PY_STAGE}/init"
   cp -aL "${PY_BIN}" "${PY_STAGE}/usr/bin/python3.12"
   ln -sf python3.12 "${PY_STAGE}/usr/bin/python3"
@@ -452,27 +458,53 @@ if [[ "${RUN_PIP}" -eq 1 ]]; then
   if [[ -f "${PY_PREFIX}/lib/libpython3.12.so.1.0" ]]; then
     cp -aL "${PY_PREFIX}/lib/libpython3.12.so.1.0" "${PY_STAGE}/usr/lib/libpython3.12.so.1.0"
   fi
-  PY_STDLIB="${PY_PREFIX}/lib/python3.12"
-  (
-    cd "${PY_STDLIB}"
-    find . -maxdepth 4 \( -name '*.py' -o -name '*.so' \) \
-      ! -path '*/__pycache__/*' ! -path './test/*' ! -path './site-packages/*' \
-      -exec cp --parents -a {} "${PY_STAGE}/usr/lib/python3.12/" \;
-  )
+  for src_lib in "${PY_STDLIB}" "${PY_PLATSTDLIB}"; do
+    [[ -d "${src_lib}" ]] || continue
+    (
+      cd "${src_lib}"
+      find . -maxdepth 4 \( -name '*.py' -o -name '*.so' \) \
+        ! -path '*/__pycache__/*' ! -path './test/*' ! -path './site-packages/*' ! -path './dist-packages/*' \
+        -exec cp --parents -a {} "${PY_STAGE}/usr/lib/python${PY_MM}/" \;
+    )
+  done
   # Stage pip package (+ dist-info) cleanly from its actual parent dir (supports dist-packages too).
-  PY_MM="$("${PY_BIN}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
-  mkdir -p "${PY_STAGE}/usr/lib/python${PY_MM}/site-packages"
-  PIP_DIR="$("${PY_BIN}" -c "import os, pip; print(os.path.dirname(pip.__file__))" 2>/dev/null || echo "${PY_STDLIB}/site-packages/pip")"
+  PIP_DIR="$("${PY_BIN}" -c 'import os, pip; print(os.path.dirname(pip.__file__))' 2>/dev/null || true)"
+  if [[ -z "${PIP_DIR}" || ! -d "${PIP_DIR}" ]]; then
+    echo "error: could not locate pip package for ${PY_BIN} (got '${PIP_DIR}')" >&2
+    exit 1
+  fi
   PIP_PARENT="$(dirname "${PIP_DIR}")"
   for item in "${PIP_DIR}" "${PIP_PARENT}"/pip-*.dist-info; do
     if [[ -e "${item}" ]]; then
-      cp -a "${item}" "${PY_STAGE}/usr/lib/python${PY_MM}/site-packages/"
+      cp -a "${item}" "${PY_SITE}/"
     fi
   done
   # Ensure SSL/zlib/expat deps of python lib-dynload extensions exist.
   for lib in /lib/x86_64-linux-gnu/libz.so.1 /lib/x86_64-linux-gnu/libexpat.so.1 /lib/x86_64-linux-gnu/libbz2.so.1.0 /lib/x86_64-linux-gnu/liblzma.so.5 /lib/x86_64-linux-gnu/libffi.so.8; do
     copy_with_symlinks "${lib}" "${PY_STAGE}"
   done
+  # Verify staged interpreter loads pip strictly from PY_STAGE without host packages.
+  env -i \
+    PATH="${PY_STAGE}/usr/bin:/usr/bin:/bin" \
+    PYTHONHOME="${PY_STAGE}/usr" \
+    PYTHONPATH="${PY_SITE}" \
+    PYTHONNOUSERSITE=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    LD_LIBRARY_PATH="${PY_STAGE}/usr/lib:${PY_STAGE}/usr/lib/x86_64-linux-gnu:${PY_STAGE}/lib/x86_64-linux-gnu" \
+    "${PY_STAGE}/usr/bin/python3.12" -S -c '
+import os, pip, sys
+stage = os.path.realpath(sys.argv[1]) + os.sep
+pip_file = os.path.realpath(pip.__file__)
+assert pip_file.startswith(stage), f"staged pip resolved outside stage: {pip_file}"
+' "${PY_STAGE}"
+  env -i \
+    PATH="${PY_STAGE}/usr/bin:/usr/bin:/bin" \
+    PYTHONHOME="${PY_STAGE}/usr" \
+    PYTHONPATH="${PY_SITE}" \
+    PYTHONNOUSERSITE=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    LD_LIBRARY_PATH="${PY_STAGE}/usr/lib:${PY_STAGE}/usr/lib/x86_64-linux-gnu:${PY_STAGE}/lib/x86_64-linux-gnu" \
+    "${PY_STAGE}/usr/bin/python3.12" -S -m pip --version
   pack_fixture "${PY_STAGE}" "${WORK_DIR}/lx32-pip.img" 192
   run_qemu_case "pip" "${WORK_DIR}/lx32-pip.img" "LX32_PIP_PASS"
   verify_registry_hits "pip" \

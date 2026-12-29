@@ -280,6 +280,7 @@ void _start(void) {
                 "PYTHONDONTWRITEBYTECODE=1",
                 "PIP_DISABLE_PIP_VERSION_CHECK=1",
                 "PYTHONNOUSERSITE=1",
+                "PYTHONPATH=/usr/lib/python3.12/site-packages",
                 "LD_LIBRARY_PATH=/usr/lib",
                 (char *)0,
             };
