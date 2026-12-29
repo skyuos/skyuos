@@ -1721,25 +1721,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                             }
                         }
                         if let Some((notify_ppid, _sig)) = parent_notify {
-                            let deliverable = self.procs.process(notify_ppid).is_some_and(|rec| {
-                                let pending =
-                                    self.signals.pending_mask(notify_ppid, rec.task.tgid).bits();
-                                let uncatchable = (1u64 << (9 - 1)) | (1u64 << (19 - 1));
-                                (pending & (!rec.sigmask | uncatchable)) != 0
-                            });
-                            if deliverable {
-                                if let Some(rec) = self.procs.process_mut(notify_ppid) {
-                                    if rec.task.state == TaskState::Blocked {
-                                        rec.task.state = TaskState::Runnable;
-                                    }
-                                }
-                                if let Some(st) = self.sched.task_mut(notify_ppid) {
-                                    if st.state == TaskState::Blocked {
-                                        st.state = TaskState::Runnable;
-                                    }
-                                }
-                                let _ = self.sched.enqueue(notify_ppid);
-                            }
+                            wake_task_for_deliverable_signal(
+                                &mut self.procs,
+                                &self.signals,
+                                &mut self.futexes,
+                                &mut self.sched,
+                                &self.pending_syscall,
+                                notify_ppid,
+                            );
                         }
                         steps += 1;
                         continue;
@@ -1763,25 +1752,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                             let _ = self.sched.enqueue(rtid);
                         }
                         if let Some((notify_ppid, _sig)) = parent_notify {
-                            let deliverable = self.procs.process(notify_ppid).is_some_and(|rec| {
-                                let pending =
-                                    self.signals.pending_mask(notify_ppid, rec.task.tgid).bits();
-                                let uncatchable = (1u64 << (9 - 1)) | (1u64 << (19 - 1));
-                                (pending & (!rec.sigmask | uncatchable)) != 0
-                            });
-                            if deliverable {
-                                if let Some(rec) = self.procs.process_mut(notify_ppid) {
-                                    if rec.task.state == TaskState::Blocked {
-                                        rec.task.state = TaskState::Runnable;
-                                    }
-                                }
-                                if let Some(st) = self.sched.task_mut(notify_ppid) {
-                                    if st.state == TaskState::Blocked {
-                                        st.state = TaskState::Runnable;
-                                    }
-                                }
-                                let _ = self.sched.enqueue(notify_ppid);
-                            }
+                            wake_task_for_deliverable_signal(
+                                &mut self.procs,
+                                &self.signals,
+                                &mut self.futexes,
+                                &mut self.sched,
+                                &self.pending_syscall,
+                                notify_ppid,
+                            );
                         }
                     }
                     SignalDelivery::HandlerInvoked { .. } | SignalDelivery::None => {}
@@ -3439,52 +3417,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         info,
                     ) {
                         for wtid in sig_out.wake_tids {
-                            let deliverable = self.procs.process(wtid).is_some_and(|rec| {
-                                let pending = self.signals.pending_mask(wtid, rec.task.tgid).bits();
-                                let uncatchable = (1u64 << (9 - 1)) | (1u64 << (19 - 1));
-                                (pending & (!rec.sigmask | uncatchable)) != 0
-                            });
-                            if !deliverable {
-                                continue;
-                            }
-                            if self.futexes.interrupt_waiter(wtid, &mut self.sched) {
-                                if let Some(rec) = self.procs.process_mut(wtid) {
-                                    rec.task.state = TaskState::Runnable;
-                                    rec.task.regs.rax = Errno::EINTR.to_linux_ret();
-                                }
-                                continue;
-                            }
-                            let is_pending_syscall = self.pending_syscall.contains_key(&wtid);
-                            let was_blocked = self
-                                .sched
-                                .task(wtid)
-                                .is_some_and(|st| st.state == TaskState::Blocked)
-                                || self
-                                    .procs
-                                    .process(wtid)
-                                    .is_some_and(|rec| rec.task.state == TaskState::Blocked);
-                            if was_blocked && !is_pending_syscall {
-                                self.sched.cancel_sleep(wtid);
-                            }
-                            if let Some(rec) = self.procs.process_mut(wtid) {
-                                if rec.task.state == TaskState::Blocked {
-                                    rec.task.state = TaskState::Runnable;
-                                    if !is_pending_syscall {
-                                        rec.task.regs.rax = Errno::EINTR.to_linux_ret();
-                                    }
-                                }
-                            }
-                            if let Some(st) = self.sched.task_mut(wtid) {
-                                if st.state == TaskState::Blocked {
-                                    st.state = TaskState::Runnable;
-                                    if !is_pending_syscall {
-                                        st.regs.rax = Errno::EINTR.to_linux_ret();
-                                    }
-                                }
-                            }
-                            if was_blocked {
-                                let _ = self.sched.enqueue(wtid);
-                            }
+                            wake_task_for_deliverable_signal(
+                                &mut self.procs,
+                                &self.signals,
+                                &mut self.futexes,
+                                &mut self.sched,
+                                &self.pending_syscall,
+                                wtid,
+                            );
                         }
                     }
                 }
@@ -5149,6 +5089,70 @@ fn snapshot_clear_child_tid_keys(
     out
 }
 
+fn is_signal_deliverable_for(procs: &ProcessTable, signals: &SignalTable, tid: TaskId) -> bool {
+    let Some(rec) = procs.process(tid) else {
+        return false;
+    };
+    let pending = signals.pending_mask(tid, rec.task.tgid).bits();
+    let uncatchable = (1u64 << (9 - 1)) | (1u64 << (19 - 1)); // SIGKILL | SIGSTOP
+    (pending & (!rec.sigmask | uncatchable)) != 0
+}
+
+/// Wakes a blocked task for an ordinary deliverable signal (including parent `SIGCHLD`),
+/// calling `FutexTable::interrupt_waiter` while the scheduler task is still `Blocked` so
+/// futex queues, sleep timers, enqueue, and `-EINTR` are updated atomically.
+fn wake_task_for_deliverable_signal(
+    procs: &mut ProcessTable,
+    signals: &SignalTable,
+    futexes: &mut FutexTable,
+    sched: &mut Scheduler,
+    pending_syscall: &BTreeMap<TaskId, PendingSyscall>,
+    wtid: TaskId,
+) {
+    // N3: Never wake a blocked task for a masked signal.
+    if !is_signal_deliverable_for(procs, signals, wtid) {
+        return;
+    }
+    // Prefer `FutexTable::interrupt_waiter` so futex queues, `tid_to_key`,
+    // sleep timer, enqueue, and `-EINTR` are all handled atomically.
+    if futexes.interrupt_waiter(wtid, sched) {
+        if let Some(rec) = procs.process_mut(wtid) {
+            rec.task.state = TaskState::Runnable;
+            rec.task.regs.rax = Errno::EINTR.to_linux_ret();
+        }
+        return;
+    }
+    let is_pending_syscall = pending_syscall.contains_key(&wtid);
+    let was_blocked = sched
+        .task(wtid)
+        .is_some_and(|st| st.state == TaskState::Blocked)
+        || procs
+            .process(wtid)
+            .is_some_and(|rec| rec.task.state == TaskState::Blocked);
+    if was_blocked && !is_pending_syscall {
+        sched.cancel_sleep(wtid);
+    }
+    if let Some(rec) = procs.process_mut(wtid) {
+        if rec.task.state == TaskState::Blocked {
+            rec.task.state = TaskState::Runnable;
+            if !is_pending_syscall {
+                rec.task.regs.rax = Errno::EINTR.to_linux_ret();
+            }
+        }
+    }
+    if let Some(st) = sched.task_mut(wtid) {
+        if st.state == TaskState::Blocked {
+            st.state = TaskState::Runnable;
+            if !is_pending_syscall {
+                st.regs.rax = Errno::EINTR.to_linux_ret();
+            }
+        }
+    }
+    if was_blocked {
+        let _ = sched.enqueue(wtid);
+    }
+}
+
 type PendingExit = (
     ExitOutcome,
     Option<TaskId>,
@@ -5254,12 +5258,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     }
 
     fn is_signal_deliverable(&self, tid: TaskId) -> bool {
-        let Some(rec) = self.procs.process(tid) else {
-            return false;
-        };
-        let pending = self.signals.pending_mask(tid, rec.task.tgid).bits();
-        let uncatchable = (1u64 << (9 - 1)) | (1u64 << (19 - 1)); // SIGKILL | SIGSTOP
-        (pending & (!rec.sigmask | uncatchable)) != 0
+        is_signal_deliverable_for(self.procs, self.signals, tid)
     }
 
     fn apply_signal_send_outcome(&mut self, outcome: SignalSendOutcome) {
@@ -5280,66 +5279,24 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             let _ = self.sched.enqueue(rtid);
         }
         for wtid in outcome.wake_tids {
-            // N3: Never wake a blocked task for a masked signal.
-            if !self.is_signal_deliverable(wtid) {
-                continue;
-            }
-            // Prefer `FutexTable::interrupt_waiter` so futex queues, `tid_to_key`,
-            // sleep timer, enqueue, and `-EINTR` are all handled atomically.
-            if self.futexes.interrupt_waiter(wtid, self.sched) {
-                if let Some(rec) = self.procs.process_mut(wtid) {
-                    rec.task.state = TaskState::Runnable;
-                    rec.task.regs.rax = Errno::EINTR.to_linux_ret();
-                }
-                continue;
-            }
-            let is_pending_syscall = self.pending_syscall.contains_key(&wtid);
-            let was_blocked = self
-                .sched
-                .task(wtid)
-                .is_some_and(|st| st.state == TaskState::Blocked)
-                || self
-                    .procs
-                    .process(wtid)
-                    .is_some_and(|rec| rec.task.state == TaskState::Blocked);
-            if was_blocked && !is_pending_syscall {
-                self.sched.cancel_sleep(wtid);
-            }
-            if let Some(rec) = self.procs.process_mut(wtid) {
-                if rec.task.state == TaskState::Blocked {
-                    rec.task.state = TaskState::Runnable;
-                    if !is_pending_syscall {
-                        rec.task.regs.rax = Errno::EINTR.to_linux_ret();
-                    }
-                }
-            }
-            if let Some(st) = self.sched.task_mut(wtid) {
-                if st.state == TaskState::Blocked {
-                    st.state = TaskState::Runnable;
-                    if !is_pending_syscall {
-                        st.regs.rax = Errno::EINTR.to_linux_ret();
-                    }
-                }
-            }
-            if was_blocked {
-                let _ = self.sched.enqueue(wtid);
-            }
+            wake_task_for_deliverable_signal(
+                self.procs,
+                self.signals,
+                self.futexes,
+                self.sched,
+                self.pending_syscall,
+                wtid,
+            );
         }
         for (parent_tgid, _sig) in outcome.parent_notifications {
-            if !self.is_signal_deliverable(parent_tgid) {
-                continue;
-            }
-            if let Some(rec) = self.procs.process_mut(parent_tgid) {
-                if rec.task.state == TaskState::Blocked {
-                    rec.task.state = TaskState::Runnable;
-                }
-            }
-            if let Some(st) = self.sched.task_mut(parent_tgid) {
-                if st.state == TaskState::Blocked {
-                    st.state = TaskState::Runnable;
-                }
-            }
-            let _ = self.sched.enqueue(parent_tgid);
+            wake_task_for_deliverable_signal(
+                self.procs,
+                self.signals,
+                self.futexes,
+                self.sched,
+                self.pending_syscall,
+                parent_tgid,
+            );
         }
     }
 
@@ -14615,6 +14572,155 @@ mod tests {
             "FutexTable::interrupt_waiter must dequeue waiter and leave total_waiters == 0"
         );
         assert_eq!(kernel.init_exit_code(), Some(71));
+
+        // Part 2: Parent blocked in FUTEX_WAIT_PRIVATE with a 1s timeout interrupted by
+        // SIGCHLD emitted when a forked child stops itself via tkill(gettid, SIGSTOP).
+        let (disk2, _layout2) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame2 = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        let (blk2, _) = make_blk(disk2, REQUIRED_BLK_FEATURES, false, false);
+        let p_step = Arc::new(AtomicUsize::new(0));
+        let p_step_cb = Arc::clone(&p_step);
+        let parent_queued = Arc::new(AtomicUsize::new(0));
+        let parent_queued_cb = Arc::clone(&parent_queued);
+        let sigchld_ran = Arc::new(AtomicUsize::new(0));
+        let sigchld_ran_cb = Arc::clone(&sigchld_ran);
+        let saw_eintr = Arc::new(AtomicUsize::new(0));
+        let saw_eintr_cb = Arc::clone(&saw_eintr);
+        let child_tid_seen = Arc::new(core::sync::atomic::AtomicU64::new(0));
+        let child_tid_seen_cb = Arc::clone(&child_tid_seen);
+
+        frame2
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |asid, regs| {
+                if asid != 1 {
+                    if regs.r13 == 0 {
+                        if parent_queued_cb.load(Ordering::SeqCst) == 0 {
+                            return syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, regs);
+                        }
+                        regs.r13 = 1;
+                        return syscall_exit(SYS_GETTID, 0, 0, 0, 0, 0, regs);
+                    }
+                    if regs.r13 == 1 {
+                        regs.r13 = 2;
+                        return syscall_exit(
+                            SYS_TKILL,
+                            regs.rax,
+                            crate::signals::SIGSTOP as u64,
+                            0,
+                            0,
+                            0,
+                            regs,
+                        );
+                    }
+                    return syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs);
+                }
+                if regs.rip == handler_va {
+                    sigchld_ran_cb.store(1, Ordering::SeqCst);
+                    regs.rsp = regs.rsp.wrapping_add(8);
+                    return syscall_exit(SYS_RT_SIGRETURN, 0, 0, 0, 0, 0, regs);
+                }
+                match p_step_cb.fetch_add(1, Ordering::SeqCst) {
+                    0 => syscall_exit(
+                        SYS_MMAP,
+                        scratch,
+                        2 * PAGE_SIZE,
+                        3,
+                        MAP_PRIVATE_ANON_FIXED,
+                        0,
+                        regs,
+                    ),
+                    1 => syscall_exit(
+                        SYS_RT_SIGACTION,
+                        crate::process::SIGCHLD as u64,
+                        scratch + 64,
+                        0,
+                        8,
+                        0,
+                        regs,
+                    ),
+                    2 => {
+                        assert_eq!(regs.rax, 0);
+                        syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, regs)
+                    }
+                    3 => {
+                        assert!(regs.rax > 1);
+                        child_tid_seen_cb.store(regs.rax, Ordering::SeqCst);
+                        // Block on zero futex word with a 1-second timeout.
+                        syscall_exit(
+                            SYS_FUTEX,
+                            scratch,
+                            0x80, /* FUTEX_WAIT | FUTEX_PRIVATE_FLAG */
+                            0,
+                            scratch + 128,
+                            0,
+                            regs,
+                        )
+                    }
+                    4 => {
+                        assert_eq!(sigchld_ran_cb.load(Ordering::SeqCst), 1);
+                        assert_eq!(
+                            regs.rax,
+                            Errno::EINTR.to_linux_ret(),
+                            "SIGCHLD-interrupted FUTEX_WAIT_PRIVATE must observe -EINTR"
+                        );
+                        saw_eintr_cb.store(1, Ordering::SeqCst);
+                        syscall_exit(SYS_EXIT_GROUP, 72, 0, 0, 0, 0, regs)
+                    }
+                    _ => syscall_exit(SYS_EXIT_GROUP, 99, 0, 0, 0, 0, regs),
+                }
+            })));
+
+        let mut kernel2 = AgentKernel::boot(
+            frame2,
+            blk2,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(152),
+        )
+        .unwrap();
+        let mut staged2 = false;
+        let mut checked_zero_after_stop = false;
+        for _ in 0..200 {
+            if !staged2 && p_step.load(Ordering::SeqCst) == 1 {
+                let mut sa = [0u8; 32];
+                sa[0..8].copy_from_slice(&handler_va.to_le_bytes());
+                sa[8..16].copy_from_slice(&crate::signals::SA_RESTORER.to_le_bytes());
+                sa[16..24].copy_from_slice(&restorer_va.to_le_bytes());
+                let timeout = TimeSpec {
+                    tv_sec: 1,
+                    tv_nsec: 0,
+                };
+                let vm = kernel2.frame_mut().user_space_mut();
+                vm.copy_to_user(1, scratch + 64, &sa).unwrap();
+                vm.copy_to_user(1, scratch + 128, &timeout.to_le_bytes())
+                    .unwrap();
+                staged2 = true;
+            }
+            if parent_queued.load(Ordering::SeqCst) == 0 && kernel2.futexes.total_waiters() == 1 {
+                parent_queued.store(1, Ordering::SeqCst);
+            }
+            if !checked_zero_after_stop {
+                let cid_raw = child_tid_seen.load(Ordering::SeqCst) as u32;
+                if let Some(cid) = TaskId::new(cid_raw) {
+                    if kernel2.signals.is_group_stopped(cid) {
+                        assert_eq!(
+                            kernel2.futexes.total_waiters(),
+                            0,
+                            "SIGCHLD on child stop must interrupt parent futex wait and clear total_waiters before any subsequent wake"
+                        );
+                        checked_zero_after_stop = true;
+                    }
+                }
+            }
+            if kernel2.init_exit_code().is_some() {
+                break;
+            }
+            kernel2.max_steps = Some(1);
+            let _ = kernel2.run();
+        }
+        assert!(checked_zero_after_stop);
+        assert_eq!(sigchld_ran.load(Ordering::SeqCst), 1);
+        assert_eq!(saw_eintr.load(Ordering::SeqCst), 1);
+        assert_eq!(kernel2.init_exit_code(), Some(72));
     }
 
     fn test_snap_lineage() -> [u8; SNAP_LINEAGE_ID_LEN] {
