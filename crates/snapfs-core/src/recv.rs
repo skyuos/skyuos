@@ -2874,4 +2874,150 @@ mod tests {
         assert_eq!(r_file.nlink, count_inc);
         assert_eq!(r_file.generation, h_file.generation);
     }
+
+    #[test]
+    fn sync_directory_child_generations_rejects_conflicting_generation() {
+        let layout = test_layout(512);
+        let mut io = MemFaultIo::new(layout.total_blocks());
+        let mut pool = Pool::new_empty(layout, [0x42; 32], 64).unwrap();
+        let h_file = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o100_644, 0, 0, 100)
+            .unwrap();
+        let h_dir = pool
+            .alloc_object(&mut io, ObjectType::Directory, 0o040_755, 0, 0, 100)
+            .unwrap();
+
+        let entries = [
+            crate::dir::DirEntry::new(
+                b"a".to_vec(),
+                ObjHandle::new(h_file.id, h_file.generation),
+                crate::dir::DirEntryKind::FileData,
+            )
+            .unwrap(),
+            crate::dir::DirEntry::new(
+                b"b".to_vec(),
+                ObjHandle::new(h_file.id, h_file.generation + 1),
+                crate::dir::DirEntryKind::FileData,
+            )
+            .unwrap(),
+        ];
+        let encoded = crate::dir::encode_dir_entries(&entries).unwrap();
+        assert!(encoded.len() <= BLOCK_SIZE);
+        let mut blk = [0u8; BLOCK_SIZE];
+        blk[..encoded.len()].copy_from_slice(&encoded);
+        pool.write_object_blocks(
+            &mut io,
+            h_dir,
+            &[(0, &blk)],
+            Some(encoded.len() as u64),
+            false,
+        )
+        .unwrap();
+        pool.commit_txg(&mut io, 100, false, true).unwrap();
+
+        let err = sync_directory_child_generations(&mut pool, &mut io).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RecvError::ConflictingDirectoryGeneration {
+                    child_id,
+                    expected,
+                    found,
+                } if child_id == h_file.id
+                    && expected == h_file.generation
+                    && found == h_file.generation + 1
+            ),
+            "expected ConflictingDirectoryGeneration, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn sync_directory_child_generations_rejects_truncated_entry_via_finish() {
+        let layout = test_layout(512);
+        let mut io = MemFaultIo::new(layout.total_blocks());
+        let mut pool = Pool::new_empty(layout, [0x43; 32], 64).unwrap();
+        let h_file = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o100_644, 0, 0, 100)
+            .unwrap();
+        let h_dir = pool
+            .alloc_object(&mut io, ObjectType::Directory, 0o040_755, 0, 0, 100)
+            .unwrap();
+
+        // Header claims entry_count = 2 (min_size = 16 + 2*25 = 66, max_size = 16 + 2*279 = 574).
+        // Write 1 complete 40-byte-name entry (64 bytes) plus 10 bytes of partial 2nd header
+        // (total size 90 bytes, strictly inside [66, 574] so only finish() detects truncation).
+        let entry1 =
+            crate::dir::DirEntry::new(vec![b'x'; 40], h_file, crate::dir::DirEntryKind::FileData)
+                .unwrap();
+        let mut enc1 = crate::dir::encode_dir_entries(&[entry1]).unwrap();
+        assert_eq!(
+            enc1.len(),
+            crate::dir::DIR_HEADER_LEN + crate::dir::DIR_ENTRY_HEADER_LEN + 40
+        );
+        enc1[12..16].copy_from_slice(&2u32.to_le_bytes());
+        let total_size = enc1.len() + 10;
+        assert!((66..=574).contains(&total_size));
+        let mut blk = [0u8; BLOCK_SIZE];
+        blk[..enc1.len()].copy_from_slice(&enc1);
+        pool.write_object_blocks(&mut io, h_dir, &[(0, &blk)], Some(total_size as u64), false)
+            .unwrap();
+        pool.commit_txg(&mut io, 100, false, true).unwrap();
+
+        let err = sync_directory_child_generations(&mut pool, &mut io).unwrap_err();
+        assert_eq!(err, RecvError::Dir(crate::DirError::TruncatedData));
+    }
+
+    #[test]
+    fn sync_directory_child_generations_ignores_non_live_object_ids() {
+        let layout = test_layout(512);
+        let mut io = MemFaultIo::new(layout.total_blocks());
+        let mut pool = Pool::new_empty(layout, [0x44; 32], 64).unwrap();
+        let h_file = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o100_644, 0, 0, 100)
+            .unwrap();
+        let h_dir = pool
+            .alloc_object(&mut io, ObjectType::Directory, 0o040_755, 0, 0, 100)
+            .unwrap();
+
+        let ghost_id = ObjectId::new(999_999);
+        let target_gen = h_file.generation + 7;
+        let entries = [
+            crate::dir::DirEntry::new(
+                b"a".to_vec(),
+                ObjHandle::new(ghost_id, 1),
+                crate::dir::DirEntryKind::FileData,
+            )
+            .unwrap(),
+            crate::dir::DirEntry::new(
+                b"b".to_vec(),
+                ObjHandle::new(ghost_id, 2),
+                crate::dir::DirEntryKind::FileData,
+            )
+            .unwrap(),
+            crate::dir::DirEntry::new(
+                b"c".to_vec(),
+                ObjHandle::new(h_file.id, target_gen),
+                crate::dir::DirEntryKind::FileData,
+            )
+            .unwrap(),
+        ];
+        let encoded = crate::dir::encode_dir_entries(&entries).unwrap();
+        let mut blk = [0u8; BLOCK_SIZE];
+        blk[..encoded.len()].copy_from_slice(&encoded);
+        pool.write_object_blocks(
+            &mut io,
+            h_dir,
+            &[(0, &blk)],
+            Some(encoded.len() as u64),
+            false,
+        )
+        .unwrap();
+        pool.commit_txg(&mut io, 100, false, true).unwrap();
+
+        sync_directory_child_generations(&mut pool, &mut io).unwrap();
+        let synced = read_dnode_in_pool(&mut pool, &mut io, h_file.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(synced.generation, target_gen);
+    }
 }

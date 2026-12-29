@@ -160,21 +160,28 @@ void _start(void) {
     i32 ran = 0;
     i32 failed = 0;
 
-    if (sys2(SYS_ACCESS, (i64)"/usr/bin/python3.12", F_OK) == 0) {
+    const char *py_bin = (char *)0;
+    if (sys2(SYS_ACCESS, (i64)"/usr/bin/python3", F_OK) == 0) {
+        py_bin = "/usr/bin/python3";
+    } else if (sys2(SYS_ACCESS, (i64)"/usr/bin/python3.12", F_OK) == 0) {
+        py_bin = "/usr/bin/python3.12";
+    }
+    if (py_bin != (char *)0) {
         char *py_argv[] = {
-            "/usr/bin/python3.12",
+            (char *)py_bin,
             "-S",
             "/smoke/py_smoke.py",
             (char *)0,
         };
         char *py_envp[] = {
             "HOME=/",
+            "PYTHONHOME=/usr",
             "PATH=/usr/bin:/bin",
             "PYTHONDONTWRITEBYTECODE=1",
             (char *)0,
         };
         ran++;
-        if (run_child("python3.12", "/usr/bin/python3.12", py_argv, py_envp) != 0) {
+        if (run_child("python3", py_bin, py_argv, py_envp) != 0) {
             failed++;
         }
     }
