@@ -109,10 +109,31 @@ print(f"| **Row 6 equiv: Loopback TCP** (`4.00 MiB`, `127.0.0.1`) | `{nm/1e6:.3f
 
 print()
 kv = dict(item.split("=", 1) for item in rss_raw.split() if "=" in item and not item.startswith("sentry_pids") and not item.startswith("gofer_pids"))
-s_mb = int(kv.get("sentry_kb", 0)) / 1024.0
-g_mb = int(kv.get("gofer_kb", 0)) / 1024.0
-t_mb = int(kv.get("total_kb", 0)) / 1024.0
-print(f"Idle per-sandbox RSS: Sentry=`{s_mb:.2f} MiB` (`{kv.get('sentry_kb', 0)} KiB`), Gofer=`{g_mb:.2f} MiB` (`{kv.get('gofer_kb', 0)} KiB`), Total=`{t_mb:.2f} MiB` ({rss_raw})")
+s_kb = int(kv.get("sentry_kb", 0))
+g_kb = int(kv.get("gofer_kb", 0))
+t_kb = int(kv.get("total_kb", s_kb + g_kb))
+s_mb = s_kb / 1024.0
+g_mb = g_kb / 1024.0
+t_mb = t_kb / 1024.0
+s_pss = int(kv.get("sentry_pss_kb", -1))
+g_pss = int(kv.get("gofer_pss_kb", -1))
+t_pss = int(kv.get("total_pss_kb", -1))
+if s_pss >= 0 and g_pss >= 0 and t_pss >= 0:
+    print(
+        f"Idle per-sandbox memory: PSS Sentry=`{s_pss / 1024.0:.2f} MiB` (`{s_pss} KiB`), "
+        f"Gofer=`{g_pss / 1024.0:.2f} MiB` (`{g_pss} KiB`), Total=`{t_pss / 1024.0:.2f} MiB` "
+        f"(`{t_pss} KiB`); raw VmRSS sum Sentry=`{s_mb:.2f} MiB` (`{s_kb} KiB`), "
+        f"Gofer=`{g_mb:.2f} MiB` (`{g_kb} KiB`), Total=`{t_mb:.2f} MiB` "
+        "(note: summing two VmRSS values double-counts shared pages of the same `runsc` binary) "
+        f"({rss_raw})"
+    )
+else:
+    print(
+        f"Idle per-sandbox RSS: Sentry=`{s_mb:.2f} MiB` (`{s_kb} KiB`), "
+        f"Gofer=`{g_mb:.2f} MiB` (`{g_kb} KiB`), Total=`{t_mb:.2f} MiB` "
+        "(note: summing two VmRSS values double-counts shared pages of the same `runsc` binary) "
+        f"({rss_raw})"
+    )
 PY
 }
 
@@ -635,6 +656,9 @@ root_arg = f"--root={sys.argv[1]}"
 cid = sys.argv[2]
 sentry_kb = 0
 gofer_kb = 0
+sentry_pss_kb = 0
+gofer_pss_kb = 0
+pss_ok = True
 sentry_pids = []
 gofer_pids = []
 for entry in os.listdir("/proc"):
@@ -659,14 +683,39 @@ for entry in os.listdir("/proc"):
                     break
     except OSError:
         continue
+    pid_pss = None
+    try:
+        with open(f"/proc/{pid}/smaps_rollup", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("Pss:"):
+                    pid_pss = int(line.split()[1])
+                    break
+    except OSError:
+        pid_pss = None
+    if pid_pss is None:
+        pss_ok = False
     if "runsc-sandbox" in cmd:
         sentry_kb += rss_kb
+        if pid_pss is not None:
+            sentry_pss_kb += pid_pss
         sentry_pids.append(pid)
     elif "runsc-gofer" in cmd:
         gofer_kb += rss_kb
+        if pid_pss is not None:
+            gofer_pss_kb += pid_pss
         gofer_pids.append(pid)
 assert sentry_pids and gofer_pids, f"missing runsc processes: sentry={sentry_pids} gofer={gofer_pids}"
-print(f"sentry_kb={sentry_kb} gofer_kb={gofer_kb} total_kb={sentry_kb + gofer_kb} sentry_pids={sentry_pids} gofer_pids={gofer_pids}")
+if pss_ok:
+    print(
+        f"sentry_kb={sentry_kb} gofer_kb={gofer_kb} total_kb={sentry_kb + gofer_kb} "
+        f"sentry_pss_kb={sentry_pss_kb} gofer_pss_kb={gofer_pss_kb} total_pss_kb={sentry_pss_kb + gofer_pss_kb} "
+        f"sentry_pids={sentry_pids} gofer_pids={gofer_pids}"
+    )
+else:
+    print(
+        f"sentry_kb={sentry_kb} gofer_kb={gofer_kb} total_kb={sentry_kb + gofer_kb} "
+        f"sentry_pids={sentry_pids} gofer_pids={gofer_pids}"
+    )
 PY
 )"
 "${RUNSC_BIN}" --root "${WORK_DIR}/state" "${RUNSC_FLAGS[@]}" kill "${RSS_ID}" TERM >/dev/null 2>&1 || true

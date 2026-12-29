@@ -5,7 +5,17 @@ import argparse
 import os
 import re
 import sys
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
+
+
+LIBTEST_PREFIX_RE = re.compile(r"^test \S+ \.\.\. ")
+SUITE_KEYS = (
+    ("it09a", "IT09a Host Component Microbenchmarks", "it09a.log"),
+    ("lx32", "Live QEMU LX32 Build Suite", "qemu-lx32-kvm.log"),
+    ("gvisor_systrap", "Native Linux vs gVisor (systrap)", "gvisor-systrap.log"),
+    ("gvisor_kvm", "Native Linux vs gVisor (kvm)", "gvisor-kvm.log"),
+)
+REFERENCE_MARKERS = ("QEMU TCG Plain-VM Reference", "Reference from LX32")
 
 
 def read_text(path: str) -> Optional[str]:
@@ -20,47 +30,149 @@ def format_host_info(text: str) -> str:
     return "\n".join(lines)
 
 
+def is_reference_section(section: str) -> bool:
+    first_line = section.splitlines()[0] if section else ""
+    return any(marker in first_line for marker in REFERENCE_MARKERS)
+
+
 def extract_it09a_sections(text: str) -> List[str]:
-    """Extracts every '=== IT09a ... ===' block verbatim."""
+    """Extracts every '=== IT09a ... ===' block, stripping libtest 'test <name> ... ' prefixes."""
     lines = text.splitlines()
     sections: List[str] = []
     current: List[str] = []
-    stop_prefixes = ("test ", "running ", ">>> ", "IT09a benchmark run completed")
+    stop_prefixes = (
+        "test ",
+        "running ",
+        ">>> ",
+        "IT09a benchmark run completed",
+        "test result:",
+    )
 
-    for line in lines:
-        if line.startswith("=== IT09a"):
+    for raw_line in lines:
+        normalized = LIBTEST_PREFIX_RE.sub("", raw_line)
+        if normalized.startswith("=== IT09a"):
             if current:
                 sections.append("\n".join(current).rstrip())
-            current = [line]
+            current = [normalized]
             continue
         if current:
-            stripped = line.strip()
-            if not stripped or line.startswith(stop_prefixes):
+            stripped = raw_line.strip()
+            if not stripped or stripped in ("ok", "FAILED") or raw_line.startswith(stop_prefixes):
                 sections.append("\n".join(current).rstrip())
                 current = []
             else:
-                current.append(line)
+                current.append(raw_line)
 
     if current:
         sections.append("\n".join(current).rstrip())
     return sections
 
 
-def format_it09a(text: str) -> str:
+def it09a_log_passed(text: str) -> bool:
+    if "test result: FAILED" in text or "panicked at" in text:
+        return False
+    return "IT09a benchmark run completed successfully." in text
+
+
+def format_it09a(text: str, status_override: Optional[str] = None) -> str:
     sections = extract_it09a_sections(text)
+    measured = [s for s in sections if not is_reference_section(s)]
+    reference = [s for s in sections if is_reference_section(s)]
+    passed = it09a_log_passed(text)
+    if status_override is not None:
+        norm = status_override.strip().lower()
+        if norm in ("failure", "failed", "cancelled", "canceled"):
+            passed = False
+
     out = ["### IT09a Host Component Microbenchmarks", ""]
-    if not sections:
+    if not passed:
+        out.append("**Status: FAIL**")
+        out.append("")
+
+    if measured:
+        out.append("```text")
+        out.append("\n\n".join(measured))
+        out.append("```")
+    else:
         tail = "\n".join(text.strip().splitlines()[-30:])
         out.extend(["```text", tail, "```"])
-        return "\n".join(out)
-    out.append("```text")
-    out.append("\n\n".join(sections))
-    out.append("```")
+
+    if reference:
+        out.extend(
+            [
+                "",
+                "#### Static Historical QEMU TCG Reference (Not Measured in This Run)",
+                "",
+                "```text",
+                "\n\n".join(reference),
+                "```",
+            ]
+        )
     return "\n".join(out)
 
 
-def parse_lx32_cases(text: str) -> Tuple[str, List[Tuple[str, str, str, str]]]:
-    """Parses acceleration mode and per-case (label, elapsed, exit, result) from run-qemu-lx32.sh output."""
+def _evaluate_lx32_case(
+    label: str, exit_code: str, case_lines: List[str], truncated: bool = False
+) -> Tuple[str, str]:
+    summary_re = re.compile(
+        r"(LX32_C_APP_RESULT=\S+|Successfully installed \S+|added \d+ packages? in \S+|Finished .+target\(s\).*|LX32_SUITE_OK)"
+    )
+    failure_lines: List[str] = []
+    highlights: List[str] = []
+    has_suite_ok = False
+    has_suite_fail = False
+    has_panic = False
+    expected_pass_marker = f"LX32_{label.upper()}_PASS" if label in ("gcc", "pip", "npm", "cargo") else None
+    has_case_pass = expected_pass_marker is None
+
+    for cl in case_lines:
+        if "LX32_SUITE_OK" in cl:
+            has_suite_ok = True
+        if expected_pass_marker and expected_pass_marker in cl:
+            has_case_pass = True
+        if "LX32_SUITE_FAIL" in cl:
+            has_suite_fail = True
+            failure_lines.append(cl)
+        if "agent-kernel: panic" in cl:
+            has_panic = True
+            failure_lines.append(cl)
+        m_sum = summary_re.search(cl)
+        if m_sum:
+            val = m_sum.group(1).strip()
+            if val not in highlights:
+                highlights.append(val)
+
+    reasons: List[str] = []
+    if truncated:
+        reasons.append("truncated / no end marker")
+    if exit_code == "124":
+        reasons.append("TIMEOUT (exit=124)")
+    elif not truncated and exit_code != "33":
+        reasons.append(f"exit={exit_code}")
+    if has_panic:
+        reasons.append("agent-kernel panic")
+    if has_suite_fail:
+        reasons.append("LX32_SUITE_FAIL")
+    if not has_suite_ok:
+        reasons.append("missing LX32_SUITE_OK")
+    if expected_pass_marker and not has_case_pass:
+        reasons.append(f"missing {expected_pass_marker}")
+
+    status = "PASS" if (not truncated and exit_code == "33" and has_suite_ok and has_case_pass and not has_suite_fail and not has_panic) else "FAIL"
+    details: List[str] = []
+    if status == "FAIL":
+        details.extend(reasons)
+        for fl in failure_lines:
+            if fl not in details:
+                details.append(fl)
+    details.extend(highlights)
+    result = "; ".join(details) if details else f"exit={exit_code}"
+    result = result.replace("|", "\\|")
+    return status, result
+
+
+def parse_lx32_cases(text: str) -> Tuple[str, List[Tuple[str, str, str, str, str]]]:
+    """Parses acceleration mode and per-case (label, status, elapsed, exit, result)."""
     if "Running QEMU with KVM acceleration" in text:
         accel = "KVM"
     elif "/dev/kvm unavailable; falling back to TCG" in text:
@@ -68,7 +180,7 @@ def parse_lx32_cases(text: str) -> Tuple[str, List[Tuple[str, str, str, str]]]:
     else:
         accel = "unknown"
 
-    rows: List[Tuple[str, str, str, str]] = []
+    rows: List[Tuple[str, str, str, str, str]] = []
     in_case = False
     case_label = ""
     case_lines: List[str] = []
@@ -77,33 +189,25 @@ def parse_lx32_cases(text: str) -> Tuple[str, List[Tuple[str, str, str, str]]]:
     end_re = re.compile(
         r"^--- end QEMU COM1 output \(([^,]+),\s*exit=([0-9-]+)(?:,\s*elapsed=([^)]+))?\) ---$"
     )
-    summary_re = re.compile(
-        r"(LX32_C_APP_RESULT=\S+|Successfully installed \S+|added \d+ packages? in \S+|Finished .+target\(s\).*|LX32_SUITE_OK)"
-    )
 
     for raw_line in text.splitlines():
         line = raw_line.replace("\r", "").strip()
         m_start = start_re.match(line)
         if m_start:
+            if in_case:
+                status, result = _evaluate_lx32_case(case_label, "n/a", case_lines, truncated=True)
+                rows.append((case_label, status, "n/a", "n/a", result))
             in_case = True
             case_label = m_start.group(1)
             case_lines = []
             continue
         m_end = end_re.match(line)
         if m_end and in_case:
-            label = m_end.group(1)
+            label = m_end.group(1) or case_label
             exit_code = m_end.group(2)
             elapsed = m_end.group(3) or "n/a"
-            highlights: List[str] = []
-            for cl in case_lines:
-                m_sum = summary_re.search(cl)
-                if m_sum:
-                    val = m_sum.group(1).strip()
-                    if val not in highlights:
-                        highlights.append(val)
-            result = "; ".join(highlights) if highlights else (f"exit={exit_code}")
-            result = result.replace("|", "\\|")
-            rows.append((label or case_label, elapsed, exit_code, result))
+            status, result = _evaluate_lx32_case(label, exit_code, case_lines, truncated=False)
+            rows.append((label, status, elapsed, exit_code, result))
             in_case = False
             case_label = ""
             case_lines = []
@@ -111,30 +215,69 @@ def parse_lx32_cases(text: str) -> Tuple[str, List[Tuple[str, str, str, str]]]:
         if in_case:
             case_lines.append(line)
 
+    if in_case:
+        status, result = _evaluate_lx32_case(case_label, "n/a", case_lines, truncated=True)
+        rows.append((case_label, status, "n/a", "n/a", result))
+
     return accel, rows
 
 
-def format_lx32(text: str) -> str:
+def lx32_log_passed(text: str) -> bool:
+    _, rows = parse_lx32_cases(text)
+    if not rows:
+        return False
+    if any(status != "PASS" for _, status, _, _, _ in rows):
+        return False
+    return "LX32-runtime-builds QEMU checks passed" in text
+
+
+def format_lx32(text: str, status_override: Optional[str] = None) -> str:
     accel, rows = parse_lx32_cases(text)
+    passed = lx32_log_passed(text)
+    if status_override is not None:
+        norm = status_override.strip().lower()
+        if norm in ("failure", "failed", "cancelled", "canceled"):
+            passed = False
+
     out = [f"### Live QEMU LX32 Build Suite ({accel})", ""]
+    if not passed:
+        out.append("**Status: FAIL**")
+        out.append("")
     if not rows:
         tail = "\n".join(text.strip().splitlines()[-30:])
         out.extend(["```text", tail, "```"])
         return "\n".join(out)
-    out.append("| Workload | Acceleration | Elapsed | Exit | Result |")
-    out.append("| :--- | :--- | :--- | :--- | :--- |")
-    for label, elapsed, exit_code, result in rows:
-        out.append(f"| `{label}` | `{accel}` | `{elapsed}` | `{exit_code}` | `{result}` |")
+    out.append("| Workload | Acceleration | Status | Elapsed | Exit | Result |")
+    out.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
+    for label, status, elapsed, exit_code, result in rows:
+        out.append(
+            f"| `{label}` | `{accel}` | **`{status}`** | `{elapsed}` | `{exit_code}` | `{result}` |"
+        )
     return "\n".join(out)
 
 
-def format_gvisor_log(label: str, text: str) -> str:
+def gvisor_log_passed(text: str) -> bool:
+    has_summary = "### Measured Summary" in text
+    has_mem = "Idle per-sandbox" in text
+    return has_summary and has_mem
+
+
+def format_gvisor_log(label: str, text: str, status_override: Optional[str] = None) -> str:
+    passed = gvisor_log_passed(text)
+    if status_override is not None:
+        norm = status_override.strip().lower()
+        if norm in ("failure", "failed", "cancelled", "canceled"):
+            passed = False
+
     meta_lines = [
         line.strip()
         for line in text.splitlines()
         if line.startswith("runsc:") or line.startswith("Flags:") or line.startswith("Samples:")
     ]
     out = [f"### Native Linux vs gVisor (`{label}`)", ""]
+    if not passed:
+        out.append("**Status: FAIL**")
+        out.append("")
     if meta_lines:
         for ml in meta_lines:
             key, _, val = ml.partition(":")
@@ -144,7 +287,6 @@ def format_gvisor_log(label: str, text: str) -> str:
     idx = text.find("### Measured Summary")
     if idx != -1:
         summary_body = text[idx:].strip()
-        # Demote heading level so it nests cleanly under this section.
         summary_lines = summary_body.splitlines()
         if summary_lines and summary_lines[0].startswith("### "):
             summary_lines[0] = "#### " + summary_lines[0][4:]
@@ -155,27 +297,94 @@ def format_gvisor_log(label: str, text: str) -> str:
     return "\n".join(out)
 
 
-def build_summary(bench_dir: str) -> str:
-    parts = ["## SkyuOS Benchmark Results (GitHub Actions KVM)"]
+def resolve_suite_status(
+    key: str,
+    text: Optional[str],
+    status_override: Optional[str],
+) -> Tuple[str, str]:
+    override = status_override.strip().lower() if status_override else None
+    if override == "skipped":
+        return "SKIPPED", "skipped by workflow input"
+    if override in ("cancelled", "canceled"):
+        return "FAIL", "step cancelled"
+    if text is None:
+        if override in ("failure", "failed"):
+            return "FAIL", "step failed before writing log"
+        return "NOT RUN", "log not present"
+
+    if key == "it09a":
+        log_ok = it09a_log_passed(text)
+    elif key == "lx32":
+        log_ok = lx32_log_passed(text)
+    else:
+        log_ok = gvisor_log_passed(text)
+
+    if override in ("failure", "failed"):
+        return "FAIL", "step reported failure"
+    if not log_ok:
+        return "FAIL", "log missing completion marker or reported error"
+    return "PASS", "completed"
+
+
+def format_suite_status_table(
+    texts: Dict[str, Optional[str]],
+    suite_statuses: Dict[str, str],
+) -> str:
+    out = [
+        "### Suite Status",
+        "",
+        "| Suite | Status | Detail |",
+        "| :--- | :--- | :--- |",
+    ]
+    for key, title, _fname in SUITE_KEYS:
+        status, detail = resolve_suite_status(key, texts.get(key), suite_statuses.get(key))
+        out.append(f"| {title} | **`{status}`** | {detail} |")
+    return "\n".join(out)
+
+
+def build_summary(
+    bench_dir: str,
+    suite_statuses: Optional[Dict[str, str]] = None,
+) -> str:
+    statuses = suite_statuses or {}
+    parts = ["## SkyuOS Benchmark Results"]
 
     host = read_text(os.path.join(bench_dir, "host-info.txt"))
     if host is not None:
         parts.append(format_host_info(host))
 
-    it09a = read_text(os.path.join(bench_dir, "it09a.log"))
-    if it09a is not None:
-        parts.append(format_it09a(it09a))
+    texts: Dict[str, Optional[str]] = {
+        key: read_text(os.path.join(bench_dir, fname))
+        for key, _title, fname in SUITE_KEYS
+    }
+    parts.append(format_suite_status_table(texts, statuses))
 
-    lx32 = read_text(os.path.join(bench_dir, "qemu-lx32-kvm.log"))
-    if lx32 is not None:
-        parts.append(format_lx32(lx32))
+    if texts["it09a"] is not None:
+        parts.append(format_it09a(texts["it09a"], statuses.get("it09a")))
 
-    for platform, fname in (("systrap", "gvisor-systrap.log"), ("kvm", "gvisor-kvm.log")):
-        gv = read_text(os.path.join(bench_dir, fname))
-        if gv is not None:
-            parts.append(format_gvisor_log(platform, gv))
+    if texts["lx32"] is not None:
+        parts.append(format_lx32(texts["lx32"], statuses.get("lx32")))
+
+    for key, platform in (("gvisor_systrap", "systrap"), ("gvisor_kvm", "kvm")):
+        if texts[key] is not None:
+            parts.append(format_gvisor_log(platform, texts[key], statuses.get(key)))
 
     return "\n\n".join(parts) + "\n"
+
+
+def parse_suite_status_args(entries: List[str]) -> Dict[str, str]:
+    valid_keys = {key for key, _title, _fname in SUITE_KEYS}
+    out: Dict[str, str] = {}
+    for entry in entries:
+        key, sep, val = entry.partition("=")
+        key = key.strip()
+        val = val.strip()
+        if not sep or key not in valid_keys or not val:
+            raise ValueError(
+                f"invalid --suite-status {entry!r}; expected NAME=STATUS with NAME in {sorted(valid_keys)}"
+            )
+        out[key] = val
+    return out
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -185,11 +394,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         required=True,
         help="Directory containing benchmark log files (host-info.txt, it09a.log, etc.)",
     )
+    parser.add_argument(
+        "--suite-status",
+        action="append",
+        default=[],
+        help="Optional NAME=STATUS override (repeatable; NAME in it09a, lx32, gvisor_systrap, gvisor_kvm)",
+    )
     args = parser.parse_args(argv)
     if not os.path.isdir(args.bench_dir):
         print(f"error: benchmark directory does not exist: {args.bench_dir}", file=sys.stderr)
         return 2
-    sys.stdout.write(build_summary(args.bench_dir))
+    try:
+        suite_statuses = parse_suite_status_args(args.suite_status)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    sys.stdout.write(build_summary(args.bench_dir, suite_statuses))
     return 0
 
 
