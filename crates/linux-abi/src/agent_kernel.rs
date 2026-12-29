@@ -1703,10 +1703,88 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         steps += 1;
                         continue;
                     }
-                    SignalDelivery::HandlerInvoked { .. }
-                    | SignalDelivery::Stopped { .. }
-                    | SignalDelivery::Continued { .. }
-                    | SignalDelivery::None => {}
+                    SignalDelivery::Stopped {
+                        stopped_tids,
+                        parent_notify,
+                        ..
+                    } => {
+                        for stid in stopped_tids {
+                            if stid == tid && self.sched.current_id() == Some(stid) {
+                                let _ = self.sched.block_current();
+                            } else {
+                                let _ = self.sched.block_task(stid);
+                            }
+                            if let Some(st) = self.sched.task_mut(stid) {
+                                if !st.is_terminal() {
+                                    st.state = TaskState::Blocked;
+                                }
+                            }
+                        }
+                        if let Some((notify_ppid, _sig)) = parent_notify {
+                            let deliverable = self.procs.process(notify_ppid).is_some_and(|rec| {
+                                let pending =
+                                    self.signals.pending_mask(notify_ppid, rec.task.tgid).bits();
+                                let uncatchable = (1u64 << (9 - 1)) | (1u64 << (19 - 1));
+                                (pending & (!rec.sigmask | uncatchable)) != 0
+                            });
+                            if deliverable {
+                                if let Some(rec) = self.procs.process_mut(notify_ppid) {
+                                    if rec.task.state == TaskState::Blocked {
+                                        rec.task.state = TaskState::Runnable;
+                                    }
+                                }
+                                if let Some(st) = self.sched.task_mut(notify_ppid) {
+                                    if st.state == TaskState::Blocked {
+                                        st.state = TaskState::Runnable;
+                                    }
+                                }
+                                let _ = self.sched.enqueue(notify_ppid);
+                            }
+                        }
+                        steps += 1;
+                        continue;
+                    }
+                    SignalDelivery::Continued {
+                        woken_tids,
+                        parent_notify,
+                        ..
+                    } => {
+                        for rtid in woken_tids {
+                            if let Some(rec) = self.procs.process_mut(rtid) {
+                                if rec.task.state == TaskState::Blocked {
+                                    rec.task.state = TaskState::Runnable;
+                                }
+                            }
+                            if let Some(st) = self.sched.task_mut(rtid) {
+                                if st.state == TaskState::Blocked {
+                                    st.state = TaskState::Runnable;
+                                }
+                            }
+                            let _ = self.sched.enqueue(rtid);
+                        }
+                        if let Some((notify_ppid, _sig)) = parent_notify {
+                            let deliverable = self.procs.process(notify_ppid).is_some_and(|rec| {
+                                let pending =
+                                    self.signals.pending_mask(notify_ppid, rec.task.tgid).bits();
+                                let uncatchable = (1u64 << (9 - 1)) | (1u64 << (19 - 1));
+                                (pending & (!rec.sigmask | uncatchable)) != 0
+                            });
+                            if deliverable {
+                                if let Some(rec) = self.procs.process_mut(notify_ppid) {
+                                    if rec.task.state == TaskState::Blocked {
+                                        rec.task.state = TaskState::Runnable;
+                                    }
+                                }
+                                if let Some(st) = self.sched.task_mut(notify_ppid) {
+                                    if st.state == TaskState::Blocked {
+                                        st.state = TaskState::Runnable;
+                                    }
+                                }
+                                let _ = self.sched.enqueue(notify_ppid);
+                            }
+                        }
+                    }
+                    SignalDelivery::HandlerInvoked { .. } | SignalDelivery::None => {}
                 }
                 if let Some(updated) = self.procs.process(tid).map(|r| r.task.clone()) {
                     task = updated;
@@ -5185,6 +5263,22 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     }
 
     fn apply_signal_send_outcome(&mut self, outcome: SignalSendOutcome) {
+        // Job-control resumes (`SIGCONT`, or `SIGKILL` on a stopped group) must re-enqueue
+        // stopped tasks unconditionally, even when `SIGCONT` is blocked in `sigmask`, without
+        // injecting `-EINTR` or disturbing unrelated waiters.
+        for rtid in outcome.resumed_tids {
+            if let Some(rec) = self.procs.process_mut(rtid) {
+                if rec.task.state == TaskState::Blocked {
+                    rec.task.state = TaskState::Runnable;
+                }
+            }
+            if let Some(st) = self.sched.task_mut(rtid) {
+                if st.state == TaskState::Blocked {
+                    st.state = TaskState::Runnable;
+                }
+            }
+            let _ = self.sched.enqueue(rtid);
+        }
         for wtid in outcome.wake_tids {
             // N3: Never wake a blocked task for a masked signal.
             if !self.is_signal_deliverable(wtid) {
@@ -17706,5 +17800,614 @@ mod tests {
 
         let wstatus = captured_wstatus.expect("wait4 must complete before exit_group");
         assert_eq!(wstatus & 0x7f, crate::signals::SIGABRT as i32);
+    }
+
+    #[test]
+    fn sys_tkill_sigcont_resumes_stopped_child_masked_and_unmasked() {
+        use core::sync::atomic::AtomicU64;
+        let init_elf = make_static_elf64(&[0x90; 16], &[], 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+        let scratch = TEST_SCRATCH_VA;
+        let handler_va = 0x0040_5000u64;
+        let restorer_va = 0x0040_6000u64;
+        let clone_flags = crate::process::CLONE_VM
+            | crate::process::CLONE_THREAD
+            | crate::process::CLONE_SIGHAND
+            | crate::process::CLONE_FILES;
+
+        let init_step = Arc::new(AtomicUsize::new(0));
+        let init_step_cb = Arc::clone(&init_step);
+        let child1_tid = Arc::new(AtomicU64::new(0));
+        let child1_tid_cb = Arc::clone(&child1_tid);
+        let child1_sib_tid = Arc::new(AtomicU64::new(0));
+        let child1_sib_tid_cb = Arc::clone(&child1_sib_tid);
+        let child1_sib_sleeping = Arc::new(AtomicUsize::new(0));
+        let child1_sib_sleeping_cb = Arc::clone(&child1_sib_sleeping);
+        let child1_stop_sent = Arc::new(AtomicUsize::new(0));
+        let child1_stop_sent_cb = Arc::clone(&child1_stop_sent);
+        let child1_resumed = Arc::new(AtomicUsize::new(0));
+        let child1_resumed_cb = Arc::clone(&child1_resumed);
+        let child1_handler_ran = Arc::new(AtomicUsize::new(0));
+        let child1_handler_ran_cb = Arc::clone(&child1_handler_ran);
+        let child1_cont_ready = Arc::new(AtomicUsize::new(0));
+        let child1_cont_ready_cb = Arc::clone(&child1_cont_ready);
+        let child1_wstatus_done = Arc::new(AtomicUsize::new(0));
+        let child1_wstatus_done_cb = Arc::clone(&child1_wstatus_done);
+
+        let child2_tid = Arc::new(AtomicU64::new(0));
+        let child2_tid_cb = Arc::clone(&child2_tid);
+        let child2_stop_sent = Arc::new(AtomicUsize::new(0));
+        let child2_stop_sent_cb = Arc::clone(&child2_stop_sent);
+        let child2_resumed = Arc::new(AtomicUsize::new(0));
+        let child2_resumed_cb = Arc::clone(&child2_resumed);
+        let child2_cont_ready = Arc::new(AtomicUsize::new(0));
+        let child2_cont_ready_cb = Arc::clone(&child2_cont_ready);
+        let child2_wstatus_done = Arc::new(AtomicUsize::new(0));
+        let child2_wstatus_done_cb = Arc::clone(&child2_wstatus_done);
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |asid, regs| {
+                if asid != 1 {
+                    if regs.r15 == 1 {
+                        // Child 1 SIGCONT handler invocation (only after unblocking SIGCONT).
+                        if regs.rip == handler_va {
+                            child1_handler_ran_cb.store(1, Ordering::SeqCst);
+                            regs.rsp = regs.rsp.wrapping_add(8);
+                            return syscall_exit(SYS_RT_SIGRETURN, 0, 0, 0, 0, 0, regs);
+                        }
+                        match regs.r13 {
+                            0 => {
+                                regs.r13 = 1;
+                                return syscall_exit(
+                                    SYS_RT_SIGACTION,
+                                    crate::signals::SIGCONT as u64,
+                                    scratch,
+                                    0,
+                                    8,
+                                    0,
+                                    regs,
+                                );
+                            }
+                            1 => {
+                                assert_eq!(regs.rax, 0);
+                                regs.r13 = 2;
+                                // SIG_BLOCK = 0: mask SIGCONT.
+                                return syscall_exit(
+                                    SYS_RT_SIGPROCMASK,
+                                    0,
+                                    scratch + 64,
+                                    0,
+                                    8,
+                                    0,
+                                    regs,
+                                );
+                            }
+                            2 => {
+                                assert_eq!(regs.rax, 0);
+                                regs.r13 = 3;
+                                // Spawn an unrelated sleeping sibling thread.
+                                return syscall_exit(SYS_CLONE, clone_flags, 0, 0, 0, 0, regs);
+                            }
+                            3 => {
+                                if regs.rax == 0 {
+                                    // Sibling thread: park in SYS_NANOSLEEP.
+                                    regs.r13 = 99;
+                                    child1_sib_sleeping_cb.store(1, Ordering::SeqCst);
+                                    return syscall_exit(
+                                        SYS_NANOSLEEP,
+                                        scratch + 256,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        regs,
+                                    );
+                                }
+                                child1_sib_tid_cb.store(regs.rax, Ordering::SeqCst);
+                                regs.r13 = 4;
+                                regs.r14 = 0;
+                                return syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, regs);
+                            }
+                            4 => {
+                                // Yield briefly so sibling parks in SYS_NANOSLEEP before SIGSTOP.
+                                regs.r14 += 1;
+                                if regs.r14 < 5 {
+                                    return syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, regs);
+                                }
+                                regs.r13 = 5;
+                                return syscall_exit(SYS_GETTID, 0, 0, 0, 0, 0, regs);
+                            }
+                            5 => {
+                                let my_tid = regs.rax;
+                                assert_eq!(my_tid, child1_tid_cb.load(Ordering::SeqCst));
+                                regs.r13 = 6;
+                                child1_stop_sent_cb.store(1, Ordering::SeqCst);
+                                return syscall_exit(
+                                    SYS_TKILL,
+                                    my_tid,
+                                    crate::signals::SIGSTOP as u64,
+                                    0,
+                                    0,
+                                    0,
+                                    regs,
+                                );
+                            }
+                            6 => {
+                                // Resumed past SIGSTOP while SIGCONT is still masked!
+                                // Must NOT receive -EINTR and handler must NOT have run yet.
+                                assert_eq!(regs.rax, 0);
+                                assert_eq!(child1_handler_ran_cb.load(Ordering::SeqCst), 0);
+                                child1_resumed_cb.store(1, Ordering::SeqCst);
+                                regs.r13 = 7;
+                                // SIG_UNBLOCK = 1: now allow deferred SIGCONT handler to run.
+                                return syscall_exit(
+                                    SYS_RT_SIGPROCMASK,
+                                    1,
+                                    scratch + 64,
+                                    0,
+                                    8,
+                                    0,
+                                    regs,
+                                );
+                            }
+                            7 => {
+                                assert_eq!(regs.rax, 0);
+                                assert_eq!(child1_handler_ran_cb.load(Ordering::SeqCst), 1);
+                                return syscall_exit(SYS_EXIT_GROUP, 7, 0, 0, 0, 0, regs);
+                            }
+                            other => panic!("unexpected child1 state {other}"),
+                        }
+                    } else {
+                        // Child 2: unmasked SIGCONT (SIG_DFL).
+                        match regs.r13 {
+                            0 => {
+                                regs.r13 = 1;
+                                return syscall_exit(SYS_GETTID, 0, 0, 0, 0, 0, regs);
+                            }
+                            1 => {
+                                let my_tid = regs.rax;
+                                assert_eq!(my_tid, child2_tid_cb.load(Ordering::SeqCst));
+                                regs.r13 = 2;
+                                child2_stop_sent_cb.store(1, Ordering::SeqCst);
+                                return syscall_exit(
+                                    SYS_TKILL,
+                                    my_tid,
+                                    crate::signals::SIGSTOP as u64,
+                                    0,
+                                    0,
+                                    0,
+                                    regs,
+                                );
+                            }
+                            2 => {
+                                assert_eq!(regs.rax, 0);
+                                child2_resumed_cb.store(1, Ordering::SeqCst);
+                                return syscall_exit(SYS_EXIT_GROUP, 7, 0, 0, 0, 0, regs);
+                            }
+                            other => panic!("unexpected child2 state {other}"),
+                        }
+                    }
+                }
+
+                // Parent (init, asid == 1).
+                match init_step_cb.fetch_add(1, Ordering::SeqCst) {
+                    0 => syscall_exit(
+                        SYS_MMAP,
+                        scratch,
+                        PAGE_SIZE,
+                        3,
+                        MAP_PRIVATE_ANON_FIXED,
+                        0,
+                        regs,
+                    ),
+                    1 => {
+                        regs.r15 = 1;
+                        syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, regs)
+                    }
+                    2 => {
+                        assert!(regs.rax > 1);
+                        child1_tid_cb.store(regs.rax, Ordering::SeqCst);
+                        regs.r15 = 0;
+                        regs.r14 = 0;
+                        syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, regs)
+                    }
+                    _ => match regs.r14 {
+                        // Phase 0: wait for child1 to stop.
+                        0 => {
+                            if child1_cont_ready_cb.load(Ordering::SeqCst) == 0 {
+                                return syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, regs);
+                            }
+                            assert_eq!(child1_resumed_cb.load(Ordering::SeqCst), 0);
+                            regs.r14 = 1;
+                            syscall_exit(
+                                SYS_WAIT4,
+                                child1_tid_cb.load(Ordering::SeqCst),
+                                scratch + 128,
+                                crate::process::WNOHANG as u64,
+                                0,
+                                0,
+                                regs,
+                            )
+                        }
+                        1 => {
+                            assert_eq!(regs.rax, 0);
+                            assert_eq!(child1_resumed_cb.load(Ordering::SeqCst), 0);
+                            regs.r14 = 2;
+                            syscall_exit(
+                                SYS_TKILL,
+                                child1_tid_cb.load(Ordering::SeqCst),
+                                crate::signals::SIGCONT as u64,
+                                0,
+                                0,
+                                0,
+                                regs,
+                            )
+                        }
+                        2 => {
+                            assert_eq!(regs.rax, 0);
+                            regs.r14 = 3;
+                            syscall_exit(
+                                SYS_WAIT4,
+                                child1_tid_cb.load(Ordering::SeqCst),
+                                scratch + 128,
+                                0,
+                                0,
+                                0,
+                                regs,
+                            )
+                        }
+                        3 => {
+                            assert_eq!(regs.rax, child1_tid_cb.load(Ordering::SeqCst));
+                            child1_wstatus_done_cb.store(1, Ordering::SeqCst);
+                            regs.r14 = 4;
+                            regs.r15 = 2;
+                            syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, regs)
+                        }
+                        4 => {
+                            assert!(regs.rax > 1);
+                            child2_tid_cb.store(regs.rax, Ordering::SeqCst);
+                            regs.r15 = 0;
+                            regs.r14 = 5;
+                            syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, regs)
+                        }
+                        5 => {
+                            if child2_cont_ready_cb.load(Ordering::SeqCst) == 0 {
+                                return syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, regs);
+                            }
+                            assert_eq!(child2_resumed_cb.load(Ordering::SeqCst), 0);
+                            regs.r14 = 6;
+                            syscall_exit(
+                                SYS_WAIT4,
+                                child2_tid_cb.load(Ordering::SeqCst),
+                                scratch + 136,
+                                crate::process::WNOHANG as u64,
+                                0,
+                                0,
+                                regs,
+                            )
+                        }
+                        6 => {
+                            assert_eq!(regs.rax, 0);
+                            assert_eq!(child2_resumed_cb.load(Ordering::SeqCst), 0);
+                            regs.r14 = 7;
+                            syscall_exit(
+                                SYS_TKILL,
+                                child2_tid_cb.load(Ordering::SeqCst),
+                                crate::signals::SIGCONT as u64,
+                                0,
+                                0,
+                                0,
+                                regs,
+                            )
+                        }
+                        7 => {
+                            assert_eq!(regs.rax, 0);
+                            regs.r14 = 8;
+                            syscall_exit(
+                                SYS_WAIT4,
+                                child2_tid_cb.load(Ordering::SeqCst),
+                                scratch + 136,
+                                0,
+                                0,
+                                0,
+                                regs,
+                            )
+                        }
+                        8 => {
+                            assert_eq!(regs.rax, child2_tid_cb.load(Ordering::SeqCst));
+                            child2_wstatus_done_cb.store(1, Ordering::SeqCst);
+                            regs.r14 = 9;
+                            syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, regs)
+                        }
+                        _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs),
+                    },
+                }
+            })));
+
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let cfg = AgentKernelConfig {
+            log_blocks: TEST_LOG_BLOCKS,
+            max_steps: Some(1),
+            ..AgentKernelConfig::default()
+        };
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            cfg,
+            DeterministicEntropySource::from_u64(0x5A27),
+        )
+        .unwrap();
+
+        let mut wrote_scratch = false;
+        let mut checked_sib_still_blocked = false;
+        let mut wstatus1 = None;
+        let mut wstatus2 = None;
+        for _ in 0..800 {
+            if !wrote_scratch && init_step.load(Ordering::SeqCst) == 1 {
+                let mut sa_bytes = [0u8; 32];
+                sa_bytes[0..8].copy_from_slice(&handler_va.to_le_bytes());
+                sa_bytes[8..16].copy_from_slice(&crate::signals::SA_RESTORER.to_le_bytes());
+                sa_bytes[16..24].copy_from_slice(&restorer_va.to_le_bytes());
+                let mask = crate::signals::SigSet::from_signal(crate::signals::SIGCONT).bits();
+                let ts = TimeSpec {
+                    tv_sec: 100,
+                    tv_nsec: 0,
+                };
+                let vm = kernel.frame_mut().user_space_mut();
+                vm.copy_to_user(1, scratch, &sa_bytes).unwrap();
+                vm.copy_to_user(1, scratch + 64, &mask.to_le_bytes())
+                    .unwrap();
+                vm.copy_to_user(1, scratch + 256, &ts.to_le_bytes())
+                    .unwrap();
+                wrote_scratch = true;
+            }
+            if child1_stop_sent.load(Ordering::SeqCst) == 1
+                && child1_cont_ready.load(Ordering::SeqCst) == 0
+            {
+                let c1 = TaskId::new(child1_tid.load(Ordering::SeqCst) as u32).unwrap();
+                if kernel.signals.is_group_stopped(c1) {
+                    assert_eq!(child1_sib_sleeping.load(Ordering::SeqCst), 1);
+                    let sib = TaskId::new(child1_sib_tid.load(Ordering::SeqCst) as u32).unwrap();
+                    assert_eq!(kernel.sched.task(sib).unwrap().state, TaskState::Blocked);
+                    child1_cont_ready.store(1, Ordering::SeqCst);
+                }
+            }
+            if !checked_sib_still_blocked
+                && child1_resumed.load(Ordering::SeqCst) == 1
+                && child1_wstatus_done.load(Ordering::SeqCst) == 0
+            {
+                let sib_raw = child1_sib_tid.load(Ordering::SeqCst) as u32;
+                if let Some(sib) = TaskId::new(sib_raw) {
+                    if let Some(st) = kernel.sched.task(sib) {
+                        assert_eq!(st.state, TaskState::Blocked);
+                        checked_sib_still_blocked = true;
+                    }
+                }
+            }
+            if wstatus1.is_none() && child1_wstatus_done.load(Ordering::SeqCst) == 1 {
+                let mut buf = [0u8; 4];
+                kernel
+                    .frame
+                    .user_space()
+                    .copy_from_user(1, scratch + 128, &mut buf)
+                    .unwrap();
+                wstatus1 = Some(i32::from_le_bytes(buf));
+            }
+            if child2_stop_sent.load(Ordering::SeqCst) == 1
+                && child2_cont_ready.load(Ordering::SeqCst) == 0
+            {
+                let c2 = TaskId::new(child2_tid.load(Ordering::SeqCst) as u32).unwrap();
+                if kernel.signals.is_group_stopped(c2) {
+                    child2_cont_ready.store(1, Ordering::SeqCst);
+                }
+            }
+            if wstatus2.is_none() && child2_wstatus_done.load(Ordering::SeqCst) == 1 {
+                let mut buf = [0u8; 4];
+                kernel
+                    .frame
+                    .user_space()
+                    .copy_from_user(1, scratch + 136, &mut buf)
+                    .unwrap();
+                wstatus2 = Some(i32::from_le_bytes(buf));
+            }
+            if kernel.init_exit_code().is_some() {
+                break;
+            }
+            kernel.max_steps = Some(1);
+            let _ = kernel.run();
+        }
+
+        assert_eq!(kernel.init_exit_code(), Some(0));
+        assert_eq!(child1_resumed.load(Ordering::SeqCst), 1);
+        assert_eq!(child1_handler_ran.load(Ordering::SeqCst), 1);
+        assert!(checked_sib_still_blocked);
+        assert_eq!(wstatus1, Some(7 << 8));
+        assert_eq!(child2_resumed.load(Ordering::SeqCst), 1);
+        assert_eq!(wstatus2, Some(7 << 8));
+    }
+
+    #[test]
+    fn sys_tkill_wakes_blocked_waiter_with_eintr() {
+        use core::sync::atomic::AtomicU64;
+        let init_elf = make_static_elf64(&[0x90; 16], &[], 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+        let mut frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+        let scratch = TEST_SCRATCH_VA;
+        let handler_va = 0x0040_5000u64;
+        let restorer_va = 0x0040_6000u64;
+
+        let init_step = Arc::new(AtomicUsize::new(0));
+        let init_step_cb = Arc::clone(&init_step);
+        let child_tid = Arc::new(AtomicU64::new(0));
+        let child_tid_cb = Arc::clone(&child_tid);
+        let child_sleep_ready = Arc::new(AtomicUsize::new(0));
+        let child_sleep_ready_cb = Arc::clone(&child_sleep_ready);
+        let child_handler_ran = Arc::new(AtomicUsize::new(0));
+        let child_handler_ran_cb = Arc::clone(&child_handler_ran);
+        let child_saw_eintr = Arc::new(AtomicUsize::new(0));
+        let child_saw_eintr_cb = Arc::clone(&child_saw_eintr);
+        let wait4_done = Arc::new(AtomicUsize::new(0));
+        let wait4_done_cb = Arc::clone(&wait4_done);
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |asid, regs| {
+                if asid != 1 {
+                    if regs.rip == handler_va {
+                        child_handler_ran_cb.store(1, Ordering::SeqCst);
+                        regs.rsp = regs.rsp.wrapping_add(8);
+                        return syscall_exit(SYS_RT_SIGRETURN, 0, 0, 0, 0, 0, regs);
+                    }
+                    match regs.r13 {
+                        0 => {
+                            regs.r13 = 1;
+                            syscall_exit(
+                                SYS_RT_SIGACTION,
+                                crate::signals::SIGUSR1 as u64,
+                                scratch,
+                                0,
+                                8,
+                                0,
+                                regs,
+                            )
+                        }
+                        1 => {
+                            assert_eq!(regs.rax, 0);
+                            regs.r13 = 2;
+                            syscall_exit(SYS_NANOSLEEP, scratch + 256, 0, 0, 0, 0, regs)
+                        }
+                        2 => {
+                            assert_eq!(child_handler_ran_cb.load(Ordering::SeqCst), 1);
+                            assert_eq!(regs.rax, Errno::EINTR.to_linux_ret());
+                            child_saw_eintr_cb.store(1, Ordering::SeqCst);
+                            syscall_exit(SYS_EXIT_GROUP, 42, 0, 0, 0, 0, regs)
+                        }
+                        other => panic!("unexpected child state {other}"),
+                    }
+                } else {
+                    match init_step_cb.fetch_add(1, Ordering::SeqCst) {
+                        0 => syscall_exit(
+                            SYS_MMAP,
+                            scratch,
+                            PAGE_SIZE,
+                            3,
+                            MAP_PRIVATE_ANON_FIXED,
+                            0,
+                            regs,
+                        ),
+                        1 => syscall_exit(SYS_FORK, 0, 0, 0, 0, 0, regs),
+                        2 => {
+                            assert!(regs.rax > 1);
+                            child_tid_cb.store(regs.rax, Ordering::SeqCst);
+                            regs.r14 = 0;
+                            syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, regs)
+                        }
+                        _ => match regs.r14 {
+                            0 => {
+                                if child_sleep_ready_cb.load(Ordering::SeqCst) == 0 {
+                                    return syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, regs);
+                                }
+                                regs.r14 = 1;
+                                syscall_exit(
+                                    SYS_TKILL,
+                                    child_tid_cb.load(Ordering::SeqCst),
+                                    crate::signals::SIGUSR1 as u64,
+                                    0,
+                                    0,
+                                    0,
+                                    regs,
+                                )
+                            }
+                            1 => {
+                                assert_eq!(regs.rax, 0);
+                                regs.r14 = 2;
+                                syscall_exit(
+                                    SYS_WAIT4,
+                                    child_tid_cb.load(Ordering::SeqCst),
+                                    scratch + 128,
+                                    0,
+                                    0,
+                                    0,
+                                    regs,
+                                )
+                            }
+                            2 => {
+                                assert_eq!(regs.rax, child_tid_cb.load(Ordering::SeqCst));
+                                wait4_done_cb.store(1, Ordering::SeqCst);
+                                regs.r14 = 3;
+                                syscall_exit(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, regs)
+                            }
+                            _ => syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs),
+                        },
+                    }
+                }
+            })));
+
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let cfg = AgentKernelConfig {
+            log_blocks: TEST_LOG_BLOCKS,
+            max_steps: Some(1),
+            ..AgentKernelConfig::default()
+        };
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            cfg,
+            DeterministicEntropySource::from_u64(0x5A28),
+        )
+        .unwrap();
+
+        let mut wrote_scratch = false;
+        let mut captured_wstatus = None;
+        for _ in 0..400 {
+            if !wrote_scratch && init_step.load(Ordering::SeqCst) == 1 {
+                let mut sa_bytes = [0u8; 32];
+                sa_bytes[0..8].copy_from_slice(&handler_va.to_le_bytes());
+                sa_bytes[8..16].copy_from_slice(&crate::signals::SA_RESTORER.to_le_bytes());
+                sa_bytes[16..24].copy_from_slice(&restorer_va.to_le_bytes());
+                let ts = TimeSpec {
+                    tv_sec: 100,
+                    tv_nsec: 0,
+                };
+                let vm = kernel.frame_mut().user_space_mut();
+                vm.copy_to_user(1, scratch, &sa_bytes).unwrap();
+                vm.copy_to_user(1, scratch + 256, &ts.to_le_bytes())
+                    .unwrap();
+                wrote_scratch = true;
+            }
+            if child_sleep_ready.load(Ordering::SeqCst) == 0 {
+                let cid_raw = child_tid.load(Ordering::SeqCst) as u32;
+                if let Some(cid) = TaskId::new(cid_raw) {
+                    if kernel
+                        .sched
+                        .task(cid)
+                        .is_some_and(|st| st.state == TaskState::Blocked)
+                    {
+                        child_sleep_ready.store(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            if captured_wstatus.is_none() && wait4_done.load(Ordering::SeqCst) == 1 {
+                let mut buf = [0u8; 4];
+                kernel
+                    .frame
+                    .user_space()
+                    .copy_from_user(1, scratch + 128, &mut buf)
+                    .unwrap();
+                captured_wstatus = Some(i32::from_le_bytes(buf));
+            }
+            if kernel.init_exit_code().is_some() {
+                break;
+            }
+            kernel.max_steps = Some(1);
+            let _ = kernel.run();
+        }
+
+        assert_eq!(kernel.init_exit_code(), Some(0));
+        assert_eq!(child_handler_ran.load(Ordering::SeqCst), 1);
+        assert_eq!(child_saw_eintr.load(Ordering::SeqCst), 1);
+        assert_eq!(captured_wstatus, Some(42 << 8));
     }
 }

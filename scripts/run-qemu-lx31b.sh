@@ -1,6 +1,57 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Helper to copy a shared library and its symlink chain into a staging rootfs.
+copy_with_symlinks() {
+  local src="$1"
+  local root="$2"
+  [[ -e "${src}" || -L "${src}" ]] || return 0
+  local cur="${src}"
+  while [[ -L "${cur}" ]]; do
+    local dst="${root}${cur}"
+    mkdir -p "$(dirname "${dst}")"
+    local link_target
+    link_target="$(readlink "${cur}")"
+    ln -sf "${link_target}" "${dst}"
+    if [[ "${link_target}" == /* ]]; then
+      cur="${link_target}"
+    else
+      cur="$(dirname "${cur}")/${link_target}"
+    fi
+  done
+  local dst="${root}${cur}"
+  mkdir -p "$(dirname "${dst}")"
+  cp -a "${cur}" "${dst}"
+}
+
+copy_ldd_deps() {
+  local bin="$1"
+  local root="$2"
+  ldd "${bin}" 2>/dev/null | awk '/=> \// {print $3} /^[[:space:]]*\// {print $1}' | sort -u | while read -r lib; do
+    copy_with_symlinks "${lib}" "${root}"
+  done
+}
+
+# Copy Python stdlib subset (pure .py sources and extension modules) while pruning
+# third-party package directories, bytecode caches, and the test suite (launcher runs python3 -S).
+copy_python_stdlib() {
+  local src_dir="$1"
+  local dst_dir="$2"
+  [[ -d "${src_dir}" ]] || return 0
+  mkdir -p "${dst_dir}"
+  (
+    cd "${src_dir}"
+    find . -maxdepth 4 \
+      \( -name 'site-packages' -o -name 'dist-packages' -o -name '__pycache__' -o -path './test' \) -prune \
+      -o \( -type f -o -type l \) \( -name '*.py' -o -name '*.so' \) \
+      -exec cp --parents -a {} "${dst_dir}/" \;
+  )
+}
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MANIFEST_PATH="${REPO_ROOT}/Cargo.toml"
 EXPECTED_MARKER="IT02_FIRST_BOOT_MARKER"
@@ -67,37 +118,6 @@ PY
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
-
-# Helper to copy a shared library and its symlink chain into a staging rootfs.
-copy_with_symlinks() {
-  local src="$1"
-  local root="$2"
-  [[ -e "${src}" || -L "${src}" ]] || return 0
-  local cur="${src}"
-  while [[ -L "${cur}" ]]; do
-    local dst="${root}${cur}"
-    mkdir -p "$(dirname "${dst}")"
-    local link_target
-    link_target="$(readlink "${cur}")"
-    ln -sf "${link_target}" "${dst}"
-    if [[ "${link_target}" == /* ]]; then
-      cur="${link_target}"
-    else
-      cur="$(dirname "${cur}")/${link_target}"
-    fi
-  done
-  local dst="${root}${cur}"
-  mkdir -p "$(dirname "${dst}")"
-  cp -a "${cur}" "${dst}"
-}
-
-copy_ldd_deps() {
-  local bin="$1"
-  local root="$2"
-  ldd "${bin}" 2>/dev/null | awk '/=> \// {print $3} /^[[:space:]]*\// {print $1}' | sort -u | while read -r lib; do
-    copy_with_symlinks "${lib}" "${root}"
-  done
-}
 
 # Compute SnapFS size dynamically from staged directory with headroom.
 pack_fixture() {
@@ -286,18 +306,10 @@ if [[ "${RUN_PYTHON}" -eq 1 ]]; then
     /lib/x86_64-linux-gnu/libzstd.so.1; do
     copy_with_symlinks "${lib}" "${PY_STAGE}"
   done
-  # Copy Python stdlib subset (pure .py sources and extension modules without __pycache__).
-  (
-    cd "${PY_STDLIB}"
-    find . -maxdepth 4 \( -name '*.py' -o -name '*.so' \) ! -path '*/__pycache__/*' ! -path './test/*' \
-      -exec cp --parents -a {} "${PY_STAGE}/usr/lib/python${PY_MM}/" \;
-  )
+  # Copy Python stdlib subset (pure .py sources and extension modules without site-packages/__pycache__/test).
+  copy_python_stdlib "${PY_STDLIB}" "${PY_STAGE}/usr/lib/python${PY_MM}"
   if [[ -d "${PY_PLATSTDLIB}" && "${PY_PLATSTDLIB}" != "${PY_STDLIB}" ]]; then
-    (
-      cd "${PY_PLATSTDLIB}"
-      find . -maxdepth 4 \( -name '*.py' -o -name '*.so' \) ! -path '*/__pycache__/*' ! -path './test/*' \
-        -exec cp --parents -a {} "${PY_STAGE}/usr/lib/python${PY_MM}/" \;
-    )
+    copy_python_stdlib "${PY_PLATSTDLIB}" "${PY_STAGE}/usr/lib/python${PY_MM}"
   fi
   for sock_so in "${PY_STAGE}/usr/lib/python${PY_MM}/lib-dynload"/_socket*.so; do
     if [[ -e "${sock_so}" ]]; then

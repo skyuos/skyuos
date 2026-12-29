@@ -1568,17 +1568,22 @@ fn apply_job_control_side_effects(
             }
         }
         if let Some(stopped_tids) = signals.stopped_groups.remove(&tgid) {
+            let mut resumed_set = BTreeSet::new();
             for tid in stopped_tids {
                 if let Some(task) = procs.task_mut(tid) {
                     if task.state == TaskState::Blocked {
                         task.state = TaskState::Runnable;
-                        push_unique(&mut outcome.wake_tids, tid);
+                        push_unique(&mut outcome.resumed_tids, tid);
+                        resumed_set.insert(tid);
                     }
                 }
             }
             // Also wake parked siblings (not in `stopped_groups`) that accumulated a deliverable
             // signal while the group was stopped, avoiding a lost wakeup after SIGCONT.
             for &tid in &tids {
+                if resumed_set.contains(&tid) {
+                    continue;
+                }
                 if let Some(rec) = procs.process(tid) {
                     if !rec.task.is_terminal() {
                         let blocked = SigSet::from_raw(rec.sigmask).with_blockable();
@@ -1612,6 +1617,7 @@ fn apply_job_control_side_effects(
                 if let Some(task) = procs.task_mut(tid) {
                     if task.state == TaskState::Blocked {
                         task.state = TaskState::Runnable;
+                        push_unique(&mut outcome.resumed_tids, tid);
                     }
                 }
                 push_unique(&mut outcome.wake_tids, tid);
@@ -1648,6 +1654,10 @@ fn apply_job_control_side_effects(
 pub struct SignalSendOutcome {
     /// Number of target thread groups (or tasks for `tgkill`/`send_signal_task`) signaled.
     pub delivered: usize,
+    /// Non-terminal thread IDs resumed from a job-control stop (`SIGCONT` / `SIGKILL` on a
+    /// stopped group); callers must re-enqueue these unconditionally regardless of `sigmask`
+    /// and without injecting `-EINTR` or disturbing unrelated waiters.
+    pub resumed_tids: Vec<TaskId>,
     /// Non-terminal thread IDs to wake from the scheduler or interruptible waits.
     pub wake_tids: Vec<TaskId>,
     /// Parent `(parent_tgid, SIGCHLD)` notifications emitted (e.g., `CLD_CONTINUED`).
@@ -2436,7 +2446,9 @@ fn send_thread_signal_with_outcome(
     signals.enqueue_task(target_tid, sig_u32, info)?;
     sync_group_pending_masks(procs, signals, target_tgid);
     let stopped = signals.is_group_stopped(target_tgid);
-    if should_wake_for_signal(sig_u32, target_blocked, action, stopped) {
+    if should_wake_for_signal(sig_u32, target_blocked, action, stopped)
+        && (sig_u32 == SIGKILL || !outcome.resumed_tids.contains(&target_tid))
+    {
         push_unique(&mut outcome.wake_tids, target_tid);
     }
     outcome.delivered = 1;
@@ -2587,7 +2599,9 @@ pub fn send_signal_task(
     signals.enqueue_task(tid, sig, info)?;
     sync_group_pending_masks(procs, signals, tgid);
     let stopped = signals.is_group_stopped(tgid);
-    if should_wake_for_signal(sig, blocked, action, stopped) {
+    if should_wake_for_signal(sig, blocked, action, stopped)
+        && (sig == SIGKILL || !outcome.resumed_tids.contains(&tid))
+    {
         push_unique(&mut outcome.wake_tids, tid);
     }
     outcome.delivered = 1;
@@ -2694,6 +2708,9 @@ fn record_unmasked_group_wakes(
         return;
     };
     for &tid in &tg.threads {
+        if sig != SIGKILL && outcome.resumed_tids.contains(&tid) {
+            continue;
+        }
         if let Some(rec) = procs.process(tid) {
             if !rec.task.is_terminal()
                 && (is_uncatchable_signal(sig) || !SigSet::from_raw(rec.sigmask).contains(sig))
@@ -4637,8 +4654,9 @@ mod tests {
             env.procs.task(blocked_sib).unwrap().state,
             TaskState::Blocked
         );
-        assert!(cont_out.wake_tids.contains(&child));
-        assert!(!cont_out.wake_tids.contains(&blocked_sib));
+        assert!(cont_out.resumed_tids.contains(&child));
+        assert!(!cont_out.resumed_tids.contains(&blocked_sib));
+        assert!(cont_out.wake_tids.is_empty());
         assert_eq!(
             cont_out.parent_notifications,
             alloc::vec![(parent, SIGCHLD)]
@@ -4659,6 +4677,7 @@ mod tests {
             SIGCONT as i32,
         )
         .unwrap();
+        assert!(tg_cont_out.resumed_tids.is_empty());
         assert!(tg_cont_out.wake_tids.is_empty());
 
         // With SA_NOCLDSTOP, stop/continue suppress parent notification.
@@ -4714,6 +4733,7 @@ mod tests {
         .unwrap();
         assert!(!env.signals.is_group_stopped(child));
         assert_eq!(env.procs.task(child).unwrap().state, TaskState::Runnable);
+        assert!(kill_out.resumed_tids.contains(&child));
         assert!(kill_out.wake_tids.contains(&child));
         let term = deliver_pending_signal(
             &mut env.frame,
@@ -5499,8 +5519,9 @@ mod tests {
             SIGCONT as i32,
         )
         .unwrap();
-        assert!(cont_out.wake_tids.contains(&child));
-        assert!(cont_out.wake_tids.contains(&sib));
+        assert!(cont_out.resumed_tids.contains(&child));
+        assert!(cont_out.resumed_tids.contains(&sib));
+        assert!(cont_out.wake_tids.is_empty());
         let q_cont = env
             .signals
             .dequeue_for_task(parent, parent, SigSet::EMPTY)
@@ -5731,7 +5752,9 @@ mod tests {
             SIGCONT as i32,
         )
         .unwrap();
-        assert!(cont_out.wake_tids.contains(&child));
+        assert!(cont_out.resumed_tids.contains(&child));
+        assert!(!cont_out.resumed_tids.contains(&sib));
+        assert!(!cont_out.wake_tids.contains(&child));
         assert!(cont_out.wake_tids.contains(&sib));
         // Clear pending SIGUSR1 so we can also test group-directed SIGTERM while child blocks it.
         env.signals.pending_by_task.remove(&sib);
@@ -5774,7 +5797,9 @@ mod tests {
             SIGCONT as i32,
         )
         .unwrap();
-        assert!(cont_out2.wake_tids.contains(&child));
+        assert!(cont_out2.resumed_tids.contains(&child));
+        assert!(!cont_out2.resumed_tids.contains(&sib));
+        assert!(!cont_out2.wake_tids.contains(&child));
         assert!(cont_out2.wake_tids.contains(&sib));
 
         // 4. PID 1 stopped via kernel sender can still be continued via send_signal_group.
@@ -5805,7 +5830,8 @@ mod tests {
         )
         .unwrap();
         assert!(!env.signals.is_group_stopped(init));
-        assert!(init_cont.wake_tids.contains(&init));
+        assert!(init_cont.resumed_tids.contains(&init));
+        assert!(init_cont.wake_tids.is_empty());
         assert_eq!(env.procs.task(init).unwrap().state, TaskState::Runnable);
     }
 
@@ -6172,5 +6198,73 @@ mod tests {
         );
         assert_eq!(env.procs.task(init).unwrap().regs, regs_before);
         assert_eq!(env.procs.sigmask(init).unwrap(), handler_mask);
+    }
+
+    #[test]
+    fn masked_sigcont_populates_resumed_tids_without_wake_tids() {
+        let mut env = TestEnv::new();
+        let root = Credentials::default();
+        let parent = env.add_process(1, 1, 1, root);
+        let child = env.add_process(2, 1, 2, root);
+
+        let mut t_args = crate::process::CloneArgs::fork();
+        t_args.flags = crate::process::CLONE_VM
+            | crate::process::CLONE_THREAD
+            | crate::process::CLONE_FILES
+            | crate::process::CLONE_SIGHAND;
+        t_args.exit_signal = 0;
+        let blocked_sib = env
+            .procs
+            .clone3(env.frame.user_space_mut(), &mut env.alloc, child, &t_args)
+            .unwrap();
+        env.procs.task_mut(blocked_sib).unwrap().state = TaskState::Blocked;
+
+        // Block SIGCONT on child before stopping it.
+        env.procs
+            .set_sigmask(child, SigSet::from_signal(SIGCONT).bits())
+            .unwrap();
+        tkill_with_outcome(
+            &mut env.procs,
+            &mut env.signals,
+            parent,
+            child.get() as i32,
+            SIGSTOP as i32,
+        )
+        .unwrap();
+        let stopped = deliver_pending_signal(
+            &mut env.frame,
+            &mut env.procs,
+            &mut env.signals,
+            child,
+            &mut env.alloc,
+            &mut NoopOfdRefHook,
+        )
+        .unwrap();
+        assert!(matches!(
+            stopped,
+            SignalDelivery::Stopped { sig: SIGSTOP, .. }
+        ));
+        assert!(env.signals.is_group_stopped(child));
+        assert_eq!(env.procs.task(child).unwrap().state, TaskState::Blocked);
+
+        // Sending masked SIGCONT must resume child via resumed_tids (not wake_tids),
+        // leave non-stopped blocked_sib Blocked, and keep SIGCONT pending.
+        let out = tkill_with_outcome(
+            &mut env.procs,
+            &mut env.signals,
+            parent,
+            child.get() as i32,
+            SIGCONT as i32,
+        )
+        .unwrap();
+        assert!(!env.signals.is_group_stopped(child));
+        assert_eq!(out.resumed_tids, alloc::vec![child]);
+        assert!(out.wake_tids.is_empty());
+        assert_eq!(env.procs.task(child).unwrap().state, TaskState::Runnable);
+        assert_eq!(
+            env.procs.task(blocked_sib).unwrap().state,
+            TaskState::Blocked
+        );
+        assert!(env.signals.pending_mask(child, child).contains(SIGCONT));
     }
 }
