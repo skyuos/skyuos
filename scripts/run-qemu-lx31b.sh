@@ -102,12 +102,14 @@ CFLAGS=(
   -Wl,-z,noexecstack -Wl,-z,separate-code -Wl,-z,max-page-size=4096
   -Wl,--build-id=none -Wl,-T,"${REPO_ROOT}/tests/lx30-ltp/user.ld"
 )
-if printf '' | "${CC}" -x c -c - -fno-tree-loop-distribute-patterns -o /dev/null 2>/dev/null; then
+CC_PROBE="${WORK_DIR}/cc-probe"
+if printf '' | "${CC}" -x c -c - -fno-tree-loop-distribute-patterns -o "${CC_PROBE}.o" 2>/dev/null; then
   CFLAGS+=(-fno-tree-loop-distribute-patterns)
 fi
-if printf 'void _start(void){}\n' | "${CC}" -x c - -static -nostdlib -no-pie -Werror -o /dev/null 2>/dev/null; then
+if printf 'void _start(void){}\n' | "${CC}" -x c - -static -nostdlib -no-pie -Werror -o "${CC_PROBE}" 2>/dev/null; then
   CFLAGS+=(-no-pie)
 fi
+rm -f "${CC_PROBE}" "${CC_PROBE}.o"
 "${CC}" "${CFLAGS[@]}" "${REPO_ROOT}/tests/lx31b-runtime/init_launcher.c" -o "${WORK_DIR}/init"
 
 # 2. Build p0-kernel, agent-kernel, and cvm-hv (lx31b-large-guest).
@@ -229,6 +231,7 @@ run_qemu_case() {
 }
 
 # 3. Python 3.12 unmodified glibc rootfs + QEMU run.
+echo "==> Toolchain: cc=$(${CC} --version | head -n1) qemu=$(qemu-system-x86_64 --version | head -n1)"
 PYTHON_BIN="${LX31B_PYTHON_BIN:-$(if [[ -x /usr/bin/python3.12 ]]; then echo /usr/bin/python3.12; else command -v python3.12 || command -v python3 || true; fi)}"
 NODE_BIN="${LX31B_NODE_BIN:-$(command -v node || echo /opt/nvm/current/bin/node)}"
 if [[ "${RUN_PYTHON}" -eq 1 ]]; then

@@ -142,11 +142,13 @@ mod kernel_entry {
     use frame_api::{EventMask, FrameError, VmSpaceOps};
     use hv_abi::SnapAck;
     use hv_abi::{
-        MmuOp, MmuOpKind, MmuProgress, ProtFlags, UserExitInfo, UserRegs, PAGE_SIZE, USER_VA_LIMIT,
+        MmuOp, MmuOpKind, MmuProgress, ProtFlags, RunUserXsaveSyncOp, RunUserXsaveTag,
+        UserExitInfo, UserRegs, PAGE_SIZE, RUN_USER_XSAVE_CTX_ID_MASK, USER_VA_LIMIT,
+        XSAVE_SYNC_BYTES,
     };
 
-    const XSAVE_CTX_RESET_BIT: u64 = 1u64 << 63;
-    const XSAVE_CTX_ID_MASK: u64 = !XSAVE_CTX_RESET_BIT;
+    #[repr(C, align(64))]
+    struct AlignedXsaveBuf([u8; XSAVE_SYNC_BYTES]);
 
     struct FullShadowUserSpace<S: VmSpaceOps> {
         inner: S,
@@ -272,7 +274,7 @@ mod kernel_entry {
         }
 
         fn run_user(&mut self, asid: u16, regs: &mut UserRegs) -> Result<UserExitInfo, FrameError> {
-            let ctx_id = self.current_ctx_id & XSAVE_CTX_ID_MASK;
+            let ctx_id = self.current_ctx_id & RUN_USER_XSAVE_CTX_ID_MASK;
             let reset = if let Some(pos) = self.pending_resets.iter().position(|&id| id == ctx_id) {
                 self.pending_resets.swap_remove(pos);
                 self.pending_eager_clones.retain(|&(_, c)| c != ctx_id);
@@ -281,37 +283,37 @@ mod kernel_entry {
                 false
             };
             // Always flush eager clone snapshot FIRST (even if parent resumed or exited before child).
-            let clone_pair = if let Some((parent, child)) = self.pending_eager_clones.pop_front() {
-                ((parent & 0xFFFF_FFFF) << 32) | (child & 0xFFFF_FFFF)
-            } else {
-                0
-            };
-            let ctx_tag = if reset {
-                ctx_id | XSAVE_CTX_RESET_BIT
-            } else {
-                ctx_id
-            };
+            let (clone_parent_id, clone_child_id) =
+                self.pending_eager_clones.pop_front().unwrap_or((0, 0));
             // Never release a parent slot while ANY remaining eager clone still references it.
-            let mut free_id = 0u64;
+            let mut free_ctx_id = 0u64;
             if let Some(pos) = self
                 .pending_frees
                 .iter()
                 .position(|&id| !self.pending_eager_clones.iter().any(|&(p, _)| p == id))
             {
                 if let Some(id) = self.pending_frees.remove(pos) {
-                    free_id = id;
+                    free_ctx_id = id;
                 }
             }
+            let (ctx_tag, free_id, clone_pair) = RunUserXsaveTag {
+                ctx_id,
+                reset,
+                free_ctx_id,
+                clone_parent_id,
+                clone_child_id,
+            }
+            .encode_r10_r8_r9();
             ostd_hv::set_next_run_user_ctx_with_clone(ctx_tag, free_id, clone_pair);
             self.inner.run_user(asid, regs)
         }
 
         fn set_current_task_ctx(&mut self, ctx_id: u64) {
-            self.current_ctx_id = ctx_id & XSAVE_CTX_ID_MASK;
+            self.current_ctx_id = ctx_id & RUN_USER_XSAVE_CTX_ID_MASK;
         }
 
         fn reset_task_xsave(&mut self, ctx_id: u64) {
-            let id = ctx_id & XSAVE_CTX_ID_MASK;
+            let id = ctx_id & RUN_USER_XSAVE_CTX_ID_MASK;
             if id != 0 {
                 self.pending_eager_clones.retain(|&(_, c)| c != id);
                 if !self.pending_resets.contains(&id) {
@@ -321,20 +323,86 @@ mod kernel_entry {
         }
 
         fn clone_task_xsave(&mut self, parent_ctx_id: u64, child_ctx_id: u64) {
-            let parent = parent_ctx_id & 0xFFFF_FFFF;
-            let child = child_ctx_id & 0xFFFF_FFFF;
+            let parent = parent_ctx_id & hv_abi::RUN_USER_XSAVE_CLONE_MASK;
+            let child = child_ctx_id & hv_abi::RUN_USER_XSAVE_CLONE_MASK;
             if parent != 0 && child != 0 && parent != child {
                 self.pending_eager_clones.push_back((parent, child));
             }
         }
 
         fn release_task_xsave(&mut self, ctx_id: u64) {
-            let id = ctx_id & XSAVE_CTX_ID_MASK;
+            let id = ctx_id & RUN_USER_XSAVE_CTX_ID_MASK;
             if id != 0 {
                 self.pending_resets.retain(|&x| x != id);
                 self.pending_eager_clones.retain(|&(_, c)| c != id);
                 self.pending_frees.push_back(id);
             }
+        }
+
+        fn read_task_xsave(&mut self, ctx_id: u64, dst: &mut [u8]) -> Result<usize, FrameError> {
+            let id = ctx_id & RUN_USER_XSAVE_CTX_ID_MASK;
+            if id == 0 {
+                return Err(FrameError::InvalidState);
+            }
+            if dst.len() < XSAVE_SYNC_BYTES {
+                return Err(FrameError::OutOfBounds);
+            }
+            if self.pending_resets.contains(&id) {
+                dst[..XSAVE_SYNC_BYTES].fill(0);
+                dst[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
+                dst[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+                dst[512..520].copy_from_slice(&0x3u64.to_le_bytes());
+                return Ok(XSAVE_SYNC_BYTES);
+            }
+            let effective_id = self
+                .pending_eager_clones
+                .iter()
+                .rev()
+                .find(|&&(_, c)| c == id)
+                .map_or(id, |&(p, _)| p);
+            let mut bounce = AlignedXsaveBuf([0u8; XSAVE_SYNC_BYTES]);
+            let buf_gpa = bounce.0.as_mut_ptr() as u64;
+            // SAFETY: `bounce` is mutable, 64-byte aligned, exclusively owned on the
+            // identity-mapped kernel stack inside `[KERNEL_TYPED_MEM]`, and `XSAVE_SYNC_BYTES` long.
+            let status = unsafe {
+                ostd_hv::hv_sync_task_xsave(
+                    RunUserXsaveSyncOp::Read {
+                        ctx_id: effective_id,
+                    },
+                    buf_gpa,
+                )
+            };
+            if status != hv_abi::HvStatus::Ok {
+                return Err(FrameError::from(status));
+            }
+            dst[..XSAVE_SYNC_BYTES].copy_from_slice(&bounce.0);
+            Ok(XSAVE_SYNC_BYTES)
+        }
+
+        fn write_task_xsave(&mut self, ctx_id: u64, src: &[u8]) -> Result<(), FrameError> {
+            let id = ctx_id & RUN_USER_XSAVE_CTX_ID_MASK;
+            if id == 0 {
+                return Err(FrameError::InvalidState);
+            }
+            if src.len() > XSAVE_SYNC_BYTES || src.len() < 576 {
+                return Err(FrameError::InvalidRange);
+            }
+            let mut bounce = AlignedXsaveBuf([0u8; XSAVE_SYNC_BYTES]);
+            bounce.0[..src.len()].copy_from_slice(src);
+            let buf_gpa = bounce.0.as_ptr() as u64;
+            // SAFETY: `bounce` is 64-byte aligned, exclusively owned on the identity-mapped
+            // kernel stack inside `[KERNEL_TYPED_MEM]`, and `XSAVE_SYNC_BYTES` bytes long.
+            let status = unsafe {
+                ostd_hv::hv_sync_task_xsave(RunUserXsaveSyncOp::Write { ctx_id: id }, buf_gpa)
+            };
+            if status != hv_abi::HvStatus::Ok {
+                return Err(FrameError::from(status));
+            }
+            // Clear deferred reset/clone hints so the next `run_user` does not clobber the
+            // freshly restored `fpstate`.
+            self.pending_resets.retain(|&x| x != id);
+            self.pending_eager_clones.retain(|&(_, c)| c != id);
+            Ok(())
         }
 
         fn copy_from_user(
@@ -507,8 +575,15 @@ mod kernel_entry {
                     dma: dma_region,
                     vcpu_state,
                 };
+                #[cfg(not(feature = "large-heap"))]
+                let heap_bytes = DEFAULT_AGENT_HEAP_SIZE;
+                #[cfg(all(feature = "large-heap", not(feature = "xl-heap")))]
+                let heap_bytes = 8 * 1024 * 1024;
+                #[cfg(feature = "xl-heap")]
+                let heap_bytes = 32 * 1024 * 1024;
                 let cfg = linux_abi::agent_kernel::AgentKernelConfig {
                     lineage_id: boot_info.lineage_id,
+                    max_total_pipe_bytes: heap_bytes / 4,
                     #[cfg(feature = "xl-heap")]
                     snapfs_cache_capacity: 1024,
                     #[cfg(feature = "xl-heap")]

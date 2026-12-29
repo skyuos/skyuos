@@ -775,8 +775,10 @@ mod p0_entry {
                 [0u8; 6],
             )
             .with_ext_mtu(ext_mtu);
-            drv_cfg.max_in_flight_descs = 32;
-            drv_cfg.max_batch_descs = 16;
+            // Size for NET_RX_SLOTS (8) + up to 45 max 64 KiB TSO segments (53 <= 64);
+            // NET_TX_STAGING_LEN (256 KiB) holds 64 * 1526 B (< 98 KiB).
+            drv_cfg.max_in_flight_descs = 64;
+            drv_cfg.max_batch_descs = 64;
             let driver = UpstreamNetDriver::attach(drv_cfg).ok()?;
             let gro = GroTable::new(GroConfig::new(ext_mss).with_ext_mtu(ext_mtu)).ok()?;
 

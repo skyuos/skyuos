@@ -1486,6 +1486,22 @@ impl<const N: usize> UserXsaveSlotTable<N> {
             .position(|(&u, &k)| u && k == ctx_id)
     }
 
+    /// Reads `hv_abi::XSAVE_SYNC_BYTES` for `ctx_id` into `dst`, falling back to a clean
+    /// [`XsaveArea::new_clean`] when `ctx_id` has no live slot (never leaking slot 0).
+    pub fn read_sync_bytes(
+        &self,
+        ctx_id: u64,
+        dst: &mut [u8; hv_abi::XSAVE_SYNC_BYTES],
+        copy_slot: impl FnOnce(usize, &mut [u8; hv_abi::XSAVE_SYNC_BYTES]),
+    ) {
+        if let Some(idx) = self.slot_of(ctx_id) {
+            copy_slot(idx, dst);
+        } else {
+            let clean = XsaveArea::new_clean();
+            dst.copy_from_slice(&clean.as_bytes()[..hv_abi::XSAVE_SYNC_BYTES]);
+        }
+    }
+
     /// Applies packed hypercall XSAVE tags in strict order:
     /// 1. Eager clone snapshot (`clone_pair = (parent << 32) | child`) **before** any release
     ///    or resuming the parent/caller.
@@ -1538,6 +1554,18 @@ impl<const N: usize> UserXsaveSlotTable<N> {
         self.used[idx] = true;
         self.keys[idx] = ctx_id;
         Some((idx, true))
+    }
+}
+
+/// Authorizes a caller partition to invoke synchronous `RunUserAsid` XSAVE sync operations.
+///
+/// Only agent partitions (`caller_partition_id != 0`) are permitted; Partition 0 (`0`) is denied
+/// with [`hv_abi::HvStatus::Eperm`].
+pub const fn xsave_sync_caller_allowed(caller_partition_id: u16) -> Result<(), hv_abi::HvStatus> {
+    if caller_partition_id == 0 {
+        Err(hv_abi::HvStatus::Eperm)
+    } else {
+        Ok(())
     }
 }
 
@@ -2472,5 +2500,100 @@ mod tests {
         }
         assert_eq!(tbl.live_count(), 64);
         assert!(tbl.select_or_alloc(2000, false).is_none());
+    }
+
+    #[test]
+    fn xsave_sync_write_validates_untrusted_guest_buffers() {
+        let sse_cfg = XsaveConfig::sse_default();
+        let avx_cfg = XsaveConfig::avx_default();
+
+        // 1. Valid SSE clean area passes on both SSE-only and AVX configs.
+        let mut area = XsaveArea::new_clean();
+        area.as_bytes_mut()[XSAVE_OFF_XSTATE_BV..XSAVE_OFF_XSTATE_BV + 8]
+            .copy_from_slice(&(XCR0_X87 | XCR0_SSE).to_le_bytes());
+        assert_eq!(area.validate(&sse_cfg), Ok(()));
+        assert_eq!(area.validate(&avx_cfg), Ok(()));
+
+        // 2. Valid AVX area passes on AVX config but fails on SSE-only config (unsupported xstate_bv).
+        let mut avx_area = area;
+        avx_area.as_bytes_mut()[XSAVE_OFF_XSTATE_BV..XSAVE_OFF_XSTATE_BV + 8]
+            .copy_from_slice(&(XCR0_X87 | XCR0_SSE | XCR0_AVX).to_le_bytes());
+        assert_eq!(avx_area.validate(&avx_cfg), Ok(()));
+        assert!(matches!(
+            avx_area.validate(&sse_cfg),
+            Err(ContextSwitchError::InvalidXstateBv { .. })
+        ));
+
+        // 3. Nonzero xcomp_bv rejected fail-closed.
+        let mut bad_xcomp = area;
+        bad_xcomp.as_bytes_mut()[XSAVE_OFF_XCOMP_BV..XSAVE_OFF_XCOMP_BV + 8]
+            .copy_from_slice(&1u64.to_le_bytes());
+        assert!(matches!(
+            bad_xcomp.validate(&avx_cfg),
+            Err(ContextSwitchError::InvalidXcompBv { xcomp_bv: 1 })
+        ));
+
+        // 4. Nonzero reserved XSAVE header byte rejected fail-closed.
+        let mut bad_hdr = area;
+        bad_hdr.as_bytes_mut()[XSAVE_OFF_HEADER_RESERVED] = 0x01;
+        assert_eq!(
+            bad_hdr.validate(&avx_cfg),
+            Err(ContextSwitchError::ReservedXsaveHeaderBytes)
+        );
+
+        // 5. Reserved MXCSR bit outside mxcsr_mask rejected fail-closed.
+        let mut bad_mxcsr = area;
+        let illegal_mxcsr = DEFAULT_MXCSR | 0x0001_0000;
+        bad_mxcsr.as_bytes_mut()[FXSAVE_OFF_MXCSR..FXSAVE_OFF_MXCSR + 4]
+            .copy_from_slice(&illegal_mxcsr.to_le_bytes());
+        assert!(matches!(
+            bad_mxcsr.validate(&avx_cfg),
+            Err(ContextSwitchError::InvalidMxcsr { .. })
+        ));
+    }
+
+    #[test]
+    fn xsave_sync_rejects_p0_and_returns_clean_for_unallocated_slot() {
+        // 1. Shared caller gate denies Partition 0 (Eperm) and allows agent partitions.
+        assert_eq!(xsave_sync_caller_allowed(0), Err(hv_abi::HvStatus::Eperm));
+        assert_eq!(xsave_sync_caller_allowed(1), Ok(()));
+
+        // 2. Shared read_sync_bytes returns clean XsaveArea::new_clean() for unallocated ctx_id
+        //    and copies the live slot for allocated ctx_id (never leaking slot 0 / PID 1).
+        let mut tbl: UserXsaveSlotTable<64> = UserXsaveSlotTable::new();
+        let mut slots = [XsaveArea::new_clean(); 64];
+        let (slot0, _) = tbl.select_or_alloc(1, false).unwrap();
+        assert_eq!(slot0, 0);
+        // Dirty PID 1's slot 0 XMM0/MXCSR.
+        slots[0].as_bytes_mut()[FXSAVE_OFF_MXCSR..FXSAVE_OFF_MXCSR + 4]
+            .copy_from_slice(&0x1fa0u32.to_le_bytes());
+        slots[0].as_bytes_mut()[160] = 0xAA;
+
+        let mut got = [0u8; hv_abi::XSAVE_SYNC_BYTES];
+        tbl.read_sync_bytes(2, &mut got, |idx, dst| {
+            dst.copy_from_slice(&slots[idx].as_bytes()[..hv_abi::XSAVE_SYNC_BYTES]);
+        });
+        assert_eq!(got[160], 0);
+        assert_eq!(
+            u32::from_le_bytes(
+                got[FXSAVE_OFF_MXCSR..FXSAVE_OFF_MXCSR + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            DEFAULT_MXCSR
+        );
+
+        tbl.read_sync_bytes(1, &mut got, |idx, dst| {
+            dst.copy_from_slice(&slots[idx].as_bytes()[..hv_abi::XSAVE_SYNC_BYTES]);
+        });
+        assert_eq!(got[160], 0xAA);
+        assert_eq!(
+            u32::from_le_bytes(
+                got[FXSAVE_OFF_MXCSR..FXSAVE_OFF_MXCSR + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            0x1fa0
+        );
     }
 }

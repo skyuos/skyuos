@@ -191,6 +191,8 @@ pub enum WaitQueueKind {
     Pipe,
     /// `eventfd` wait queue (`LX13`).
     EventFd,
+    /// `timerfd` wait queue (`LX31c`).
+    TimerFd,
     /// Socket wait queue (`LX15`).
     Socket,
     /// `epoll` instance wait queue (`LX14`).
@@ -204,6 +206,7 @@ impl fmt::Display for WaitQueueKind {
         match self {
             Self::Pipe => f.write_str("pipe"),
             Self::EventFd => f.write_str("eventfd"),
+            Self::TimerFd => f.write_str("timerfd"),
             Self::Socket => f.write_str("socket"),
             Self::Epoll => f.write_str("epoll"),
             Self::Custom => f.write_str("custom"),

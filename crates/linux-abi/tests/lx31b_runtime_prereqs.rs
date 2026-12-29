@@ -2689,10 +2689,21 @@ fn lx31b_round6_astra_and_fable_regressions() {
         );
         let mut one = [0u8; 1];
         assert_eq!(ls.recvfrom(full_pairs[0].1, &mut one, rf), Ok((1, None)));
+        // Reading 1 byte leaves the 4096-byte chunk allocated (heap_capacity still charged),
+        // so global budget is still full until the chunk is completely drained.
+        assert!(!ls
+            .poll_readiness(empty_w)
+            .unwrap()
+            .contains(SocketReadiness::WRITABLE));
+        let mut rest_of_chunk = vec![0u8; 4095];
+        assert_eq!(
+            ls.recvfrom(full_pairs[0].1, &mut rest_of_chunk, rf),
+            Ok((4095, None))
+        );
         let dirty = ls.take_dirty();
         assert!(
             dirty.contains(&empty_w),
-            "empty pair writer must be marked dirty after cross-pair read frees global budget"
+            "empty pair writer must be marked dirty after draining a full 4 KiB chunk frees global budget"
         );
         assert!(ls
             .poll_readiness(empty_w)
@@ -2975,10 +2986,20 @@ fn lx31b_round6_astra_and_fable_regressions() {
         );
         let mut drain64 = [0u8; 64];
         assert_eq!(ls.recvfrom(streams[0].1, &mut drain64, rf), Ok((64, None)));
+        // 64 bytes leaves the 4096-byte chunk allocated (heap_capacity still charged).
+        assert!(!ls
+            .poll_readiness(dg_tx)
+            .unwrap()
+            .contains(SocketReadiness::WRITABLE));
+        let mut drain_rest = vec![0u8; 4096 - 64];
+        assert_eq!(
+            ls.recvfrom(streams[0].1, &mut drain_rest, rf),
+            Ok((4096 - 64, None))
+        );
         let dirty = ls.take_dirty();
         assert!(
             dirty.contains(&dg_tx),
-            "AF_UNIX dgram waiter must wake via take_dirty() after stream drains 64 bytes"
+            "AF_UNIX dgram waiter must wake via take_dirty() after stream drains a full 4 KiB chunk"
         );
         assert!(ls
             .poll_readiness(dg_tx)
@@ -3171,9 +3192,15 @@ fn lx31b_round6_astra_and_fable_regressions() {
             streams.push((a, b));
         }
         let (last_a, last_b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
-        let tail = vec![0x44u8; 64 * 1024 - 32]; // 32 B free
+        let (pad_tx, pad_rx) = ls.create_unix_pair(SOCK_DGRAM).unwrap();
+        let tail = vec![0x44u8; 64 * 1024 - 1248]; // 1248 B free
         assert_eq!(ls.sendto(last_a, &tail, sf, None), Ok(tail.len()));
         streams.push((last_a, last_b));
+        // Reserve 64 B + 64 B + 1088 B = 1216 B in datagrams -> 32 B free.
+        assert_eq!(ls.sendto(pad_tx, b"", sf, None), Ok(0));
+        assert_eq!(ls.sendto(pad_tx, b"", sf, None), Ok(0));
+        let pad_big = vec![0x77u8; 1024];
+        assert_eq!(ls.sendto(pad_tx, &pad_big, sf, None), Ok(1024));
 
         let (dg_tx, dg_rx) = ls.create_unix_pair(SOCK_DGRAM).unwrap();
         let _ = ls.take_dirty();
@@ -3191,9 +3218,9 @@ fn lx31b_round6_astra_and_fable_regressions() {
             .poll_readiness(dg_tx)
             .unwrap()
             .contains(SocketReadiness::WRITABLE));
-        // Drain 64 B (total free = 96 B: enough for writer A's 65 B, NOT for writer B's 1088 B).
-        let mut drain64 = [0u8; 64];
-        assert_eq!(ls.recvfrom(streams[0].1, &mut drain64, rf), Ok((64, None)));
+        // Drain one 0-byte dgram (frees 64 B -> 96 B free: enough for writer A's 65 B, NOT B's 1088 B).
+        let mut drain_buf = [0u8; 1024];
+        assert_eq!(ls.recvfrom(pad_rx, &mut drain_buf, rf), Ok((0, None)));
         let dirty = ls.take_dirty();
         assert!(
             dirty.contains(&dg_tx),
@@ -3208,23 +3235,18 @@ fn lx31b_round6_astra_and_fable_regressions() {
         assert_eq!(ls.recvfrom(dg_rx, &mut out, rf), Ok((1, None)));
         // Tighten (PRRT_kwDOWXqvDs7JQgJO): start with 160 B free, block a 1024 B send (1088 B
         // charge), succeed a 1 B send (65 B charge -> 95 B free, >= LOCAL_DGRAM_OVERHEAD so
-        // crossed_dgram_min does not fire), drain 1100 B, and assert only the waiter wakes (not an
+        // crossed_dgram_min does not fire), drain 1088 B, and assert only the waiter wakes (not an
         // unrelated fresh AF_UNIX dgram pair).
         let (dg2_tx, _dg2_rx) = ls.create_unix_pair(SOCK_DGRAM).unwrap();
         let (unrelated_tx, _unrelated_rx) = ls.create_unix_pair(SOCK_DGRAM).unwrap();
-        let mut drain64b = [0u8; 64];
-        assert_eq!(ls.recvfrom(streams[0].1, &mut drain64b, rf), Ok((64, None))); // 160 B free
+        assert_eq!(ls.recvfrom(pad_rx, &mut drain_buf, rf), Ok((0, None))); // 160 B free
         assert_eq!(
             ls.sendto(dg2_tx, &big, sf, None),
             Err(SocketError::WouldBlock)
         );
         assert_eq!(ls.sendto(dg2_tx, b"x", sf, None), Ok(1)); // 95 B free
         let _ = ls.take_dirty();
-        let mut drain1100 = vec![0u8; 1100];
-        assert_eq!(
-            ls.recvfrom(streams[0].1, &mut drain1100, rf),
-            Ok((1100, None))
-        );
+        assert_eq!(ls.recvfrom(pad_rx, &mut drain_buf, rf), Ok((1024, None)));
         let dirty2 = ls.take_dirty();
         assert!(
             dirty2.contains(&dg2_tx),
@@ -3272,6 +3294,15 @@ fn lx31b_round6_astra_and_fable_regressions() {
         );
         let mut drain64 = [0u8; 64];
         assert_eq!(ls.recvfrom(streams[0].1, &mut drain64, rf), Ok((64, None)));
+        assert!(!ls
+            .poll_readiness(dg_tx)
+            .unwrap()
+            .contains(SocketReadiness::WRITABLE));
+        let mut drain_rest = vec![0u8; 4096 - 64];
+        assert_eq!(
+            ls.recvfrom(streams[0].1, &mut drain_rest, rf),
+            Ok((4096 - 64, None))
+        );
         let dirty = ls.take_dirty();
         assert!(
             dirty.contains(&dg_tx),

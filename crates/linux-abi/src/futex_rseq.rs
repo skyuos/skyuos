@@ -293,6 +293,8 @@ pub enum FutexKey {
     Private { asid: u16, uaddr: u64 },
     /// Shared futex keyed by canonical `(backing_id, offset)` (e.g. `(gpa_page, page_off)`).
     Shared { backing_id: u64, offset: u64 },
+    /// Shared anonymous (`MAP_SHARED | MAP_ANONYMOUS`) futex keyed by `(backing_id, obj_offset)`.
+    SharedAnon { backing_id: u64, obj_offset: u64 },
 }
 
 impl FutexKey {
@@ -304,6 +306,14 @@ impl FutexKey {
     /// Constructs a shared futex key.
     pub const fn shared(backing_id: u64, offset: u64) -> Self {
         Self::Shared { backing_id, offset }
+    }
+
+    /// Constructs a shared-anonymous futex key.
+    pub const fn shared_anon(backing_id: u64, obj_offset: u64) -> Self {
+        Self::SharedAnon {
+            backing_id,
+            obj_offset,
+        }
     }
 
     /// Resolves a futex key from `(asid, uaddr, private)` using an optional shared backing lookup.
@@ -851,17 +861,54 @@ where
     F: VerifiedFrame,
     R: Fn(u16, u64) -> Option<(u64, u64)>,
 {
+    sys_futex_with_key_resolver(
+        futexes,
+        frame,
+        sched,
+        tid,
+        asid,
+        uaddr,
+        op,
+        val,
+        timeout_or_val2,
+        uaddr2,
+        val3,
+        |a, addr| resolve_shared(a, addr).map(|(b, o)| FutexKey::shared(b, o)),
+    )
+}
+
+/// Dispatches Linux `SYS_FUTEX` (202) with a caller-supplied [`FutexKey`] resolver for non-private
+/// mappings (e.g. [`FutexKey::SharedAnon`] for `MAP_SHARED | MAP_ANONYMOUS` VMAs).
+#[allow(clippy::too_many_arguments)]
+pub fn sys_futex_with_key_resolver<F, R>(
+    futexes: &mut FutexTable,
+    frame: &mut F,
+    sched: &mut Scheduler,
+    tid: TaskId,
+    asid: u16,
+    uaddr: u64,
+    op: u32,
+    val: u32,
+    timeout_or_val2: u64,
+    uaddr2: u64,
+    val3: u32,
+    resolve_key: R,
+) -> Result<SyscallOutcome, Errno>
+where
+    F: VerifiedFrame,
+    R: Fn(u16, u64) -> Option<FutexKey>,
+{
     let cmd = op & FUTEX_CMD_MASK;
     let private = (op & FUTEX_PRIVATE_FLAG) != 0;
     let use_realtime = (op & FUTEX_CLOCK_REALTIME) != 0;
 
     let key_for = |addr: u64| {
-        let shared = if private {
-            None
-        } else {
-            resolve_shared(asid, addr)
-        };
-        FutexKey::from_user(asid, addr, private, shared)
+        if !private {
+            if let Some(k) = resolve_key(asid, addr) {
+                return k;
+            }
+        }
+        FutexKey::private(asid, addr)
     };
 
     match cmd {
@@ -1035,9 +1082,25 @@ pub fn wake_cleared_child_tids_with_resolver<R>(
 where
     R: Fn(u16, u64) -> Option<(u64, u64)>,
 {
+    wake_cleared_child_tids_with_key_resolver(futexes, cleared_child_tids, sched, |asid, uaddr| {
+        FutexKey::from_user(asid, uaddr, false, resolve_shared(asid, uaddr))
+    })
+}
+
+/// Key-resolver variant of [`wake_cleared_child_tids`] preserving the exact [`FutexKey`]
+/// (including [`FutexKey::SharedAnon`]) returned by `resolve_key`.
+pub fn wake_cleared_child_tids_with_key_resolver<R>(
+    futexes: &mut FutexTable,
+    cleared_child_tids: &[(u16, u64)],
+    sched: &mut Scheduler,
+    resolve_key: R,
+) -> usize
+where
+    R: Fn(u16, u64) -> FutexKey,
+{
     let mut total = 0usize;
     for &(asid, uaddr) in cleared_child_tids {
-        let key = FutexKey::from_user(asid, uaddr, false, resolve_shared(asid, uaddr));
+        let key = resolve_key(asid, uaddr);
         if let Ok(n) = futexes.wake(key, 1, FUTEX_BITSET_MATCH_ANY, sched) {
             total += n;
         }
@@ -1177,7 +1240,7 @@ fn handle_robust_futex_death<S, R>(
 ) -> bool
 where
     S: VmSpaceOps,
-    R: Fn(u16, u64) -> Option<(u64, u64)>,
+    R: Fn(Option<&VmMapSet>, u16, u64) -> FutexKey,
 {
     let Some(futex_i128) = (entry_addr as i128).checked_add(i128::from(futex_offset)) else {
         return false;
@@ -1192,7 +1255,11 @@ where
     let Ok(cur) = writer.read_u32(asid, futex_addr) else {
         return false;
     };
-    let key = FutexKey::from_user(asid, futex_addr, false, resolve_shared(asid, futex_addr));
+    let vmas_ref = match writer {
+        UserWriter::Cow { vmas, .. } => Some(&**vmas),
+        UserWriter::Raw(_) => None,
+    };
+    let key = resolve_shared(vmas_ref, asid, futex_addr);
     if (cur & FUTEX_TID_MASK) == owner_tid {
         // Atomically clear the dead owner TID, preserve FUTEX_WAITERS, and mark FUTEX_OWNER_DIED.
         let had_waiters = (cur & FUTEX_WAITERS) != 0;
@@ -1227,7 +1294,7 @@ fn walk_robust_list_on_exit_inner<S, R>(
 ) -> RobustWalkReport
 where
     S: VmSpaceOps,
-    R: Fn(u16, u64) -> Option<(u64, u64)>,
+    R: Fn(Option<&VmMapSet>, u16, u64) -> FutexKey,
 {
     let mut report = RobustWalkReport::default();
     let head_addr = task.robust_list_head;
@@ -1326,7 +1393,9 @@ pub fn walk_robust_list_on_exit<V: VmSpaceOps>(
     task: &mut Task,
 ) -> RobustWalkReport {
     let mut writer = UserWriter::Raw(vm);
-    walk_robust_list_on_exit_inner(futexes, &mut writer, sched, task, |_, _| None)
+    walk_robust_list_on_exit_inner(futexes, &mut writer, sched, task, |_, asid, uaddr| {
+        FutexKey::from_user(asid, uaddr, false, None)
+    })
 }
 
 /// Walks a dying task's registered robust futex list with an optional shared backing key resolver.
@@ -1342,7 +1411,9 @@ where
     R: Fn(u16, u64) -> Option<(u64, u64)>,
 {
     let mut writer = UserWriter::Raw(vm);
-    walk_robust_list_on_exit_inner(futexes, &mut writer, sched, task, resolve_shared)
+    walk_robust_list_on_exit_inner(futexes, &mut writer, sched, task, |_, asid, uaddr| {
+        FutexKey::from_user(asid, uaddr, false, resolve_shared(asid, uaddr))
+    })
 }
 
 /// CoW-safe variant of [`walk_robust_list_on_exit_with_resolver`] resolving demand-zero and CoW
@@ -1361,8 +1432,47 @@ where
     S: VmSpaceOps,
     R: Fn(u16, u64) -> Option<(u64, u64)>,
 {
+    walk_robust_list_on_exit_with_cow_key_resolver(
+        futexes,
+        space,
+        alloc,
+        vmas,
+        sched,
+        task,
+        |_, asid, uaddr| FutexKey::from_user(asid, uaddr, false, resolve_shared(asid, uaddr)),
+    )
+}
+
+/// CoW-safe variant deriving the exact [`FutexKey`] (including [`FutexKey::SharedAnon`]) directly
+/// from the dying task's live [`VmMapSet`] inside `UserWriter::Cow`.
+#[allow(clippy::too_many_arguments)]
+pub fn walk_robust_list_on_exit_with_cow_key_resolver<S, R>(
+    futexes: &mut FutexTable,
+    space: &mut S,
+    alloc: &mut FrameAllocator,
+    vmas: &mut VmMapSet,
+    sched: &mut Scheduler,
+    task: &mut Task,
+    resolve_key: R,
+) -> RobustWalkReport
+where
+    S: VmSpaceOps,
+    R: Fn(&VmMapSet, u16, u64) -> FutexKey,
+{
     let mut writer = UserWriter::Cow { space, alloc, vmas };
-    walk_robust_list_on_exit_inner(futexes, &mut writer, sched, task, resolve_shared)
+    walk_robust_list_on_exit_inner(
+        futexes,
+        &mut writer,
+        sched,
+        task,
+        |vmas_opt, asid, uaddr| {
+            if let Some(v) = vmas_opt {
+                resolve_key(v, asid, uaddr)
+            } else {
+                FutexKey::from_user(asid, uaddr, false, None)
+            }
+        },
+    )
 }
 
 /// Active `rseq` registration metadata for a task.

@@ -331,6 +331,23 @@ pub struct MockUserSpace {
     pt_quota_frames: u32,
     events: Arc<EventState>,
     run_user_cb: Option<RunUserCallback>,
+    xsave_slots: BTreeMap<u64, Vec<u8>>,
+}
+
+/// Default AVX-sized XSAVE area used by [`MockUserSpace`] in-memory task slots (832 bytes).
+pub const MOCK_XSAVE_SIZE: usize = 832;
+
+fn make_clean_mock_xsave() -> Vec<u8> {
+    let mut area = vec![0u8; MOCK_XSAVE_SIZE];
+    // FCW = 0x037f (all x87 exceptions masked, double-extended precision).
+    area[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
+    // MXCSR = 0x1f80 (all SSE exceptions masked, round-to-nearest).
+    area[0x18..0x1c].copy_from_slice(&0x1f80u32.to_le_bytes());
+    // MXCSR_MASK = 0xffff.
+    area[0x1c..0x20].copy_from_slice(&0xffffu32.to_le_bytes());
+    // XSAVE header xstate_bv = X87 | SSE (0x3).
+    area[512..520].copy_from_slice(&0x3u64.to_le_bytes());
+    area
 }
 
 impl MockUserSpace {
@@ -358,6 +375,7 @@ impl MockUserSpace {
             pt_quota_frames,
             events,
             run_user_cb: None,
+            xsave_slots: BTreeMap::new(),
         }
     }
 
@@ -843,6 +861,64 @@ impl VmSpaceOps for MockUserSpace {
         }
         let len = PAGE_SIZE as usize;
         self.ram.copy_within(src..src + len, dst);
+        Ok(())
+    }
+
+    fn reset_task_xsave(&mut self, ctx_id: u64) {
+        if ctx_id == 0 {
+            return;
+        }
+        self.xsave_slots.insert(ctx_id, make_clean_mock_xsave());
+    }
+
+    fn clone_task_xsave(&mut self, parent_ctx_id: u64, child_ctx_id: u64) {
+        if child_ctx_id == 0 {
+            return;
+        }
+        let cloned = self
+            .xsave_slots
+            .get(&parent_ctx_id)
+            .cloned()
+            .unwrap_or_else(make_clean_mock_xsave);
+        self.xsave_slots.insert(child_ctx_id, cloned);
+    }
+
+    fn release_task_xsave(&mut self, ctx_id: u64) {
+        if ctx_id != 0 {
+            self.xsave_slots.remove(&ctx_id);
+        }
+    }
+
+    fn read_task_xsave(&mut self, ctx_id: u64, dst: &mut [u8]) -> Result<usize, FrameError> {
+        if ctx_id == 0 {
+            return Err(FrameError::InvalidState);
+        }
+        let slot = self
+            .xsave_slots
+            .entry(ctx_id)
+            .or_insert_with(make_clean_mock_xsave);
+        if dst.len() < slot.len() {
+            return Err(FrameError::OutOfBounds);
+        }
+        let len = slot.len();
+        dst[..len].copy_from_slice(slot);
+        Ok(len)
+    }
+
+    fn write_task_xsave(&mut self, ctx_id: u64, src: &[u8]) -> Result<(), FrameError> {
+        if ctx_id == 0 {
+            return Err(FrameError::InvalidState);
+        }
+        if src.len() < 576 || src.len() > 4096 {
+            return Err(FrameError::InvalidRange);
+        }
+        // Mirror hypervisor XsaveArea::validate: reject compacted format (xcomp_bv != 0)
+        // and nonzero reserved XSAVE header bytes (528..576).
+        let xcomp_bv = u64::from_le_bytes(src[520..528].try_into().unwrap());
+        if xcomp_bv != 0 || src[528..576].iter().any(|&b| b != 0) {
+            return Err(FrameError::InvalidRange);
+        }
+        self.xsave_slots.insert(ctx_id, src.to_vec());
         Ok(())
     }
 }

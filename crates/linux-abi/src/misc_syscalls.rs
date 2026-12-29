@@ -1803,6 +1803,7 @@ fn default_fd_target(desc: &OpenFileDesc<OfdKind>) -> Vec<u8> {
             let _ = write!(buf, "pipe:[{}]", id.get());
         }
         OfdKind::EventFd(_) => buf.push_bytes_trunc(b"anon_inode:[eventfd]"),
+        OfdKind::TimerFd(_) => buf.push_bytes_trunc(b"anon_inode:[timerfd]"),
         OfdKind::Epoll(_) => buf.push_bytes_trunc(b"anon_inode:[eventpoll]"),
         OfdKind::Socket(id) => {
             let _ = write!(buf, "socket:[{}]", id.get());

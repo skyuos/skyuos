@@ -77,6 +77,8 @@ pub const CLONE_SETTLS: u64 = 0x0008_0000;
 pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 /// Clear child TID to `0` at `CloneArgs::child_tid` on exit (and report for futex wake).
 pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+/// Obsolete Linux flag accepted as a no-op (still passed by musl `pthread_create`).
+pub const CLONE_DETACHED: u64 = 0x0040_0000;
 /// Store child TID in child memory at `CloneArgs::child_tid`.
 pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 /// Reset all caught signal handlers to `SIG_DFL` in child (incompatible with [`CLONE_SIGHAND`]).
@@ -96,6 +98,7 @@ pub const CLONE_SUPPORTED_FLAGS: u64 = CLONE_VM
     | CLONE_SETTLS
     | CLONE_PARENT_SETTID
     | CLONE_CHILD_CLEARTID
+    | CLONE_DETACHED
     | CLONE_CHILD_SETTID
     | CLONE_CLEAR_SIGHAND;
 
@@ -912,6 +915,17 @@ pub struct ProcessTable {
     pending_teardowns: VecDeque<PendingTeardown>,
 }
 
+/// Outcome returned by [`ProcessTable::exec_de_thread`] after reaping sibling threads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecDeThreadOutcome {
+    /// Sibling TIDs removed from `thread_groups` and `tasks` (non-leader IDs freed to `pids`).
+    pub removed_tids: Vec<TaskId>,
+    /// Original non-leader TID when `exec_de_thread` promoted the caller's task ID to `tgid`.
+    pub promoted_from: Option<TaskId>,
+    /// Surviving task ID after `de_thread` (always equals `tgid` when the group existed).
+    pub surviving_tid: TaskId,
+}
+
 impl ProcessTable {
     /// Creates an empty [`ProcessTable`].
     pub fn new() -> Self {
@@ -1076,6 +1090,79 @@ impl ProcessTable {
             rec.addr_space = old_as_id;
             let _ = rec.task.set_asid(old_asid);
         }
+    }
+
+    /// Returns the number of currently active (allocated) PIDs/TIDs in [`Self`].
+    pub fn active_pid_count(&self) -> usize {
+        self.pids.active.len()
+    }
+
+    /// Terminates and removes all sibling threads in `caller_tid`'s thread group during a
+    /// successful multithreaded `execve`, releasing their `addr_space`, `fd_table`, and `sighand`
+    /// references and returning non-leader TIDs to the PID allocator.
+    ///
+    /// If `caller_tid != tgid` (a non-leader thread invoked `execve`), the surviving task's ID is
+    /// promoted to `tgid` so `gettid() == getpid() == tgid` in the new image, and `caller_tid` is
+    /// returned to the PID allocator.
+    pub fn exec_de_thread<S: VmSpaceOps>(
+        &mut self,
+        space: &mut S,
+        alloc: &mut FrameAllocator,
+        caller_tid: TaskId,
+        ofd_hook: &mut impl OfdRefHook,
+    ) -> Result<ExecDeThreadOutcome, Errno> {
+        let tgid = self.tasks.get(&caller_tid).ok_or(Errno::ESRCH)?.task.tgid;
+        let siblings: Vec<TaskId> = match self.thread_groups.get(&tgid) {
+            Some(tg) => tg
+                .threads
+                .iter()
+                .copied()
+                .filter(|&t| t != caller_tid)
+                .collect(),
+            None => {
+                return Ok(ExecDeThreadOutcome {
+                    removed_tids: Vec::new(),
+                    promoted_from: None,
+                    surviving_tid: caller_tid,
+                })
+            }
+        };
+        if siblings.is_empty() && caller_tid == tgid {
+            return Ok(ExecDeThreadOutcome {
+                removed_tids: Vec::new(),
+                promoted_from: None,
+                surviving_tid: tgid,
+            });
+        }
+        if let Some(tg) = self.thread_groups.get_mut(&tgid) {
+            tg.threads.clear();
+            tg.threads.insert(tgid);
+        }
+        for sib in &siblings {
+            if let Some(rec) = self.tasks.remove(sib) {
+                let _ = self.release_addr_space(space, alloc, rec.addr_space, false);
+                let _ = self.release_fd_table(rec.fd_table, ofd_hook);
+                self.release_sighand(rec.sighand);
+            }
+            if *sib != tgid {
+                self.pids.free(*sib);
+            }
+        }
+        let promoted_from = if caller_tid != tgid {
+            if let Some(mut rec) = self.tasks.remove(&caller_tid) {
+                rec.task.tid = tgid;
+                self.tasks.insert(tgid, rec);
+            }
+            self.pids.free(caller_tid);
+            Some(caller_tid)
+        } else {
+            None
+        };
+        Ok(ExecDeThreadOutcome {
+            removed_tids: siblings,
+            promoted_from,
+            surviving_tid: tgid,
+        })
     }
 
     /// Returns `(&FDTable, refcount)` for `id`.

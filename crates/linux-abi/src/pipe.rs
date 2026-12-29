@@ -22,6 +22,10 @@ pub const DEFAULT_PIPE_CAPACITY: usize = 65_536;
 /// POSIX/Linux atomic pipe write threshold (`4_096` bytes).
 pub const PIPE_BUF: usize = 4_096;
 
+/// Global upper bound on total ring-buffer bytes allocated across all live pipes (1 MiB =
+/// 16 × 64 KiB pipes, keeping default usage <= 25% of the smallest 4 MiB agent heap).
+pub const MAX_TOTAL_PIPE_BYTES: usize = 1024 * 1024;
+
 /// Bitmask of valid flags accepted by `pipe2`.
 pub const PIPE_VALID_FLAGS: u32 = O_CLOEXEC | O_NONBLOCK | O_DIRECT;
 
@@ -143,12 +147,22 @@ impl Pipe {
         if capacity == 0 {
             return Err(Errno::EINVAL);
         }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(capacity).map_err(|_| Errno::ENOMEM)?;
+        buf.resize(capacity, 0u8);
+        let mut packets = VecDeque::new();
+        if direct {
+            let max_pkts = (capacity / PIPE_BUF).max(16);
+            packets
+                .try_reserve_exact(max_pkts)
+                .map_err(|_| Errno::ENOMEM)?;
+        }
         Ok(Self {
-            buf: vec![0u8; capacity],
+            buf,
             head: 0,
             len: 0,
             direct,
-            packets: VecDeque::new(),
+            packets,
             read_refs: 1,
             write_refs: 1,
             read_queue: WaitQueue::new(read_queue_id),
@@ -161,6 +175,11 @@ impl Pipe {
         self.buf.len()
     }
 
+    /// Returns the maximum number of queued packets permitted in `O_DIRECT` mode.
+    pub fn max_packets(&self) -> usize {
+        (self.buf.len() / PIPE_BUF).max(16)
+    }
+
     /// Returns the number of unread bytes currently buffered.
     pub const fn len(&self) -> usize {
         self.len
@@ -171,9 +190,9 @@ impl Pipe {
         self.len == 0
     }
 
-    /// Returns `true` if the ring buffer has no free space left.
+    /// Returns `true` if the ring buffer has no free space (or `O_DIRECT` packet slots) left.
     pub fn is_full(&self) -> bool {
-        self.len == self.buf.len()
+        self.len == self.buf.len() || (self.direct && self.packets.len() >= self.max_packets())
     }
 
     /// Returns the number of free bytes available for writing.
@@ -236,7 +255,7 @@ impl Pipe {
     /// Computes current Linux `poll`/`epoll` readiness for the write end.
     pub fn write_readiness(&self) -> PollEvents {
         let mut events = PollEvents::EMPTY;
-        if self.available_space() > 0 {
+        if self.available_space() > 0 && (!self.direct || self.packets.len() < self.max_packets()) {
             events.insert(PollEvents::WRITABLE);
         }
         if self.read_refs == 0 {
@@ -458,14 +477,15 @@ impl Pipe {
 
         let atomic = self.atomic_threshold();
         if self.direct {
+            let max_pkts = self.max_packets();
             let first_pkt = src.len().min(atomic);
-            if self.available_space() < first_pkt {
+            if self.available_space() < first_pkt || self.packets.len() >= max_pkts {
                 return Err(PipeWriteError::again());
             }
             let mut written = 0usize;
             while written < src.len() {
                 let pkt_len = (src.len() - written).min(atomic);
-                if self.available_space() < pkt_len {
+                if self.available_space() < pkt_len || self.packets.len() >= max_pkts {
                     break;
                 }
                 self.copy_in(&src[written..written + pkt_len]);
@@ -584,6 +604,8 @@ pub struct PipeTable {
     object_ids: ObjectIdAlloc,
     queue_ids: WaitQueueIdAlloc,
     default_capacity: usize,
+    total_bytes: usize,
+    max_total_bytes: usize,
 }
 
 impl Default for PipeTable {
@@ -593,13 +615,28 @@ impl Default for PipeTable {
 }
 
 impl PipeTable {
-    /// Creates an empty [`PipeTable`] using [`DEFAULT_PIPE_CAPACITY`] (64 KiB).
+    /// Creates an empty [`PipeTable`] using [`DEFAULT_PIPE_CAPACITY`] (64 KiB) and
+    /// [`MAX_TOTAL_PIPE_BYTES`] (1 MiB).
     pub const fn new() -> Self {
         Self {
             pipes: BTreeMap::new(),
             object_ids: ObjectIdAlloc::new(),
             queue_ids: WaitQueueIdAlloc::for_kind(WaitQueueKind::Pipe),
             default_capacity: DEFAULT_PIPE_CAPACITY,
+            total_bytes: 0,
+            max_total_bytes: MAX_TOTAL_PIPE_BYTES,
+        }
+    }
+
+    /// Creates an empty [`PipeTable`] with a custom global pipe ring-buffer byte budget.
+    pub const fn with_max_total_bytes(max_total_bytes: usize) -> Self {
+        Self {
+            pipes: BTreeMap::new(),
+            object_ids: ObjectIdAlloc::new(),
+            queue_ids: WaitQueueIdAlloc::for_kind(WaitQueueKind::Pipe),
+            default_capacity: DEFAULT_PIPE_CAPACITY,
+            total_bytes: 0,
+            max_total_bytes,
         }
     }
 
@@ -613,6 +650,8 @@ impl PipeTable {
             object_ids: ObjectIdAlloc::new(),
             queue_ids: WaitQueueIdAlloc::for_kind(WaitQueueKind::Pipe),
             default_capacity,
+            total_bytes: 0,
+            max_total_bytes: MAX_TOTAL_PIPE_BYTES,
         })
     }
 
@@ -632,7 +671,14 @@ impl PipeTable {
             object_ids: ObjectIdAlloc::starting_at(object_start),
             queue_ids: WaitQueueIdAlloc::for_kind_starting_at(WaitQueueKind::Pipe, queue_start),
             default_capacity,
+            total_bytes: 0,
+            max_total_bytes: MAX_TOTAL_PIPE_BYTES,
         })
+    }
+
+    /// Returns the total ring-buffer bytes currently allocated across all live pipes.
+    pub const fn total_allocated_bytes(&self) -> usize {
+        self.total_bytes
     }
 
     /// Returns the number of live pipes still referenced by at least one open end.
@@ -716,6 +762,11 @@ impl PipeTable {
             return Err(Errno::EEXIST);
         }
         let direct = parsed.contains(OpenFlags::DIRECT);
+        let new_total = self
+            .total_bytes
+            .checked_add(capacity)
+            .filter(|&t| t <= self.max_total_bytes)
+            .ok_or(Errno::ENOMEM)?;
         let pipe = Pipe::with_capacity(capacity, read_qid, write_qid, direct)?;
 
         let fd_flags = if parsed.contains(OpenFlags::CLOEXEC) {
@@ -736,6 +787,7 @@ impl PipeTable {
             }
         };
 
+        self.total_bytes = new_total;
         self.pipes.insert(id, pipe);
         Ok([rfd, wfd])
     }
@@ -807,7 +859,9 @@ impl PipeTable {
             pipe.is_dead()
         };
         if remove {
-            self.pipes.remove(&id);
+            if let Some(removed) = self.pipes.remove(&id) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.capacity());
+            }
         }
         woke_any.then_some(summary)
     }
@@ -1463,5 +1517,91 @@ mod tests {
             pipes.read_fd_for_task(&fds, r3, &mut buf, &mut sched),
             Err(Errno::EAGAIN)
         );
+    }
+
+    #[test]
+    fn pipe_table_enforces_max_total_pipe_bytes() {
+        let mut fds = FDTable::new(crate::fd_table::DEFAULT_MAX_FDS);
+        let mut pipes = PipeTable::new();
+        let mut sched = Scheduler::new(crate::scheduler::DEFAULT_QUANTUM_NS);
+        let cap = MAX_TOTAL_PIPE_BYTES / 2;
+
+        let [r1, w1] = pipes
+            .pipe2_with_capacity(&mut fds, ObjectId::new(1), cap, 0)
+            .unwrap();
+        let [r2, w2] = pipes
+            .pipe2_with_capacity(&mut fds, ObjectId::new(2), cap, 0)
+            .unwrap();
+        assert_eq!(pipes.total_allocated_bytes(), MAX_TOTAL_PIPE_BYTES);
+
+        // One more byte exceeds MAX_TOTAL_PIPE_BYTES -> ENOMEM.
+        assert_eq!(
+            pipes.pipe2_with_capacity(&mut fds, ObjectId::new(3), 1, 0),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(pipes.total_allocated_bytes(), MAX_TOTAL_PIPE_BYTES);
+
+        // Closing both ends of pipe 1 releases its capacity.
+        let _ = pipes.close_fd(&mut fds, r1, &mut sched).unwrap();
+        assert_eq!(pipes.total_allocated_bytes(), MAX_TOTAL_PIPE_BYTES);
+        let _ = pipes.close_fd(&mut fds, w1, &mut sched).unwrap();
+        assert_eq!(pipes.total_allocated_bytes(), cap);
+
+        // New pipe fits again cleanly.
+        let [r3, w3] = pipes
+            .pipe2_with_capacity(&mut fds, ObjectId::new(3), cap, 0)
+            .unwrap();
+        assert_eq!(pipes.total_allocated_bytes(), MAX_TOTAL_PIPE_BYTES);
+        let _ = pipes.close_fd(&mut fds, r2, &mut sched).unwrap();
+        let _ = pipes.close_fd(&mut fds, w2, &mut sched).unwrap();
+        let _ = pipes.close_fd(&mut fds, r3, &mut sched).unwrap();
+        let _ = pipes.close_fd(&mut fds, w3, &mut sched).unwrap();
+        assert_eq!(pipes.total_allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn pipe_table_default_1mib_rejects_17th_and_custom_budget_works() {
+        let mut fds = FDTable::new(crate::fd_table::DEFAULT_MAX_FDS);
+        let mut pipes = PipeTable::new();
+        assert_eq!(MAX_TOTAL_PIPE_BYTES, 1024 * 1024);
+        for _ in 1..=16u64 {
+            assert!(pipes.pipe2(&mut fds, 0).is_ok());
+        }
+        assert_eq!(pipes.pipe2(&mut fds, 0), Err(Errno::ENOMEM));
+
+        let mut custom = PipeTable::with_max_total_bytes(2 * DEFAULT_PIPE_CAPACITY);
+        let mut fds2 = FDTable::new(crate::fd_table::DEFAULT_MAX_FDS);
+        assert!(custom.pipe2(&mut fds2, 0).is_ok());
+        assert!(custom.pipe2(&mut fds2, 0).is_ok());
+        assert_eq!(custom.pipe2(&mut fds2, 0), Err(Errno::ENOMEM));
+    }
+
+    #[test]
+    fn o_direct_pipe_caps_packet_count_in_write_and_epollout() {
+        let mut p = Pipe::with_capacity(
+            DEFAULT_PIPE_CAPACITY,
+            WaitQueueId::new(1),
+            WaitQueueId::new(2),
+            true,
+        )
+        .unwrap();
+        assert_eq!(p.max_packets(), 16);
+        for _ in 0..16 {
+            assert_eq!(p.write(&[0x42]), Ok(1));
+        }
+        assert_eq!(p.packet_count(), 16);
+        assert!(p.is_full());
+        assert!(!p.write_readiness().contains(PollEvents::WRITABLE));
+        assert_eq!(p.write(&[0x43]), Err(PipeWriteError::again()));
+
+        let mut dst = [0u8; 4];
+        assert_eq!(p.read(&mut dst), Ok(1));
+        assert_eq!(dst[0], 0x42);
+        assert_eq!(p.packet_count(), 15);
+        assert!(!p.is_full());
+        assert!(p.write_readiness().contains(PollEvents::WRITABLE));
+        assert_eq!(p.write(&[0x44]), Ok(1));
+        assert_eq!(p.packet_count(), 16);
+        assert!(p.is_full());
     }
 }

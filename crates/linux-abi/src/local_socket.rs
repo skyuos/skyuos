@@ -483,7 +483,9 @@ impl LocalSocketState {
         let mem_before = self.total_dgram_mem;
         let was_full = mem_before >= LOCAL_TOTAL_MEM_CAP;
         let free_before = LOCAL_TOTAL_MEM_CAP.saturating_sub(mem_before);
-        self.total_dgram_mem = self.total_dgram_mem.saturating_sub(s.rx_stream.len());
+        self.total_dgram_mem = self
+            .total_dgram_mem
+            .saturating_sub(s.rx_stream.heap_capacity());
         for (_, p) in &s.rx_dgram {
             self.total_dgram_mem = self
                 .total_dgram_mem
@@ -1042,6 +1044,7 @@ impl LocalSocketState {
                 return Err(SocketError::WouldBlock);
             }
             let n = data.len().min(max_send);
+            let cap_before = target.rx_stream.heap_capacity();
             #[cfg(test)]
             let written = {
                 let mut hook = self.fail_next_stream_allocs.take();
@@ -1051,7 +1054,9 @@ impl LocalSocketState {
             };
             #[cfg(not(test))]
             let written = target.rx_stream.try_extend_from_slice(&data[..n])?;
-            self.total_dgram_mem = self.total_dgram_mem.saturating_add(written);
+            let cap_after = target.rx_stream.heap_capacity();
+            let cap_delta = cap_after.saturating_sub(cap_before);
+            self.total_dgram_mem = self.total_dgram_mem.saturating_add(cap_delta);
             self.mark_dirty(target_h);
             self.mark_dirty(handle);
             Ok(written)
@@ -1174,11 +1179,14 @@ impl LocalSocketState {
                     let _ = s.rx_stream.peek_into(&mut buf[..n]);
                     None
                 } else {
+                    let cap_before = s.rx_stream.heap_capacity();
                     let _ = s.rx_stream.pop_into(&mut buf[..n]);
+                    let cap_after = s.rx_stream.heap_capacity();
+                    let cap_delta = cap_before.saturating_sub(cap_after);
                     let before = self.total_dgram_mem;
                     let was_full = before >= LOCAL_TOTAL_MEM_CAP;
                     let free_before = LOCAL_TOTAL_MEM_CAP.saturating_sub(before);
-                    self.total_dgram_mem = before.saturating_sub(n);
+                    self.total_dgram_mem = before.saturating_sub(cap_delta);
                     let free_after = LOCAL_TOTAL_MEM_CAP.saturating_sub(self.total_dgram_mem);
                     let crossed_dgram_min =
                         free_before < LOCAL_DGRAM_OVERHEAD && free_after >= LOCAL_DGRAM_OVERHEAD;
@@ -1688,12 +1696,54 @@ mod tests {
 
         // Retrying remaining 4096 delivers exact 8 KiB with no duplicate prefix.
         assert_eq!(ls.sendto(a, &data[4096..], sf, None), Ok(4096));
-        assert_eq!(ls.total_dgram_mem, 8192);
+        assert_eq!(ls.total_dgram_mem, ls.stream_rx_capacity(b));
         let mut rx_all = vec![0u8; 8192];
         assert_eq!(ls.recvfrom(b, &mut rx_all, rf), Ok((8192, None)));
         assert_eq!(rx_all, data);
         assert_eq!(ls.total_dgram_mem, 0);
         assert_eq!(ls.stream_rx_capacity(b), 0);
+
+        // Split-offset mutation test: write 4096, partially read 1500 (advancing front_off
+        // mid-chunk while keeping chunk capacity charged), then write 5000 with an injected
+        // failure on the second chunk allocation, retry the remainder, and verify exact byte
+        // stream and exact heap_capacity accounting throughout.
+        let half = &data[..4096];
+        assert_eq!(ls.sendto(a, half, sf, None), Ok(4096));
+        let cap_after_first = ls.stream_rx_capacity(b);
+        assert_eq!(ls.total_dgram_mem, cap_after_first);
+        let mut head_part = vec![0u8; 1500];
+        assert_eq!(ls.recvfrom(b, &mut head_part, rf), Ok((1500, None)));
+        assert_eq!(head_part, half[..1500]);
+        // First chunk is still live because front_off == 1500 < 4096.
+        assert_eq!(ls.total_dgram_mem, ls.stream_rx_capacity(b));
+        assert!(ls.total_dgram_mem >= 4096);
+
+        let second_write: Vec<u8> = (0..5000).map(|i| ((i * 3) & 0xFF) as u8).collect();
+        // First chunk is already full (len == 4096), so appending needs a new chunk.
+        // Inject failure on the second chunk allocation (after 1 succeeds).
+        ls.fail_next_stream_allocs = Some(1);
+        assert_eq!(ls.sendto(a, &second_write, sf, None), Ok(4096));
+        assert_eq!(ls.total_dgram_mem, ls.stream_rx_capacity(b));
+        // Retry remaining 904 bytes cleanly.
+        assert_eq!(ls.sendto(a, &second_write[4096..], sf, None), Ok(904));
+        assert_eq!(ls.total_dgram_mem, ls.stream_rx_capacity(b));
+
+        // Drain full stream and assert exact byte sequence & zero leaked charge.
+        let expected_len = (4096 - 1500) + second_write.len();
+        let mut drained = vec![0u8; expected_len];
+        assert_eq!(ls.recvfrom(b, &mut drained, rf), Ok((expected_len, None)));
+        assert_eq!(&drained[..2596], &half[1500..]);
+        assert_eq!(&drained[2596..], second_write.as_slice());
+        assert_eq!(ls.total_dgram_mem, 0);
+        assert_eq!(ls.stream_rx_capacity(b), 0);
+
+        // Verify small writes charge full heap_capacity rather than just queued byte len.
+        assert_eq!(ls.sendto(a, b"x", sf, None), Ok(1));
+        assert_eq!(ls.total_dgram_mem, ls.stream_rx_capacity(b));
+        let mut one = [0u8; 1];
+        assert_eq!(ls.recvfrom(b, &mut one, rf), Ok((1, None)));
+        assert_eq!(ls.total_dgram_mem, 0);
+
         let _ = ls.close(a);
         let _ = ls.close(b);
     }

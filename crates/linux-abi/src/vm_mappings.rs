@@ -16,6 +16,7 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use frame_api::{FrameError, VmSpaceOps};
 use hv_abi::{HvStatus, MmuOp, ProtFlags, MMU_WORK_BUDGET, PAGE_SIZE, USER_VA_LIMIT};
@@ -30,6 +31,9 @@ pub const USER_MMAP_MIN: u64 = 0x0001_0000;
 
 /// Default starting address for unhinted `mmap` placement searches (1 GiB).
 pub const DEFAULT_MMAP_BASE: u64 = 0x4000_0000;
+
+/// Maximum number of distinct VMAs allowed in a single address space.
+pub const MAX_VMAS_PER_AS: usize = 4096;
 
 /// Linux x86-64 `mmap` flags (`<asm-generic/mman-common.h>` / `<bits/mman-linux.h>`).
 #[repr(transparent)]
@@ -201,8 +205,11 @@ pub(crate) const fn effective_pte_prot(vma_prot: ProtFlags, cow: bool) -> ProtFl
     }
 }
 
+static NEXT_SHARED_ANON_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug)]
 struct SharedAnonInner {
+    backing_id: u64,
     next_slice_id: u64,
     /// Maps live `slice_id -> (obj_start_page, obj_end_page)` (half-open).
     slices: BTreeMap<u64, (u64, u64)>,
@@ -236,14 +243,43 @@ impl SharedAnonBacking {
     pub(crate) fn new(page_count: u64) -> Self {
         let mut slices = BTreeMap::new();
         slices.insert(1, (0, page_count));
+        let backing_id = NEXT_SHARED_ANON_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             inner: Rc::new(RefCell::new(SharedAnonInner {
+                backing_id,
                 next_slice_id: 2,
                 slices,
                 frames: BTreeMap::new(),
             })),
             obj_start_page: 0,
             slice_id: 1,
+        }
+    }
+
+    pub(crate) fn backing_id(&self) -> u64 {
+        self.inner.borrow().backing_id
+    }
+
+    pub(crate) fn is_contiguous_with(&self, left_pages: u64, right: &Self) -> bool {
+        Rc::ptr_eq(&self.inner, &right.inner)
+            && self.obj_start_page.checked_add(left_pages) == Some(right.obj_start_page)
+    }
+
+    /// Merges `right` into `self` after checking [`Self::is_contiguous_with`], updating
+    /// `inner.slices` so no frames leak or get scrubbed prematurely.
+    pub(crate) fn merge_with_right(&self, left_pages: u64, right: &Self, right_pages: u64) {
+        let new_end = self
+            .obj_start_page
+            .saturating_add(left_pages)
+            .saturating_add(right_pages);
+        let mut inner = self.inner.borrow_mut();
+        if self.slice_id != 0 {
+            inner
+                .slices
+                .insert(self.slice_id, (self.obj_start_page, new_end));
+        }
+        if right.slice_id != 0 && right.slice_id != self.slice_id {
+            inner.slices.remove(&right.slice_id);
         }
     }
 
@@ -470,6 +506,15 @@ impl VmMapping {
     }
 }
 
+/// Active hardware W^X permission mode for a logical `RWX` page (`HV08`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RwxPageMode {
+    /// Page PTE is currently mapped writable + NX (`RW`).
+    Write,
+    /// Page PTE is currently mapped readable + executable (`RX`).
+    Exec,
+}
+
 /// Non-overlapping set of user [`VmMapping`]s and program break (`brk`) state for one ASID.
 ///
 /// Deliberately does **not** implement [`Clone`] because its VMAs hold owning [`PageFrame`]
@@ -493,6 +538,10 @@ pub struct VmMapSet {
     brk_base: u64,
     /// Current program break (may be unaligned; `0` when unconfigured).
     brk_cur: u64,
+    /// Active W^X hardware mode for logical `RWX` pages in this address space.
+    rwx_modes: BTreeMap<u64, RwxPageMode>,
+    /// Most recent `(rip, page_va)` W^X toggle fault in this address space.
+    last_rwx_fault: Option<(u64, u64)>,
 }
 
 impl Default for VmMapSet {
@@ -703,6 +752,136 @@ impl VmMapSet {
             mmap_base: DEFAULT_MMAP_BASE,
             brk_base: 0,
             brk_cur: 0,
+            rwx_modes: BTreeMap::new(),
+            last_rwx_fault: None,
+        }
+    }
+
+    /// Returns `(backing_id, obj_offset_bytes)` when `va` lies within a `MAP_SHARED | MAP_ANONYMOUS`
+    /// VMA, used for cross-process futex keying.
+    pub fn shared_anon_futex_key(&self, va: u64) -> Option<(u64, u64)> {
+        let vma = self.find(va)?;
+        let backing = vma.shared_anon.as_ref()?;
+        let obj_offset = backing
+            .obj_start_page
+            .checked_mul(PAGE_SIZE)?
+            .checked_add(va - vma.start)?;
+        Some((backing.backing_id(), obj_offset))
+    }
+
+    /// Returns the tracked hardware W^X mode for logical `RWX` page `page_va`, if any.
+    pub fn rwx_mode(&self, page_va: u64) -> Option<RwxPageMode> {
+        self.rwx_modes.get(&page_va).copied()
+    }
+
+    /// Returns the most recent `(rip, page_va)` W^X toggle fault recorded in this address space.
+    pub const fn last_rwx_fault(&self) -> Option<(u64, u64)> {
+        self.last_rwx_fault
+    }
+
+    /// Updates tracked hardware W^X mode and last fault metadata for `page_va`.
+    pub fn set_rwx_state(&mut self, page_va: u64, mode: RwxPageMode, rip: Option<u64>) {
+        self.rwx_modes.insert(page_va, mode);
+        if let Some(r) = rip {
+            self.last_rwx_fault = Some((r, page_va));
+        }
+    }
+
+    fn clear_rwx_range(&mut self, start: u64, end: u64) {
+        self.rwx_modes.retain(|&va, _| va < start || va >= end);
+        if let Some((_, p)) = self.last_rwx_fault {
+            if p >= start && p < end {
+                self.last_rwx_fault = None;
+            }
+        }
+    }
+
+    fn check_vma_count_for_new(&self) -> Result<(), Errno> {
+        if self.mappings.len() >= MAX_VMAS_PER_AS {
+            Err(Errno::ENOMEM)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_vma_count_for_fixed(&self, start: u64, end: u64) -> Result<(), Errno> {
+        // Replacing `[start, end)` removes every fully covered VMA, splits a single enclosing
+        // VMA into two (+1 net before inserting the new VMA, so +2 total), or trims edges.
+        let mut net: isize = 1; // the newly inserted VMA itself
+        for vma in self.mappings.values() {
+            if vma.end <= start {
+                continue;
+            }
+            if vma.start >= end {
+                break;
+            }
+            if vma.start >= start && vma.end <= end {
+                net -= 1;
+            } else if vma.start < start && vma.end > end {
+                net += 1;
+            }
+        }
+        let projected = (self.mappings.len() as isize).saturating_add(net);
+        if projected > MAX_VMAS_PER_AS as isize {
+            Err(Errno::ENOMEM)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_vma_count_for_munmap(&self, start: u64, end: u64) -> Result<(), Errno> {
+        let mut net: isize = 0;
+        for vma in self.mappings.values() {
+            if vma.end <= start {
+                continue;
+            }
+            if vma.start >= end {
+                break;
+            }
+            if vma.start >= start && vma.end <= end {
+                net -= 1;
+            } else if vma.start < start && vma.end > end {
+                net += 1;
+            }
+        }
+        let projected = (self.mappings.len() as isize).saturating_add(net);
+        if projected > MAX_VMAS_PER_AS as isize {
+            Err(Errno::ENOMEM)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_vma_count_for_mprotect(
+        &self,
+        start: u64,
+        end: u64,
+        new_prot: ProtFlags,
+    ) -> Result<(), Errno> {
+        let mut extra: isize = 0;
+        for vma in self.mappings.values() {
+            if vma.end <= start {
+                continue;
+            }
+            if vma.start >= end {
+                break;
+            }
+            if vma.prot == new_prot {
+                continue;
+            }
+            let has_left = vma.start < start;
+            let has_right = vma.end > end;
+            if has_left && has_right {
+                extra += 2;
+            } else if has_left || has_right {
+                extra += 1;
+            }
+        }
+        let projected = (self.mappings.len() as isize).saturating_add(extra);
+        if projected > MAX_VMAS_PER_AS as isize {
+            Err(Errno::ENOMEM)
+        } else {
+            Ok(())
         }
     }
 
@@ -971,6 +1150,12 @@ impl VmMapSet {
             self.choose_unfixed_range(hint, aligned_len)?
         };
 
+        if is_fixed {
+            self.check_vma_count_for_fixed(start, end)?;
+        } else {
+            self.check_vma_count_for_new()?;
+        }
+
         let stored_flags = if is_shared {
             MmapFlags::SHARED | MmapFlags::ANONYMOUS
         } else {
@@ -1120,6 +1305,12 @@ impl VmMapSet {
             self.choose_unfixed_range(hint, aligned_len)?
         };
 
+        if is_fixed {
+            self.check_vma_count_for_fixed(start, end)?;
+        } else {
+            self.check_vma_count_for_new()?;
+        }
+
         let slots = if prot == ProtFlags::NONE {
             Vec::new()
         } else {
@@ -1199,6 +1390,12 @@ impl VmMapSet {
             self.choose_unfixed_range(hint, aligned_len)?
         };
 
+        if is_fixed {
+            self.check_vma_count_for_fixed(start, end)?;
+        } else {
+            self.check_vma_count_for_new()?;
+        }
+
         let mut slots = Vec::new();
         slots
             .try_reserve_exact(page_count)
@@ -1270,6 +1467,7 @@ impl VmMapSet {
         if overlapping.is_empty() {
             return Ok(());
         }
+        self.check_vma_count_for_munmap(addr, end)?;
 
         let mut first_err: Option<Errno> = None;
         for (sub_start, sub_end, is_mapped) in overlapping {
@@ -1341,6 +1539,7 @@ impl VmMapSet {
 
         // Verify complete VMA coverage across `[addr, end)` before staging any MMU operations.
         self.verify_covered(addr, end)?;
+        self.check_vma_count_for_mprotect(addr, end, prot)?;
         if prot.contains(ProtFlags::WRITE) {
             for vma in self.mappings.values() {
                 if vma.end <= addr {
@@ -1378,6 +1577,9 @@ impl VmMapSet {
         }
 
         self.apply_mprotect_metadata(addr, end, prot);
+        if !(prot.contains(ProtFlags::WRITE) && prot.contains(ProtFlags::EXEC)) {
+            self.clear_rwx_range(addr, end);
+        }
         Ok(())
     }
 
@@ -2194,6 +2396,7 @@ impl VmMapSet {
         start: u64,
         end: u64,
     ) -> Result<(), Errno> {
+        self.clear_rwx_range(start, end);
         let keys = self.overlapping_keys(start, end);
         let mut first_err: Option<Errno> = None;
 
@@ -2660,7 +2863,7 @@ impl VmMapSet {
             let cur_len = cur.len();
             let cur_backing = cur.file_backing;
             let cur_sparse = cur.is_sparse();
-            let cur_shared_anon = cur.shared_anon.is_some();
+            let cur_shared_anon = cur.shared_anon.as_ref();
 
             let can_merge = self.mappings.get(&cur_end).is_some_and(|next| {
                 let backing_ok = match (cur_backing, next.file_backing) {
@@ -2668,12 +2871,18 @@ impl VmMapSet {
                     (Some(left), Some(right)) => left.is_contiguous_with(cur_len, right),
                     _ => false,
                 };
+                let shared_anon_ok = match (cur_shared_anon, next.shared_anon.as_ref()) {
+                    (None, None) => true,
+                    (Some(left), Some(right)) => {
+                        left.is_contiguous_with(cur_len / PAGE_SIZE, right)
+                    }
+                    _ => false,
+                };
                 next.start == cur_end
                     && next.prot == cur_prot
                     && next.flags == cur_flags
                     && next.is_sparse() == cur_sparse
-                    && !cur_shared_anon
-                    && next.shared_anon.is_none()
+                    && shared_anon_ok
                     && backing_ok
             });
 
@@ -2682,6 +2891,13 @@ impl VmMapSet {
                     self.mappings.remove(&cur_start),
                     self.mappings.remove(&cur_end),
                 ) {
+                    let left_pages = cur_vma.len() / PAGE_SIZE;
+                    let right_pages = next_vma.len() / PAGE_SIZE;
+                    if let (Some(left_s), Some(right_s)) =
+                        (cur_vma.shared_anon.as_ref(), next_vma.shared_anon.as_ref())
+                    {
+                        left_s.merge_with_right(left_pages, right_s, right_pages);
+                    }
                     cur_vma.end = next_vma.end;
                     if !cur_sparse {
                         cur_vma.pages.extend(next_vma.pages);
@@ -4237,5 +4453,145 @@ mod tests {
         // Parent tears down completely: every single frame must be reclaimed.
         while !parent.teardown_step(&mut space, &mut alloc, 1).unwrap() {}
         assert_eq!(alloc.free_pages(), free_start);
+    }
+
+    #[test]
+    fn shared_anon_coalesce_after_mprotect_preserves_slices_and_frames() {
+        let mut frame = MockFrame::default();
+        let mut alloc = FrameAllocator::from_vm_space(frame.user_space()).unwrap();
+        let free_start = alloc.free_pages();
+        let space = frame.user_space_mut();
+        let mut vmas = VmMapSet::new();
+
+        let addr = vmas
+            .mmap(
+                space,
+                &mut alloc,
+                ASID,
+                0,
+                3 * PAGE_SIZE,
+                RW,
+                MmapFlags::SHARED | MmapFlags::ANONYMOUS,
+            )
+            .unwrap();
+        let backing_id = vmas.shared_anon_futex_key(addr).unwrap().0;
+        assert_eq!(vmas.len(), 1);
+        assert_eq!(
+            vmas.find(addr)
+                .unwrap()
+                .shared_anon
+                .as_ref()
+                .unwrap()
+                .slice_count(),
+            1
+        );
+
+        // Split into 3 VMAs via mprotect on middle page.
+        vmas.mprotect(space, ASID, addr + PAGE_SIZE, PAGE_SIZE, ProtFlags::READ)
+            .unwrap();
+        assert_eq!(vmas.len(), 3);
+        assert_eq!(
+            vmas.find(addr)
+                .unwrap()
+                .shared_anon
+                .as_ref()
+                .unwrap()
+                .slice_count(),
+            3
+        );
+        // Same backing_id across all 3 split VMAs with contiguous obj offsets.
+        assert_eq!(
+            vmas.shared_anon_futex_key(addr + PAGE_SIZE),
+            Some((backing_id, PAGE_SIZE))
+        );
+        assert_eq!(
+            vmas.shared_anon_futex_key(addr + 2 * PAGE_SIZE),
+            Some((backing_id, 2 * PAGE_SIZE))
+        );
+
+        // Restore middle page to RW -> all 3 coalesce back into 1 VMA and 1 slice!
+        vmas.mprotect(space, ASID, addr + PAGE_SIZE, PAGE_SIZE, RW)
+            .unwrap();
+        assert_eq!(vmas.len(), 1);
+        assert_eq!(
+            vmas.find(addr)
+                .unwrap()
+                .shared_anon
+                .as_ref()
+                .unwrap()
+                .slice_count(),
+            1
+        );
+
+        // Teardown reclaims every frame cleanly.
+        while !vmas.teardown_step(space, &mut alloc, ASID).unwrap() {}
+        assert_eq!(alloc.free_pages(), free_start);
+    }
+
+    #[test]
+    fn max_vmas_per_as_enforced_on_mmap_mprotect_and_munmap() {
+        let mut frame = MockFrame::default();
+        let mut alloc = FrameAllocator::from_vm_space(frame.user_space()).unwrap();
+        let space = frame.user_space_mut();
+        let mut vmas = VmMapSet::new();
+
+        // Populate MAX_VMAS_PER_AS distinct non-adjacent PROT_NONE VMAs (zero physical frames).
+        for i in 0..MAX_VMAS_PER_AS {
+            let va = USER_MMAP_MIN + (i as u64) * 2 * PAGE_SIZE;
+            vmas.mmap(
+                space,
+                &mut alloc,
+                ASID,
+                va,
+                PAGE_SIZE,
+                ProtFlags::NONE,
+                MmapFlags::PRIVATE | MmapFlags::ANONYMOUS | MmapFlags::FIXED,
+            )
+            .unwrap();
+        }
+        assert_eq!(vmas.len(), MAX_VMAS_PER_AS);
+
+        // Extra mmap fails with ENOMEM.
+        assert_eq!(
+            vmas.mmap(
+                space,
+                &mut alloc,
+                ASID,
+                0,
+                PAGE_SIZE,
+                ProtFlags::NONE,
+                ANON_PRIV,
+            ),
+            Err(Errno::ENOMEM)
+        );
+
+        // Remove last VMA, replace with a 3-page VMA (count == MAX_VMAS_PER_AS).
+        let last_va = USER_MMAP_MIN + ((MAX_VMAS_PER_AS - 1) as u64) * 2 * PAGE_SIZE;
+        vmas.munmap(space, &mut alloc, ASID, last_va, PAGE_SIZE)
+            .unwrap();
+        vmas.mmap(
+            space,
+            &mut alloc,
+            ASID,
+            last_va,
+            3 * PAGE_SIZE,
+            ProtFlags::NONE,
+            MmapFlags::PRIVATE | MmapFlags::ANONYMOUS | MmapFlags::FIXED,
+        )
+        .unwrap();
+        assert_eq!(vmas.len(), MAX_VMAS_PER_AS);
+
+        // Splitting via mprotect on middle page (+2 VMAs) fails with ENOMEM.
+        assert_eq!(
+            vmas.mprotect(space, ASID, last_va + PAGE_SIZE, PAGE_SIZE, ProtFlags::READ),
+            Err(Errno::ENOMEM)
+        );
+
+        // Splitting via munmap on middle page (+1 VMA) fails with ENOMEM.
+        assert_eq!(
+            vmas.munmap(space, &mut alloc, ASID, last_va + PAGE_SIZE, PAGE_SIZE),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(vmas.len(), MAX_VMAS_PER_AS);
     }
 }

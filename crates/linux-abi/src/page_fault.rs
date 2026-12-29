@@ -10,7 +10,7 @@ use crate::errno::Errno;
 use crate::frame_alloc::{FrameAllocator, PageFrame};
 use crate::run_loop::PageFaultHandler;
 use crate::task::{is_valid_user_asid, Task};
-use crate::vm_mappings::{align_down_page, effective_pte_prot, PageSlot, VmMapSet};
+use crate::vm_mappings::{align_down_page, effective_pte_prot, PageSlot, RwxPageMode, VmMapSet};
 
 /// x86-64 `#PF` error code bit 0: `0` = non-present page, `1` = page-level protection violation.
 pub const PF_ERR_PRESENT: u64 = 1 << 0;
@@ -127,6 +127,22 @@ pub fn resolve_page_fault<S: VmSpaceOps>(
     fault_addr: u64,
     error_code: u64,
 ) -> Result<PageFaultOutcome, Errno> {
+    resolve_page_fault_with_rip(space, alloc, vmas, asid, fault_addr, error_code, None)
+}
+
+/// Like [`resolve_page_fault`], also accepting the faulting instruction pointer `fault_rip` so
+/// same-page self-modifying code (SMC) under strict hardware `W^X` (`HV08`) is detected and
+/// rejected deterministically with [`Errno::EACCES`] (`SIGSEGV`) instead of spin-faulting forever.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_page_fault_with_rip<S: VmSpaceOps>(
+    space: &mut S,
+    alloc: &mut FrameAllocator,
+    vmas: &mut VmMapSet,
+    asid: u16,
+    fault_addr: u64,
+    error_code: u64,
+    fault_rip: Option<u64>,
+) -> Result<PageFaultOutcome, Errno> {
     if !is_valid_user_asid(asid) {
         return Err(Errno::EINVAL);
     }
@@ -172,10 +188,13 @@ pub fn resolve_page_fault<S: VmSpaceOps>(
             if ec.is_present() {
                 return Err(Errno::EFAULT);
             }
-            let pte_prot = if ec.is_instr_fetch()
-                && vma_prot.contains(ProtFlags::WRITE)
-                && vma_prot.contains(ProtFlags::EXEC)
-            {
+            let is_rwx = vma_prot.contains(ProtFlags::WRITE) && vma_prot.contains(ProtFlags::EXEC);
+            let initial_rwx_mode = if ec.is_instr_fetch() {
+                RwxPageMode::Exec
+            } else {
+                RwxPageMode::Write
+            };
+            let pte_prot = if ec.is_instr_fetch() && is_rwx {
                 ProtFlags::from_bits(vma_prot.bits() & !ProtFlags::WRITE.bits())
                     .unwrap_or(ProtFlags::EXEC)
             } else {
@@ -203,6 +222,9 @@ pub fn resolve_page_fault<S: VmSpaceOps>(
                             cow: false,
                         },
                     )?;
+                    if is_rwx {
+                        vmas.set_rwx_state(page_va, initial_rwx_mode, fault_rip);
+                    }
                     return Ok(PageFaultOutcome::DemandZero {
                         page_va,
                         frame: existing,
@@ -232,6 +254,9 @@ pub fn resolve_page_fault<S: VmSpaceOps>(
                         cow: false,
                     },
                 )?;
+                if is_rwx {
+                    vmas.set_rwx_state(page_va, initial_rwx_mode, fault_rip);
+                }
                 return Ok(PageFaultOutcome::DemandZero {
                     page_va,
                     frame: new_frame,
@@ -255,6 +280,9 @@ pub fn resolve_page_fault<S: VmSpaceOps>(
                     cow: false,
                 },
             )?;
+            if is_rwx {
+                vmas.set_rwx_state(page_va, initial_rwx_mode, fault_rip);
+            }
             Ok(PageFaultOutcome::DemandZero {
                 page_va,
                 frame: new_frame,
@@ -330,17 +358,30 @@ pub fn resolve_page_fault<S: VmSpaceOps>(
                 && vma_prot.contains(ProtFlags::WRITE)
                 && vma_prot.contains(ProtFlags::EXEC)
             {
-                let target_prot = if ec.is_instr_fetch() {
-                    ProtFlags::from_bits(vma_prot.bits() & !ProtFlags::WRITE.bits())
-                        .unwrap_or(ProtFlags::EXEC)
+                let (target_prot, target_mode) = if ec.is_instr_fetch() {
+                    (
+                        ProtFlags::from_bits(vma_prot.bits() & !ProtFlags::WRITE.bits())
+                            .unwrap_or(ProtFlags::EXEC),
+                        RwxPageMode::Exec,
+                    )
                 } else if ec.is_write() {
-                    ProtFlags::from_bits(vma_prot.bits() & !ProtFlags::EXEC.bits())
-                        .unwrap_or(ProtFlags::WRITE)
+                    // Under strict hardware W^X (HV08), a store instruction residing on the
+                    // same 4 KiB page it writes to would spin-fault forever between RW and RX.
+                    // Reject deterministically with EACCES so the kernel delivers SIGSEGV.
+                    if fault_rip.is_some_and(|rip| align_down_page(rip) == page_va) {
+                        return Err(Errno::EACCES);
+                    }
+                    (
+                        ProtFlags::from_bits(vma_prot.bits() & !ProtFlags::EXEC.bits())
+                            .unwrap_or(ProtFlags::WRITE),
+                        RwxPageMode::Write,
+                    )
                 } else {
                     return Err(Errno::EACCES);
                 };
                 check_single_mmu_progress(space.protect(asid, page_va, frame.gpa(), target_prot))
                     .map_err(Errno::from)?;
+                vmas.set_rwx_state(page_va, target_mode, fault_rip);
                 return Ok(PageFaultOutcome::CowUpgraded { page_va, frame });
             }
             if ec.is_present() {
@@ -1351,5 +1392,92 @@ mod tests {
         vmas.teardown(vm, &mut alloc, ASID_P).unwrap();
         assert_eq!(alloc.used_pages(), 0);
         assert_eq!(vm.pt_frames_used(), 0);
+    }
+
+    #[test]
+    fn rwx_jit_toggle_succeeds_and_same_page_smc_terminates() {
+        let (mut frame, mut alloc, mut vmas) = setup();
+        let vm = frame.user_space_mut();
+        let code_va = 0x4300_0000u64;
+        let jit_va = 0x4300_1000u64;
+        let rwx = ProtFlags::READ
+            .union(ProtFlags::WRITE)
+            .union(ProtFlags::EXEC);
+
+        vmas.mmap_demand_zero(vm, &mut alloc, ASID_P, jit_va, PAGE_SIZE, rwx, ANON_FIXED)
+            .unwrap();
+
+        // 1. Cross-page JIT write fault from code_va populates jit_va in RW mode.
+        resolve_page_fault_with_rip(
+            vm,
+            &mut alloc,
+            &mut vmas,
+            ASID_P,
+            jit_va,
+            ERR_WRITE_NP,
+            Some(code_va + 0x10),
+        )
+        .unwrap();
+        assert_eq!(vmas.rwx_mode(jit_va), Some(RwxPageMode::Write));
+        assert_eq!(vmas.last_rwx_fault(), Some((code_va + 0x10, jit_va)));
+
+        // 2. Instruction fetch on jit_va flips RW -> RX cleanly.
+        resolve_page_fault_with_rip(
+            vm,
+            &mut alloc,
+            &mut vmas,
+            ASID_P,
+            jit_va,
+            ERR_EXEC_P,
+            Some(jit_va),
+        )
+        .unwrap();
+        assert_eq!(vmas.rwx_mode(jit_va), Some(RwxPageMode::Exec));
+
+        // 3. Cross-page write from code_va flips RX -> RW cleanly.
+        resolve_page_fault_with_rip(
+            vm,
+            &mut alloc,
+            &mut vmas,
+            ASID_P,
+            jit_va + 0x20,
+            ERR_WRITE_P,
+            Some(code_va + 0x20),
+        )
+        .unwrap();
+        assert_eq!(vmas.rwx_mode(jit_va), Some(RwxPageMode::Write));
+
+        // 4. Jump back to jit_va (RW -> RX).
+        resolve_page_fault_with_rip(
+            vm,
+            &mut alloc,
+            &mut vmas,
+            ASID_P,
+            jit_va,
+            ERR_EXEC_P,
+            Some(jit_va),
+        )
+        .unwrap();
+        assert_eq!(vmas.rwx_mode(jit_va), Some(RwxPageMode::Exec));
+
+        // 5. Same-page SMC: instruction at jit_va + 0x04 tries to write into jit_va + 0x80
+        //    -> MUST fail deterministically with EACCES (SIGSEGV) instead of flipping to RW.
+        assert_eq!(
+            resolve_page_fault_with_rip(
+                vm,
+                &mut alloc,
+                &mut vmas,
+                ASID_P,
+                jit_va + 0x80,
+                ERR_WRITE_P,
+                Some(jit_va + 0x04),
+            ),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(vmas.rwx_mode(jit_va), Some(RwxPageMode::Exec));
+
+        vmas.teardown(vm, &mut alloc, ASID_P).unwrap();
+        assert_eq!(vmas.rwx_mode(jit_va), None);
+        assert_eq!(vmas.last_rwx_fault(), None);
     }
 }

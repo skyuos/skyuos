@@ -106,14 +106,16 @@ const IT02_P0_BOOT_INFO_GPA: u64 = 0x0128_0000;
 const IT02_P0_SHARED_GPA: u64 = 0x0128_1000;
 const IT02_P0_DMA_WINDOW_VA: u64 = IT02_P0_RAM_LEN as u64; // 0x0200_0000
 
-#[cfg(not(feature = "lx32-build-guest"))]
+#[cfg(not(feature = "lx31b-large-guest"))]
 const IT02_AGENT_KERNEL_LEN: u64 = 16 * 1024 * 1024; // 16 MiB
+#[cfg(all(feature = "lx31b-large-guest", not(feature = "lx32-build-guest")))]
+const IT02_AGENT_KERNEL_LEN: u64 = 24 * 1024 * 1024; // 24 MiB (8 MiB large-heap + code + stack)
 #[cfg(feature = "lx32-build-guest")]
 const IT02_AGENT_KERNEL_LEN: u64 = 48 * 1024 * 1024; // 48 MiB (32 MiB xl-heap + code + stack)
 #[cfg(not(feature = "lx31b-large-guest"))]
 const IT02_AGENT_USER_UNTYPED_LEN: u64 = 16 * 1024 * 1024; // 16 MiB
 #[cfg(all(feature = "lx31b-large-guest", not(feature = "lx32-build-guest")))]
-const IT02_AGENT_USER_UNTYPED_LEN: u64 = 224 * 1024 * 1024; // 224 MiB for Python 3.12 / Node 22
+const IT02_AGENT_USER_UNTYPED_LEN: u64 = 216 * 1024 * 1024; // 216 MiB for Python 3.12 / Node 22
 #[cfg(feature = "lx32-build-guest")]
 const IT02_AGENT_USER_UNTYPED_LEN: u64 = 768 * 1024 * 1024; // 768 MiB for gcc / rustc / cargo / pip / npm
 const IT02_AGENT_RAM_LEN: usize =
@@ -1280,24 +1282,125 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
                     r8: exit.gprs.r8,
                     r9: exit.gprs.r9,
                 };
-                let user_xsave_slot = if regs.rax == HvCallNumber::RunUserAsid.as_u64() {
-                    const XSAVE_CTX_RESET_BIT: u64 = 1u64 << 63;
-                    let free_ctx_id = regs.r8;
-                    let raw_ctx = regs.r10;
-                    let clone_pair = regs.r9;
+                if cvm_hv::context_switch::xsave_sync_caller_allowed(current_partition).is_ok() {
+                    if let Some(sync_res) = match hv_abi::RunUserXsaveSyncOp::decode_regs(
+                        regs.rax, regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9,
+                    ) {
+                        Err(status) => Some(status),
+                        Ok(None) => None,
+                        Ok(Some((op, buf_gpa))) => {
+                            let end_ok = buf_gpa
+                                .checked_add(hv_abi::XSAVE_SYNC_BYTES as u64)
+                                .is_some_and(|end| end <= IT02_AGENT_KERNEL_LEN);
+                            if !end_ok {
+                                Some(HvStatus::Einval)
+                            } else {
+                                match op {
+                                    hv_abi::RunUserXsaveSyncOp::Read { ctx_id } => {
+                                        let mut tmp = [0u8; hv_abi::XSAVE_SYNC_BYTES];
+                                        user_xsave_table.read_sync_bytes(
+                                            ctx_id,
+                                            &mut tmp,
+                                            |idx, dst| {
+                                                // SAFETY: single-core IT02 runner; slot initialized on alloc/reset/clone/write.
+                                                unsafe {
+                                                    let src = (*IT02_USER_XSAVE_SLOTS[idx].0.get())
+                                                        .assume_init_ref();
+                                                    dst.copy_from_slice(
+                                                        &src.as_bytes()[..hv_abi::XSAVE_SYNC_BYTES],
+                                                    );
+                                                }
+                                            },
+                                        );
+                                        // SAFETY: `buf_gpa..buf_gpa + XSAVE_SYNC_BYTES` verified inside agent kernel RAM.
+                                        unsafe {
+                                            let dst = (agent_hpa + buf_gpa) as *mut u8;
+                                            core::ptr::copy_nonoverlapping(
+                                                tmp.as_ptr(),
+                                                dst,
+                                                hv_abi::XSAVE_SYNC_BYTES,
+                                            );
+                                        }
+                                        Some(HvStatus::Ok)
+                                    }
+                                    hv_abi::RunUserXsaveSyncOp::Write { ctx_id } => {
+                                        let mut staged = XsaveArea::new_clean();
+                                        // SAFETY: `buf_gpa..buf_gpa + XSAVE_SYNC_BYTES` verified inside agent kernel RAM.
+                                        unsafe {
+                                            let src = (agent_hpa + buf_gpa) as *const u8;
+                                            core::ptr::copy_nonoverlapping(
+                                                src,
+                                                staged.as_bytes_mut().as_mut_ptr(),
+                                                hv_abi::XSAVE_SYNC_BYTES,
+                                            );
+                                        }
+                                        // Strictly validate against `xsave_cfg` before installing
+                                        // so `XRSTOR` can never `#GP` the hypervisor.
+                                        if staged.validate(&xsave_cfg).is_err() {
+                                            Some(HvStatus::Einval)
+                                        } else if let Some((idx, _)) =
+                                            user_xsave_table.select_or_alloc(ctx_id, false)
+                                        {
+                                            // SAFETY: single-core IT02 runner; slot is 64-byte aligned static BSS.
+                                            unsafe {
+                                                (*IT02_USER_XSAVE_SLOTS[idx].0.get()).write(staged);
+                                            }
+                                            Some(HvStatus::Ok)
+                                        } else {
+                                            Some(HvStatus::Enomem)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } {
+                        *gprs = exit.gprs;
+                        gprs.rip = exit.gprs.rcx;
+                        gprs.rflags = sanitize_sysret_rflags(exit.gprs.r11);
+                        gprs.rax = sync_res.as_u64();
+                        gprs.rdi = 0;
+                        gprs.rsi = 0;
+                        gprs.rdx = 0;
+                        gprs.r8 = 0;
+                        gprs.r9 = 0;
+                        gprs.r10 = 0;
+                        continue;
+                    }
+                }
+
+                let user_xsave_slot = if current_partition != 0
+                    && regs.rax == HvCallNumber::RunUserAsid.as_u64()
+                {
+                    let tag =
+                        match hv_abi::RunUserXsaveTag::decode_r10_r8_r9(regs.r10, regs.r8, regs.r9)
+                        {
+                            Ok(t) => t,
+                            Err(status) => {
+                                *gprs = exit.gprs;
+                                gprs.rip = exit.gprs.rcx;
+                                gprs.rflags = sanitize_sysret_rflags(exit.gprs.r11);
+                                gprs.rax = status.as_u64();
+                                gprs.rdi = 0;
+                                gprs.rsi = 0;
+                                gprs.rdx = 0;
+                                gprs.r8 = 0;
+                                gprs.r9 = 0;
+                                gprs.r10 = 0;
+                                continue;
+                            }
+                        };
+                    let (_, _, clone_pair) = tag.encode_r10_r8_r9();
                     regs.r10 = 0;
                     regs.r8 = 0;
                     regs.r9 = 0;
-                    let reset = (raw_ctx & XSAVE_CTX_RESET_BIT) != 0;
-                    let ctx_id = raw_ctx & !XSAVE_CTX_RESET_BIT;
-                    if ctx_id == 0 {
+                    if tag.ctx_id == 0 {
                         // Legacy caller without per-task ctx_id: dedicated slot 0.
                         init_clean_xsave(&IT02_USER_XSAVE_SLOTS[0])
                     } else {
                         let Some((idx, needs_init)) = user_xsave_table.apply_run_user_tags(
-                            ctx_id,
-                            reset,
-                            free_ctx_id,
+                            tag.ctx_id,
+                            tag.reset,
+                            tag.free_ctx_id,
                             clone_pair,
                             |pidx, cidx| {
                                 // SAFETY: single-core IT02 runner; `pidx != cidx`, both are

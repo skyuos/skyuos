@@ -672,6 +672,160 @@ impl UserExitInfo {
     }
 }
 
+/// Mask for the 61-bit task XSAVE context ID carried in `R10` on `RunUserAsid`.
+///
+/// Bits `61..=63` carry control flags ([`RUN_USER_XSAVE_SYNC_WRITE_BIT`],
+/// [`RUN_USER_XSAVE_SYNC_READ_BIT`], and [`RUN_USER_XSAVE_RESET_BIT`]).
+pub const RUN_USER_XSAVE_CTX_ID_MASK: u64 = 0x1FFF_FFFF_FFFF_FFFF;
+/// `R10` bit 63: reset `ctx_id`'s saved XSAVE slot to clean architectural defaults before entry
+/// (used after `execve`).
+pub const RUN_USER_XSAVE_RESET_BIT: u64 = 1u64 << 63;
+/// `R10` bit 62: synchronous XSAVE read (`asid == 0`, copies `ctx_id`'s slot to guest buffer `rsi`).
+pub const RUN_USER_XSAVE_SYNC_READ_BIT: u64 = 1u64 << 62;
+/// `R10` bit 61: synchronous XSAVE write (`asid == 0`, validates & writes guest buffer `rsi` to `ctx_id`).
+pub const RUN_USER_XSAVE_SYNC_WRITE_BIT: u64 = 1u64 << 61;
+/// Bit shift packing `clone_parent_id` into the high 32 bits of `R9`.
+pub const RUN_USER_XSAVE_CLONE_SHIFT: u32 = 32;
+/// Mask extracting each 32-bit context ID from `R9` (`(parent << 32) | child`).
+pub const RUN_USER_XSAVE_CLONE_MASK: u64 = 0xFFFF_FFFF;
+/// Fixed 64-byte-aligned byte count transferred by [`RunUserXsaveSyncOp`]
+/// (512 FXSAVE + 64 XSAVE header + 256 YMM_Hi128; fits both SSE and AVX).
+pub const XSAVE_SYNC_BYTES: usize = 832;
+
+/// Combined mask of the two synchronous XSAVE sync bits in `R10`.
+const RUN_USER_XSAVE_SYNC_MASK: u64 = RUN_USER_XSAVE_SYNC_READ_BIT | RUN_USER_XSAVE_SYNC_WRITE_BIT;
+
+/// Typed per-task XSAVE context tags passed in auxiliary registers `(r10, r8, r9)` on normal
+/// `HvCallNumber::RunUserAsid` (`asid >= 1`) entries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunUserXsaveTag {
+    /// Active task context ID (`0` = legacy clean slot 0).
+    pub ctx_id: u64,
+    /// Reset `ctx_id`'s slot to clean architectural defaults before user entry (`execve`).
+    pub reset: bool,
+    /// Optional dead context ID to reclaim (`0` = none), carried in `r8`.
+    pub free_ctx_id: u64,
+    /// Optional parent context ID to eagerly clone before release/resume (`0` = none), high 32 of `r9`.
+    pub clone_parent_id: u64,
+    /// Optional child context ID receiving the cloned state (`0` = none), low 32 of `r9`.
+    pub clone_child_id: u64,
+}
+
+impl RunUserXsaveTag {
+    /// Encodes this tag into `(r10, r8, r9)`.
+    pub const fn encode_r10_r8_r9(self) -> (u64, u64, u64) {
+        let id = self.ctx_id & RUN_USER_XSAVE_CTX_ID_MASK;
+        let r10 = if self.reset {
+            id | RUN_USER_XSAVE_RESET_BIT
+        } else {
+            id
+        };
+        let r8 = self.free_ctx_id;
+        let r9 = if self.clone_parent_id != 0 && self.clone_child_id != 0 {
+            ((self.clone_parent_id & RUN_USER_XSAVE_CLONE_MASK) << RUN_USER_XSAVE_CLONE_SHIFT)
+                | (self.clone_child_id & RUN_USER_XSAVE_CLONE_MASK)
+        } else {
+            0
+        };
+        (r10, r8, r9)
+    }
+
+    /// Decodes `(r10, r8, r9)` for a normal `RunUserAsid` entry.
+    ///
+    /// Rejects either synchronous sync bit ([`RUN_USER_XSAVE_SYNC_READ_BIT`] /
+    /// [`RUN_USER_XSAVE_SYNC_WRITE_BIT`]) with [`HvStatus::Einval`].
+    pub const fn decode_r10_r8_r9(r10: u64, r8: u64, r9: u64) -> Result<Self, HvStatus> {
+        if (r10 & RUN_USER_XSAVE_SYNC_MASK) != 0 {
+            return Err(HvStatus::Einval);
+        }
+        let reset = (r10 & RUN_USER_XSAVE_RESET_BIT) != 0;
+        let ctx_id = r10 & RUN_USER_XSAVE_CTX_ID_MASK;
+        let clone_parent_id = (r9 >> RUN_USER_XSAVE_CLONE_SHIFT) & RUN_USER_XSAVE_CLONE_MASK;
+        let clone_child_id = r9 & RUN_USER_XSAVE_CLONE_MASK;
+        Ok(Self {
+            ctx_id,
+            reset,
+            free_ctx_id: r8,
+            clone_parent_id,
+            clone_child_id,
+        })
+    }
+}
+
+/// Synchronous kernel-to-hypervisor XSAVE buffer transfer invoked via
+/// `RAX = HvCallNumber::RunUserAsid`, `RDI = KERNEL_ASID (0)`, `RSI = buf_gpa`, `RDX = 0`,
+/// `R10 = encode_r10()`, `R8 = 0`, `R9 = 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunUserXsaveSyncOp {
+    /// Copies `ctx_id`'s saved XSAVE area (`XSAVE_SYNC_BYTES` bytes) into guest buffer `rsi`.
+    Read { ctx_id: u64 },
+    /// Validates and writes guest buffer `rsi` (`XSAVE_SYNC_BYTES` bytes) into `ctx_id`'s slot.
+    Write { ctx_id: u64 },
+}
+
+impl RunUserXsaveSyncOp {
+    /// Encodes the sync flag and context ID into `R10`.
+    pub const fn encode_r10(self) -> u64 {
+        match self {
+            Self::Read { ctx_id } => {
+                (ctx_id & RUN_USER_XSAVE_CTX_ID_MASK) | RUN_USER_XSAVE_SYNC_READ_BIT
+            }
+            Self::Write { ctx_id } => {
+                (ctx_id & RUN_USER_XSAVE_CTX_ID_MASK) | RUN_USER_XSAVE_SYNC_WRITE_BIT
+            }
+        }
+    }
+
+    /// Returns the targeted context ID.
+    pub const fn ctx_id(self) -> u64 {
+        match self {
+            Self::Read { ctx_id } | Self::Write { ctx_id } => ctx_id,
+        }
+    }
+
+    /// Strictly decodes raw hypercall registers `(rax, rdi, rsi, rdx, r10, r8, r9)` into
+    /// `Ok(Some((op, buf_gpa)))` if this is a valid XSAVE sync request, `Ok(None)` if this is
+    /// not a sync request (so callers fall through to normal `HvCall::from_raw_regs` dispatch,
+    /// where `asid == 0, r10 == 0` still returns `HvStatus::Einval`), or `Err(HvStatus::Einval)`
+    /// if a sync bit is set with malformed arguments.
+    pub const fn decode_regs(
+        rax: u64,
+        rdi: u64,
+        rsi: u64,
+        rdx: u64,
+        r10: u64,
+        r8: u64,
+        r9: u64,
+    ) -> Result<Option<(Self, u64)>, HvStatus> {
+        let sync_bits = r10 & RUN_USER_XSAVE_SYNC_MASK;
+        if rax != HvCallNumber::RunUserAsid as u64 || rdi != KERNEL_ASID as u64 || sync_bits == 0 {
+            return Ok(None);
+        }
+        // Require exactly one sync bit, RESET == 0, unused regs == 0, nonzero ctx_id, and
+        // nonzero 64-byte-aligned buffer GPA.
+        if sync_bits == RUN_USER_XSAVE_SYNC_MASK
+            || (r10 & RUN_USER_XSAVE_RESET_BIT) != 0
+            || rdx != 0
+            || r8 != 0
+            || r9 != 0
+            || rsi == 0
+            || (rsi & 63) != 0
+        {
+            return Err(HvStatus::Einval);
+        }
+        let ctx_id = r10 & RUN_USER_XSAVE_CTX_ID_MASK;
+        if ctx_id == 0 {
+            return Err(HvStatus::Einval);
+        }
+        let op = if sync_bits == RUN_USER_XSAVE_SYNC_READ_BIT {
+            Self::Read { ctx_id }
+        } else {
+            Self::Write { ctx_id }
+        };
+        Ok(Some((op, rsi)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::mem::{align_of, offset_of, size_of};
@@ -1210,5 +1364,115 @@ mod tests {
             [0x0000_0000_0000_0006, 0x0000_7fff_dead_beef, 14u64 << 32]
         );
         assert_eq!(UserExitInfo::decode_regs(regs), Ok(info));
+    }
+
+    #[test]
+    fn run_user_xsave_tag_and_sync_op_round_trips() {
+        let tag = RunUserXsaveTag {
+            ctx_id: 42,
+            reset: true,
+            free_ctx_id: 7,
+            clone_parent_id: 3,
+            clone_child_id: 9,
+        };
+        let (r10, r8, r9) = tag.encode_r10_r8_r9();
+        assert_eq!(RunUserXsaveTag::decode_r10_r8_r9(r10, r8, r9), Ok(tag));
+        // Normal tag decode rejects sync bits.
+        assert_eq!(
+            RunUserXsaveTag::decode_r10_r8_r9(42 | RUN_USER_XSAVE_SYNC_READ_BIT, 0, 0),
+            Err(HvStatus::Einval)
+        );
+        assert_eq!(
+            RunUserXsaveTag::decode_r10_r8_r9(42 | RUN_USER_XSAVE_SYNC_WRITE_BIT, 0, 0),
+            Err(HvStatus::Einval)
+        );
+
+        let run_rax = HvCallNumber::RunUserAsid as u64;
+        // r10 == 0 with asid == 0 is NOT a sync request (falls through to normal RunUserAsid
+        // dispatch where cvm-hv rejects asid == 0 with HvStatus::Einval).
+        assert_eq!(
+            RunUserXsaveSyncOp::decode_regs(run_rax, 0, 0x1000, 0, 0, 0, 0),
+            Ok(None)
+        );
+        assert_eq!(
+            HvCall::from_raw_regs([run_rax, 0, 0x1000, 0, 0]),
+            Ok(HvCall::RunUserAsid {
+                asid: 0,
+                regs_gpa: 0x1000,
+            })
+        );
+        // Normal user entry (asid == 1) with sync bit ignored by sync decoder (returns Ok(None)).
+        let read_r10 = RunUserXsaveSyncOp::Read { ctx_id: 5 }.encode_r10();
+        assert_eq!(
+            RunUserXsaveSyncOp::decode_regs(run_rax, 1, 0x1000, 0, read_r10, 0, 0),
+            Ok(None)
+        );
+        // Valid Read / Write round-trips.
+        assert_eq!(
+            RunUserXsaveSyncOp::decode_regs(run_rax, 0, 0x2040, 0, read_r10, 0, 0),
+            Ok(Some((RunUserXsaveSyncOp::Read { ctx_id: 5 }, 0x2040)))
+        );
+        let write_r10 = RunUserXsaveSyncOp::Write { ctx_id: 9 }.encode_r10();
+        assert_eq!(
+            RunUserXsaveSyncOp::decode_regs(run_rax, 0, 0x4000, 0, write_r10, 0, 0),
+            Ok(Some((RunUserXsaveSyncOp::Write { ctx_id: 9 }, 0x4000)))
+        );
+        // Malformed sync requests rejected with Einval.
+        assert_eq!(
+            RunUserXsaveSyncOp::decode_regs(
+                run_rax,
+                0,
+                0x2000,
+                0,
+                read_r10 | RUN_USER_XSAVE_SYNC_WRITE_BIT,
+                0,
+                0
+            ),
+            Err(HvStatus::Einval)
+        );
+        assert_eq!(
+            RunUserXsaveSyncOp::decode_regs(
+                run_rax,
+                0,
+                0x2000,
+                0,
+                read_r10 | RUN_USER_XSAVE_RESET_BIT,
+                0,
+                0
+            ),
+            Err(HvStatus::Einval)
+        );
+        assert_eq!(
+            RunUserXsaveSyncOp::decode_regs(run_rax, 0, 0x2000, 1, read_r10, 0, 0),
+            Err(HvStatus::Einval)
+        );
+        assert_eq!(
+            RunUserXsaveSyncOp::decode_regs(run_rax, 0, 0x2000, 0, read_r10, 1, 0),
+            Err(HvStatus::Einval)
+        );
+        assert_eq!(
+            RunUserXsaveSyncOp::decode_regs(run_rax, 0, 0x2000, 0, read_r10, 0, 1),
+            Err(HvStatus::Einval)
+        );
+        assert_eq!(
+            RunUserXsaveSyncOp::decode_regs(run_rax, 0, 0x2008, 0, read_r10, 0, 0),
+            Err(HvStatus::Einval)
+        );
+        assert_eq!(
+            RunUserXsaveSyncOp::decode_regs(run_rax, 0, 0, 0, read_r10, 0, 0),
+            Err(HvStatus::Einval)
+        );
+        assert_eq!(
+            RunUserXsaveSyncOp::decode_regs(
+                run_rax,
+                0,
+                0x2000,
+                0,
+                RUN_USER_XSAVE_SYNC_READ_BIT,
+                0,
+                0
+            ),
+            Err(HvStatus::Einval)
+        );
     }
 }

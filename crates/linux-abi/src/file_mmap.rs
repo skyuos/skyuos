@@ -3292,4 +3292,162 @@ mod tests {
         assert!(env.cache.is_empty());
         assert_eq!(env.vm.pt_frames_used(), 0);
     }
+
+    #[test]
+    fn sigbus_audit_partial_tail_fault_around_and_truncate_boundaries() {
+        let mut env = Env::new(32, 16, 16);
+        let size = PAGE_SIZE + 123;
+        let data: Vec<u8> = (0..size as usize).map(|i| ((i * 7) & 0xFF) as u8).collect();
+        let handle = env.create_file(b"tail.bin", &data);
+        let fd = env.open_path(b"tail.bin", O_RDONLY);
+        let mut vmas = VmMapSet::new();
+
+        // Map 4 pages (pages 0=full, 1=partial tail, 2 & 3=past EOF).
+        let base = mmap_file(
+            &mut env.vm,
+            &mut env.alloc,
+            &mut vmas,
+            &env.fds,
+            ASID_A,
+            &MmapArgs {
+                addr: 0,
+                len: 4 * PAGE_SIZE,
+                prot: ProtFlags::READ.union(ProtFlags::WRITE),
+                flags: MmapFlags::PRIVATE,
+                fd,
+                offset: 0,
+            },
+        )
+        .unwrap();
+
+        // Read fault on page 0 maps ONLY pages 0 and 1 (fault-around stops cleanly at EOF; no SIGBUS).
+        let out = resolve_file_page_fault(
+            &mut env.vm,
+            &mut env.alloc,
+            &mut vmas,
+            &mut env.cache,
+            &mut env.fs,
+            ASID_A,
+            base,
+            ERR_READ_NP,
+        )
+        .unwrap();
+        assert!(matches!(
+            out,
+            FileFaultOutcome::FileReadFaultAround {
+                mapped_pages: 2,
+                ..
+            }
+        ));
+        // Tail bytes after EOF inside partial page 1 are zero-filled.
+        let mut tail = [0xAAu8; 32];
+        env.vm
+            .copy_from_user(ASID_A, base + PAGE_SIZE + 123, &mut tail)
+            .unwrap();
+        assert_eq!(tail, [0u8; 32]);
+
+        // Read and write faults on whole pages beyond EOF return Sigbus.
+        assert!(matches!(
+            resolve_file_page_fault(
+                &mut env.vm,
+                &mut env.alloc,
+                &mut vmas,
+                &mut env.cache,
+                &mut env.fs,
+                ASID_A,
+                base + 2 * PAGE_SIZE,
+                ERR_READ_NP,
+            )
+            .unwrap(),
+            FileFaultOutcome::Sigbus { .. }
+        ));
+        assert!(matches!(
+            resolve_file_page_fault(
+                &mut env.vm,
+                &mut env.alloc,
+                &mut vmas,
+                &mut env.cache,
+                &mut env.fs,
+                ASID_A,
+                base + 3 * PAGE_SIZE,
+                ERR_WRITE_NP,
+            )
+            .unwrap(),
+            FileFaultOutcome::Sigbus { .. }
+        ));
+
+        // Truncate file to 1 byte, unmap/remap, verify page 0 still maps while page 1 now yields Sigbus.
+        munmap_file(
+            &mut env.vm,
+            &mut env.alloc,
+            &mut vmas,
+            &mut env.cache,
+            ASID_A,
+            base,
+            4 * PAGE_SIZE,
+        )
+        .unwrap();
+        env.fs.truncate(handle, 1, 100).unwrap();
+        env.cache
+            .invalidate_from_page(handle, 0, &mut env.vm, &mut env.alloc)
+            .unwrap();
+
+        let base2 = mmap_file(
+            &mut env.vm,
+            &mut env.alloc,
+            &mut vmas,
+            &env.fds,
+            ASID_A,
+            &MmapArgs {
+                addr: 0,
+                len: 2 * PAGE_SIZE,
+                prot: ProtFlags::READ,
+                flags: MmapFlags::PRIVATE,
+                fd,
+                offset: 0,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            resolve_file_page_fault(
+                &mut env.vm,
+                &mut env.alloc,
+                &mut vmas,
+                &mut env.cache,
+                &mut env.fs,
+                ASID_A,
+                base2,
+                ERR_READ_NP,
+            )
+            .unwrap(),
+            FileFaultOutcome::FileReadFaultAround {
+                mapped_pages: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            resolve_file_page_fault(
+                &mut env.vm,
+                &mut env.alloc,
+                &mut vmas,
+                &mut env.cache,
+                &mut env.fs,
+                ASID_A,
+                base2 + PAGE_SIZE,
+                ERR_READ_NP,
+            )
+            .unwrap(),
+            FileFaultOutcome::Sigbus { .. }
+        ));
+        munmap_file(
+            &mut env.vm,
+            &mut env.alloc,
+            &mut vmas,
+            &mut env.cache,
+            ASID_A,
+            base2,
+            2 * PAGE_SIZE,
+        )
+        .unwrap();
+    }
 }

@@ -371,6 +371,8 @@ pub enum OfdKind {
     Pipe(ObjectId),
     /// Linux `eventfd` counter object managed by [`crate::eventfd::EventFdTable`].
     EventFd(ObjectId),
+    /// Linux `timerfd` timer object managed by [`crate::timerfd::TimerFdTable`].
+    TimerFd(ObjectId),
     /// Linux `epoll` instance managed by [`crate::epoll::EpollTable`].
     Epoll(ObjectId),
     /// Network socket managed by [`crate::socket_syscalls::SocketTable`].

@@ -392,6 +392,22 @@ pub trait VmSpaceOps {
 
     /// Releases `ctx_id`'s saved SIMD/XSAVE slot after the task exits.
     fn release_task_xsave(&mut self, _ctx_id: u64) {}
+
+    /// Copies `ctx_id`'s saved XSAVE area into `dst`, returning the number of bytes written.
+    ///
+    /// Default returns `Err(FrameError::Hypercall(HvStatus::Enosys))` for backends that do not
+    /// expose per-task XSAVE slots directly.
+    fn read_task_xsave(&mut self, _ctx_id: u64, _dst: &mut [u8]) -> Result<usize, FrameError> {
+        Err(FrameError::Hypercall(HvStatus::Enosys))
+    }
+
+    /// Replaces `ctx_id`'s saved XSAVE area from `src`.
+    ///
+    /// Default returns `Err(FrameError::Hypercall(HvStatus::Enosys))` for backends that do not
+    /// expose per-task XSAVE slots directly.
+    fn write_task_xsave(&mut self, _ctx_id: u64, _src: &[u8]) -> Result<(), FrameError> {
+        Err(FrameError::Hypercall(HvStatus::Enosys))
+    }
 }
 
 /// Core contract implemented by the trusted guest frame (`ostd-hv` or `frame-mock`).

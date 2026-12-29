@@ -205,6 +205,7 @@ if printf 'void _start(void){}\n' | "${CC}" -x c - -static -nostdlib -no-pie -We
 fi
 rm -f "${CC_PROBE}"
 "${CC}" "${CFLAGS[@]}" "${REPO_ROOT}/tests/lx32-builds/init_launcher.c" -o "${WORK_DIR}/init"
+echo "==> Toolchain: cc=$(${CC} --version | head -n1) rustc=$(rustc --version) qemu=$(qemu-system-x86_64 --version | head -n1)"
 
 # 2. Build p0-kernel, agent-kernel, cvm-hv (lx32-build-guest), and it02-fixture.
 echo "==> Building p0-kernel (${PROFILE}, x86_64-unknown-none)"
@@ -457,11 +458,13 @@ if [[ "${RUN_PIP}" -eq 1 ]]; then
       -exec cp --parents -a {} "${PY_STAGE}/usr/lib/python3.12/" \;
   )
   # Stage pip package (+ dist-info) cleanly from its actual parent dir (supports dist-packages too).
+  PY_MM="$("${PY_BIN}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+  mkdir -p "${PY_STAGE}/usr/lib/python${PY_MM}/site-packages"
   PIP_DIR="$("${PY_BIN}" -c "import os, pip; print(os.path.dirname(pip.__file__))" 2>/dev/null || echo "${PY_STDLIB}/site-packages/pip")"
   PIP_PARENT="$(dirname "${PIP_DIR}")"
   for item in "${PIP_DIR}" "${PIP_PARENT}"/pip-*.dist-info; do
     if [[ -e "${item}" ]]; then
-      cp -a "${item}" "${PY_STAGE}/usr/lib/python3.12/site-packages/"
+      cp -a "${item}" "${PY_STAGE}/usr/lib/python${PY_MM}/site-packages/"
     fi
   done
   # Ensure SSL/zlib/expat deps of python lib-dynload extensions exist.

@@ -67,6 +67,8 @@ pub enum Errno {
     EPIPE = 32,
     /// Numerical result out of range.
     ERANGE = 34,
+    /// Resource deadlock would occur.
+    EDEADLK = 35,
     /// File name too long.
     ENAMETOOLONG = 36,
     /// No locks available.

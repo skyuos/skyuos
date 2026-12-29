@@ -361,6 +361,36 @@ impl Scheduler {
         self.tasks.get_mut(&tid)
     }
 
+    /// Promotes a live task's scheduler key from `old_tid` to `new_tid` (used when a non-leader
+    /// thread executes `execve` and assumes the thread group's `tgid` as its TID).
+    pub fn promote_task_id(&mut self, old_tid: TaskId, new_tid: TaskId, new_task: Task) {
+        if old_tid == new_tid {
+            self.tasks.insert(new_tid, new_task);
+            return;
+        }
+        self.tasks.remove(&old_tid);
+        self.tasks.insert(new_tid, new_task);
+        if self.current == Some(old_tid) {
+            self.current = Some(new_tid);
+        }
+        if self.in_run_queue.remove(&old_tid) {
+            self.in_run_queue.insert(new_tid);
+            for slot in &mut self.run_queue {
+                if *slot == old_tid {
+                    *slot = new_tid;
+                }
+            }
+        }
+        if let Some(dl) = self.sleep_deadlines.remove(&old_tid) {
+            self.sleep_queue.remove(&(dl, old_tid));
+            self.sleep_queue.insert((dl, new_tid));
+            self.sleep_deadlines.insert(new_tid, dl);
+        }
+        if let Some(meta) = self.sleep_meta.remove(&old_tid) {
+            self.sleep_meta.insert(new_tid, meta);
+        }
+    }
+
     /// Registers a new task in the scheduler.
     ///
     /// Returns [`Errno::EEXIST`] if `task.tid` is already present. Runnable tasks are appended
