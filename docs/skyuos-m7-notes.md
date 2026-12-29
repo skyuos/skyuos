@@ -481,3 +481,16 @@ _Pending._
     - Incremental (`8,192 B`): pause `0.067` / `0.428 ms`, mock S3 `5.499` / `6.246 ms`, `pin_tick_mock` `0.006` / `0.007 ms`, `enqueue_tick_confirm_mock` `0.010` / `0.012 ms`.
     - 64-agent batched `PinRoots` (tick-only): `pin_tick_mock` `0.070` / `0.166 ms` (`pinned=64`).
 - Verification (`CARGO_BUILD_JOBS=2`): `git diff origin/main -- Cargo.toml Cargo.lock` empty, `check-unsafe.py`, `cargo fmt --all -- --check`, `clippy -D warnings` on `partition0-io` & `linux-abi`, debug tests (`partition0-io::it09a_benchmarks` `4/4`, `linux-abi::it09a_workload_benchmarks` `5/5`), `taskset -c 0` on `it09a_row5_volume_crypto_1_vs_2_workers` (`0.80s`), and `./scripts/run-benchmarks-it09a.sh` (exit `0`).
+
+### IT09a gVisor Comparison (`gemini/IT09a-gvisor-comparison`)
+
+- Added architectural comparison §2.3 in `docs/skyuos-design.md`, reproducible native-CPU reference script `scripts/run-benchmarks-gvisor-ref.sh` (`1` warmup + `9` measured samples, identical static C binary, zero `Cargo.toml`/`Cargo.lock` or `unsafe` crate edits), §5 reference baseline in `docs/benchmarks-it09a.md` (explicitly caveated as NOT apples-to-apples against `frame-mock` or QEMU TCG because `/dev/kvm` is absent), and head-to-head KVM/SEV-SNP vs gVisor (`systrap` & `kvm`) scope in `IT09b-benchmarks-snp` (`docs/skyuos-task-pr-plan.md`).
+- Measured on devbox (`2026-12-29T08:29:07Z`, `runsc version 0.0~20230807.0`, `--rootless --platform=systrap --ignore-cgroups --network=none`, quoted `RUNSC_FLAGS` array, `WARMUP`/`SAMPLES` validation, `WARMUP=0`-safe checksums, isolated `t0..t1` windows excluding setup/handshake/FNV hashing):
+  - Cold startup (`/probe noop`): `1.430` vs `193.699 ms` (`135.47×`)
+  - Pure compute (`4.00 MiB` FNV-1a + JSON, `check=11936001056595729408`): `8.342` vs `11.565 ms` (`1.39×`, shared vCPU jitter)
+  - Tight syscall (`100,000 × getpid`): `888.6` vs `5,653.1 ns/call` (`6.36×`)
+  - `fork`/`exec` storm (`64` sequential): `100.251` vs `1,213.674 ms` (`12.11×`)
+  - `4 KiB` write + `fsync` (`256` blocks, `1.00 MiB`): `1,436.824` vs `1,568.930 ms` (`1.09×`)
+  - Loopback TCP (`4.00 MiB`, post-handshake, `check=16243840396510241573`): `6.048` vs `11.640 ms` (`1.92×`)
+  - Idle RSS: Sentry `28.75 MiB` (`29,444 KiB`) + Gofer `20.33 MiB` (`20,816 KiB`) = **`49.08 MiB`** (`50,260 KiB`)
+- Verification: `git diff origin/main -- Cargo.toml Cargo.lock` empty, `bash -n scripts/run-benchmarks-gvisor-ref.sh`, `SKYUOS_GVISOR_WARMUP=0 SKYUOS_GVISOR_SAMPLES=1 ./scripts/run-benchmarks-gvisor-ref.sh` (exit `0`), `./scripts/run-benchmarks-gvisor-ref.sh` (exit `0`), `python3 scripts/check-unsafe.py`, `cargo fmt --all -- --check`.

@@ -27,6 +27,7 @@ All **measured** timings below were collected directly by `./scripts/run-benchma
 - Physical Ring-0 `SYSCALL` / `INVPCID` transition latency.
 - Hardware AVX-512F + `VAES` throughput (`p0-vaes` falls back to constant-time algebraic `GF(2^8)` `ScalarFallback` on this Xeon; per reviewer FYI on a VAES-capable host, `p0-vaes` currently reaches `~855 MiB/s`/core vs the §7.2 target of `3–3.5 GB/s`/core — tracked for `IT09b` verification/tuning).
 - Hardware NIC TSO offload vs software segmentation throughput.
+- Head-to-head **KVM and SEV-SNP** comparison against **gVisor (`runsc` `--platform=systrap` and `--platform=kvm`)** on the same 16-core / 64 GiB host (see §5 for the devbox native-CPU reference baseline).
 
 ## 2. §7.3 64-Agent Reference Layout Verification
 
@@ -154,12 +155,45 @@ Both the `64 KiB` full payload and the `8 KiB` incremental delta are incompressi
 | Incremental (`8,192 B` incompressible delta) | `0.067` / `0.428 ms` | `5.499` / `6.246 ms` | **`0.006` / `0.007 ms`** | `0.010` / `0.012 ms` |
 | 64-agent batched `PinRoots` (`pinned = 64`) | — | — | **`0.070` / `0.166 ms`** | — *(tick-only synthetic batch)* |
 
-## 5. Reproducing
+## 5. Reference Comparison vs gVisor (`runsc --platform=systrap`)
+
+> [!WARNING]
+> **Native-CPU reference baseline — NOT apples-to-apples against `frame-mock` or QEMU TCG.**
+> Because this devbox lacks `/dev/kvm`, gVisor's `systrap` platform executes natively on the host CPU, whereas SkyuOS can only run in-process `frame-mock` microbenchmarks (Sections 2–4) or software-emulated QEMU TCG (`LX32`). Do **not** compare absolute millisecond timings in this section directly against Sections 3–4. True apples-to-apples head-to-head KVM and SEV-SNP comparisons against gVisor (`--platform=systrap` and `--platform=kvm`) on the same 16-core / 64 GiB hardware are tracked in `IT09b-benchmarks-snp` (`docs/skyuos-task-pr-plan.md`).
+
+Measured on `2026-12-29T08:29:07Z` via `./scripts/run-benchmarks-gvisor-ref.sh` executing an identical static C binary (`gcc -O2 -static`) on Native Linux and rootless gVisor (`1` warmup + `9` measured samples; latency reported as `median / p95` worst-case high, throughput as `median / min` worst-case low; `t0..t1` tightly wraps each timed workload excluding buffer init, `open`/`unlink`, TCP handshake, and payload FNV-1a verification):
+
+- **Environment:** `Linux 6.18.65 x86_64`, `Intel(R) Xeon(R) CPU @ 2.30GHz` (`4` vCPUs, `15Gi` RAM, `/dev/kvm` absent)
+- **Runtime:** `runsc version 0.0~20230807.0` (`spec: 1.1.0`, Ubuntu 24.04 package)
+- **Flags:** `--rootless --platform=systrap --ignore-cgroups --network=none`
+- **Branch:** `gemini/IT09a-gvisor-comparison`
+
+| Workload | Native Linux (`med` / `p95`) | gVisor `systrap` (`med` / `p95`) | Ratio (`gVisor / Native`) | Checksum / Note |
+| :--- | :--- | :--- | :--- | :--- |
+| **Cold startup / spawn** (`/probe noop`) | `1.430` / `1.591 ms` | `193.699` / `221.220 ms` | **`135.47×`** | fresh `runsc run` vs direct exec |
+| **Row 1 equiv: Pure userspace compute** (`4.00 MiB` FNV-1a + JSON) | `8.342` / `10.060 ms` (`479.5` / `397.6 MiB/s`) | `11.565` / `16.271 ms` (`345.9` / `245.8 MiB/s`) | **`1.39×`** | `check=11936001056595729408` match |
+| **Tight syscall latency** (`100,000 × getpid`) | `888.6` / `985.1 ns/call` | `5,653.1` / `6,612.6 ns/call` | **`6.36×`** | raw `syscall(SYS_getpid)` |
+| **Row 3 equiv: `fork`/`exec` storm** (`64` sequential) | `100.251` / `109.501 ms` (`1,566.4 µs/spawn`) | `1,213.674` / `1,251.700 ms` (`18,963.7 µs/spawn`) | **`12.11×`** | `64/64` exit `0` |
+| **Row 4 equiv: `4 KiB` write + `fsync`** (`256` blocks, `1.00 MiB`) | `1,436.824` / `5,220.123 ms` (`0.70` / `0.19 MiB/s`) | `1,568.930` / `1,703.081 ms` (`0.64` / `0.59 MiB/s`) | **`1.09×`** | `1,048,576 B` verified |
+| **Row 6 equiv: Loopback TCP** (`4.00 MiB`, `127.0.0.1`) | `6.048` / `12.972 ms` (`661.4` / `308.4 MiB/s`) | `11.640` / `14.970 ms` (`343.6` / `267.2 MiB/s`) | **`1.92×`** | `check=16243840396510241573` match |
+
+- **Idle per-sandbox RSS (measured via `/proc/<pid>/status` `VmRSS`):** Sentry (`runsc-sandbox`) `28.75 MiB` (`29,444 KiB`) + Gofer (`runsc-gofer`) `20.33 MiB` (`20,816 KiB`) = **`49.08 MiB`** (`50,260 KiB`). Note that Gofer omits the container ID from `argv`, so `scripts/run-benchmarks-gvisor-ref.sh` matches both processes by the sandbox's unique `--root=<state_dir>`.
+
+**Architectural reading against SkyuOS §7.2 targets** *(see `docs/skyuos-design.md` §2.3 for the full trade-off matrix):*
+- **Compute (Row 1):** Pure userspace loops issue zero syscalls; the `1.39×` median (`11.565` vs `8.342 ms`) reflects shared cloud vCPU scheduling jitter rather than `systrap` interception (an earlier capture on the same binary measured `0.97×`). Under confidential computing, both gVisor-in-CVM and SkyuOS pay hardware SEV-SNP/TDX memory-encryption latency on LLC misses (`~3%–10%` target).
+- **Syscall & `fork`/`exec` storms (Row 3):** `systrap` adds `6.36×` per raw `getpid()` (`~4.8 µs` delta) and `12.11×` on sequential `fork`/`exec` (`~19.0 ms/spawn`). SkyuOS's target (`~9%–18%` overhead) relies on ~80-cycle `LSTAR` bounces plus `HvCall::MmuBatch` and 16-page fault-around (`42.67×` fewer hypercalls in Row 3 dense sequential microbenchmark) — to be tested head-to-head on KVM in `IT09b`.
+- **Sequential `fsync` (Row 4):** Underlying disk flush latency dominates (`~5.6 ms/fsync` median native, with a `5.22 s` native `p95` spike from shared storage contention), so Gofer adds only `~0.5 ms/fsync` (`1.09×`) on a single sandbox. SkyuOS targets multi-agent throughput by coalescing concurrent agent flushes via `Partition 0` group-commit (`32.00×` flush coalescing in Row 4 microbenchmark) while also adding `XTS-AES-256` encryption and `BLAKE3` checks.
+- **TCP throughput (Row 6):** Post-handshake `4.00 MiB` loopback TCP (excluding `fork`, handshake, and payload FNV-1a verification) shows `1.92×` median overhead (`343.6` vs `661.4 MiB/s`) for gVisor's Go `netstack`. SkyuOS targets `~8%–15%` overhead via 64 KiB L3 TCP GSO/GRO super-frames (`22.83×` fewer upstream frames with `HOST_TSO4` in Row 6).
+- **Memory & cold start:** gVisor's `49.08 MiB` idle Sentry+Gofer RSS (dynamic Go runtime + shared host page cache) and `193.7 ms` cold `runsc run` spawn contrast with SkyuOS's static `32 MiB` fixed kernel+DMA budget and `~2–10 ms` target clone into pre-validated HPA slots (§2.1, §7.3). Newer gVisor releases (2024–2026) include `directfs`, `systrap` optimizations, and checkpoint/restore improvements not present in Ubuntu 24.04's `20230807` package, which `IT09b` should re-measure on a current release.
+
+## 6. Reproducing
 
 ```bash
 ./scripts/run-benchmarks-it09a.sh
 # Optional: re-run live QEMU TCG build suite (slow without /dev/kvm)
 ./scripts/run-benchmarks-it09a.sh --with-qemu-lx32
+# Optional: native Linux vs gVisor (runsc systrap) reference baseline
+./scripts/run-benchmarks-gvisor-ref.sh
 ```
 
 Default fast debug-mode CI checks (`1` warmup + `3` repeats; safe under `taskset -c 0`):
