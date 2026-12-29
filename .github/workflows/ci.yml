@@ -53,6 +53,7 @@ jobs:
           cargo test -p ostd-hv --features test-util
           cargo test --locked -p snapfs-tools --features fixture
           python3 -m unittest tests/lx31c-musl/test_stage_alpine_musl.py
+          python3 -m unittest tests/lx31b-runtime/test_copy_python_stdlib.py
 
       - name: Check unsafe boundary
         run: python3 scripts/check-unsafe.py --self-test && python3 scripts/check-unsafe.py

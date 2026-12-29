@@ -1604,4 +1604,38 @@ mod tests {
         assert_eq!(p.packet_count(), 16);
         assert!(p.is_full());
     }
+
+    #[test]
+    fn o_direct_pipe_multi_packet_write_stops_at_packet_cap() {
+        let mut p = Pipe::with_capacity(
+            DEFAULT_PIPE_CAPACITY,
+            WaitQueueId::new(1),
+            WaitQueueId::new(2),
+            true,
+        )
+        .unwrap();
+        assert_eq!(p.max_packets(), 16);
+        for _ in 0..15 {
+            assert_eq!(p.write(&[0x11]), Ok(1));
+        }
+        assert_eq!(p.packet_count(), 15);
+        assert!(!p.is_full());
+
+        let payload = alloc::vec![0xABu8; 2 * PIPE_BUF];
+        assert_eq!(p.write(&payload), Ok(PIPE_BUF));
+        assert_eq!(p.packet_count(), 16);
+        assert!(p.is_full());
+        assert!(!p.write_readiness().contains(PollEvents::WRITABLE));
+        assert_eq!(p.write(&[0xCD]), Err(PipeWriteError::again()));
+
+        let mut single = [0u8; 4];
+        for _ in 0..15 {
+            assert_eq!(p.read(&mut single), Ok(1));
+            assert_eq!(single[0], 0x11);
+        }
+        let mut pkt = alloc::vec![0u8; PIPE_BUF];
+        assert_eq!(p.read(&mut pkt), Ok(PIPE_BUF));
+        assert!(pkt.iter().all(|&b| b == 0xAB));
+        assert_eq!(p.packet_count(), 0);
+    }
 }

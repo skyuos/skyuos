@@ -14,11 +14,14 @@
 #include <linux/futex.h>
 
 static volatile sig_atomic_t got_sig = 0;
+static volatile sig_atomic_t got_si_code = 0;
 
 static void sigusr1_handler(int sig, siginfo_t *info, void *uctx) {
     (void)sig;
-    (void)info;
     ucontext_t *uc = (ucontext_t *)uctx;
+    if (info) {
+        got_si_code = info->si_code;
+    }
     /* Clobber xmm0..xmm7 and MXCSR inside handler to prove rt_sigreturn restores them. */
     uint8_t zeros[16];
     memset(zeros, 0xAA, sizeof(zeros));
@@ -182,10 +185,47 @@ static int test_shared_anon_futex_fork(void) {
     return 0;
 }
 
+static int test_tkill_raise(void) {
+    got_sig = 0;
+    got_si_code = 0;
+    if (syscall(SYS_tkill, (long)syscall(SYS_gettid), SIGUSR1) != 0) {
+        perror("tkill SIGUSR1");
+        return 1;
+    }
+    if (got_sig != 2 || got_si_code != SI_TKILL) {
+        fprintf(
+            stderr,
+            "FAIL: tkill SIGUSR1 got_sig=%d got_si_code=%d (expected 2, %d)\n",
+            (int)got_sig,
+            (int)got_si_code,
+            SI_TKILL
+        );
+        return 1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork for tkill SIGABRT");
+        return 1;
+    }
+    if (pid == 0) {
+        signal(SIGABRT, SIG_DFL);
+        syscall(SYS_tkill, (long)syscall(SYS_gettid), SIGABRT);
+        _exit(99);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid || !WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT) {
+        fprintf(stderr, "FAIL: tkill SIGABRT child status=0x%x\n", status);
+        return 1;
+    }
+    puts("lx31c-probe: tkill raise/abort OK");
+    return 0;
+}
+
 int main(void) {
     if (test_fpstate_signal_roundtrip() != 0) return 1;
     if (test_timerfd() != 0) return 1;
     if (test_shared_anon_futex_fork() != 0) return 1;
+    if (test_tkill_raise() != 0) return 1;
     puts("LX31C_FPSTATE_PROBE_OK");
     return 0;
 }

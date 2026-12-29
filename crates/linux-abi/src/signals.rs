@@ -1,5 +1,5 @@
-//! Linux x86-64 signals: `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `kill`, `tgkill`,
-//! and user-stack signal frame delivery (design §5).
+//! Linux x86-64 signals: `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `kill`, `tkill`,
+//! `tgkill`, and user-stack signal frame delivery (design §5).
 //!
 //! Enforces:
 //! - Strictly `#![no_std]` and `#![forbid(unsafe_code)]`; all ABI structs use explicit LE codecs.
@@ -1568,17 +1568,22 @@ fn apply_job_control_side_effects(
             }
         }
         if let Some(stopped_tids) = signals.stopped_groups.remove(&tgid) {
+            let mut resumed_set = BTreeSet::new();
             for tid in stopped_tids {
                 if let Some(task) = procs.task_mut(tid) {
                     if task.state == TaskState::Blocked {
                         task.state = TaskState::Runnable;
-                        push_unique(&mut outcome.wake_tids, tid);
+                        push_unique(&mut outcome.resumed_tids, tid);
+                        resumed_set.insert(tid);
                     }
                 }
             }
             // Also wake parked siblings (not in `stopped_groups`) that accumulated a deliverable
             // signal while the group was stopped, avoiding a lost wakeup after SIGCONT.
             for &tid in &tids {
+                if resumed_set.contains(&tid) {
+                    continue;
+                }
                 if let Some(rec) = procs.process(tid) {
                     if !rec.task.is_terminal() {
                         let blocked = SigSet::from_raw(rec.sigmask).with_blockable();
@@ -1612,6 +1617,7 @@ fn apply_job_control_side_effects(
                 if let Some(task) = procs.task_mut(tid) {
                     if task.state == TaskState::Blocked {
                         task.state = TaskState::Runnable;
+                        push_unique(&mut outcome.resumed_tids, tid);
                     }
                 }
                 push_unique(&mut outcome.wake_tids, tid);
@@ -1648,6 +1654,10 @@ fn apply_job_control_side_effects(
 pub struct SignalSendOutcome {
     /// Number of target thread groups (or tasks for `tgkill`/`send_signal_task`) signaled.
     pub delivered: usize,
+    /// Non-terminal thread IDs resumed from a job-control stop (`SIGCONT` / `SIGKILL` on a
+    /// stopped group); callers must re-enqueue these unconditionally regardless of `sigmask`
+    /// and without injecting `-EINTR` or disturbing unrelated waiters.
+    pub resumed_tids: Vec<TaskId>,
     /// Non-terminal thread IDs to wake from the scheduler or interruptible waits.
     pub wake_tids: Vec<TaskId>,
     /// Parent `(parent_tgid, SIGCHLD)` notifications emitted (e.g., `CLD_CONTINUED`).
@@ -2371,6 +2381,105 @@ pub fn kill_with_outcome(
     Ok(outcome)
 }
 
+fn send_thread_signal_with_outcome(
+    procs: &mut ProcessTable,
+    signals: &mut SignalTable,
+    caller_tid: TaskId,
+    expected_tgid: Option<TaskId>,
+    tid: i32,
+    sig: i32,
+) -> Result<SignalSendOutcome, Errno> {
+    if tid <= 0 || sig < 0 || sig > MAX_SIGNAL as i32 {
+        return Err(Errno::EINVAL);
+    }
+    let caller = procs.process(caller_tid).ok_or(Errno::ESRCH)?;
+    let caller_tgid = caller.task.tgid;
+    let caller_creds = caller.creds;
+
+    let target_tid = TaskId::new(tid as u32).ok_or(Errno::EINVAL)?;
+
+    let (target_tgid, target_creds, target_sighand, target_blocked) = {
+        let target = procs.process(target_tid).ok_or(Errno::ESRCH)?;
+        let target_tgid = target.task.tgid;
+        if let Some(req_tgid) = expected_tgid {
+            if target_tgid != req_tgid {
+                return Err(Errno::ESRCH);
+            }
+        }
+        if target.task.is_terminal() {
+            return Err(Errno::ESRCH);
+        }
+        (
+            target_tgid,
+            target.creds,
+            target.sighand,
+            SigSet::from_raw(target.sigmask),
+        )
+    };
+
+    if !can_signal(caller_creds, target_creds) {
+        return Err(Errno::EPERM);
+    }
+
+    let sig_u32 = sig as u32;
+    let mut outcome = SignalSendOutcome::default();
+    if sig_u32 == 0 {
+        outcome.delivered = 1;
+        return Ok(outcome);
+    }
+
+    let action = signals.action(target_sighand, sig_u32)?;
+    // Protect PID 1 (init) from uncaught default-action signals sent via tkill/tgkill.
+    if target_tgid == init_pid() && !action.is_caught() {
+        outcome.delivered = 1;
+        return Ok(outcome);
+    }
+
+    apply_job_control_side_effects(procs, signals, target_tgid, sig_u32, &mut outcome);
+    if is_signal_effectively_ignored(sig_u32, action) && !target_blocked.contains(sig_u32) {
+        sync_group_pending_masks(procs, signals, target_tgid);
+        outcome.delivered = 1;
+        return Ok(outcome);
+    }
+
+    let info = SigInfo::for_tgkill(sig_u32, caller_tgid, caller_creds.uid);
+    signals.enqueue_task(target_tid, sig_u32, info)?;
+    sync_group_pending_masks(procs, signals, target_tgid);
+    let stopped = signals.is_group_stopped(target_tgid);
+    if should_wake_for_signal(sig_u32, target_blocked, action, stopped)
+        && (sig_u32 == SIGKILL || !outcome.resumed_tids.contains(&target_tid))
+    {
+        push_unique(&mut outcome.wake_tids, target_tid);
+    }
+    outcome.delivered = 1;
+    Ok(outcome)
+}
+
+/// Sends a thread-directed signal (`tkill`, syscall 200).
+///
+/// Validates `tid > 0`, `0 <= sig <= 64`, checks credentials, supports `sig == 0` liveness
+/// probing, and protects PID 1 from uncaught default-action signals.
+pub fn tkill(
+    procs: &mut ProcessTable,
+    signals: &mut SignalTable,
+    caller_tid: TaskId,
+    tid: i32,
+    sig: i32,
+) -> Result<u64, Errno> {
+    tkill_with_outcome(procs, signals, caller_tid, tid, sig).map(|_| 0)
+}
+
+/// Sends a thread-directed signal (`tkill`, syscall 200) and returns the [`SignalSendOutcome`].
+pub fn tkill_with_outcome(
+    procs: &mut ProcessTable,
+    signals: &mut SignalTable,
+    caller_tid: TaskId,
+    tid: i32,
+    sig: i32,
+) -> Result<SignalSendOutcome, Errno> {
+    send_thread_signal_with_outcome(procs, signals, caller_tid, None, tid, sig)
+}
+
 /// Sends a thread-directed signal (`tgkill`, syscall 234).
 ///
 /// Validates `tgid > 0`, `tid > 0`, `0 <= sig <= 64`, verifies `tid` belongs to `tgid`
@@ -2395,62 +2504,11 @@ pub fn tgkill_with_outcome(
     tid: i32,
     sig: i32,
 ) -> Result<SignalSendOutcome, Errno> {
-    if tgid <= 0 || tid <= 0 || sig < 0 || sig > MAX_SIGNAL as i32 {
+    if tgid <= 0 {
         return Err(Errno::EINVAL);
     }
-    let caller = procs.process(caller_tid).ok_or(Errno::ESRCH)?;
-    let caller_tgid = caller.task.tgid;
-    let caller_creds = caller.creds;
-
     let target_tgid = TaskId::new(tgid as u32).ok_or(Errno::EINVAL)?;
-    let target_tid = TaskId::new(tid as u32).ok_or(Errno::EINVAL)?;
-
-    let (target_creds, target_sighand, target_blocked) = {
-        let target = procs.process(target_tid).ok_or(Errno::ESRCH)?;
-        if target.task.tgid != target_tgid || target.task.is_terminal() {
-            return Err(Errno::ESRCH);
-        }
-        (
-            target.creds,
-            target.sighand,
-            SigSet::from_raw(target.sigmask),
-        )
-    };
-
-    if !can_signal(caller_creds, target_creds) {
-        return Err(Errno::EPERM);
-    }
-
-    let sig_u32 = sig as u32;
-    let mut outcome = SignalSendOutcome::default();
-    if sig_u32 == 0 {
-        outcome.delivered = 1;
-        return Ok(outcome);
-    }
-
-    let action = signals.action(target_sighand, sig_u32)?;
-    // Protect PID 1 (init) from uncaught default-action signals sent via tgkill.
-    if target_tgid == init_pid() && !action.is_caught() {
-        outcome.delivered = 1;
-        return Ok(outcome);
-    }
-
-    apply_job_control_side_effects(procs, signals, target_tgid, sig_u32, &mut outcome);
-    if is_signal_effectively_ignored(sig_u32, action) && !target_blocked.contains(sig_u32) {
-        sync_group_pending_masks(procs, signals, target_tgid);
-        outcome.delivered = 1;
-        return Ok(outcome);
-    }
-
-    let info = SigInfo::for_tgkill(sig_u32, caller_tgid, caller_creds.uid);
-    signals.enqueue_task(target_tid, sig_u32, info)?;
-    sync_group_pending_masks(procs, signals, target_tgid);
-    let stopped = signals.is_group_stopped(target_tgid);
-    if should_wake_for_signal(sig_u32, target_blocked, action, stopped) {
-        push_unique(&mut outcome.wake_tids, target_tid);
-    }
-    outcome.delivered = 1;
-    Ok(outcome)
+    send_thread_signal_with_outcome(procs, signals, caller_tid, Some(target_tgid), tid, sig)
 }
 
 /// Kernel-originated thread-group signal sender (for `LX30`: `SIGCHLD`, `SIGALRM`, etc.).
@@ -2541,7 +2599,9 @@ pub fn send_signal_task(
     signals.enqueue_task(tid, sig, info)?;
     sync_group_pending_masks(procs, signals, tgid);
     let stopped = signals.is_group_stopped(tgid);
-    if should_wake_for_signal(sig, blocked, action, stopped) {
+    if should_wake_for_signal(sig, blocked, action, stopped)
+        && (sig == SIGKILL || !outcome.resumed_tids.contains(&tid))
+    {
         push_unique(&mut outcome.wake_tids, tid);
     }
     outcome.delivered = 1;
@@ -2648,6 +2708,9 @@ fn record_unmasked_group_wakes(
         return;
     };
     for &tid in &tg.threads {
+        if sig != SIGKILL && outcome.resumed_tids.contains(&tid) {
+            continue;
+        }
         if let Some(rec) = procs.process(tid) {
             if !rec.task.is_terminal()
                 && (is_uncatchable_signal(sig) || !SigSet::from_raw(rec.sigmask).contains(sig))
@@ -4327,6 +4390,129 @@ mod tests {
     }
 
     #[test]
+    fn tkill_validates_args_permissions_pid1_and_delivers_to_target_thread() {
+        let mut env = TestEnv::new();
+        let root = Credentials::default();
+        let user_a = Credentials {
+            uid: 1000,
+            euid: 1000,
+            gid: 1000,
+            egid: 1000,
+        };
+        let user_b = Credentials {
+            uid: 2000,
+            euid: 2000,
+            gid: 2000,
+            egid: 2000,
+        };
+        let p1 = env.add_process(1, 1, 1, root);
+        let p2 = env.add_process(2, 1, 2, user_b);
+        let p3 = env.add_process(3, 1, 3, user_a);
+        let t1 = env
+            .procs
+            .clone3(
+                env.frame.user_space_mut(),
+                &mut env.alloc,
+                p2,
+                &crate::process::CloneArgs::thread(0, 0, 0),
+            )
+            .unwrap();
+
+        // Invalid tid / sig -> EINVAL.
+        assert_eq!(
+            tkill(&mut env.procs, &mut env.signals, p1, 0, SIGUSR1 as i32),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            tkill(&mut env.procs, &mut env.signals, p1, -1, SIGUSR1 as i32),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            tkill(&mut env.procs, &mut env.signals, p1, t1.get() as i32, -1),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            tkill(&mut env.procs, &mut env.signals, p1, t1.get() as i32, 65),
+            Err(Errno::EINVAL)
+        );
+
+        // Non-existent tid -> ESRCH.
+        assert_eq!(
+            tkill(&mut env.procs, &mut env.signals, p1, 9999, SIGUSR1 as i32),
+            Err(Errno::ESRCH)
+        );
+
+        // Non-root UID mismatch -> EPERM.
+        assert_eq!(
+            tkill(
+                &mut env.procs,
+                &mut env.signals,
+                p3,
+                t1.get() as i32,
+                SIGUSR1 as i32
+            ),
+            Err(Errno::EPERM)
+        );
+
+        // sig == 0 liveness probe succeeds without queueing.
+        assert_eq!(
+            tkill(&mut env.procs, &mut env.signals, p1, t1.get() as i32, 0),
+            Ok(0)
+        );
+        assert!(!env.signals.pending_mask(t1, p2).contains(SIGUSR1));
+
+        // PID 1 is protected from uncaught default-action signals via tkill.
+        assert_eq!(
+            tkill(
+                &mut env.procs,
+                &mut env.signals,
+                p1,
+                p1.get() as i32,
+                SIGUSR1 as i32
+            ),
+            Ok(0)
+        );
+        assert!(!env.signals.pending_mask(p1, p1).contains(SIGUSR1));
+
+        // Terminal/zombie task -> ESRCH.
+        let p4 = env.add_process(5, 1, 5, root);
+        env.procs.process_mut(p4).unwrap().task.state = crate::task::TaskState::Exited(0);
+        assert_eq!(
+            tkill(
+                &mut env.procs,
+                &mut env.signals,
+                p1,
+                p4.get() as i32,
+                SIGUSR1 as i32
+            ),
+            Err(Errno::ESRCH)
+        );
+
+        // Real tkill delivers only to thread t1 (not leader p2) with SI_TKILL and wake_tids.
+        let out = tkill_with_outcome(
+            &mut env.procs,
+            &mut env.signals,
+            p1,
+            t1.get() as i32,
+            SIGUSR1 as i32,
+        )
+        .unwrap();
+        assert_eq!(out.delivered, 1);
+        assert!(out.wake_tids.contains(&t1));
+        assert!(env.signals.pending_mask(t1, p2).contains(SIGUSR1));
+        assert!(!env.signals.pending_mask(p2, p2).contains(SIGUSR1));
+        let queued = env
+            .signals
+            .pending_by_task
+            .get_mut(&t1)
+            .unwrap()
+            .take_signal(SIGUSR1)
+            .unwrap();
+        assert_eq!(queued.info.si_code, SI_TKILL);
+        assert_eq!(queued.info.si_pid, p1.get() as i32);
+    }
+
+    #[test]
     fn rt_signals_fifo_ordering_priority_and_bounded_cap() {
         let mut q = PendingSignals::new(3);
         let pid = TaskId::new(42).unwrap();
@@ -4468,8 +4654,9 @@ mod tests {
             env.procs.task(blocked_sib).unwrap().state,
             TaskState::Blocked
         );
-        assert!(cont_out.wake_tids.contains(&child));
-        assert!(!cont_out.wake_tids.contains(&blocked_sib));
+        assert!(cont_out.resumed_tids.contains(&child));
+        assert!(!cont_out.resumed_tids.contains(&blocked_sib));
+        assert!(cont_out.wake_tids.is_empty());
         assert_eq!(
             cont_out.parent_notifications,
             alloc::vec![(parent, SIGCHLD)]
@@ -4490,6 +4677,7 @@ mod tests {
             SIGCONT as i32,
         )
         .unwrap();
+        assert!(tg_cont_out.resumed_tids.is_empty());
         assert!(tg_cont_out.wake_tids.is_empty());
 
         // With SA_NOCLDSTOP, stop/continue suppress parent notification.
@@ -4545,6 +4733,7 @@ mod tests {
         .unwrap();
         assert!(!env.signals.is_group_stopped(child));
         assert_eq!(env.procs.task(child).unwrap().state, TaskState::Runnable);
+        assert!(kill_out.resumed_tids.contains(&child));
         assert!(kill_out.wake_tids.contains(&child));
         let term = deliver_pending_signal(
             &mut env.frame,
@@ -5330,8 +5519,9 @@ mod tests {
             SIGCONT as i32,
         )
         .unwrap();
-        assert!(cont_out.wake_tids.contains(&child));
-        assert!(cont_out.wake_tids.contains(&sib));
+        assert!(cont_out.resumed_tids.contains(&child));
+        assert!(cont_out.resumed_tids.contains(&sib));
+        assert!(cont_out.wake_tids.is_empty());
         let q_cont = env
             .signals
             .dequeue_for_task(parent, parent, SigSet::EMPTY)
@@ -5562,7 +5752,9 @@ mod tests {
             SIGCONT as i32,
         )
         .unwrap();
-        assert!(cont_out.wake_tids.contains(&child));
+        assert!(cont_out.resumed_tids.contains(&child));
+        assert!(!cont_out.resumed_tids.contains(&sib));
+        assert!(!cont_out.wake_tids.contains(&child));
         assert!(cont_out.wake_tids.contains(&sib));
         // Clear pending SIGUSR1 so we can also test group-directed SIGTERM while child blocks it.
         env.signals.pending_by_task.remove(&sib);
@@ -5605,7 +5797,9 @@ mod tests {
             SIGCONT as i32,
         )
         .unwrap();
-        assert!(cont_out2.wake_tids.contains(&child));
+        assert!(cont_out2.resumed_tids.contains(&child));
+        assert!(!cont_out2.resumed_tids.contains(&sib));
+        assert!(!cont_out2.wake_tids.contains(&child));
         assert!(cont_out2.wake_tids.contains(&sib));
 
         // 4. PID 1 stopped via kernel sender can still be continued via send_signal_group.
@@ -5636,7 +5830,8 @@ mod tests {
         )
         .unwrap();
         assert!(!env.signals.is_group_stopped(init));
-        assert!(init_cont.wake_tids.contains(&init));
+        assert!(init_cont.resumed_tids.contains(&init));
+        assert!(init_cont.wake_tids.is_empty());
         assert_eq!(env.procs.task(init).unwrap().state, TaskState::Runnable);
     }
 
@@ -6003,5 +6198,73 @@ mod tests {
         );
         assert_eq!(env.procs.task(init).unwrap().regs, regs_before);
         assert_eq!(env.procs.sigmask(init).unwrap(), handler_mask);
+    }
+
+    #[test]
+    fn masked_sigcont_populates_resumed_tids_without_wake_tids() {
+        let mut env = TestEnv::new();
+        let root = Credentials::default();
+        let parent = env.add_process(1, 1, 1, root);
+        let child = env.add_process(2, 1, 2, root);
+
+        let mut t_args = crate::process::CloneArgs::fork();
+        t_args.flags = crate::process::CLONE_VM
+            | crate::process::CLONE_THREAD
+            | crate::process::CLONE_FILES
+            | crate::process::CLONE_SIGHAND;
+        t_args.exit_signal = 0;
+        let blocked_sib = env
+            .procs
+            .clone3(env.frame.user_space_mut(), &mut env.alloc, child, &t_args)
+            .unwrap();
+        env.procs.task_mut(blocked_sib).unwrap().state = TaskState::Blocked;
+
+        // Block SIGCONT on child before stopping it.
+        env.procs
+            .set_sigmask(child, SigSet::from_signal(SIGCONT).bits())
+            .unwrap();
+        tkill_with_outcome(
+            &mut env.procs,
+            &mut env.signals,
+            parent,
+            child.get() as i32,
+            SIGSTOP as i32,
+        )
+        .unwrap();
+        let stopped = deliver_pending_signal(
+            &mut env.frame,
+            &mut env.procs,
+            &mut env.signals,
+            child,
+            &mut env.alloc,
+            &mut NoopOfdRefHook,
+        )
+        .unwrap();
+        assert!(matches!(
+            stopped,
+            SignalDelivery::Stopped { sig: SIGSTOP, .. }
+        ));
+        assert!(env.signals.is_group_stopped(child));
+        assert_eq!(env.procs.task(child).unwrap().state, TaskState::Blocked);
+
+        // Sending masked SIGCONT must resume child via resumed_tids (not wake_tids),
+        // leave non-stopped blocked_sib Blocked, and keep SIGCONT pending.
+        let out = tkill_with_outcome(
+            &mut env.procs,
+            &mut env.signals,
+            parent,
+            child.get() as i32,
+            SIGCONT as i32,
+        )
+        .unwrap();
+        assert!(!env.signals.is_group_stopped(child));
+        assert_eq!(out.resumed_tids, alloc::vec![child]);
+        assert!(out.wake_tids.is_empty());
+        assert_eq!(env.procs.task(child).unwrap().state, TaskState::Runnable);
+        assert_eq!(
+            env.procs.task(blocked_sib).unwrap().state,
+            TaskState::Blocked
+        );
+        assert!(env.signals.pending_mask(child, child).contains(SIGCONT));
     }
 }

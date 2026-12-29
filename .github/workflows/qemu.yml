@@ -56,7 +56,8 @@ jobs:
 
   lx31-lx32-runtimes:
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    # Pin Ubuntu 24.04 LTS (glibc 2.39, Python 3.12, GCC 13) because LX31b/LX32 stage host glibc binaries.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
