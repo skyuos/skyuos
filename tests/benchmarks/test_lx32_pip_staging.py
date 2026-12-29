@@ -100,6 +100,15 @@ class Lx32PipStagingTests(unittest.TestCase):
             self.assertEqual(with_pp.returncode, 0, f"stderr={with_pp.stderr}")
             self.assertIn(os.path.realpath(stage), os.path.realpath(with_pp.stdout.split(" from ", 1)[1].strip()))
 
+    def test_run_qemu_lx32_uses_dynamic_sysroot_and_guards_python_312(self) -> None:
+        script_path = os.path.join(self.repo_root, "scripts", "run-qemu-lx32.sh")
+        with open(script_path, "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn('"/opt/rustup/"', src)
+        self.assertIn('copy_ldd_deps "${CARGO_BIN}" "${CARGO_STAGE}" "${SYSROOT}/"', src)
+        self.assertIn('copy_ldd_deps "${RUSTC_BIN}" "${CARGO_STAGE}" "${SYSROOT}/"', src)
+        self.assertIn('if [[ "${PY_MM}" != "3.12" ]]; then', src)
+
 
 if __name__ == "__main__":
     unittest.main()

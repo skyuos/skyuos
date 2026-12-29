@@ -42,8 +42,19 @@ jobs:
 
       - name: Install benchmark dependencies
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 gcc libc6-dev runsc
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 gcc libc6-dev ca-certificates curl gnupg
+          curl -fsSL https://gvisor.dev/archive.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" | sudo tee /etc/apt/sources.list.d/gvisor.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends runsc
+          RUNSC_VER="$(runsc --version | tr '\n' ' ')"
+          echo "Installed runsc: ${RUNSC_VER}"
+          if [[ -z "${RUNSC_VER}" || "${RUNSC_VER}" == *"0.0~"* ]]; then
+            echo "error: obsolete Ubuntu 24.04 runsc package installed (${RUNSC_VER})" >&2
+            exit 1
+          fi
 
       - name: Enable /dev/kvm via udev rule and record host info
         run: |
@@ -106,8 +117,10 @@ jobs:
         id: gvisor_systrap
         if: inputs.run_gvisor
         continue-on-error: true
+        timeout-minutes: 10
         env:
           GVISOR_SAMPLES: ${{ inputs.gvisor_samples }}
+          SKYUOS_GVISOR_CMD_TIMEOUT: "120"
         run: |
           set -euo pipefail
           SKYUOS_GVISOR_PLATFORM=systrap SKYUOS_GVISOR_SAMPLES="${GVISOR_SAMPLES}" \
@@ -117,8 +130,10 @@ jobs:
         id: gvisor_kvm
         if: inputs.run_gvisor
         continue-on-error: true
+        timeout-minutes: 10
         env:
           GVISOR_SAMPLES: ${{ inputs.gvisor_samples }}
+          SKYUOS_GVISOR_CMD_TIMEOUT: "120"
         run: |
           set -euo pipefail
           SKYUOS_GVISOR_PLATFORM=kvm SKYUOS_GVISOR_SAMPLES="${GVISOR_SAMPLES}" \

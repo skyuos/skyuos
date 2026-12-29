@@ -74,12 +74,103 @@ class GvisorRefReportTests(unittest.TestCase):
         )
         self.assertEqual(legacy.returncode, 0, f"stderr={legacy.stderr}")
         self.assertIn("Idle per-sandbox RSS: Sentry=`28.75 MiB`", legacy.stdout)
+        self.assertIn("PSS unavailable;", legacy.stdout)
         self.assertIn("double-counts shared pages", legacy.stdout)
 
     def test_render_report_rejects_checksum_mismatch(self) -> None:
         bad = render(self.script, "kvm", nat_compute_check="123", gv_compute_check="999")
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("checksum mismatch", bad.stderr)
+
+    def test_cmd_timeout_validation_and_help(self) -> None:
+        help_res = subprocess.run([self.script, "--help"], text=True, capture_output=True)
+        self.assertEqual(help_res.returncode, 0)
+        self.assertIn("SKYUOS_GVISOR_CMD_TIMEOUT", help_res.stdout)
+
+        for bad_val in ("0", "abc", "-5"):
+            env = dict(os.environ)
+            env["SKYUOS_GVISOR_CMD_TIMEOUT"] = bad_val
+            res = subprocess.run([self.script], env=env, text=True, capture_output=True)
+            self.assertEqual(res.returncode, 2, f"val={bad_val} stderr={res.stderr}")
+            self.assertIn("SKYUOS_GVISOR_CMD_TIMEOUT", res.stderr)
+
+    def test_measure_startup_quick_timeout_and_nonzero(self) -> None:
+        import statistics
+        import sys
+        import time
+
+        # Quick fixed-duration child: exit-driven wait must not add CPython's
+        # ~50 ms waitpid(WNOHANG) polling delay.
+        quick = subprocess.run(
+            [
+                self.script,
+                "--measure-startup",
+                "1",
+                "5",
+                "5",
+                "quick-test",
+                "--",
+                sys.executable,
+                "-c",
+                "import time; time.sleep(0.075)",
+            ],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(quick.returncode, 0, f"stderr={quick.stderr}")
+        vals_ms = [int(x) / 1e6 for x in quick.stdout.strip().split()]
+        self.assertEqual(len(vals_ms), 5)
+        med_ms = statistics.median(vals_ms)
+        # Spawn + 75 ms sleep without polling inflation stays close to ~85-95 ms;
+        # CPython's subprocess.run(..., timeout=...) inflates a 75 ms sleeper to ~114 ms+.
+        self.assertLess(
+            med_ms,
+            108.0,
+            f"median {med_ms:.2f} ms appears inflated by polling wait: {vals_ms}",
+        )
+
+        # Stalled child: must kill/reap on deadline and exit 124 promptly.
+        t0 = time.monotonic()
+        stalled = subprocess.run(
+            [
+                self.script,
+                "--measure-startup",
+                "0",
+                "1",
+                "0.15",
+                "stall-test",
+                "--",
+                sys.executable,
+                "-c",
+                "import time; time.sleep(10)",
+            ],
+            text=True,
+            capture_output=True,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(stalled.returncode, 124, f"stderr={stalled.stderr}")
+        self.assertIn("timed out", stalled.stderr)
+        self.assertLess(elapsed, 2.0, f"stalled child took too long to terminate: {elapsed:.2f}s")
+
+        # Nonzero exit: must preserve child exit code.
+        nonzero = subprocess.run(
+            [
+                self.script,
+                "--measure-startup",
+                "0",
+                "1",
+                "5",
+                "nonzero-test",
+                "--",
+                sys.executable,
+                "-c",
+                "import sys; sys.exit(7)",
+            ],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(nonzero.returncode, 7, f"stderr={nonzero.stderr}")
+        self.assertIn("exit=7", nonzero.stderr)
 
 
 if __name__ == "__main__":

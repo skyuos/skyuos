@@ -348,6 +348,7 @@ run_qemu_case() {
   local qemu_exit=$?
   local case_elapsed=$((SECONDS - case_start))
   set -e
+  echo
   echo "--- end QEMU COM1 output (${label}, exit=${qemu_exit}, elapsed=${case_elapsed}s) ---"
   if [[ "${qemu_exit}" -ne "${EXPECTED_EXIT}" ]]; then
     echo "--- full QEMU COM1 log (${label}) ---"
@@ -444,6 +445,10 @@ if [[ "${RUN_PIP}" -eq 1 ]]; then
   echo "==> Python binary: ${PY_BIN} ($("${PY_BIN}" --version 2>&1))"
   PY_PREFIX="$(dirname "$(dirname "${PY_BIN}")")"
   PY_MM="$("${PY_BIN}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+  if [[ "${PY_MM}" != "3.12" ]]; then
+    echo "error: LX32 pip requires Python 3.12 (init_launcher hardcodes python3.12), got ${PY_MM} from ${PY_BIN}" >&2
+    exit 1
+  fi
   PY_STDLIB="$("${PY_BIN}" -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')"
   PY_PLATSTDLIB="$("${PY_BIN}" -c 'import sysconfig; print(sysconfig.get_path("platstdlib"))')"
   PY_STAGE="${WORK_DIR}/pip-root"
@@ -556,8 +561,8 @@ if [[ "${RUN_CARGO}" -eq 1 ]]; then
   stage_gcc_toolchain "${CARGO_STAGE}"
   cp -aL "${CARGO_BIN}" "${CARGO_STAGE}/usr/bin/cargo"
   cp -aL "${RUSTC_BIN}" "${CARGO_STAGE}/usr/bin/rustc"
-  copy_ldd_deps "${CARGO_BIN}" "${CARGO_STAGE}" "/opt/rustup/"
-  copy_ldd_deps "${RUSTC_BIN}" "${CARGO_STAGE}" "/opt/rustup/"
+  copy_ldd_deps "${CARGO_BIN}" "${CARGO_STAGE}" "${SYSROOT}/"
+  copy_ldd_deps "${RUSTC_BIN}" "${CARGO_STAGE}" "${SYSROOT}/"
   for so in "${SYSROOT}"/lib/librustc_driver-*.so "${SYSROOT}"/lib/libLLVM*.so*; do
     if [[ -e "${so}" ]]; then
       cp -aL "${so}" "${CARGO_STAGE}/usr/lib/$(basename "${so}")"
@@ -567,11 +572,11 @@ if [[ "${RUN_CARGO}" -eq 1 ]]; then
     mkdir -p "${CARGO_STAGE}/usr/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld"
     cp -aL "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" \
       "${CARGO_STAGE}/usr/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
-    copy_ldd_deps "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" "${CARGO_STAGE}" "/opt/rustup/"
+    copy_ldd_deps "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" "${CARGO_STAGE}" "${SYSROOT}/"
     if [[ -x "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld" ]]; then
       cp -aL "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld" \
         "${CARGO_STAGE}/usr/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld"
-      copy_ldd_deps "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld" "${CARGO_STAGE}" "/opt/rustup/"
+      copy_ldd_deps "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld" "${CARGO_STAGE}" "${SYSROOT}/"
     fi
   fi
   for item in "${SYSROOT}"/lib/rustlib/x86_64-unknown-linux-gnu/lib/*; do
