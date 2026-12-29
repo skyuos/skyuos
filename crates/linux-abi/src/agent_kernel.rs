@@ -16855,28 +16855,142 @@ mod tests {
 
     #[test]
     fn non_leader_execve_preserves_thread_signal_queue_and_drops_leader_queue() {
+        use crate::futex_rseq::{FUTEX_PRIVATE_FLAG, FUTEX_WAIT};
+        use crate::process::{CLONE_FILES, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM};
         use crate::signals::{SigInfo, SIGUSR1, SIGUSR2, SI_QUEUE};
-        let mut tbl = crate::signals::SignalTable::new();
-        let leader = TaskId::new(1).unwrap();
-        let worker = TaskId::new(2).unwrap();
+        let path_bytes = b"/bin/next\0";
+        let next_path_va = 0x40_2000u64;
+        let elf = make_static_elf64(&[0x90; 16], path_bytes, 0);
+        let next_elf = make_static_elf64(&[0x90; 16], &[], 0);
+        let (disk, _layout) =
+            build_root_snapfs_image(&[("/bin/init", &elf), ("/bin/next", &next_elf)]);
+        let (blk, _notify) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let mut frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
 
+        let scratch = TEST_SCRATCH_VA;
+        let child_stack = scratch + PAGE_SIZE;
+        let futex_va = scratch;
+        let thread_flags = CLONE_VM | CLONE_THREAD | CLONE_SIGHAND | CLONE_FILES;
+
+        let l_step = Arc::new(AtomicUsize::new(0));
+        let s_step = Arc::new(AtomicUsize::new(0));
+        let exec_done = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let l_cb = Arc::clone(&l_step);
+        let s_cb = Arc::clone(&s_step);
+        let exec_cb = Arc::clone(&exec_done);
+        let worker_tid = Arc::new(core::sync::atomic::AtomicU64::new(0));
+        let worker_cb = Arc::clone(&worker_tid);
+        let saw_post_exec = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let saw_cb = Arc::clone(&saw_post_exec);
+
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_asid, regs| {
+                if exec_cb.load(Ordering::SeqCst) {
+                    saw_cb.store(true, Ordering::SeqCst);
+                    return syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs);
+                }
+                let is_sibling = regs.rsp == child_stack;
+                if is_sibling || s_cb.load(Ordering::SeqCst) > 0 && regs.r12 == 0xbeef {
+                    let s = s_cb.fetch_add(1, Ordering::SeqCst);
+                    regs.r12 = 0xbeef;
+                    if s == 0 {
+                        // Queue SIGUSR1 (with distinct si_pid/si_value) on worker, SIGUSR2 on leader;
+                        // wait until after execve to inspect signals directly on kernel.signals!
+                        exec_cb.store(true, Ordering::SeqCst);
+                        return syscall_exit(SYS_EXECVE, next_path_va, 0, 0, 0, 0, regs);
+                    }
+                    return syscall_exit(SYS_EXIT_GROUP, 98, 0, 0, 0, 0, regs);
+                }
+                let l = l_cb.fetch_add(1, Ordering::SeqCst);
+                match l {
+                    0 => syscall_exit(
+                        SYS_MMAP,
+                        scratch,
+                        2 * PAGE_SIZE,
+                        3,
+                        MAP_PRIVATE_ANON_FIXED,
+                        0,
+                        regs,
+                    ),
+                    1 => syscall_exit(SYS_CLONE, thread_flags, child_stack, 0, 0, 0, regs),
+                    2 => {
+                        worker_cb.store(regs.rax, Ordering::SeqCst);
+                        syscall_exit(
+                            SYS_FUTEX,
+                            futex_va,
+                            u64::from(FUTEX_WAIT | FUTEX_PRIVATE_FLAG),
+                            0,
+                            0,
+                            0,
+                            regs,
+                        )
+                    }
+                    _ => syscall_exit(SYS_EXIT_GROUP, 97, 0, 0, 0, 0, regs),
+                }
+            })));
+
+        let cfg = AgentKernelConfig {
+            log_blocks: TEST_LOG_BLOCKS,
+            max_steps: Some(200),
+            ..AgentKernelConfig::default()
+        };
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            cfg,
+            DeterministicEntropySource::from_u64(0x5A23),
+        )
+        .unwrap();
+
+        // Advance until leader has cloned worker and parked in FUTEX_WAIT (worker not yet stepped).
+        let leader = init_pid();
+        let mut w_task = None;
+        for _ in 0..10 {
+            let mut t = kernel.procs.process(leader).unwrap().task.clone();
+            let _ = kernel.step_task(&mut t).unwrap();
+            if let Some(rec) = kernel.procs.process_mut(leader) {
+                rec.task = t.clone();
+            }
+            if let Some(st) = kernel.sched.task_mut(leader) {
+                *st = t;
+            }
+            let wid = worker_tid.load(Ordering::SeqCst) as u32;
+            if wid != 0 {
+                let wtid = TaskId::new(wid).unwrap();
+                w_task = Some(kernel.procs.process(wtid).unwrap().task.clone());
+                break;
+            }
+        }
+        let mut wt = w_task.expect("worker thread not spawned");
+        let worker = wt.tid;
+
+        // Block SIGUSR1 & SIGUSR2 on worker so execve does not immediately invoke/deliver them;
+        // enqueue SIGUSR2 on leader and SIGUSR1 (with distinct si_pid/si_value) on worker.
+        let block_mask = (1u64 << (SIGUSR1 - 1)) | (1u64 << (SIGUSR2 - 1));
+        kernel.procs.set_sigmask(worker, block_mask).unwrap();
+        wt.regs.rsp = child_stack;
         let mut u1 = SigInfo::for_fault(SIGUSR1, SI_QUEUE, 0);
         u1.si_pid = 42;
         u1.si_value = 0xCAFE_1234;
         let u2 = SigInfo::for_fault(SIGUSR2, SI_QUEUE, 0);
+        assert!(kernel.signals.enqueue_task(leader, SIGUSR2, u2).unwrap());
+        assert!(kernel.signals.enqueue_task(worker, SIGUSR1, u1).unwrap());
 
-        assert!(tbl.enqueue_task(leader, SIGUSR2, u2).unwrap());
-        assert!(tbl.enqueue_task(worker, SIGUSR1, u1).unwrap());
-        tbl.move_task_queue(worker, leader);
-
-        assert!(tbl.pending_mask(worker, worker).is_empty());
-        let popped = tbl
+        // Execute non-leader SYS_EXECVE end-to-end through AgentKernel::step_task!
+        let _ = kernel.step_task(&mut wt).unwrap();
+        assert!(exec_done.load(Ordering::SeqCst));
+        assert_eq!(wt.tid, leader);
+        assert!(kernel.signals.pending_mask(worker, worker).is_empty());
+        let popped = kernel
+            .signals
             .dequeue_for_task(leader, leader, crate::signals::SigSet::EMPTY)
-            .unwrap();
+            .expect("SIGUSR1 must survive non-leader execve on promoted leader TID");
         assert_eq!(popped.sig, SIGUSR1);
         assert_eq!(popped.info.si_pid, 42);
         assert_eq!(popped.info.si_value, 0xCAFE_1234);
-        assert!(tbl.pending_mask(leader, leader).is_empty());
+        assert!(kernel.signals.pending_mask(leader, leader).is_empty());
+        let _ = saw_post_exec;
     }
 
     #[test]

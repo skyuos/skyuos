@@ -150,12 +150,19 @@ impl Pipe {
         let mut buf = Vec::new();
         buf.try_reserve_exact(capacity).map_err(|_| Errno::ENOMEM)?;
         buf.resize(capacity, 0u8);
+        let mut packets = VecDeque::new();
+        if direct {
+            let max_pkts = (capacity / PIPE_BUF).max(16);
+            packets
+                .try_reserve_exact(max_pkts)
+                .map_err(|_| Errno::ENOMEM)?;
+        }
         Ok(Self {
             buf,
             head: 0,
             len: 0,
             direct,
-            packets: VecDeque::new(),
+            packets,
             read_refs: 1,
             write_refs: 1,
             read_queue: WaitQueue::new(read_queue_id),
@@ -168,6 +175,11 @@ impl Pipe {
         self.buf.len()
     }
 
+    /// Returns the maximum number of queued packets permitted in `O_DIRECT` mode.
+    pub fn max_packets(&self) -> usize {
+        (self.buf.len() / PIPE_BUF).max(16)
+    }
+
     /// Returns the number of unread bytes currently buffered.
     pub const fn len(&self) -> usize {
         self.len
@@ -178,9 +190,9 @@ impl Pipe {
         self.len == 0
     }
 
-    /// Returns `true` if the ring buffer has no free space left.
+    /// Returns `true` if the ring buffer has no free space (or `O_DIRECT` packet slots) left.
     pub fn is_full(&self) -> bool {
-        self.len == self.buf.len()
+        self.len == self.buf.len() || (self.direct && self.packets.len() >= self.max_packets())
     }
 
     /// Returns the number of free bytes available for writing.
@@ -243,7 +255,7 @@ impl Pipe {
     /// Computes current Linux `poll`/`epoll` readiness for the write end.
     pub fn write_readiness(&self) -> PollEvents {
         let mut events = PollEvents::EMPTY;
-        if self.available_space() > 0 {
+        if self.available_space() > 0 && (!self.direct || self.packets.len() < self.max_packets()) {
             events.insert(PollEvents::WRITABLE);
         }
         if self.read_refs == 0 {
@@ -465,14 +477,15 @@ impl Pipe {
 
         let atomic = self.atomic_threshold();
         if self.direct {
+            let max_pkts = self.max_packets();
             let first_pkt = src.len().min(atomic);
-            if self.available_space() < first_pkt {
+            if self.available_space() < first_pkt || self.packets.len() >= max_pkts {
                 return Err(PipeWriteError::again());
             }
             let mut written = 0usize;
             while written < src.len() {
                 let pkt_len = (src.len() - written).min(atomic);
-                if self.available_space() < pkt_len {
+                if self.available_space() < pkt_len || self.packets.len() >= max_pkts {
                     break;
                 }
                 self.copy_in(&src[written..written + pkt_len]);
@@ -1561,5 +1574,34 @@ mod tests {
         assert!(custom.pipe2(&mut fds2, 0).is_ok());
         assert!(custom.pipe2(&mut fds2, 0).is_ok());
         assert_eq!(custom.pipe2(&mut fds2, 0), Err(Errno::ENOMEM));
+    }
+
+    #[test]
+    fn o_direct_pipe_caps_packet_count_in_write_and_epollout() {
+        let mut p = Pipe::with_capacity(
+            DEFAULT_PIPE_CAPACITY,
+            WaitQueueId::new(1),
+            WaitQueueId::new(2),
+            true,
+        )
+        .unwrap();
+        assert_eq!(p.max_packets(), 16);
+        for _ in 0..16 {
+            assert_eq!(p.write(&[0x42]), Ok(1));
+        }
+        assert_eq!(p.packet_count(), 16);
+        assert!(p.is_full());
+        assert!(!p.write_readiness().contains(PollEvents::WRITABLE));
+        assert_eq!(p.write(&[0x43]), Err(PipeWriteError::again()));
+
+        let mut dst = [0u8; 4];
+        assert_eq!(p.read(&mut dst), Ok(1));
+        assert_eq!(dst[0], 0x42);
+        assert_eq!(p.packet_count(), 15);
+        assert!(!p.is_full());
+        assert!(p.write_readiness().contains(PollEvents::WRITABLE));
+        assert_eq!(p.write(&[0x44]), Ok(1));
+        assert_eq!(p.packet_count(), 16);
+        assert!(p.is_full());
     }
 }

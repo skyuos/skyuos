@@ -106,14 +106,16 @@ const IT02_P0_BOOT_INFO_GPA: u64 = 0x0128_0000;
 const IT02_P0_SHARED_GPA: u64 = 0x0128_1000;
 const IT02_P0_DMA_WINDOW_VA: u64 = IT02_P0_RAM_LEN as u64; // 0x0200_0000
 
-#[cfg(not(feature = "lx32-build-guest"))]
+#[cfg(not(feature = "lx31b-large-guest"))]
 const IT02_AGENT_KERNEL_LEN: u64 = 16 * 1024 * 1024; // 16 MiB
+#[cfg(all(feature = "lx31b-large-guest", not(feature = "lx32-build-guest")))]
+const IT02_AGENT_KERNEL_LEN: u64 = 24 * 1024 * 1024; // 24 MiB (8 MiB large-heap + code + stack)
 #[cfg(feature = "lx32-build-guest")]
 const IT02_AGENT_KERNEL_LEN: u64 = 48 * 1024 * 1024; // 48 MiB (32 MiB xl-heap + code + stack)
 #[cfg(not(feature = "lx31b-large-guest"))]
 const IT02_AGENT_USER_UNTYPED_LEN: u64 = 16 * 1024 * 1024; // 16 MiB
 #[cfg(all(feature = "lx31b-large-guest", not(feature = "lx32-build-guest")))]
-const IT02_AGENT_USER_UNTYPED_LEN: u64 = 224 * 1024 * 1024; // 224 MiB for Python 3.12 / Node 22
+const IT02_AGENT_USER_UNTYPED_LEN: u64 = 216 * 1024 * 1024; // 216 MiB for Python 3.12 / Node 22
 #[cfg(feature = "lx32-build-guest")]
 const IT02_AGENT_USER_UNTYPED_LEN: u64 = 768 * 1024 * 1024; // 768 MiB for gcc / rustc / cargo / pip / npm
 const IT02_AGENT_RAM_LEN: usize =
