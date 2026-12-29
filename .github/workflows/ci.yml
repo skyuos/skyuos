@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install pinned Rust toolchain
         run: |
@@ -54,6 +54,7 @@ jobs:
           cargo test --locked -p snapfs-tools --features fixture
           python3 -m unittest tests/lx31c-musl/test_stage_alpine_musl.py
           python3 -m unittest tests/benchmarks/test_gvisor_ref_report.py
+          python3 -m unittest tests/benchmarks/test_benchmark_summary.py
 
       - name: Check unsafe boundary
         run: python3 scripts/check-unsafe.py --self-test && python3 scripts/check-unsafe.py

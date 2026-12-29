@@ -312,6 +312,7 @@ run_qemu_case() {
   local out_file="${WORK_DIR}/qemu-${label}.log"
 
   echo "==> Booting ${label} in QEMU (-m 1536M, timeout=${TIMEOUT_SECS}s)"
+  local case_start="${SECONDS}"
   set +e
   echo "--- QEMU COM1 output (${label}) ---"
   timeout "${TIMEOUT_SECS}" qemu-system-x86_64 \
@@ -344,8 +345,9 @@ run_qemu_case() {
   )
   wait "${qemu_pid}"
   local qemu_exit=$?
+  local case_elapsed=$((SECONDS - case_start))
   set -e
-  echo "--- end QEMU COM1 output (${label}, exit=${qemu_exit}) ---"
+  echo "--- end QEMU COM1 output (${label}, exit=${qemu_exit}, elapsed=${case_elapsed}s) ---"
   if [[ "${qemu_exit}" -ne "${EXPECTED_EXIT}" ]]; then
     echo "--- full QEMU COM1 log (${label}) ---"
     cat "${out_file}"
