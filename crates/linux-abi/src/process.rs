@@ -915,6 +915,17 @@ pub struct ProcessTable {
     pending_teardowns: VecDeque<PendingTeardown>,
 }
 
+/// Outcome returned by [`ProcessTable::exec_de_thread`] after reaping sibling threads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecDeThreadOutcome {
+    /// Sibling TIDs removed from `thread_groups` and `tasks` (non-leader IDs freed to `pids`).
+    pub removed_tids: Vec<TaskId>,
+    /// Original non-leader TID when `exec_de_thread` promoted the caller's task ID to `tgid`.
+    pub promoted_from: Option<TaskId>,
+    /// Surviving task ID after `de_thread` (always equals `tgid` when the group existed).
+    pub surviving_tid: TaskId,
+}
+
 impl ProcessTable {
     /// Creates an empty [`ProcessTable`].
     pub fn new() -> Self {
@@ -1081,20 +1092,25 @@ impl ProcessTable {
         }
     }
 
+    /// Returns the number of currently active (allocated) PIDs/TIDs in [`Self`].
+    pub fn active_pid_count(&self) -> usize {
+        self.pids.active.len()
+    }
+
     /// Terminates and removes all sibling threads in `caller_tid`'s thread group during a
     /// successful multithreaded `execve`, releasing their `addr_space`, `fd_table`, and `sighand`
-    /// references while keeping `caller_tid` and the thread group itself alive.
+    /// references and returning non-leader TIDs to the PID allocator.
     ///
-    /// Works whether `caller_tid` is the thread-group leader (`tid == tgid`) or a non-leader
-    /// thread (`tid != tgid`). Returns the list of terminated sibling TIDs so the caller can
-    /// remove them from the scheduler, pending syscalls, wait queues, rseq, and XSAVE slots.
+    /// If `caller_tid != tgid` (a non-leader thread invoked `execve`), the surviving task's ID is
+    /// promoted to `tgid` so `gettid() == getpid() == tgid` in the new image, and `caller_tid` is
+    /// returned to the PID allocator.
     pub fn exec_de_thread<S: VmSpaceOps>(
         &mut self,
         space: &mut S,
         alloc: &mut FrameAllocator,
         caller_tid: TaskId,
         ofd_hook: &mut impl OfdRefHook,
-    ) -> Result<Vec<TaskId>, Errno> {
+    ) -> Result<ExecDeThreadOutcome, Errno> {
         let tgid = self.tasks.get(&caller_tid).ok_or(Errno::ESRCH)?.task.tgid;
         let siblings: Vec<TaskId> = match self.thread_groups.get(&tgid) {
             Some(tg) => tg
@@ -1103,14 +1119,24 @@ impl ProcessTable {
                 .copied()
                 .filter(|&t| t != caller_tid)
                 .collect(),
-            None => return Ok(Vec::new()),
+            None => {
+                return Ok(ExecDeThreadOutcome {
+                    removed_tids: Vec::new(),
+                    promoted_from: None,
+                    surviving_tid: caller_tid,
+                })
+            }
         };
-        if siblings.is_empty() {
-            return Ok(Vec::new());
+        if siblings.is_empty() && caller_tid == tgid {
+            return Ok(ExecDeThreadOutcome {
+                removed_tids: Vec::new(),
+                promoted_from: None,
+                surviving_tid: tgid,
+            });
         }
         if let Some(tg) = self.thread_groups.get_mut(&tgid) {
             tg.threads.clear();
-            tg.threads.insert(caller_tid);
+            tg.threads.insert(tgid);
         }
         for sib in &siblings {
             if let Some(rec) = self.tasks.remove(sib) {
@@ -1118,8 +1144,25 @@ impl ProcessTable {
                 let _ = self.release_fd_table(rec.fd_table, ofd_hook);
                 self.release_sighand(rec.sighand);
             }
+            if *sib != tgid {
+                self.pids.free(*sib);
+            }
         }
-        Ok(siblings)
+        let promoted_from = if caller_tid != tgid {
+            if let Some(mut rec) = self.tasks.remove(&caller_tid) {
+                rec.task.tid = tgid;
+                self.tasks.insert(tgid, rec);
+            }
+            self.pids.free(caller_tid);
+            Some(caller_tid)
+        } else {
+            None
+        };
+        Ok(ExecDeThreadOutcome {
+            removed_tids: siblings,
+            promoted_from,
+            surviving_tid: tgid,
+        })
     }
 
     /// Returns `(&FDTable, refcount)` for `id`.

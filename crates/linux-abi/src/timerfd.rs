@@ -247,11 +247,22 @@ impl TimerFd {
     }
 
     /// Returns the remaining time and configured interval as an [`ITimerSpec`] at `now_ns`.
-    pub fn gettime(&mut self, now_ns: u64) -> ITimerSpec {
-        let _ = self.advance(now_ns);
+    ///
+    /// Performs a read-only snapshot without advancing `expirations` or clearing `deadline_ns`
+    /// so pending one-shot wakeups are never dropped before the notifying sweep/read runs.
+    pub fn gettime(&self, now_ns: u64) -> ITimerSpec {
         let it_value = match self.deadline_ns {
-            Some(dl) => TimeSpec::from_ns(dl.saturating_sub(now_ns)),
             None => TimeSpec::ZERO,
+            Some(dl) if now_ns < dl => TimeSpec::from_ns(dl - now_ns),
+            Some(dl) => {
+                if self.interval_ns == 0 {
+                    TimeSpec::ZERO
+                } else {
+                    let elapsed = now_ns - dl;
+                    let rem = self.interval_ns - (elapsed % self.interval_ns);
+                    TimeSpec::from_ns(rem)
+                }
+            }
         };
         ITimerSpec {
             it_interval: TimeSpec::from_ns(self.interval_ns),
@@ -289,17 +300,56 @@ impl TimerFd {
         let val_ns = new_value.it_value.to_ns_u128()?;
         let is_abstime = (flags & TFD_TIMER_ABSTIME) != 0;
 
-        let target_mono: u128 = if is_abstime {
-            if self.clock_id == CLOCK_REALTIME {
-                let target_i = val_ns as i128 - i128::from(wall_offset_ns);
-                if target_i <= 0 {
-                    0
+        if is_abstime && self.clock_id == CLOCK_REALTIME {
+            // Compute missed periods and next deadline strictly in realtime (i128) BEFORE
+            // converting to monotonic time so past deadlines never lose expirations or shift phase.
+            let now_rt = i128::from(now_ns) + i128::from(wall_offset_ns);
+            let target_rt = i128::try_from(val_ns).map_err(|_| Errno::EINVAL)?;
+            self.interval_ns = interval_ns;
+            if target_rt <= now_rt {
+                let summary = if interval_ns == 0 {
+                    self.expirations = 1;
+                    self.deadline_ns = None;
+                    self.wait_queue
+                        .notify_with_hook(scheduler, PollEvents::READABLE, hook)
                 } else {
-                    target_i as u128
-                }
-            } else {
-                val_ns
+                    let elapsed_rt = (now_rt - target_rt) as u128;
+                    let interval_u128 = u128::from(interval_ns);
+                    let missed = (elapsed_rt / interval_u128).saturating_add(1);
+                    self.expirations = missed.min(u64::MAX as u128) as u64;
+                    let next_rt = target_rt.saturating_add(
+                        i128::try_from(missed.saturating_mul(interval_u128)).unwrap_or(i128::MAX),
+                    );
+                    let next_mono_i = next_rt - i128::from(wall_offset_ns);
+                    let next_mono = if next_mono_i <= 0 {
+                        0u128
+                    } else {
+                        next_mono_i as u128
+                    };
+                    self.deadline_ns = Some(next_mono.min(u64::MAX as u128) as u64);
+                    self.wait_queue
+                        .notify_with_hook(scheduler, PollEvents::READABLE, hook)
+                };
+                return Ok((old, summary));
             }
+            let target_mono_i = target_rt - i128::from(wall_offset_ns);
+            let target_mono = if target_mono_i <= 0 {
+                0u128
+            } else {
+                target_mono_i as u128
+            };
+            self.deadline_ns = Some(target_mono.min(u64::MAX as u128) as u64);
+            let summary = if self.advance(now_ns) {
+                self.wait_queue
+                    .notify_with_hook(scheduler, PollEvents::READABLE, hook)
+            } else {
+                WakeSummary::empty()
+            };
+            return Ok((old, summary));
+        }
+
+        let target_mono: u128 = if is_abstime {
+            val_ns
         } else {
             (now_ns as u128).saturating_add(val_ns)
         };
@@ -903,6 +953,12 @@ mod tests {
         assert_eq!(res, IoResult::Blocked);
         assert_eq!(sched.task(tid1).unwrap().state, TaskState::Blocked);
 
+        // Calling timerfd_gettime right at/after expiry must NOT clear the pending one-shot
+        // deadline or suppress the waiter wakeup performed by expire_due_with_hook.
+        let snap = tfds.timerfd_gettime(&fds, fd, 50_000_000).unwrap();
+        assert_eq!(snap.it_value, TimeSpec::ZERO);
+        assert_eq!(sched.task(tid1).unwrap().state, TaskState::Blocked);
+
         // Expiration wakes tid1 and notifies epoll.
         let wake = tfds.expire_due_with_hook(50_000_000, &mut sched, &mut epolls);
         assert_eq!(wake.woken_tasks, 1);
@@ -943,6 +999,38 @@ mod tests {
             ),
             Err(Errno::EAGAIN)
         );
+    }
+
+    #[test]
+    fn realtime_abstime_past_deadline_preserves_phase_and_missed_count() {
+        let mut fds = FDTable::new(DEFAULT_MAX_FDS);
+        let mut tfds = TimerFdTable::new();
+        let mut sched = Scheduler::new(crate::scheduler::DEFAULT_QUANTUM_NS);
+        let fd = tfds
+            .timerfd_create(&mut fds, CLOCK_REALTIME, TFD_NONBLOCK)
+            .unwrap();
+
+        // wall_offset = 1000, mono_now = 25 (now_rt = 1025), first = 750, interval = 100
+        // -> 3 missed expirations (750, 850, 950), next realtime deadline = 1050 (mono = 50).
+        let spec = ITimerSpec {
+            it_interval: TimeSpec::from_ns(100),
+            it_value: TimeSpec::from_ns(750),
+        };
+        let _ = tfds
+            .timerfd_settime(&fds, fd, TFD_TIMER_ABSTIME, spec, 25, 1000, &mut sched)
+            .unwrap();
+        assert_eq!(tfds.next_deadline_ns(), Some(50));
+
+        let mut buf = [0u8; 8];
+        let mut epolls = EpollTable::new();
+        let (res, _) = tfds
+            .read_fd_for_task_with_hook(&fds, fd, &mut buf, 25, &mut sched, &mut epolls)
+            .unwrap();
+        assert_eq!(res, IoResult::Completed(8));
+        assert_eq!(u64::from_le_bytes(buf), 3);
+        let cur = tfds.timerfd_gettime(&fds, fd, 25).unwrap();
+        assert_eq!(cur.it_value, TimeSpec::from_ns(25));
+        assert_eq!(cur.it_interval, TimeSpec::from_ns(100));
     }
 
     #[test]

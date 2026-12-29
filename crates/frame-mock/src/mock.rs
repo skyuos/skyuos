@@ -912,6 +912,12 @@ impl VmSpaceOps for MockUserSpace {
         if src.len() < 576 || src.len() > 4096 {
             return Err(FrameError::InvalidRange);
         }
+        // Mirror hypervisor XsaveArea::validate: reject compacted format (xcomp_bv != 0)
+        // and nonzero reserved XSAVE header bytes (528..576).
+        let xcomp_bv = u64::from_le_bytes(src[520..528].try_into().unwrap());
+        if xcomp_bv != 0 || src[528..576].iter().any(|&b| b != 0) {
+            return Err(FrameError::InvalidRange);
+        }
         self.xsave_slots.insert(ctx_id, src.to_vec());
         Ok(())
     }

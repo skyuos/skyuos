@@ -2156,9 +2156,10 @@ pub fn sys_rt_sigreturn_with_xsave<F: VerifiedFrame>(
 
     if let Some(xsave) = decoded_xsave {
         if xsave_ctx_id != 0 {
-            let _ = frame
+            frame
                 .user_space_mut()
-                .write_task_xsave(xsave_ctx_id, &xsave);
+                .write_task_xsave(xsave_ctx_id, &xsave)
+                .map_err(|_| SigreturnError::BadFrame(SignalFaultReason::InvalidRestoredContext))?;
         }
     }
 
@@ -5744,5 +5745,98 @@ mod tests {
             .unwrap();
         assert_eq!(n, 832);
         assert_eq!(restored, orig_xsave);
+    }
+
+    #[test]
+    fn sigreturn_write_task_xsave_error_preserves_regs_and_sigmask() {
+        let mut env = TestEnv::new();
+        let init = env.add_process(1, 1, 1, Credentials::default());
+        let asid = env.procs.task(init).unwrap().asid();
+        let ctx_id = 11u64;
+
+        let sighand = env.procs.process(init).unwrap().sighand;
+        env.signals
+            .set_action(
+                sighand,
+                SIGUSR1,
+                SigAction {
+                    sa_handler: HANDLER_VA,
+                    sa_flags: SA_RESTORER,
+                    sa_restorer: RESTORER_VA,
+                    sa_mask: SigSet::EMPTY,
+                },
+            )
+            .unwrap();
+
+        let mut orig_xsave = alloc::vec![0u8; 832];
+        orig_xsave[0..2].copy_from_slice(&DEFAULT_FCW.to_le_bytes());
+        orig_xsave[FXSAVE_MXCSR_OFFSET..FXSAVE_MXCSR_OFFSET + 4]
+            .copy_from_slice(&DEFAULT_MXCSR.to_le_bytes());
+        orig_xsave[FXSAVE_MXCSR_MASK_OFFSET..FXSAVE_MXCSR_MASK_OFFSET + 4]
+            .copy_from_slice(&0xffffu32.to_le_bytes());
+        orig_xsave[FPSTATE_XSAVE_HEADER_OFFSET..FPSTATE_XSAVE_HEADER_OFFSET + 8]
+            .copy_from_slice(&0x3u64.to_le_bytes());
+        env.frame
+            .user_space_mut()
+            .write_task_xsave(ctx_id, &orig_xsave)
+            .unwrap();
+
+        send_signal_task(
+            &mut env.procs,
+            &mut env.signals,
+            init,
+            SIGUSR1,
+            SigInfo::for_fault(SIGUSR1, SI_USER, 0),
+        )
+        .unwrap();
+        let frame_va = match deliver_pending_signal_with_xsave(
+            &mut env.frame,
+            &mut env.procs,
+            &mut env.signals,
+            init,
+            &mut env.alloc,
+            &mut NoopOfdRefHook,
+            None,
+            None,
+            ctx_id,
+        )
+        .unwrap()
+        {
+            SignalDelivery::HandlerInvoked { frame_va, .. } => frame_va,
+            other => panic!("expected HandlerInvoked, got {other:?}"),
+        };
+
+        // Read frame and stamp nonzero xcomp_bv (offset 520) into the serialized user fpstate.
+        let mut raw_frame = [0u8; RT_SIGFRAME_SIZE];
+        env.frame
+            .user_space()
+            .copy_from_user(asid, frame_va, &mut raw_frame)
+            .unwrap();
+        let sf = RtSigFrame::from_le_bytes(&raw_frame);
+        let fp_va = sf.ucontext.uc_mcontext.fpstate;
+        assert_ne!(fp_va, 0);
+        env.frame
+            .user_space_mut()
+            .copy_to_user(asid, fp_va + 520, &1u64.to_le_bytes())
+            .unwrap();
+
+        // Snapshot regs and sigmask before calling sigreturn with an invalid xcomp_bv fpstate.
+        let handler_rsp = frame_va + 8;
+        let handler_mask = env.procs.sigmask(init).unwrap() | (1u64 << (SIGUSR2 - 1));
+        env.procs.task_mut(init).unwrap().regs.rsp = handler_rsp;
+        env.procs.task_mut(init).unwrap().regs.rax = 0xCAFE_BABE;
+        env.procs.set_sigmask(init, handler_mask).unwrap();
+        let regs_before = env.procs.task(init).unwrap().regs;
+
+        // MockUserSpace::write_task_xsave rejects xcomp_bv != 0 -> BadFrame(InvalidRestoredContext)
+        // and MUST NOT restore mctx GPRs or uc_sigmask!
+        assert_eq!(
+            sys_rt_sigreturn_with_xsave(&mut env.frame, &mut env.procs, init, ctx_id),
+            Err(SigreturnError::BadFrame(
+                SignalFaultReason::InvalidRestoredContext
+            ))
+        );
+        assert_eq!(env.procs.task(init).unwrap().regs, regs_before);
+        assert_eq!(env.procs.sigmask(init).unwrap(), handler_mask);
     }
 }
