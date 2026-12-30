@@ -384,6 +384,9 @@ pub const fn compose_posix_mode(obj_type: ObjectType, mode: u32) -> u32 {
     ftype | (mode & 0o7777)
 }
 
+/// File mode creation mask of the first process.
+pub const DEFAULT_UMASK: u32 = 0o022;
+
 /// Per-process / mount-level filesystem context tracking the SnapFS root, current working
 /// directory, credentials, `umask`, and parent object IDs for open directory descriptions.
 #[derive(Clone, Debug)]
@@ -404,7 +407,7 @@ impl FsContext {
             cwd: root,
             uid: 0,
             gid: 0,
-            umask: 0o022,
+            umask: DEFAULT_UMASK,
         }
     }
 

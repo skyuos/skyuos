@@ -13,9 +13,9 @@
 >
 > On 100% pass, `/init` prints `LX30_SUITE_OK` alongside `IT02_FIRST_BOOT_MARKER` (retained solely so `cvm-hv`'s existing `It02SerialConsoleSink` detects completion without changing `it02_runner.rs`) and exits via `exit_group(42)`. Any failure exits `1`.
 
-## Included Cases (28 Cases, 5 Categories)
+## Included Cases (31 Cases, 5 Categories)
 
-### 1. Filesystem & SnapFS (11)
+### 1. Filesystem & SnapFS (12)
 
 | Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
 |---|---|---|
@@ -25,6 +25,7 @@
 | `fs_fstat_statx_getdents64` | `fstat02`, `statx01`, `getdents02` | `fstat` and `statx` size/mode checks, `getdents64("/")` finding `init`, `bin`, and its own scratch file |
 | `fs_dir_rename_unlink_rmdir` | `mkdirat01`, `renameat201`, `unlinkat01`, `rmdir01` | `mkdirat`, file creation (`write == 2`), `renameat2`, old-path `-ENOENT`, `unlinkat`, `rmdir` |
 | `fs_parent_dir_paths` | `openat01`, `chdir01`, `truncate01`, `renameat201`, `unlinkat01`, `statx01`, `execve01` | `..` that goes above the working directory or a directory fd, in each call that takes a path; past `/`; from a directory fd into `/dev` and `/proc`; after the working directory moved |
+| `fs_fchdir` | `fchdir01`, `fchdir02`, `getcwd01`, `creat01`, `epoll_create01` | `fchdir` down to a directory and back up, as `find` and `tar` do; `getcwd` after the directory above was renamed; `creat`; `epoll_create` |
 | `fs_links_and_xattr` | `symlink01`, `symlinkat01`, `readlinkat01`, `link02`, `linkat01`, `listxattr02`, `llistxattr02`, `flistxattr02`, `getxattr01`, `getcwd01` | Symbolic and hard links: made, followed, counted and removed; `O_CREAT` through a broken link; `getcwd` after `chdir` through a link; empty lists of extended attributes, and `-EOPNOTSUPP` for the rest |
 | `fs_open_deleted_file` | `unlink05`, `unlinkat01`, `renameat201`, `fstat02`, `mmap02` | A file that `unlinkat` or `renameat2` takes the last name from stays usable through descriptors, a child's descriptor and a mapping, until the last of them is gone |
 | `fs_fsync_fdatasync` | `fsync01`, `fdatasync01` | `fsync` and `fdatasync` on regular SnapFS file |
@@ -49,7 +50,7 @@
 | `ipc_eventfd2` | `eventfd2_01` | `EFD_NONBLOCK` empty `-EAGAIN`, counter write/drain, `EFD_SEMAPHORE` step-by-step decrement |
 | `ipc_epoll` | `epoll_create1_01`, `epoll_ctl01`, `epoll_wait01`, `epoll_pwait01` | Pipe + eventfd registration (`ADD`/`DEL`), `EPOLLOUT`, `EPOLLIN` via `epoll_pwait`, `EPOLLHUP` on closed pipe write end |
 
-### 4. Processes, Threads, Futex & Signals (5)
+### 4. Processes, Threads, Futex & Signals (7)
 
 | Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
 |---|---|---|
@@ -57,6 +58,8 @@
 | `proc_clone3_futex` | `clone301`, `futex_wait01` | `FUTEX_WAIT` mismatch `-EAGAIN`, `clone3` (`CLONE_VM\|CLONE_THREAD\|CLONE_FILES\|CLONE_SIGHAND\|CLONE_SETTLS\|CLONE_CHILD_SETTID\|CLONE_CHILD_CLEARTID`), `FUTEX_WAKE`, assert `CLONE_CHILD_SETTID` populated and `CLONE_CHILD_CLEARTID` cleared to `0` |
 | `proc_execve_helper` | `execve01` | `fork` + `execve("/bin/echo_exit", ["/bin/echo_exit", "skyuos", NULL], ["LX30_ENV=ok", NULL])` verifying `ECHO_EXIT_OK` and exit status `73` (child exits `99` if `execve` returns) |
 | `proc_fork_shared_offset` | `fork10` | Three children in turn `dup2` one open file to stdout and `execve("/bin/echo_exit")`, like a shell loop with redirected output, and no output is lost. A child's `read` and `F_SETFL` are then visible to the parent through its own descriptor, also after the child closes its copy |
+| `proc_job_control` | `pipe01`, `setsid01`, `setpgid01`, `setpgid02`, `getpgid01`, `kill03`, `waitpid03` | A shell in its own session puts three children in one process group, from both sides and after the first has ended, then waits for the group and kills it |
+| `proc_ids_and_umask` | `setresuid01`, `setresgid01`, `setgroups01`, `getresuid01`, `creat01`, `umask01` | A child gives up root and can't have it back; its new file has its effective IDs and its umask; the parent keeps both |
 | `proc_signals` | `rt_sigaction01`, `rt_sigprocmask01`, `kill01`, `tgkill01` | `SA_RESTORER\|SA_SIGINFO` with pure-asm `sig_restorer`, block/defer/unblock delivery via `rt_sigreturn`, `kill`, `tgkill` |
 
 ### 5. Misc & Pseudo-FS (4)

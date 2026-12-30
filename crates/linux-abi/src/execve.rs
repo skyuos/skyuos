@@ -2161,6 +2161,8 @@ mod tests {
         gid: 1001,
         euid: 1002,
         egid: 1003,
+        suid: 1002,
+        sgid: 1003,
     };
 
     struct MemBlockIo {

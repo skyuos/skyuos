@@ -39,6 +39,7 @@ typedef i64 ssize_t;
 #define SYS_PWRITE64       18
 #define SYS_READV          19
 #define SYS_WRITEV         20
+#define SYS_PIPE           22
 #define SYS_DUP            32
 #define SYS_DUP2           33
 #define SYS_GETPID         39
@@ -55,7 +56,9 @@ typedef i64 ssize_t;
 #define SYS_FTRUNCATE      77
 #define SYS_GETCWD         79
 #define SYS_CHDIR          80
+#define SYS_FCHDIR         81
 #define SYS_RMDIR          84
+#define SYS_CREAT          85
 #define SYS_LINK           86
 #define SYS_SYMLINK        88
 #define SYS_UMASK          95
@@ -64,14 +67,21 @@ typedef i64 ssize_t;
 #define SYS_GETGID         104
 #define SYS_GETEUID        107
 #define SYS_GETEGID        108
+#define SYS_SETPGID        109
 #define SYS_GETPPID        110
 #define SYS_SETSID         112
+#define SYS_SETGROUPS      116
+#define SYS_SETRESUID      117
+#define SYS_GETRESUID      118
+#define SYS_SETRESGID      119
+#define SYS_GETPGID        121
 #define SYS_GETTID         186
 #define SYS_GETXATTR       191
 #define SYS_LISTXATTR      194
 #define SYS_LLISTXATTR     195
 #define SYS_FLISTXATTR     196
 #define SYS_FUTEX          202
+#define SYS_EPOLL_CREATE   213
 #define SYS_GETDENTS64     217
 #define SYS_CLOCK_GETTIME  228
 #define SYS_EXIT_GROUP     231
@@ -98,9 +108,11 @@ typedef i64 ssize_t;
 /* ---- Linux errnos ---- */
 #define EPERM   1
 #define ENOENT  2
+#define ESRCH   3
 #define EBADF   9
 #define ECHILD  10
 #define EAGAIN  11
+#define EACCES  13
 #define EFAULT  14
 #define EEXIST  17
 #define ENOTDIR 20
@@ -179,6 +191,7 @@ typedef i64 ssize_t;
 #define SIGUSR1    10
 #define SIGSEGV    11
 #define SIGUSR2    12
+#define SIGTERM    15
 #define SIG_BLOCK  0
 #define SIG_UNBLOCK 1
 #define SA_SIGINFO  0x00000004UL
@@ -962,6 +975,54 @@ static int link_checks(void) {
     return 0;
 }
 
+/* Walks a tree like `find -exec` and `tar`: into each directory by descriptor and back. */
+static int fchdir_checks(long top, long sub) {
+    char cwd[64];
+    long r = sc1(SYS_FCHDIR, sub);
+    if (r != 0) return fail_val("fchdir down", r);
+    r = sc2(SYS_GETCWD, (long)cwd, sizeof(cwd));
+    if (r != 16 || c_memcmp(cwd, "/ltp_walk/a/sub", 16) != 0) return fail_val("getcwd", r);
+    r = sc2(SYS_CREAT, (long)"here", 0600);
+    if (r < 0) return fail_val("creat", r);
+    r = sc1(SYS_FCHDIR, r);
+    if (r != -ENOTDIR) return fail_val("fchdir to a file", r);
+    r = sc5(SYS_RENAMEAT2, top, (long)"a", top, (long)"moved", 0);
+    if (r != 0) return fail_val("renameat2", r);
+    r = sc2(SYS_GETCWD, (long)cwd, sizeof(cwd));
+    if (r != 20 || c_memcmp(cwd, "/ltp_walk/moved/sub", 20) != 0) return fail_val("moved", r);
+    r = sc1(SYS_FCHDIR, top);
+    if (r != 0) return fail_val("fchdir up", r);
+    r = sc3(SYS_UNLINKAT, AT_FDCWD, (long)"moved/sub/here", 0);
+    if (r != 0) return fail_val("unlinkat from the top", r);
+    return 0;
+}
+
+static int case_fs_fchdir(void) {
+    (void)sc3(SYS_MKDIRAT, AT_FDCWD, (long)"/ltp_walk", 0755);
+    (void)sc3(SYS_MKDIRAT, AT_FDCWD, (long)"/ltp_walk/a", 0755);
+    (void)sc3(SYS_MKDIRAT, AT_FDCWD, (long)"/ltp_walk/a/sub", 0755);
+    long top = sc4(SYS_OPENAT, AT_FDCWD, (long)"/ltp_walk", O_RDONLY | O_DIRECTORY, 0);
+    if (top < 0) return fail_val("open top", top);
+    long sub = sc4(SYS_OPENAT, top, (long)"a/sub", O_RDONLY | O_DIRECTORY, 0);
+    if (sub < 0) return fail_val("open sub", sub);
+    int rc = fchdir_checks(top, sub);
+    long r = sc1(SYS_CHDIR, (long)"/");
+    if (rc == 0 && r != 0) return fail_val("chdir", r);
+    sc1(SYS_CLOSE, top);
+    sc1(SYS_CLOSE, sub);
+    if (rc != 0) return rc;
+    r = sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_walk/moved/sub", AT_REMOVEDIR);
+    if (r != 0) return fail_val("rmdir sub", r);
+    r = sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_walk/moved", AT_REMOVEDIR);
+    if (r != 0) return fail_val("rmdir moved", r);
+    r = sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_walk", AT_REMOVEDIR);
+    if (r != 0) return fail_val("rmdir top", r);
+    r = sc1(SYS_EPOLL_CREATE, 1);
+    if (r < 0) return fail_val("epoll_create", r);
+    sc1(SYS_CLOSE, r);
+    return 0;
+}
+
 static int case_fs_links_and_xattr(void) {
     long r = sc3(SYS_MKDIRAT, AT_FDCWD, (long)"/ltp_ln", 0755);
     if (r == 0) r = sc3(SYS_MKDIRAT, AT_FDCWD, (long)"/ltp_ln/d", 0755);
@@ -1707,6 +1768,108 @@ static void sig_handler(int sig, void *info, void *ucontext) {
     if (sig == SIGUSR2) g_sigusr2_count++;
 }
 
+/* Waits until the pipe is closed on the other side, or until a signal ends the process. */
+static void wait_for_eof(long read_fd) __attribute__((noreturn));
+static void wait_for_eof(long read_fd) {
+    char c;
+    while (sc3(SYS_READ, read_fd, (long)&c, 1) > 0) { }
+    sc1(SYS_EXIT_GROUP, 9);
+    __builtin_unreachable();
+}
+
+/* Starts and ends a background pipeline the way a shell with job control does. */
+static int case_proc_job_control(void) {
+    int hold[2];
+    long r = sc1(SYS_PIPE, (long)hold);
+    if (r != 0) return fail_val("pipe", r);
+
+    long shell = sc0(SYS_FORK);
+    if (shell < 0) return fail_val("fork shell", shell);
+    if (shell > 0) {
+        int status = 0;
+        sc1(SYS_CLOSE, hold[0]);
+        r = sc4(SYS_WAIT4, shell, (long)&status, 0, 0);
+        sc1(SYS_CLOSE, hold[1]);
+        if (r != shell || status != 0) return fail_val("shell step", WEXITSTATUS(status));
+        return 0;
+    }
+
+#define SHELL_CHECK(step, cond) \
+    do { if (!(cond)) { sc1(SYS_EXIT_GROUP, (step)); __builtin_unreachable(); } } while (0)
+
+    long self = sc0(SYS_GETPID);
+    SHELL_CHECK(1, sc0(SYS_SETSID) == self);
+    SHELL_CHECK(2, sc2(SYS_SETPGID, 0, 0) == -EPERM);
+
+    /* The first process ends at once, and the others still join its group. */
+    long pids[3];
+    for (int i = 0; i < 3; i++) {
+        pids[i] = sc0(SYS_FORK);
+        SHELL_CHECK(3, pids[i] >= 0);
+        if (pids[i] == 0) {
+            long group = i == 0 ? 0 : pids[0];
+            sc1(SYS_CLOSE, hold[1]);
+            if (sc2(SYS_SETPGID, 0, group) != 0) sc1(SYS_EXIT_GROUP, 8);
+            if (i == 0) sc1(SYS_EXIT_GROUP, 0);
+            wait_for_eof(hold[0]);
+        }
+        r = sc2(SYS_SETPGID, pids[i], pids[0]);
+        SHELL_CHECK(4, r == 0);
+        SHELL_CHECK(5, sc1(SYS_GETPGID, pids[i]) == pids[0]);
+    }
+    int status = 0;
+    SHELL_CHECK(6, sc4(SYS_WAIT4, -pids[0], (long)&status, 0, 0) == pids[0] && status == 0);
+    SHELL_CHECK(7, sc4(SYS_WAIT4, 0, (long)&status, WNOHANG, 0) == -ECHILD);
+    SHELL_CHECK(8, sc2(SYS_KILL, -pids[0], SIGTERM) == 0);
+    for (int i = 0; i < 2; i++) {
+        r = sc4(SYS_WAIT4, -pids[0], (long)&status, 0, 0);
+        SHELL_CHECK(9, r == pids[1] || r == pids[2]);
+        SHELL_CHECK(10, WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+    }
+    SHELL_CHECK(11, sc2(SYS_KILL, -pids[0], 0) == -ESRCH);
+#undef SHELL_CHECK
+    sc1(SYS_EXIT_GROUP, 0);
+    __builtin_unreachable();
+}
+
+/* Gives up root in a child, which must not change the parent. */
+static int case_proc_ids_and_umask(void) {
+    const char *path = "/ltp_own";
+    long pid = sc0(SYS_FORK);
+    if (pid < 0) return fail_val("fork", pid);
+    if (pid == 0) {
+        u32 ids[3] = { 9, 9, 9 };
+        long r = sc1(SYS_UMASK, 0077);
+        if (r < 0) sc1(SYS_EXIT_GROUP, 1);
+        if (sc2(SYS_SETGROUPS, 0, 0) != 0) sc1(SYS_EXIT_GROUP, 2);
+        if (sc3(SYS_SETRESGID, 100, 100, 100) != 0) sc1(SYS_EXIT_GROUP, 3);
+        if (sc3(SYS_SETRESUID, 1000, 1001, 1000) != 0) sc1(SYS_EXIT_GROUP, 4);
+        if (sc3(SYS_SETRESUID, 0, 0, 0) != -EPERM) sc1(SYS_EXIT_GROUP, 5);
+        r = sc3(SYS_GETRESUID, (long)&ids[0], (long)&ids[1], (long)&ids[2]);
+        if (r != 0 || ids[0] != 1000 || ids[1] != 1001 || ids[2] != 1000) sc1(SYS_EXIT_GROUP, 6);
+        if (sc2(SYS_CREAT, (long)path, 0666) < 0) sc1(SYS_EXIT_GROUP, 7);
+        sc1(SYS_EXIT_GROUP, 0);
+        __builtin_unreachable();
+    }
+    int status = 0;
+    long r = sc4(SYS_WAIT4, pid, (long)&status, 0, 0);
+    if (r != pid || status != 0) return fail_val("child step", WEXITSTATUS(status));
+    if (sc0(SYS_GETEUID) != 0) return fail("parent lost root");
+    long mask = sc1(SYS_UMASK, 0022);
+    if (mask != 0022) return fail_val("umask of the parent", mask);
+
+    struct linux_stat st;
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_RDONLY, 0);
+    if (fd < 0) return fail_val("open", fd);
+    r = sc2(SYS_FSTAT, fd, (long)&st);
+    sc1(SYS_CLOSE, fd);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+    if (r != 0) return fail_val("fstat", r);
+    if ((st.st_mode & 07777) != 0600) return fail_val("mode", st.st_mode);
+    if (st.st_uid != 1001 || st.st_gid != 100) return fail_val("owner", st.st_uid);
+    return 0;
+}
+
 static int case_proc_signals(void) {
     g_sigusr1_count = 0;
     g_sigusr2_count = 0;
@@ -1905,6 +2068,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("fs_fstat_statx_getdents64", case_fs_fstat_statx_getdents64);
     run_case("fs_dir_rename_unlink_rmdir", case_fs_dir_rename_unlink_rmdir);
     run_case("fs_parent_dir_paths", case_fs_parent_dir_paths);
+    run_case("fs_fchdir", case_fs_fchdir);
     run_case("fs_links_and_xattr", case_fs_links_and_xattr);
     run_case("fs_open_deleted_file", case_fs_open_deleted_file);
     run_case("fs_fsync_fdatasync", case_fs_fsync_fdatasync);
@@ -1928,6 +2092,8 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("proc_clone3_futex", case_proc_clone3_futex);
     run_case("proc_execve_helper", case_proc_execve_helper);
     run_case("proc_fork_shared_offset", case_proc_fork_shared_offset);
+    run_case("proc_job_control", case_proc_job_control);
+    run_case("proc_ids_and_umask", case_proc_ids_and_umask);
     run_case("proc_signals", case_proc_signals);
 
     /* 5. Misc & pseudo-fs */

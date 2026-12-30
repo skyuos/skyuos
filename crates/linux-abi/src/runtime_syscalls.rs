@@ -16,7 +16,7 @@ use crate::errno::Errno;
 use crate::fd_table::{FDTable, OfdKind, FD_CLOEXEC, F_GETFL, F_SETFD, F_SETFL, O_NONBLOCK};
 use crate::file_syscalls::{
     compose_posix_mode, resolve_base_dir, FsContext, LinuxStat, AT_EMPTY_PATH, AT_FDCWD,
-    AT_SYMLINK_NOFOLLOW, STAT_SIZE_BYTES,
+    AT_SYMLINK_NOFOLLOW, DEFAULT_UMASK, STAT_SIZE_BYTES,
 };
 use crate::misc_syscalls::{
     fstat_for_pseudo_node, readlink_pseudo_node, resolve_pseudo_path, ProcSnapshot, PseudoFs,
@@ -139,11 +139,14 @@ pub struct FsInfoId(pub u64);
 pub struct FsInfo {
     /// Backing SnapFS directory handle used when `pseudo_cwd` is `None`.
     pub cwd_handle: ObjHandle,
-    /// Canonical normalized absolute POSIX path for `getcwd`.
+    /// Absolute path of the directory, for `getcwd`. In SnapFS this is the path that it had when it
+    /// became the current directory, or empty if that was not known, so `getcwd` checks it.
     pub cwd_path: Vec<u8>,
     /// Populated when `chdir` targeted a pseudo-directory (`/dev`, `/proc`, `/proc/self`,
     /// `/proc/self/fd`).
     pub pseudo_cwd: Option<PseudoNode>,
+    /// File mode creation mask.
+    pub umask: u32,
 }
 
 struct FsInfoEntry {
@@ -173,6 +176,7 @@ impl FsInfoTable {
                     cwd_handle: root_handle,
                     cwd_path: vec![b'/'],
                     pseudo_cwd: None,
+                    umask: DEFAULT_UMASK,
                 },
                 refs: 1,
             },
@@ -474,7 +478,8 @@ pub fn normalize_posix_path(cwd_abs: &[u8], raw: &[u8]) -> Result<Vec<u8>, Errno
 
 /// Converts a relative path evaluated from a pseudo-directory `cwd_path` (e.g. `/proc` or `/dev`)
 /// into an absolute SnapFS path rooted at `/` while preserving un-collapsed intermediate
-/// components (such as `nodir/..`) once traversal leaves the pseudo prefix.
+/// components (such as `nodir/..`) once traversal leaves the pseudo prefix. SnapFS has none of the
+/// directories below `/proc`, so names of them that a `..` leaves again are dropped.
 pub fn preserve_escape_snapfs_path(cwd_path: &[u8], raw: &[u8]) -> Result<Vec<u8>, Errno> {
     if raw.is_empty() {
         return Err(Errno::ENOENT);
@@ -506,6 +511,7 @@ pub fn preserve_escape_snapfs_path(cwd_path: &[u8], raw: &[u8]) -> Result<Vec<u8
                     }
                     continue;
                 }
+                other if prefix.first() == Some(&b"proc".as_slice()) => prefix.push(other),
                 other => {
                     escaped = true;
                     tail.push(other);
@@ -688,12 +694,15 @@ pub fn sys_getrusage<F: VerifiedFrame>(
     Ok(0)
 }
 
-/// Checks POSIX `access` / `faccessat` permission bits against `mode` and caller credentials.
+/// Checks POSIX `access` / `faccessat` permission bits against `mode`, the caller's credentials and
+/// its supplementary `groups`.
+#[allow(clippy::too_many_arguments)]
 pub fn check_mode_access(
     posix_mode: u32,
     file_uid: u32,
     file_gid: u32,
     creds: Credentials,
+    groups: &[u32],
     check_mode: u32,
     use_effective: bool,
     read_only_fs: bool,
@@ -717,7 +726,7 @@ pub fn check_mode_access(
     }
     let perm = if uid == file_uid {
         (posix_mode >> 6) & 0o7
-    } else if gid == file_gid {
+    } else if gid == file_gid || groups.contains(&file_gid) {
         (posix_mode >> 3) & 0o7
     } else {
         posix_mode & 0o7
@@ -1015,6 +1024,7 @@ pub fn sys_faccessat<F: VerifiedFrame, S: FsOps>(
     pseudo_cwd: Option<PseudoNode>,
     pseudo: &PseudoFs,
     creds: Credentials,
+    groups: &[u32],
     asid: u16,
     dirfd: i32,
     path_va: u64,
@@ -1042,6 +1052,7 @@ pub fn sys_faccessat<F: VerifiedFrame, S: FsOps>(
                     st.st_uid,
                     st.st_gid,
                     creds,
+                    groups,
                     mode,
                     (flags & AT_EACCESS) != 0,
                     true,
@@ -1071,6 +1082,7 @@ pub fn sys_faccessat<F: VerifiedFrame, S: FsOps>(
                         st.st_uid,
                         st.st_gid,
                         creds,
+                        groups,
                         mode,
                         (flags & AT_EACCESS) != 0,
                         ro,
@@ -1106,6 +1118,7 @@ pub fn sys_faccessat<F: VerifiedFrame, S: FsOps>(
                     st.st_uid,
                     st.st_gid,
                     creds,
+                    groups,
                     mode,
                     (flags & AT_EACCESS) != 0,
                     ro,
@@ -1131,6 +1144,7 @@ pub fn sys_faccessat<F: VerifiedFrame, S: FsOps>(
         attr.uid,
         attr.gid,
         creds,
+        groups,
         mode,
         (flags & AT_EACCESS) != 0,
         read_only_fs,

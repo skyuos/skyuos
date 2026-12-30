@@ -13,6 +13,7 @@ EXPECTED_CASES=(
   fs_fstat_statx_getdents64
   fs_dir_rename_unlink_rmdir
   fs_parent_dir_paths
+  fs_fchdir
   fs_links_and_xattr
   fs_open_deleted_file
   fs_fsync_fdatasync
@@ -30,6 +31,8 @@ EXPECTED_CASES=(
   proc_clone3_futex
   proc_execve_helper
   proc_fork_shared_offset
+  proc_job_control
+  proc_ids_and_umask
   proc_signals
   misc_ids_session_umask
   misc_uname_prlimit_sysinfo

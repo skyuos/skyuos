@@ -728,8 +728,6 @@ impl Default for ResourceLimits {
 #[derive(Clone, Debug)]
 pub struct MiscProcessState {
     uts: UtsName,
-    sessions: BTreeMap<TaskId, TaskId>,
-    pgids: BTreeMap<TaskId, TaskId>,
     rlimits: BTreeMap<TaskId, ResourceLimits>,
     boot_id: [u8; 16],
 }
@@ -753,8 +751,6 @@ impl MiscProcessState {
     pub fn with_config(uts: UtsName, boot_id: [u8; 16]) -> Self {
         Self {
             uts,
-            sessions: BTreeMap::new(),
-            pgids: BTreeMap::new(),
             rlimits: BTreeMap::new(),
             boot_id,
         }
@@ -780,23 +776,6 @@ impl MiscProcessState {
         self.boot_id = boot_id;
     }
 
-    /// Returns the effective process group ID for `tgid`.
-    pub fn effective_pgid(&self, procs: &ProcessTable, tgid: TaskId) -> Result<TaskId, Errno> {
-        if let Some(&pgid) = self.pgids.get(&tgid) {
-            return Ok(pgid);
-        }
-        let tg = procs.thread_group(tgid).ok_or(Errno::ESRCH)?;
-        Ok(tg.pgid)
-    }
-
-    /// Returns the effective session ID for `tgid` (defaults to `tgid`).
-    pub fn effective_sid(&self, procs: &ProcessTable, tgid: TaskId) -> Result<TaskId, Errno> {
-        if procs.thread_group(tgid).is_none() && procs.process(tgid).is_none() {
-            return Err(Errno::ESRCH);
-        }
-        Ok(self.sessions.get(&tgid).copied().unwrap_or(tgid))
-    }
-
     /// Returns the [`ResourceLimits`] for `tgid` (defaults without inserting).
     pub fn rlimits(&self, tgid: TaskId) -> ResourceLimits {
         self.rlimits.get(&tgid).copied().unwrap_or_default()
@@ -816,23 +795,8 @@ impl MiscProcessState {
         Ok(())
     }
 
-    /// Copies session/rlimit state from `parent_tgid` to `child_tgid` on `fork`/`clone3`.
-    ///
-    /// Always records the parent's effective session ID so a child of a process that never called
-    /// `setsid` inherits the parent's SID rather than defaulting to its own TGID.
-    pub fn inherit_on_fork(
-        &mut self,
-        procs: &ProcessTable,
-        parent_tgid: TaskId,
-        child_tgid: TaskId,
-    ) {
-        let parent_sid = self
-            .effective_sid(procs, parent_tgid)
-            .unwrap_or(parent_tgid);
-        self.sessions.insert(child_tgid, parent_sid);
-        if let Some(&pgid) = self.pgids.get(&parent_tgid) {
-            self.pgids.insert(child_tgid, pgid);
-        }
+    /// Copies the resource limits of `parent_tgid` to `child_tgid` on `fork`/`clone3`.
+    pub fn inherit_on_fork(&mut self, parent_tgid: TaskId, child_tgid: TaskId) {
         if let Some(&limits) = self.rlimits.get(&parent_tgid) {
             self.rlimits.insert(child_tgid, limits);
         }
@@ -840,8 +804,6 @@ impl MiscProcessState {
 
     /// Drops side-table state for a reaped thread group.
     pub fn remove_thread_group(&mut self, tgid: TaskId) {
-        self.sessions.remove(&tgid);
-        self.pgids.remove(&tgid);
         self.rlimits.remove(&tgid);
     }
 }
@@ -926,8 +888,6 @@ fn write_three_u32_atomic<F: VerifiedFrame>(
 }
 
 /// Linux `getresuid(ruid, euid, suid)` (syscall 118).
-///
-/// Since [`Credentials`] tracks `(uid, euid, gid, egid)`, `suid` defaults to `creds.euid`.
 pub fn sys_getresuid<F: VerifiedFrame>(
     frame: &mut F,
     asid: u16,
@@ -936,30 +896,15 @@ pub fn sys_getresuid<F: VerifiedFrame>(
     euid_va: u64,
     suid_va: u64,
 ) -> Result<u64, Errno> {
-    sys_getresuid_with_saved(frame, asid, creds, creds.euid, ruid_va, euid_va, suid_va)
-}
-
-/// Like [`sys_getresuid`], with an explicit saved set-user-ID `suid`.
-pub fn sys_getresuid_with_saved<F: VerifiedFrame>(
-    frame: &mut F,
-    asid: u16,
-    creds: &Credentials,
-    suid: u32,
-    ruid_va: u64,
-    euid_va: u64,
-    suid_va: u64,
-) -> Result<u64, Errno> {
     write_three_u32_atomic(
         frame,
         asid,
         [ruid_va, euid_va, suid_va],
-        [creds.uid, creds.euid, suid],
+        [creds.uid, creds.euid, creds.suid],
     )
 }
 
 /// Linux `getresgid(rgid, egid, sgid)` (syscall 120).
-///
-/// Since [`Credentials`] tracks `(uid, euid, gid, egid)`, `sgid` defaults to `creds.egid`.
 pub fn sys_getresgid<F: VerifiedFrame>(
     frame: &mut F,
     asid: u16,
@@ -968,24 +913,11 @@ pub fn sys_getresgid<F: VerifiedFrame>(
     egid_va: u64,
     sgid_va: u64,
 ) -> Result<u64, Errno> {
-    sys_getresgid_with_saved(frame, asid, creds, creds.egid, rgid_va, egid_va, sgid_va)
-}
-
-/// Like [`sys_getresgid`], with an explicit saved set-group-ID `sgid`.
-pub fn sys_getresgid_with_saved<F: VerifiedFrame>(
-    frame: &mut F,
-    asid: u16,
-    creds: &Credentials,
-    sgid: u32,
-    rgid_va: u64,
-    egid_va: u64,
-    sgid_va: u64,
-) -> Result<u64, Errno> {
     write_three_u32_atomic(
         frame,
         asid,
         [rgid_va, egid_va, sgid_va],
-        [creds.gid, creds.egid, sgid],
+        [creds.gid, creds.egid, creds.sgid],
     )
 }
 
@@ -1012,57 +944,85 @@ fn resolve_target_tgid(
 }
 
 /// Linux `getpgrp()` (syscall 111).
-pub fn sys_getpgrp(
-    procs: &ProcessTable,
-    misc: &MiscProcessState,
-    caller_tid: TaskId,
-) -> Result<u64, Errno> {
-    let tgid = procs.process(caller_tid).ok_or(Errno::ESRCH)?.task.tgid;
-    Ok(u64::from(misc.effective_pgid(procs, tgid)?.get()))
+pub fn sys_getpgrp(procs: &ProcessTable, caller_tid: TaskId) -> Result<u64, Errno> {
+    sys_getpgid(procs, caller_tid, 0)
 }
 
 /// Linux `getpgid(pid)` (syscall 121).
-pub fn sys_getpgid(
-    procs: &ProcessTable,
-    misc: &MiscProcessState,
-    caller_tid: TaskId,
-    pid: i32,
-) -> Result<u64, Errno> {
-    let target_tgid = resolve_target_tgid(procs, caller_tid, pid)?;
-    Ok(u64::from(misc.effective_pgid(procs, target_tgid)?.get()))
+pub fn sys_getpgid(procs: &ProcessTable, caller_tid: TaskId, pid: i32) -> Result<u64, Errno> {
+    let tgid = resolve_target_tgid(procs, caller_tid, pid)?;
+    Ok(u64::from(procs.pgid(tgid).ok_or(Errno::ESRCH)?.get()))
 }
 
 /// Linux `getsid(pid)` (syscall 124).
-pub fn sys_getsid(
-    procs: &ProcessTable,
-    misc: &MiscProcessState,
-    caller_tid: TaskId,
-    pid: i32,
-) -> Result<u64, Errno> {
-    let target_tgid = resolve_target_tgid(procs, caller_tid, pid)?;
-    Ok(u64::from(misc.effective_sid(procs, target_tgid)?.get()))
+pub fn sys_getsid(procs: &ProcessTable, caller_tid: TaskId, pid: i32) -> Result<u64, Errno> {
+    let tgid = resolve_target_tgid(procs, caller_tid, pid)?;
+    Ok(u64::from(procs.sid(tgid).ok_or(Errno::ESRCH)?.get()))
 }
 
 /// Linux `setsid()` (syscall 112).
 ///
-/// Fails with [`Errno::EPERM`] if the caller is already a process group leader or
-/// another tracked process group already uses `caller_tgid`.
-pub fn sys_setsid(
-    procs: &ProcessTable,
-    misc: &mut MiscProcessState,
-    caller_tid: TaskId,
-) -> Result<u64, Errno> {
+/// Fails with [`Errno::EPERM`] if a process group with the caller's ID exists, which is also the
+/// case when the caller leads its process group.
+pub fn sys_setsid(procs: &mut ProcessTable, caller_tid: TaskId) -> Result<u64, Errno> {
     let tgid = procs.process(caller_tid).ok_or(Errno::ESRCH)?.task.tgid;
-    let cur_pgid = misc.effective_pgid(procs, tgid)?;
-    if cur_pgid == tgid {
+    if procs.thread_groups().any(|(_, tg)| tg.pgid == tgid) {
         return Err(Errno::EPERM);
     }
-    if misc.pgids.values().any(|&p| p == tgid) {
-        return Err(Errno::EPERM);
-    }
-    misc.pgids.insert(tgid, tgid);
-    misc.sessions.insert(tgid, tgid);
+    let tg = procs.thread_group_mut(tgid).ok_or(Errno::ESRCH)?;
+    tg.pgid = tgid;
+    tg.sid = tgid;
     Ok(u64::from(tgid.get()))
+}
+
+/// Linux `setpgid(pid, pgid)` (syscall 109).
+///
+/// Moves the caller, or a child that has not run `execve` yet, to process group `pgid` of the same
+/// session. A `pgid` of 0 or of the process itself starts a new group. Both arguments of 0 refer
+/// to the caller.
+pub fn sys_setpgid(
+    procs: &mut ProcessTable,
+    caller_tid: TaskId,
+    pid: i32,
+    pgid: i32,
+) -> Result<u64, Errno> {
+    let caller = procs.process(caller_tid).ok_or(Errno::ESRCH)?.task.tgid;
+    // Linux puts `pid` in place of a `pgid` of 0 before it checks the sign.
+    if pgid < 0 || (pgid == 0 && pid < 0) {
+        return Err(Errno::EINVAL);
+    }
+    let target = match u32::try_from(pid) {
+        Ok(0) => caller,
+        Ok(pid) => TaskId::new(pid).ok_or(Errno::ESRCH)?,
+        Err(_) => return Err(Errno::ESRCH),
+    };
+    let sid = procs.sid(caller).ok_or(Errno::ESRCH)?;
+    let tg = procs.thread_group(target).ok_or(Errno::ESRCH)?;
+    if target != caller {
+        if tg.ppid != caller {
+            return Err(Errno::ESRCH);
+        }
+        if tg.sid != sid {
+            return Err(Errno::EPERM);
+        }
+        if tg.has_execed {
+            return Err(Errno::EACCES);
+        }
+    }
+    if tg.sid == target {
+        // A session leader stays in its group.
+        return Err(Errno::EPERM);
+    }
+    let new = TaskId::new(pgid as u32).unwrap_or(target);
+    if new != target
+        && !procs
+            .thread_groups()
+            .any(|(_, tg)| tg.pgid == new && tg.sid == sid)
+    {
+        return Err(Errno::EPERM);
+    }
+    procs.thread_group_mut(target).ok_or(Errno::ESRCH)?.pgid = new;
+    Ok(0)
 }
 
 /// Linux `umask(mask)` (syscall 95), delegating to `LX06`'s [`FsContext`].
@@ -1930,12 +1890,12 @@ pub fn render_proc_node(node: PseudoNode, snap: &ProcSnapshot<'_>) -> Result<Vec
             let _ = writeln!(
                 out,
                 "Uid:\t{}\t{}\t{}\t{}",
-                snap.creds.uid, snap.creds.euid, snap.creds.euid, snap.creds.euid
+                snap.creds.uid, snap.creds.euid, snap.creds.suid, snap.creds.euid
             );
             let _ = writeln!(
                 out,
                 "Gid:\t{}\t{}\t{}\t{}",
-                snap.creds.gid, snap.creds.egid, snap.creds.egid, snap.creds.egid
+                snap.creds.gid, snap.creds.egid, snap.creds.sgid, snap.creds.egid
             );
             let _ = writeln!(out, "Threads:\t{threads}");
             let _ = writeln!(out, "VmSize:\t{vsize_kb} kB");
@@ -2891,6 +2851,8 @@ mod tests {
                     gid: 2000,
                     euid: 0,
                     egid: 2000,
+                    suid: 0,
+                    sgid: 2000,
                 },
             )
             .unwrap();
@@ -3205,11 +3167,11 @@ mod tests {
         assert_eq!(sys_geteuid(&rec.creds), 0);
         assert_eq!(sys_getgid(&rec.creds), 2000);
         assert_eq!(sys_getegid(&rec.creds), 2000);
-        assert_eq!(sys_getpgrp(&procs, &misc, init), Ok(1));
-        assert_eq!(sys_getpgid(&procs, &misc, init, 0), Ok(1));
-        assert_eq!(sys_getsid(&procs, &misc, init, 0), Ok(1));
-        assert_eq!(sys_getpgid(&procs, &misc, init, -5), Err(Errno::ESRCH));
-        assert_eq!(sys_getsid(&procs, &misc, init, 999), Err(Errno::ESRCH));
+        assert_eq!(sys_getpgrp(&procs, init), Ok(1));
+        assert_eq!(sys_getpgid(&procs, init, 0), Ok(1));
+        assert_eq!(sys_getsid(&procs, init, 0), Ok(1));
+        assert_eq!(sys_getpgid(&procs, init, -5), Err(Errno::ESRCH));
+        assert_eq!(sys_getsid(&procs, init, 999), Err(Errno::ESRCH));
 
         // getresuid / getresgid write expected values atomically.
         assert_eq!(
@@ -3243,29 +3205,20 @@ mod tests {
         assert_eq!(check, sentinel);
 
         // init is already a process group leader -> setsid returns EPERM.
-        assert_eq!(sys_setsid(&procs, &mut misc, init), Err(Errno::EPERM));
+        assert_eq!(sys_setsid(&mut procs, init), Err(Errno::EPERM));
 
         // Fork a child (inherits pgid = 1 != child_tgid = 2) -> inherits parent SID before setsid.
         let mut alloc = FrameAllocator::new(0x10_0000, 16 * PAGE_SIZE).unwrap();
         let child = procs
             .fork_process(frame.user_space_mut(), &mut alloc, init)
             .unwrap();
-        misc.inherit_on_fork(&procs, init, child);
-        assert_eq!(sys_getpgrp(&procs, &misc, child), Ok(1));
-        assert_eq!(sys_getsid(&procs, &misc, child, 0), Ok(1));
-        assert_eq!(
-            sys_setsid(&procs, &mut misc, child),
-            Ok(u64::from(child.get()))
-        );
-        assert_eq!(
-            sys_getpgrp(&procs, &misc, child),
-            Ok(u64::from(child.get()))
-        );
-        assert_eq!(
-            sys_getsid(&procs, &misc, child, 0),
-            Ok(u64::from(child.get()))
-        );
-        assert_eq!(sys_setsid(&procs, &mut misc, child), Err(Errno::EPERM));
+        misc.inherit_on_fork(init, child);
+        assert_eq!(sys_getpgrp(&procs, child), Ok(1));
+        assert_eq!(sys_getsid(&procs, child, 0), Ok(1));
+        assert_eq!(sys_setsid(&mut procs, child), Ok(u64::from(child.get())));
+        assert_eq!(sys_getpgrp(&procs, child), Ok(u64::from(child.get())));
+        assert_eq!(sys_getsid(&procs, child, 0), Ok(u64::from(child.get())));
+        assert_eq!(sys_setsid(&mut procs, child), Err(Errno::EPERM));
 
         // umask masks to 0o777 and returns previous value.
         let root_handle = snapfs_core::ObjHandle {
@@ -3276,6 +3229,54 @@ mod tests {
         assert_eq!(sys_umask(&mut fs_ctx, 0o1777), 0o022);
         assert_eq!(sys_umask(&mut fs_ctx, 0o077), 0o777);
         assert_eq!(fs_ctx.umask(), 0o077);
+    }
+
+    #[test]
+    fn setpgid_moves_the_caller_and_children_within_their_session() {
+        let (mut frame, mut procs, _misc, init, _asid, _va) = setup_proc_and_frame();
+        let mut alloc = FrameAllocator::new(0x10_0000, 64 * PAGE_SIZE).unwrap();
+        let mut fork = |procs: &mut ProcessTable, parent| {
+            procs
+                .fork_process(frame.user_space_mut(), &mut alloc, parent)
+                .unwrap()
+        };
+        let shell = fork(&mut procs, init);
+        assert_eq!(sys_setsid(&mut procs, shell), Ok(u64::from(shell.get())));
+        let [a, b, c] = [0; 3].map(|_| fork(&mut procs, shell));
+        let grandchild = fork(&mut procs, a);
+        let id = |t: TaskId| t.get() as i32;
+        let eperm = Err(Errno::EPERM);
+
+        assert_eq!(sys_setpgid(&mut procs, shell, 0, -1), Err(Errno::EINVAL));
+        assert_eq!(sys_setpgid(&mut procs, shell, -1, 0), Err(Errno::EINVAL));
+        assert_eq!(sys_setpgid(&mut procs, shell, -1, 1), Err(Errno::ESRCH));
+        assert_eq!(sys_setpgid(&mut procs, shell, 0, 0), eperm, "leads session");
+        let (gc, top) = (id(grandchild), id(init));
+        assert_eq!(sys_setpgid(&mut procs, shell, gc, 0), Err(Errno::ESRCH));
+        assert_eq!(sys_setpgid(&mut procs, a, id(b), 0), Err(Errno::ESRCH));
+        assert_eq!(sys_setpgid(&mut procs, a, 0, id(b)), eperm, "no group yet");
+        assert_eq!(sys_setpgid(&mut procs, a, 0, top), eperm, "other session");
+        assert_eq!(sys_setpgid(&mut procs, init, id(shell), 0), eperm);
+
+        // A shell and its child both do this, so that it does not matter who is first.
+        assert_eq!(sys_setpgid(&mut procs, shell, id(a), id(a)), Ok(0));
+        assert_eq!(sys_setpgid(&mut procs, a, 0, 0), Ok(0));
+        assert_eq!(sys_setpgid(&mut procs, b, 0, id(a)), Ok(0));
+        assert_eq!(sys_getpgid(&procs, shell, id(b)), Ok(u64::from(a.get())));
+        assert_eq!(sys_getpgrp(&procs, grandchild), Ok(u64::from(shell.get())));
+        assert_eq!(sys_getsid(&procs, a, 0), Ok(u64::from(shell.get())));
+        assert_eq!(sys_setsid(&mut procs, a), eperm, "leads group");
+
+        // The first process of a pipeline may have exited before the next one joins its group.
+        procs
+            .exit(frame.user_space_mut(), &mut alloc, a, 0)
+            .unwrap();
+        assert!(procs.thread_group(a).unwrap().zombie);
+        assert_eq!(sys_setpgid(&mut procs, shell, id(c), id(a)), Ok(0));
+
+        procs.thread_group_mut(c).unwrap().has_execed = true;
+        assert_eq!(sys_setpgid(&mut procs, shell, id(c), 0), Err(Errno::EACCES));
+        assert_eq!(sys_setpgid(&mut procs, c, 0, 0), Ok(0));
     }
 
     #[test]
@@ -3897,6 +3898,8 @@ mod tests {
                 gid: 1000,
                 euid: 1000,
                 egid: 1000,
+                suid: 1000,
+                sgid: 1000,
             },
             thread_count: 3,
             comm: b"agent-rt\nignored",
