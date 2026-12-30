@@ -449,26 +449,27 @@ fn verify_rejects_every_structural_defect_variant() {
         Err(ToolsError::NonZeroTailPadding { block_idx: 0, .. })
     ));
 
-    // 5. LinkCountMismatch.
-    let nlink_bad = tmp.path().join("nlink_bad.img");
-    build_one_file_image(
-        &nlink_bad,
-        128,
-        b"abc",
-        |objset, _, cache, dev, layout, _, file| {
-            let mut fd = objset.get_dnode_checked(file, dev, cache, layout).unwrap();
-            fd.nlink = 5;
-            objset.update_dnode(file, fd, dev, cache, layout).unwrap();
-        },
-    );
-    assert!(matches!(
-        verify_image(&nlink_bad, &VerifyOptions::default()),
-        Err(ToolsError::LinkCountMismatch {
-            expected: 1,
-            found: 5,
-            ..
-        })
-    ));
+    // 5. LinkCountMismatch, even where `unlinked_count` leaves out a named file.
+    for nlink in [5, 0] {
+        let nlink_bad = tmp.path().join(format!("nlink_{nlink}.img"));
+        let layout = build_one_file_image(
+            &nlink_bad,
+            128,
+            b"abc",
+            |objset, _, cache, dev, layout, _, file| {
+                let mut fd = objset.get_dnode_checked(file, dev, cache, layout).unwrap();
+                fd.nlink = nlink;
+                objset.update_dnode(file, fd, dev, cache, layout).unwrap();
+            },
+        );
+        tamper_objset_root(&nlink_bad, layout, |root| root.unlinked_count = 0);
+        match verify_image(&nlink_bad, &VerifyOptions::default()) {
+            Err(ToolsError::LinkCountMismatch {
+                expected: 1, found, ..
+            }) => assert_eq!(found, nlink),
+            other => panic!("nlink {nlink}: {other:?}"),
+        }
+    }
 
     // 6. UnreachableObjects (allocated live object not linked in any dir, with
     //    object_count tampered to match reachable count so the orphan check fires).

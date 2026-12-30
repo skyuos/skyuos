@@ -45,7 +45,7 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::alloc_tree::{AllocError, Extent, PoolAllocator};
+use crate::alloc_tree::{total_tree_blocks, AllocError, Extent, PoolAllocator};
 use crate::blkptr::BlkPtr;
 use crate::block_io::BlockIo;
 use crate::cache::{BlockCache, CacheError};
@@ -355,6 +355,9 @@ pub struct Pool {
     metadata_dirty: bool,
 }
 
+/// [`Pool::headroom`] may return less than there is only from this many blocks on.
+const EXACT_HEADROOM_BELOW: i64 = 256;
+
 /// Freed `BlkPtr`s in the order they were freed, each block at most once.
 #[derive(Clone, Default)]
 struct FreedList {
@@ -382,6 +385,13 @@ impl FreedList {
     fn clear(&mut self) {
         self.list.clear();
         self.blocks.clear();
+    }
+
+    /// Returns how many runs of adjacent blocks the list consists of.
+    fn runs(&self) -> usize {
+        let mut next = None;
+        let is_new = |block: &&BlockId| next.replace(block.get() + 1) != Some(block.get());
+        self.blocks.iter().filter(is_new).count()
     }
 }
 
@@ -578,6 +588,25 @@ impl Pool {
     pub fn uncommitted_bytes(&self) -> usize {
         (self.pending_allocated.len() + self.pending_freed.list.len()) * size_of::<BlkPtr>()
             + self.objset.dirty_count() * size_of::<Dnode>()
+    }
+
+    /// Returns how many blocks can be allocated on top of what the next commit
+    /// needs for itself. Negative if that commit may run out of space.
+    ///
+    /// The need is an upper bound, except that the list of blocks which a user
+    /// snapshot still holds is not counted.
+    pub fn headroom(&self) -> i64 {
+        let free = i64::try_from(self.allocator.allocatable_blocks()).unwrap_or(i64::MAX);
+        let after = free.saturating_sub_unsigned(self.objset.flush_blocks());
+        // Allocating the blocks of the allocation tree can split one free extent.
+        let extents = self.allocator.on_disk_free_extents().len() + 1;
+        let tree_blocks = |freed| total_tree_blocks(extents + freed).unwrap_or(usize::MAX) as u64;
+        // Counting the runs takes longer, and matters only if there is little space.
+        let freed = self.pending_freed.list.len();
+        if after >= EXACT_HEADROOM_BELOW.saturating_add_unsigned(tree_blocks(freed)) {
+            return after.saturating_sub_unsigned(tree_blocks(freed));
+        }
+        after.saturating_sub_unsigned(tree_blocks(self.pending_freed.runs()))
     }
 
     /// Returns the number of live (non-free) 4 KiB blocks in the CoW data region.
@@ -2393,6 +2422,16 @@ impl Pool {
                 }
             }
         }
+    }
+
+    /// Takes all allocatable blocks but `leave` out of the free lists, past any
+    /// reserve, and returns them.
+    #[cfg(test)]
+    pub(crate) fn take_space(&mut self, leave: u64) -> Vec<Extent> {
+        let take = self.allocator.allocatable_blocks().saturating_sub(leave);
+        (0..take)
+            .map(|_| self.allocator.allocate(1).unwrap())
+            .collect()
     }
 
     pub(crate) fn with_allocator_mut<R>(

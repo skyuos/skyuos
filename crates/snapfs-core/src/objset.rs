@@ -891,6 +891,28 @@ impl ObjSet {
         self.dirty_slots.len()
     }
 
+    /// Returns the most blocks that [`Self::flush`] allocates for the staged dnodes: the
+    /// blocks they are in, all the indirect blocks above, and the root.
+    pub fn flush_blocks(&self) -> u64 {
+        let mut dirty = 0;
+        let mut last = None;
+        for id in self.dirty_slots.keys() {
+            let block = id.get() / DNODES_PER_BLOCK as u64;
+            if last.replace(block) != Some(block) {
+                dirty += 1;
+            }
+        }
+        let mut width = self
+            .pending_next_object_id
+            .div_ceil(DNODES_PER_BLOCK as u64);
+        let mut total = 1 + dirty;
+        while width > 1 {
+            width = width.div_ceil(BLKPTRS_PER_INDIRECT as u64);
+            total += width.min(dirty);
+        }
+        total
+    }
+
     /// Returns `true` if any staged dnode or root metadata change awaits [`Self::flush`].
     #[inline]
     pub fn has_dirty(&self) -> bool {

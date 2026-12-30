@@ -111,6 +111,49 @@ fn write_then_shrink(name: &str, shrink: impl FnOnce(&mut SnapFs<FileIo>, ObjHan
     assert!(fs.pool().used_blocks() <= before);
 }
 
+/// Fills a volume until fewer blocks are free than `SnapFs` itself ever leaves,
+/// then deletes a 23 MiB file, which is freed at once for lack of space.
+fn delete_on_a_full_volume() {
+    println!("delete 23 MiB on a full volume");
+    let mut fs = mount("full", true);
+    let new_file = CreateAttrs::new(0o100_644, 0, 0, 2);
+    let big = fs.create_path(b"/big", new_file).unwrap();
+    let fill = fs.create_path(b"/fill", new_file).unwrap();
+    let data = vec![7u8; 64 * 1024];
+    for i in 0..368 {
+        fs.write(big, i * data.len() as u64, &data, 3).unwrap();
+    }
+    for i in 0.. {
+        if fs.write(fill, i * data.len() as u64, &data, 3).is_err() {
+            break;
+        }
+    }
+    fs.sync(4).unwrap();
+
+    let (mut pool, mut io) = fs.into_parts();
+    let layout = *pool.layout();
+    let mut end = pool.get_dnode_checked(&mut io, fill).unwrap().size / BLOCK_SIZE as u64;
+    while pool.allocator().allocatable_blocks() > 12 {
+        // Leaves enough for the commit, which gives the replaced blocks back.
+        while pool.allocator().allocatable_blocks() > 12 {
+            let new_size = Some((end + 1) * BLOCK_SIZE as u64);
+            pool.write_object_block(&mut io, fill, end, &[7; BLOCK_SIZE], new_size, false)
+                .unwrap();
+            end += 1;
+        }
+        let commit = pool.commit_txg(&mut io, 5, false, false).unwrap();
+        pool.drain_deferred_frees(&commit.freed).unwrap();
+    }
+
+    let mut fs = SnapFs::open(io, layout, None, CACHE_BLOCKS, false)
+        .unwrap()
+        .unwrap();
+    let before = fs.pool().used_blocks();
+    fs.unlink_path(b"/big", 6).unwrap();
+    fs.sync(7).unwrap();
+    assert!(fs.pool().used_blocks() < before - 368 * 16);
+}
+
 fn main() {
     // Without a session key nothing is queued. 24 MiB is six times the heap.
     let mut fs = mount("no-key", false);
@@ -132,6 +175,7 @@ fn main() {
     }
     write_then_shrink("delete it", |fs, _| fs.unlink_path(b"/f", 5).unwrap());
     write_then_shrink("truncate it", |fs, f| fs.truncate(f, 0, 5).unwrap());
+    delete_on_a_full_volume();
 
     let used = HEAP.bump_cursor().unwrap();
     println!("ok, using at most {used} of {DEFAULT_AGENT_HEAP_SIZE} heap bytes");

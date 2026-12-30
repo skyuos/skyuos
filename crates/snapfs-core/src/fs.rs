@@ -93,6 +93,26 @@ pub const MAX_UNCOMMITTED_TXG_BYTES: usize = 512 * 1024;
 /// bounds the memory needed to free a file of any size.
 pub const RECLAIM_STEP_BLOCKS: u64 = 2048;
 
+/// Most blocks (24 MiB) in the list of freed blocks when a file is freed at once,
+/// because there is no space for the blocks that a step has to write. A longer
+/// list may not fit in the agent kernel's heap.
+const MAX_RECLAIM_AT_ONCE_BLOCKS: u64 = 6 * 1024;
+
+/// Blocks (128 KiB) that only deleting and truncating may use, on top of what the
+/// next commit needs. Without them a full volume could not be emptied again.
+const RESERVED_BLOCKS: i64 = 32;
+
+/// Below this many blocks of headroom, the open TXG is committed as soon as that
+/// gives [`MIN_FREED_FOR_COMMIT`] blocks back.
+const LOW_SPACE_BLOCKS: i64 = 2 * RESERVED_BLOCKS;
+
+/// Least number of freed blocks that make up for the ones a commit takes.
+const MIN_FREED_FOR_COMMIT: usize = 8;
+
+/// Least headroom for a step of a large delete or truncate: the indirect blocks
+/// above the cut, and what the blocks it frees add to the next commit.
+const RECLAIM_STEP_HEADROOM: i64 = 16;
+
 /// Maximum symbolic link expansion depth during path traversal (Linux `SYMLOOP_MAX`).
 pub const MAX_SYMLINK_DEPTH: usize = 40;
 
@@ -1430,18 +1450,26 @@ impl<D: BlockIo> SnapFs<D> {
         self.needs_txg_commit = false;
     }
 
-    /// Commits the open TXG if it holds `limit` bytes of uncommitted state or more.
+    /// Returns `true` if the caller routes [`TxgCommitResult::freed`] itself or has
+    /// holds in its own [`CheckpointStep`]. Mutations then make no commit of their
+    /// own, because they have no result to hand the freed blocks back in.
+    fn caller_routes_frees(&self) -> bool {
+        self.checkpoint_step.is_none() && (self.external_holds || !self.auto_drain_deferred_frees)
+    }
+
+    /// Commits the open TXG if it holds `limit` bytes of uncommitted state or more,
+    /// or if free space is low and the commit gives some back. Does nothing if
+    /// [`Self::caller_routes_frees`].
     ///
     /// Having no space for the commit is not an error here: the TXG stays open,
     /// and `fsync` or `sync` reports it. Every other error is returned.
-    ///
-    /// Does nothing when the caller routes [`TxgCommitResult::freed`] itself or
-    /// has holds in its own [`CheckpointStep`], because this commit has no result
-    /// to hand the freed blocks back in.
     fn commit_oversized_txg(&mut self, now_ns: u64, limit: usize) -> Result<(), FsError> {
-        let caller_routes_frees = self.checkpoint_step.is_none()
-            && (self.external_holds || !self.auto_drain_deferred_frees);
-        if caller_routes_frees || self.pool.uncommitted_bytes() < limit {
+        if self.caller_routes_frees() {
+            return Ok(());
+        }
+        let is_low = self.pool.pending_freed().len() >= MIN_FREED_FOR_COMMIT
+            && self.pool.headroom() < LOW_SPACE_BLOCKS;
+        if !is_low && self.pool.uncommitted_bytes() < limit {
             return Ok(());
         }
         match self.checkpoint_and_sync(now_ns, false) {
@@ -1450,24 +1478,52 @@ impl<D: BlockIo> SnapFs<D> {
         }
     }
 
-    /// Commits the open TXG early if `handle` is too large to free in one step.
-    /// All that a step frees goes into one list, which must not grow as far as
-    /// the lists for other mutations do together.
-    fn prepare_shrink(&mut self, handle: ObjHandle, now_ns: u64) -> Result<(), FsError> {
-        if self.read_checked_mut(handle)?.used_blocks > RECLAIM_STEP_BLOCKS {
-            self.commit_oversized_txg(now_ns, MAX_UNCOMMITTED_TXG_BYTES / 2)?;
+    /// Returns how many blocks the next step of freeing `handle` may free, after
+    /// committing the open TXG early if the object needs more than one step. All
+    /// that a step frees goes into one list, which must not grow as far as the
+    /// lists for other mutations do together.
+    ///
+    /// A step also writes a few blocks. Where there may be no space for them, a
+    /// file that is not too large is freed at once, which takes none.
+    fn prepare_shrink(&mut self, handle: ObjHandle, now_ns: u64) -> Result<u64, FsError> {
+        let used_blocks = self.read_checked_mut(handle)?.used_blocks;
+        if used_blocks <= RECLAIM_STEP_BLOCKS || self.caller_routes_frees() {
+            return Ok(RECLAIM_STEP_BLOCKS);
+        }
+        let limit = MAX_UNCOMMITTED_TXG_BYTES / 2;
+        self.commit_oversized_txg(now_ns, limit)?;
+        if self.pool.uncommitted_bytes() >= limit {
+            return Err(FsError::NoSpace);
+        }
+        let freed = used_blocks + self.pool.pending_freed().len() as u64;
+        if freed <= MAX_RECLAIM_AT_ONCE_BLOCKS && self.pool.headroom() < RECLAIM_STEP_HEADROOM {
+            return Ok(used_blocks);
+        }
+        Ok(RECLAIM_STEP_BLOCKS)
+    }
+
+    /// Fails a step that leaves no space for the commit after it. The volume would
+    /// be stuck, because only that commit gives the freed blocks back.
+    fn check_step_space(&self) -> Result<(), FsError> {
+        if self.pool.headroom() < 0 {
+            return Err(FsError::NoSpace);
         }
         Ok(())
     }
 
     /// Returns the size to cut `dnode` to in the next step towards `new_size`, so
-    /// that no step frees more than about [`RECLAIM_STEP_BLOCKS`].
-    fn shrink_step(&mut self, dnode: &Dnode, new_size: u64) -> Result<u64, FsError> {
-        if dnode.used_blocks <= RECLAIM_STEP_BLOCKS || new_size >= dnode.size {
+    /// that the step frees no more than about `max_blocks`.
+    fn shrink_step(
+        &mut self,
+        dnode: &Dnode,
+        new_size: u64,
+        max_blocks: u64,
+    ) -> Result<u64, FsError> {
+        if dnode.used_blocks <= max_blocks || new_size >= dnode.size {
             return Ok(new_size);
         }
         let (_objset, cache, layout) = self.pool.split_dir_read();
-        let tail = find_tail(&mut self.io, cache, layout, dnode, RECLAIM_STEP_BLOCKS)
+        let tail = find_tail(&mut self.io, cache, layout, dnode, max_blocks)
             .map_err(|e| self.latch_if_io(FsError::from(e)))?;
         Ok(new_size.max(tail * BLOCK_SIZE as u64))
     }
@@ -1532,6 +1588,28 @@ impl<D: BlockIo> SnapFs<D> {
                 }
             }
         }
+    }
+
+    /// Runs `f` as [`Self::run_atomic`] does, but fails with [`FsError::NoSpace`]
+    /// rather than let it use the last [`RESERVED_BLOCKS`], unless it unlinks an
+    /// object whose blocks will be freed.
+    ///
+    /// For every mutation that is not there to free space.
+    fn run_within_reserve<T>(
+        &mut self,
+        now_ns: u64,
+        mut f: impl FnMut(&mut Self) -> Result<T, FsError>,
+    ) -> Result<T, FsError> {
+        self.run_atomic(now_ns, |this| {
+            let before = this.pool.headroom();
+            let unlinked = this.unlinked.len();
+            let val = f(this)?;
+            let after = this.pool.headroom();
+            if after < before && after < RESERVED_BLOCKS && this.unlinked.len() == unlinked {
+                return Err(FsError::NoSpace);
+            }
+            Ok(val)
+        })
     }
 
     #[cfg(test)]
@@ -1717,7 +1795,7 @@ impl<D: BlockIo> SnapFs<D> {
         kind: DirEntryKind,
         meta: CreateAttrs,
     ) -> Result<ObjHandle, FsError> {
-        let target = self.run_atomic(meta.now_ns, |this| {
+        let target = self.run_within_reserve(meta.now_ns, |this| {
             this.create_entry_inner(parent, name, kind, meta, None)
         })?;
         self.record_intent_op(0, || IntentOp::Create {
@@ -2142,18 +2220,18 @@ impl<D: BlockIo> SnapFs<D> {
 
     fn reap_object(&mut self, handle: ObjHandle, now_ns: u64) -> Result<(), FsError> {
         loop {
-            self.prepare_shrink(handle, now_ns)?;
-            if self.run_atomic(now_ns, |this| this.reap_step(handle))? {
+            let max_blocks = self.prepare_shrink(handle, now_ns)?;
+            if self.run_atomic(now_ns, |this| this.reap_step(handle, max_blocks))? {
                 return Ok(());
             }
         }
     }
 
-    /// Frees up to [`RECLAIM_STEP_BLOCKS`] of an unlinked object, from its end.
-    /// Returns `true` once the object itself is free.
-    fn reap_step(&mut self, handle: ObjHandle) -> Result<bool, FsError> {
+    /// Frees up to `max_blocks` of an unlinked object, from its end. Returns `true`
+    /// once the object itself is free.
+    fn reap_step(&mut self, handle: ObjHandle, max_blocks: u64) -> Result<bool, FsError> {
         let dnode = self.read_checked_mut(handle)?;
-        let next_size = self.shrink_step(&dnode, 0)?;
+        let next_size = self.shrink_step(&dnode, 0, max_blocks)?;
         if next_size == 0 {
             self.free_unlinked(handle)?;
             return Ok(true);
@@ -2161,6 +2239,7 @@ impl<D: BlockIo> SnapFs<D> {
         self.pool
             .truncate_object(&mut self.io, handle, next_size, self.try_lz4)
             .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        self.check_step_space()?;
         Ok(false)
     }
 
@@ -2387,7 +2466,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
             .ctime_ns
             .or_else(|| self.pool.last_uberblock().map(|ub| ub.timestamp_ns))
             .unwrap_or(0);
-        let out = self.run_atomic(now_ns, |this| this.setattr_inner(handle, attr))?;
+        let out = self.run_within_reserve(now_ns, |this| this.setattr_inner(handle, attr))?;
         self.record_intent_op(0, || IntentOp::SetAttr { handle, attr });
         Ok(out)
     }
@@ -2433,7 +2512,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         data: &[u8],
         now_ns: u64,
     ) -> Result<usize, FsError> {
-        let written = self.run_atomic(now_ns, |this| {
+        let written = self.run_within_reserve(now_ns, |this| {
             this.write_inner(handle, offset, data, now_ns)
         })?;
         if written > 0 {
@@ -2449,11 +2528,14 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
 
     fn truncate(&mut self, handle: ObjHandle, new_size: u64, now_ns: u64) -> Result<(), FsError> {
         loop {
-            self.prepare_shrink(handle, now_ns)?;
+            let max_blocks = self.prepare_shrink(handle, now_ns)?;
             let size = self.run_atomic(now_ns, |this| {
                 let dnode = this.read_checked_mut(handle)?;
-                let size = this.shrink_step(&dnode, new_size)?;
+                let size = this.shrink_step(&dnode, new_size, max_blocks)?;
                 this.truncate_inner(handle, size, now_ns)?;
+                if size != new_size {
+                    this.check_step_space()?;
+                }
                 Ok(size)
             })?;
             self.record_intent_op(0, || IntentOp::Truncate {
@@ -2515,7 +2597,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         dst_name: &[u8],
         now_ns: u64,
     ) -> Result<(), FsError> {
-        let did_mutate = self.run_atomic(now_ns, |this| {
+        let did_mutate = self.run_within_reserve(now_ns, |this| {
             this.rename_inner(src_dir, src_name, dst_dir, dst_name, now_ns)
         })?;
         if did_mutate {
@@ -3410,8 +3492,8 @@ mod tests {
 
     #[test]
     fn fsync_coalesces_64k_to_256k_group_commit_with_no_sequence_gaps() {
-        // 32 primary + 256 log (1 MiB, half = 512 KiB) + 256 data + 32 mirror = 576 blocks.
-        let layout = PoolLayout::new(576, 256).unwrap();
+        // 32 primary + 256 log (1 MiB, half = 512 KiB) + 480 data + 32 mirror = 800 blocks.
+        let layout = PoolLayout::new(800, 256).unwrap();
         let io = FaultMemIo::new(layout.total_blocks());
         let mut fs = SnapFs::format(io, layout, [0x51; 32], 64, 1_000, false).unwrap();
 
@@ -3753,6 +3835,7 @@ mod tests {
 
         // With no space for the commit, an operation that needs none still works,
         // and `sync` is what reports the error.
+        fs.pool_mut().take_space(0);
         fs.set_auto_drain_deferred_frees(true);
         let mode = SetAttr {
             mode: Some(0o100_600),
@@ -3808,30 +3891,147 @@ mod tests {
         assert_eq!(fs.pool().objset().object_count(), objects);
     }
 
-    #[test]
-    fn unlinked_file_that_cannot_be_freed_is_kept_for_the_next_unlink() {
-        let layout = PoolLayout::new(4500, 8).unwrap();
+    /// Makes a synced volume with an empty `/small` and with `/big`, `blocks` long.
+    fn mount_with_big_file(total_blocks: u64, blocks: u64) -> (SnapFs<FaultMemIo>, PoolLayout) {
+        let layout = PoolLayout::new(total_blocks, 8).unwrap();
         let io = FaultMemIo::new(layout.total_blocks());
         let mut fs = SnapFs::format(io, layout, [0x2D; 32], 32, 1_000, false).unwrap();
         let big = fs.create_path(b"/big", file_meta(10)).unwrap();
         fs.create_path(b"/small", file_meta(10)).unwrap();
-        // The first step cuts an indirect block in half, so it has to write a new one.
-        let blocks = RECLAIM_STEP_BLOCKS + 160;
-        fs.write(big, 0, &vec![1u8; blocks as usize * BLOCK_SIZE], 11)
-            .unwrap();
+        let chunk = vec![1u8; 128 * BLOCK_SIZE];
+        for first in (0..blocks).step_by(128) {
+            let len = (blocks - first).min(128) as usize * BLOCK_SIZE;
+            fs.write(big, first * BLOCK_SIZE as u64, &chunk[..len], 11)
+                .unwrap();
+        }
         fs.sync(12).unwrap();
+        (fs, layout)
+    }
+
+    #[test]
+    fn a_large_file_is_freed_with_little_space_left() {
+        type Shrink = fn(&mut SnapFs<FaultMemIo>, ObjHandle) -> Result<(), FsError>;
+        // The fewest free blocks that are enough for a file which is freed at once
+        // and for a larger one. `Pool::commit_txg` needs 3, a changed directory 1,
+        // and a cut up to 3 for the indirect blocks above it.
+        let cases: [(Shrink, u64, [u64; 2]); 4] = [
+            (|fs, _| fs.unlink_path(b"/big", 13), 0, [4, 7]),
+            (|fs, _| fs.rename_path(b"/small", b"/big", 13), 0, [4, 7]),
+            (|fs, big| fs.truncate(big, 0, 13), 0, [3, 6]),
+            (|fs, big| fs.truncate(big, 8 << 20, 13), 2048, [5, 6]),
+        ];
+        for (size, blocks) in [(0, 5_888), (1, 12_288)] {
+            let (fs, layout) = mount_with_big_file(14_000, blocks);
+            let (_pool, io) = fs.into_parts();
+            for (i, (shrink, keep, least)) in cases.into_iter().enumerate() {
+                for free in (4..=24).chain([32, 48, 64, 80]) {
+                    let what = alloc::format!("{blocks} blocks, case {i}, {free} free");
+                    let mut copy = FaultMemIo::new(0);
+                    copy.durable.clone_from(&io.durable);
+                    let mut fs = SnapFs::open(copy, layout, None, 32, false)
+                        .unwrap()
+                        .unwrap();
+                    let big = fs.lookup_path(b"/big").unwrap().handle;
+                    fs.pool_mut().take_space(free);
+                    let used = fs.pool().used_blocks();
+                    let done = shrink(&mut fs, big);
+                    // Even where there is too little space, commits still work.
+                    fs.sync(14).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    if free >= least[size] {
+                        done.unwrap_or_else(|e| panic!("{what}: {e}"));
+                        let freed = used - fs.pool().used_blocks();
+                        assert!(freed >= blocks - keep, "{what}: {freed} freed");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_volume_that_was_filled_up_can_be_emptied_again() {
+        // Appends of `len` bytes to one file, with a `sync` after every `sync_every`.
+        for (len, sync_every) in [
+            (64 << 10, 1),
+            (64 << 10, 7),
+            (64 << 10, usize::MAX),
+            (20_000, 3),
+            (4096, 50),
+            (1 << 20, 2),
+        ] {
+            for total_blocks in [3_000, 3_001, 3_002, 3_003, 18_000] {
+                if total_blocks == 18_000 && len < 64 << 10 {
+                    continue;
+                }
+                let layout = PoolLayout::new(total_blocks, 8).unwrap();
+                let io = FaultMemIo::new(layout.total_blocks());
+                let mut fs = SnapFs::format(io, layout, [0x2D; 32], 32, 1_000, false).unwrap();
+                let log = fs.create_path(b"/log", file_meta(10)).unwrap();
+                fs.sync(11).unwrap();
+                let used = fs.pool().used_blocks();
+                let data = vec![1u8; len];
+                for i in 0.. {
+                    match fs.write(log, (i * len) as u64, &data, 12) {
+                        Ok(_) => {}
+                        Err(FsError::NoSpace) => break,
+                        Err(err) => panic!("{err}"),
+                    }
+                    if i % sync_every == sync_every - 1 {
+                        fs.sync(13).unwrap();
+                    }
+                }
+                // Little is left unused, and what was written can be committed.
+                assert!(fs.pool().headroom() < 300, "{}", fs.pool().headroom());
+                fs.sync(14).unwrap();
+                fs.unlink_path(b"/log", 15).unwrap();
+                fs.sync(16).unwrap();
+                assert!(fs.pool().used_blocks() <= used);
+            }
+        }
+    }
+
+    #[test]
+    fn a_volume_full_of_small_files_can_be_emptied_again() {
+        let layout = PoolLayout::new(3_000, 8).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x2D; 32], 32, 1_000, false).unwrap();
+        let root = fs.root();
+        let used = fs.pool().used_blocks();
+        let mut count = 0u32;
+        loop {
+            let name = alloc::format!("{count}");
+            let made = fs.create(root, name.as_bytes(), file_meta(10));
+            match made.and_then(|f| fs.write(f, 0, &[1; 100], 11)) {
+                Ok(_) => count += 1,
+                Err(FsError::NoSpace) => break,
+                Err(err) => panic!("{err}"),
+            }
+        }
+        assert!(count > 2_500, "{count}");
+        for i in 0..count {
+            let name = alloc::format!("{i}");
+            fs.unlink(root, name.as_bytes(), 12).unwrap();
+        }
+        fs.sync(13).unwrap();
+        assert!(fs.pool().used_blocks() < used + 100);
+    }
+
+    #[test]
+    fn unlinked_file_that_cannot_be_freed_is_kept_for_the_next_unlink() {
+        // Too large to be freed at once.
+        let blocks = MAX_RECLAIM_AT_ONCE_BLOCKS + 160;
+        let (mut fs, _) = mount_with_big_file(8_000, blocks);
+        let big = fs.lookup_path(b"/big").unwrap().handle;
         let used = fs.pool().used_blocks();
 
-        // Leave no space for the new indirect blocks of the first step.
-        let hold = fs.pool().allocator().allocatable_blocks() - 1;
-        let held: Vec<_> = fs
-            .pool_mut()
-            .with_allocator_mut(|alloc| (0..hold).map(|_| alloc.allocate(1).unwrap()).collect())
-            .unwrap();
+        // Leave no space for both the new indirect blocks of a step and the commit
+        // after it. Nothing is cut off then, and commits still work.
+        let held = fs.pool_mut().take_space(4);
+        assert_eq!(fs.truncate(big, 0, 13), Err(FsError::NoSpace));
+        assert_eq!(fs.getattr(big).unwrap().size, blocks * BLOCK_SIZE as u64);
         fs.unlink_path(b"/big", 13).unwrap();
         assert_eq!(fs.lookup_path(b"/big"), Err(FsError::NotFound));
         assert_eq!(fs.getattr(big).unwrap().nlink, 0);
-        assert_eq!(fs.volume_state(), VolumeState::Clean);
+        fs.sync(14).unwrap();
 
         // With space again, removing any other file also frees this one.
         fs.pool_mut()
@@ -3841,9 +4041,9 @@ mod tests {
                 }
             })
             .unwrap();
-        fs.unlink_path(b"/small", 14).unwrap();
+        fs.unlink_path(b"/small", 15).unwrap();
         assert_eq!(fs.getattr(big), Err(FsError::NotFound));
-        fs.sync(15).unwrap();
+        fs.sync(16).unwrap();
         assert!(fs.pool().used_blocks() < used - blocks);
     }
 
@@ -3909,7 +4109,7 @@ mod tests {
         let mut steps = 0;
         loop {
             let dnode = fs.read_checked(f).unwrap();
-            let size = fs.shrink_step(&dnode, 0).unwrap();
+            let size = fs.shrink_step(&dnode, 0, RECLAIM_STEP_BLOCKS).unwrap();
             fs.truncate_inner(f, size, 20).unwrap();
             let left = fs.getattr(f).unwrap().used_blocks;
             let freed = dnode.used_blocks - left;

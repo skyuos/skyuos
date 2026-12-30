@@ -1930,24 +1930,13 @@ mod tests {
         assert!(h1_ret <= 3, "expected tiny H1, got {h1_ret}");
         assert!(h2_ret >= 10, "expected large H2, got {h2_ret}");
 
-        // Fill remaining allocatable blocks down to <= 1, then dirty all 3
-        // `meta_dnode` leaves (`f` in leaf 0, `e15` in leaf 1, `e33` in leaf 2)
-        // so commit needs 3 leaves + 1 indirect + 1 ObjSetRoot + 1 alloc_tree = 6
-        // blocks (> `allocatable + h1_ret` <= 4).
+        // Dirty all 3 `meta_dnode` leaves (`f` in leaf 0, `e15` in leaf 1, `e33` in
+        // leaf 2) so commit needs 3 leaves + 1 indirect + 1 ObjSetRoot + 1 alloc_tree
+        // = 6 blocks, then leave fewer (`allocatable + h1_ret` <= 4).
         let e15 = fs.lookup_at(root, b"e15").unwrap().handle;
         let e33 = fs.lookup_at(root, b"e33").unwrap().handle;
-        let mut off = 10 * BLOCK_SIZE as u64;
-        while fs.pool().allocator().allocatable_blocks() > 0 {
-            if fs.write(f, off, &[0x99u8; BLOCK_SIZE], 200).is_err() {
-                break;
-            }
-            off += BLOCK_SIZE as u64;
-        }
-        assert!(
-            fs.pool().allocator().allocatable_blocks() <= 1,
-            "expected <= 1 allocatable block before sync, got {}",
-            fs.pool().allocator().allocatable_blocks()
-        );
+        fs.write(f, 10 * BLOCK_SIZE as u64, &[0x99u8; BLOCK_SIZE], 200)
+            .unwrap();
         for (h, ts) in [(e15, 201), (e33, 202)] {
             fs.setattr(
                 h,
@@ -1958,6 +1947,8 @@ mod tests {
             )
             .unwrap();
         }
+
+        fs.pool_mut().take_space(1);
 
         // Non-doorbell `sync` hits NoSpace, revokes H1 (still NoSpace because
         // commit needs >= 4 blocks > `h1_ret`), loops to revoke H2, and commits.
@@ -1984,7 +1975,7 @@ mod tests {
         // Reproduces Fable P2-1: `fs.write` hits `NoSpace` while a hold pins
         // reclaimable blocks; `SnapFs::run_atomic` revokes the hold with
         // `AllocatorPressure`, buffers the `SnapRevoke`, and retries the write.
-        let layout = PoolLayout::new(64 + 64 + 32, 32).unwrap();
+        let layout = PoolLayout::new(64 + 224 + 32, 32).unwrap();
         let io = MemBlockIo::new(layout.total_blocks() as usize);
         let mut fs = SnapFs::format(io, layout, [0x66; 32], 16, 100, false).unwrap();
         // Verify unattached calls report `StepNotAttached` (not `NoCommittedUberblock`).
@@ -1999,21 +1990,21 @@ mod tests {
             Err(CheckpointError::StepNotAttached)
         );
 
-        let step = CheckpointStep::with_hold_reserve(test_lineage(), 64, fs.pool(), false);
+        let step = CheckpointStep::with_hold_reserve(test_lineage(), 128, fs.pool(), false);
         fs.attach_checkpoint_step(step);
 
         let root = fs.root();
         let attrs = CreateAttrs::new(0o100_644, 0, 0, 101);
         let f = fs.create(root, b"f", attrs).unwrap();
-        fs.write(f, 0, &[0x11u8; 10 * BLOCK_SIZE], 102).unwrap();
+        fs.write(f, 0, &[0x11u8; 48 * BLOCK_SIZE], 102).unwrap();
         let CheckpointAck::Committed { hold_id: h1, .. } =
             fs.checkpoint_for_send(103, false).unwrap()
         else {
             panic!("expected h1");
         };
 
-        // Overwrite those 10 blocks and sync so h1 retains >= 10 durable blocks.
-        fs.write(f, 0, &[0x22u8; 10 * BLOCK_SIZE], 104).unwrap();
+        // Overwrite those 48 blocks and sync so h1 retains >= 48 durable blocks.
+        fs.write(f, 0, &[0x22u8; 48 * BLOCK_SIZE], 104).unwrap();
         fs.sync(105).unwrap();
         assert!(
             fs.checkpoint_step()
@@ -2021,19 +2012,13 @@ mod tests {
                 .holds()
                 .hold_retained_blocks(h1)
                 .unwrap()
-                >= 10
+                >= 48
         );
 
-        // Drain remaining allocatable blocks down to 1 (or 0) so the next write
-        // cannot allocate without revoking h1.
-        let mut off = 10 * BLOCK_SIZE as u64;
-        while fs.pool().allocator().allocatable_blocks() > 1 {
-            if fs.write(f, off, &[0xAAu8; BLOCK_SIZE], 106).is_err() {
-                break;
-            }
-            off += BLOCK_SIZE as u64;
-        }
-        assert!(fs.pool().allocator().allocatable_blocks() <= 1);
+        // Take the remaining allocatable blocks so the next write cannot allocate
+        // without revoking h1.
+        let off = 48 * BLOCK_SIZE as u64;
+        fs.pool_mut().take_space(1);
 
         // Writing 2 fresh blocks must revoke h1 with `AllocatorPressure` and succeed.
         let payload = [0xBBu8; 2 * BLOCK_SIZE];

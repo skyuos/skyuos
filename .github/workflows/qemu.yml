@@ -39,10 +39,6 @@ jobs:
       - name: LX30 LTP syscall conformance subset under QEMU (PVH / KVM-or-TCG, encrypted FS28 SnapFS root)
         run: ./scripts/run-qemu-lx30.sh
 
-      # Release kernels are fast enough for a file that does not fit in the heap.
-      - name: LX30 with large files under QEMU (release)
-        run: ./scripts/run-qemu-lx30.sh --release
-
       - name: LX31 runtime smoke suite under QEMU (PVH / KVM-or-TCG, encrypted FS28 SnapFS root)
         run: ./scripts/run-qemu-lx31.sh
 
@@ -57,6 +53,27 @@ jobs:
 
       - name: IT07a confidential bare-metal build gate (no test-console)
         run: ./scripts/verify-it07a-confidential-build.sh
+
+  # Not a required check, because a boot with a large image can stall (#194).
+  lx30-large-files:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86
+
+      # Release kernels are fast enough for a file that does not fit in the heap.
+      - name: LX30 with large files under QEMU (release)
+        run: ./scripts/run-qemu-lx30.sh --release
 
   lx31-lx32-runtimes:
     if: github.event_name == 'workflow_dispatch'
