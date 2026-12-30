@@ -816,8 +816,20 @@ static int parent_dir_checks(void) {
     long dfd = sc4(SYS_OPENAT, AT_FDCWD, (long)"..", O_RDONLY | O_DIRECTORY, 0);
     if (dfd < 0) return fail_val("open ..", dfd);
     r = sc5(SYS_STATX, dfd, (long)"..", 0, STATX_BASIC_STATS, (long)&up);
+    /* A device and a `/proc` file, not new files with their names. */
+    long zero = sc4(SYS_OPENAT, dfd, (long)"../../dev/zero", O_CREAT | O_RDWR, 0644);
+    long stat = sc4(SYS_OPENAT, dfd, (long)"../../proc/self/stat", O_RDONLY, 0);
     sc1(SYS_CLOSE, dfd);
     if (r != 0) return fail_val("statx .. of a directory fd", r);
+    if (zero < 0) return fail_val("open ../../dev/zero", zero);
+    if (stat < 0) return fail_val("open ../../proc/self/stat", stat);
+    char buf[8];
+    long zeros = sc3(SYS_READ, zero, (long)buf, 8);
+    r = sc3(SYS_READ, stat, (long)buf, 8);
+    sc1(SYS_CLOSE, zero);
+    sc1(SYS_CLOSE, stat);
+    if (zeros != 8) return fail_val("read ../../dev/zero", zeros);
+    if (r != 8) return fail_val("read ../../proc/self/stat", r);
     r = sc5(SYS_STATX, AT_FDCWD, (long)"../../../../ltp_up", 0, STATX_BASIC_STATS, (long)&dot);
     if (r != 0) return fail_val("statx past /", r);
     if (up.stx_ino != dot.stx_ino) return fail("two paths to one directory differ");

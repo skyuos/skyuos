@@ -743,48 +743,115 @@ pub enum ResolvedPathKind {
 /// under `/proc` from leaking into a stale SnapFS `cwd_handle`, allowing real SnapFS paths under
 /// `/dev/...` (e.g. `/dev/shm/x`) to resolve from root, preserving trailing-slash `ENOTDIR` on
 /// non-directory pseudo nodes, and honoring relative `proc/...` or `dev/...` from `/`.
-pub fn classify_at_path(
+///
+/// A `dirfd` that is no directory gives [`ResolvedPathKind::SnapFs`], and [`resolve_base_dir`]
+/// then reports it.
+pub fn classify_at_path<S: FsOps>(
+    fs: &mut S,
+    fds: &FDTable,
+    pseudo: &PseudoFs,
     dirfd: i32,
     cwd_path: &[u8],
     pseudo_cwd: Option<PseudoNode>,
     path: &[u8],
 ) -> Result<ResolvedPathKind, Errno> {
-    let trailing_slash = path.len() > 1 && path.ends_with(b"/");
-    let check_norm =
-        |norm: Vec<u8>, is_abs_input: bool, orig: &[u8]| -> Result<ResolvedPathKind, Errno> {
-            let mut with_slash = norm.clone();
-            if trailing_slash && !with_slash.ends_with(b"/") {
-                with_slash.push(b'/');
-            }
-            match resolve_pseudo_path(&with_slash)? {
-                PseudoPathMatch::Node(node) => Ok(ResolvedPathKind::Pseudo(node, norm)),
-                PseudoPathMatch::MissingInPseudo => {
-                    // `/proc` is pure virtual read-only; unknown paths under `/dev/...` (e.g.
-                    // `/dev/shm/x`) fall through to SnapFS resolved from root using `norm`.
-                    if norm == b"/dev" || norm.starts_with(b"/dev/") {
-                        Ok(ResolvedPathKind::SnapFs(with_slash))
-                    } else {
-                        Ok(ResolvedPathKind::MissingInPseudo)
-                    }
-                }
-                PseudoPathMatch::NotPseudo => {
-                    if !is_abs_input && pseudo_cwd.is_some() {
-                        Ok(ResolvedPathKind::SnapFs(with_slash))
-                    } else {
-                        Ok(ResolvedPathKind::SnapFs(orig.to_vec()))
-                    }
-                }
-            }
-        };
     if path.starts_with(b"/") {
-        let norm = normalize_posix_path(b"/", path)?;
-        return check_norm(norm, true, path);
+        let abs = normalize_posix_path(b"/", path)?;
+        return classify_abs_path(abs, false, path);
     }
     if dirfd == AT_FDCWD {
-        let norm = normalize_posix_path(cwd_path, path)?;
-        return check_norm(norm, false, path);
+        let abs = normalize_posix_path(cwd_path, path)?;
+        return classify_abs_path(abs, pseudo_cwd.is_some(), path);
+    }
+    let ofd = fds.get(dirfd)?;
+    if let OfdKind::Dir(dir) = ofd.kind {
+        if let Some(abs) = abs_path_near_root(fs, dir, path) {
+            return classify_abs_path(abs, false, path);
+        }
+    } else if let Some(dir) = pseudo.node_for_ofd(ofd).and_then(PseudoNode::dir_path) {
+        if !path.is_empty() {
+            let abs = normalize_posix_path(dir, path)?;
+            return classify_abs_path(abs, true, path);
+        }
     }
     Ok(ResolvedPathKind::SnapFs(path.to_vec()))
+}
+
+/// Classifies the normalized absolute path `abs`, which the caller of the system call wrote as
+/// `orig`. A SnapFS path stays as it was written unless it is relative to a pseudo directory.
+fn classify_abs_path(
+    abs: Vec<u8>,
+    from_pseudo_dir: bool,
+    orig: &[u8],
+) -> Result<ResolvedPathKind, Errno> {
+    let mut with_slash = abs.clone();
+    if orig.len() > 1 && orig.ends_with(b"/") && !with_slash.ends_with(b"/") {
+        with_slash.push(b'/');
+    }
+    match resolve_pseudo_path(&with_slash)? {
+        PseudoPathMatch::Node(node) => Ok(ResolvedPathKind::Pseudo(node, abs)),
+        PseudoPathMatch::MissingInPseudo => {
+            // `/proc` is pure virtual read-only; unknown paths under `/dev/...` (e.g.
+            // `/dev/shm/x`) fall through to SnapFS resolved from root using `abs`.
+            if abs == b"/dev" || abs.starts_with(b"/dev/") {
+                Ok(ResolvedPathKind::SnapFs(with_slash))
+            } else {
+                Ok(ResolvedPathKind::MissingInPseudo)
+            }
+        }
+        PseudoPathMatch::NotPseudo if from_pseudo_dir => Ok(ResolvedPathKind::SnapFs(with_slash)),
+        PseudoPathMatch::NotPseudo => Ok(ResolvedPathKind::SnapFs(orig.to_vec())),
+    }
+}
+
+/// Returns the absolute form of `path`, which starts at the SnapFS directory `dir`, if it can
+/// lead to `/dev` or `/proc`: if `dir`, or the directory that the `..`s of `path` lead up to, is
+/// the root directory or `/dev`.
+///
+/// Returns `None` if a directory on the way up can't be found. Looking up `path` in SnapFS fails
+/// for the same reason.
+fn abs_path_near_root<S: FsOps>(fs: &mut S, dir: ObjHandle, path: &[u8]) -> Option<Vec<u8>> {
+    let mut ups = 0usize;
+    let mut names: Vec<&[u8]> = Vec::new();
+    for name in path.split(|&b| b == b'/') {
+        match name {
+            b"" | b"." => {}
+            b".." => {
+                if names.pop().is_none() {
+                    ups += 1;
+                }
+            }
+            name => names.push(name),
+        }
+    }
+
+    let root = fs.root();
+    let mut top = dir;
+    for _ in 0..ups {
+        if top == root {
+            break;
+        }
+        top = fs.parent_dir(top).ok()?;
+    }
+    let mut abs = Vec::new();
+    if top != root {
+        // SnapFS can have a `/dev` as well. It holds what is no device, such as `/dev/shm`.
+        if ups == 0
+            || fs.parent_dir(top) != Ok(root)
+            || fs.lookup_at(root, b"dev").ok()?.handle != top
+        {
+            return None;
+        }
+        abs.extend_from_slice(b"/dev");
+    }
+    for name in names {
+        abs.push(b'/');
+        abs.extend_from_slice(name);
+    }
+    if abs.is_empty() {
+        abs.push(b'/');
+    }
+    Some(abs)
 }
 
 /// Implements `newfstatat(dirfd, pathname, statbuf, flags)` over `PseudoFs` and `SnapFS`.
@@ -845,7 +912,7 @@ pub fn sys_newfstatat<F: VerifiedFrame, S: FsOps>(
             }
         }
     } else {
-        match classify_at_path(dirfd, cwd_path, pseudo_cwd, &path)? {
+        match classify_at_path(fs, fds, pseudo, dirfd, cwd_path, pseudo_cwd, &path)? {
             ResolvedPathKind::Pseudo(node, _) => fstat_for_pseudo_node(node, Some(snap)),
             ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
             ResolvedPathKind::SnapFs(snap_path) => {
@@ -948,7 +1015,7 @@ pub fn sys_faccessat<F: VerifiedFrame, S: FsOps>(
             }
         }
     } else {
-        match classify_at_path(dirfd, cwd_path, pseudo_cwd, &path)? {
+        match classify_at_path(fs, fds, pseudo, dirfd, cwd_path, pseudo_cwd, &path)? {
             ResolvedPathKind::Pseudo(node, _) => {
                 let st = fstat_for_pseudo_node(node, None);
                 let ro = read_only_fs
@@ -1006,7 +1073,7 @@ pub fn sys_readlinkat<F: VerifiedFrame, S: FsOps>(
     ctx: &FsContext,
     cwd_path: &[u8],
     pseudo_cwd: Option<PseudoNode>,
-    _pseudo: &PseudoFs,
+    pseudo: &PseudoFs,
     snap: &ProcSnapshot<'_>,
     asid: u16,
     dirfd: i32,
@@ -1019,7 +1086,7 @@ pub fn sys_readlinkat<F: VerifiedFrame, S: FsOps>(
         return Err(Errno::EINVAL);
     }
     let path = copy_cstr_from_user(frame.user_space(), asid, path_va, MAX_RUNTIME_PATH_LEN)?;
-    match classify_at_path(dirfd, cwd_path, pseudo_cwd, &path)? {
+    match classify_at_path(fs, fds, pseudo, dirfd, cwd_path, pseudo_cwd, &path)? {
         ResolvedPathKind::Pseudo(node, _) => {
             let target = readlink_pseudo_node(node, snap)?;
             let take = target.len().min(buf_len);

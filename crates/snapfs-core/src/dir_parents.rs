@@ -12,7 +12,7 @@ use crate::objset::ObjHandle;
 /// Most directories whose parent is remembered.
 ///
 /// Full, this takes less than 100 KiB of heap. The least recently used entry
-/// makes room for a new one, and [`SnapFs`](crate::fs::SnapFs) searches the tree
+/// makes room for a new one, and [`SnapFs`](crate::fs::SnapFs) searches the volume
 /// for a parent that is no longer here.
 pub(crate) const MAX_KNOWN_PARENTS: usize = 1024;
 

@@ -4221,7 +4221,7 @@ fn parse_prot_flags(prot: u32) -> Result<ProtFlags, Errno> {
 }
 
 /// Guards mutating path-based syscalls against modifying virtual `/proc` or `/dev` pseudo nodes
-/// (including absolute paths passed with `dirfd != AT_FDCWD` and calls from `/`), prevents
+/// (including absolute paths and paths relative to a directory descriptor), prevents
 /// relative misses under virtual `/dev` from leaking into `/`, allows `mkdir("/dev")` when no
 /// real SnapFS `/dev` directory exists yet, and resets `fs_ctx.cwd` to root only when escaping
 /// a pseudo-cwd via `..`.
@@ -4229,6 +4229,8 @@ fn parse_prot_flags(prot: u32) -> Result<ProtFlags, Errno> {
 fn guard_pseudo_mut_path<S: FsOps>(
     fs: &mut S,
     fs_ctx: &mut FsContext,
+    fds: &FDTable<OfdKind>,
+    pseudo: &PseudoFs,
     dirfd: i32,
     cwd_path: &[u8],
     pseudo_cwd: Option<crate::misc_syscalls::PseudoNode>,
@@ -4237,15 +4239,7 @@ fn guard_pseudo_mut_path<S: FsOps>(
     missing_err: Errno,
     allow_mkdir_missing_dev: bool,
 ) -> Result<(), Errno> {
-    if dirfd != AT_FDCWD && !raw.starts_with(b"/") {
-        return Ok(());
-    }
-    let eff_dirfd = if raw.starts_with(b"/") {
-        AT_FDCWD
-    } else {
-        dirfd
-    };
-    match classify_at_path(eff_dirfd, cwd_path, pseudo_cwd, raw)? {
+    match classify_at_path(fs, fds, pseudo, dirfd, cwd_path, pseudo_cwd, raw)? {
         ResolvedPathKind::Pseudo(node, _) => {
             if allow_mkdir_missing_dev
                 && node == crate::misc_syscalls::PseudoNode::DevDir
@@ -4257,7 +4251,7 @@ fn guard_pseudo_mut_path<S: FsOps>(
         }
         ResolvedPathKind::MissingInPseudo => Err(missing_err),
         ResolvedPathKind::SnapFs(norm) => {
-            if pseudo_cwd.is_some() && !raw.starts_with(b"/") {
+            if pseudo_cwd.is_some() && dirfd == AT_FDCWD && !raw.starts_with(b"/") {
                 if pseudo_cwd == Some(crate::misc_syscalls::PseudoNode::DevDir)
                     && norm.starts_with(b"/dev/")
                     && fs_ctx.cwd() == fs_ctx.root()
@@ -5212,6 +5206,20 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             user_va,
             len,
         )
+    }
+
+    /// Runs [`classify_at_path`] with the descriptors in table `fd_id`.
+    fn classify_path(
+        &mut self,
+        fd_id: FdTableId,
+        dirfd: i32,
+        cwd_path: &[u8],
+        pseudo_cwd: Option<crate::misc_syscalls::PseudoNode>,
+        path: &[u8],
+    ) -> Result<ResolvedPathKind, Errno> {
+        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+        let pseudo = &*self.pseudo_fs;
+        classify_at_path(self.fs, fds, pseudo, dirfd, cwd_path, pseudo_cwd, path)
     }
 
     fn copy_cstr_faulting<F: VerifiedFrame>(
@@ -6779,7 +6787,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 };
                 let path =
                     self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
-                match classify_at_path(dirfd, &cwd_path, pseudo_cwd, &path)? {
+                match self.classify_path(fd_id, dirfd, &cwd_path, pseudo_cwd, &path)? {
                     ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
                     ResolvedPathKind::Pseudo(_node, pseudo_lookup_path) => {
                         let now = frame.monotonic_ns();
@@ -6995,7 +7003,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let stx_dirfd = args.args[0] as i32;
                 let stx_flags = args.args[2] as u32;
                 crate::file_syscalls::validate_statx_flags(stx_flags)?;
-                if stx_dirfd == AT_FDCWD {
+                {
                     let raw = self.copy_cstr_faulting(
                         frame,
                         as_id,
@@ -7006,13 +7014,21 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     let pseudo_hit = if raw.is_empty()
                         && (stx_flags & crate::file_syscalls::AT_EMPTY_PATH) != 0
                     {
-                        pseudo_cwd
+                        if stx_dirfd == AT_FDCWD {
+                            pseudo_cwd
+                        } else {
+                            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                            self.pseudo_fs.node_for_ofd(fds.get(stx_dirfd)?)
+                        }
                     } else if !raw.is_empty() {
-                        match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
+                        match self.classify_path(fd_id, stx_dirfd, &cwd_path, pseudo_cwd, &raw)? {
                             ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
                             ResolvedPathKind::Pseudo(node, _) => Some(node),
                             ResolvedPathKind::SnapFs(norm) => {
-                                if pseudo_cwd.is_some() && !raw.starts_with(b"/") {
+                                if pseudo_cwd.is_some()
+                                    && stx_dirfd == AT_FDCWD
+                                    && !raw.starts_with(b"/")
+                                {
                                     if pseudo_cwd == Some(crate::misc_syscalls::PseudoNode::DevDir)
                                         && norm.starts_with(b"/dev/")
                                         && self.fs_ctx.cwd() == self.fs_ctx.root()
@@ -7200,6 +7216,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     guard_pseudo_mut_path(
                         self.fs,
                         self.fs_ctx,
+                        self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0,
+                        self.pseudo_fs,
                         AT_FDCWD,
                         &cwd_path,
                         pseudo_cwd,
@@ -7250,6 +7268,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     guard_pseudo_mut_path(
                         self.fs,
                         self.fs_ctx,
+                        self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0,
+                        self.pseudo_fs,
                         AT_FDCWD,
                         &cwd_path,
                         pseudo_cwd,
@@ -7284,6 +7304,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     guard_pseudo_mut_path(
                         self.fs,
                         self.fs_ctx,
+                        self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0,
+                        self.pseudo_fs,
                         args.args[0] as i32,
                         &cwd_path,
                         pseudo_cwd,
@@ -7318,6 +7340,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     guard_pseudo_mut_path(
                         self.fs,
                         self.fs_ctx,
+                        self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0,
+                        self.pseudo_fs,
                         AT_FDCWD,
                         &cwd_path,
                         pseudo_cwd,
@@ -7352,6 +7376,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     guard_pseudo_mut_path(
                         self.fs,
                         self.fs_ctx,
+                        self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0,
+                        self.pseudo_fs,
                         AT_FDCWD,
                         &cwd_path,
                         pseudo_cwd,
@@ -7386,6 +7412,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     guard_pseudo_mut_path(
                         self.fs,
                         self.fs_ctx,
+                        self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0,
+                        self.pseudo_fs,
                         args.args[0] as i32,
                         &cwd_path,
                         pseudo_cwd,
@@ -7432,11 +7460,19 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let root_h = self.fs_ctx.root();
                 let cwd_h = self.fs_ctx.cwd();
-                let resolve_operand =
+                let mut resolve_operand =
                     |dfd: i32, pva: u64| -> Result<(snapfs_core::ObjHandle, Vec<u8>), Errno> {
                         let raw =
                             copy_cstr_from_user(frame.user_space(), asid, pva, MAX_EXEC_PATH_LEN)?;
-                        match classify_at_path(dfd, &cwd_path, pseudo_cwd, &raw)? {
+                        match classify_at_path(
+                            self.fs,
+                            fds,
+                            self.pseudo_fs,
+                            dfd,
+                            &cwd_path,
+                            pseudo_cwd,
+                            &raw,
+                        )? {
                             ResolvedPathKind::Pseudo(_, _) => Err(Errno::EROFS),
                             ResolvedPathKind::MissingInPseudo => Err(Errno::ENOENT),
                             ResolvedPathKind::SnapFs(norm) => {
@@ -8801,13 +8837,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let raw_path =
                     self.copy_cstr_faulting(frame, as_id, asid, args.args[0], MAX_EXEC_PATH_LEN)?;
                 let (base_dir, path) = if pseudo_cwd.is_some() && !raw_path.starts_with(b"/") {
-                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw_path)? {
+                    match self.classify_path(fd_id, AT_FDCWD, &cwd_path, pseudo_cwd, &raw_path)? {
                         ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EACCES),
                         ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
                         ResolvedPathKind::SnapFs(norm) => (self.fs_ctx.root(), norm),
                     }
                 } else if raw_path.starts_with(b"/") {
-                    match classify_at_path(AT_FDCWD, &cwd_path, pseudo_cwd, &raw_path)? {
+                    match self.classify_path(fd_id, AT_FDCWD, &cwd_path, pseudo_cwd, &raw_path)? {
                         ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EACCES),
                         ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
                         ResolvedPathKind::SnapFs(_) => {}
@@ -9387,7 +9423,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 };
                 let raw =
                     self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
-                let norm = match classify_at_path(dirfd, &cwd_path, pseudo_cwd, &raw)? {
+                let kind = self.classify_path(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw)?;
+                let norm = match kind {
                     ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
                     ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
                     ResolvedPathKind::SnapFs(p) => p,
@@ -9479,7 +9516,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         }
                     }
                 } else {
-                    let norm = match classify_at_path(dirfd, &cwd_path, pseudo_cwd, &raw)? {
+                    let kind = self.classify_path(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw)?;
+                    let norm = match kind {
                         ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
                         ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
                         ResolvedPathKind::SnapFs(p) => p,
@@ -9558,7 +9596,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 } else {
                     let raw =
                         self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
-                    let norm = match classify_at_path(dirfd, &cwd_path, pseudo_cwd, &raw)? {
+                    let kind = self.classify_path(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw)?;
+                    let norm = match kind {
                         ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
                         ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
                         ResolvedPathKind::SnapFs(p) => p,
@@ -9946,7 +9985,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     .map_or_else(|| b"init".to_vec(), |rt| rt.comm_bytes().to_vec());
                 let raw_rl_path =
                     self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_RUNTIME_PATH_LEN)?;
-                let ret = match classify_at_path(dirfd, &cwd_path, pseudo_cwd, &raw_rl_path)? {
+                let kind = self.classify_path(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw_rl_path)?;
+                let ret = match kind {
                     ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
                     ResolvedPathKind::Pseudo(node, _) => {
                         let exe_owned: Vec<u8> = self

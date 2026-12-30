@@ -24,7 +24,7 @@
 | `fs_readv_writev` | `readv01`, `writev01` | 3-iovec scatter/gather `writev` + `readv` across split buffers |
 | `fs_fstat_statx_getdents64` | `fstat02`, `statx01`, `getdents02` | `fstat` and `statx` size/mode checks, `getdents64("/")` finding `init`, `bin`, and its own scratch file |
 | `fs_dir_rename_unlink_rmdir` | `mkdirat01`, `renameat201`, `unlinkat01`, `rmdir01` | `mkdirat`, file creation (`write == 2`), `renameat2`, old-path `-ENOENT`, `unlinkat`, `rmdir` |
-| `fs_parent_dir_paths` | `openat01`, `chdir01`, `truncate01`, `renameat201`, `unlinkat01`, `statx01`, `execve01` | `..` that goes above the working directory or a directory fd, in each call that takes a path; past `/`; after the working directory moved |
+| `fs_parent_dir_paths` | `openat01`, `chdir01`, `truncate01`, `renameat201`, `unlinkat01`, `statx01`, `execve01` | `..` that goes above the working directory or a directory fd, in each call that takes a path; past `/`; from a directory fd into `/dev` and `/proc`; after the working directory moved |
 | `fs_fsync_fdatasync` | `fsync01`, `fdatasync01` | `fsync` and `fdatasync` on regular SnapFS file |
 | `fs_negative_errnos` | `openat01`, `read01` | Negative errno contract: `ENOENT`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EBADF`, `EFAULT` |
 

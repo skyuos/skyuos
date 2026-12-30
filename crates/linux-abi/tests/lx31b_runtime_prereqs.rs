@@ -3795,3 +3795,159 @@ fn lx31b_round6_astra_and_fable_regressions() {
         let _ = ls.close(srv);
     }
 }
+
+/// A call that takes a directory descriptor and a path.
+struct AtCall {
+    nr: u64,
+    /// Index into the files opened so far, or `None` for `AT_FDCWD`.
+    dir: Option<usize>,
+    path: &'static str,
+    arg: u64,
+    want: AtResult,
+}
+
+enum AtResult {
+    Done,
+    Fails(Errno),
+    /// Returns a descriptor of a file of this type (`S_IFMT` bits).
+    Opens(u32),
+}
+
+/// Runs `calls` in the guest and checks each result.
+fn run_at_calls(calls: Vec<AtCall>) {
+    const PATH_VA: u64 = SCRATCH_VA;
+    const EMPTY_VA: u64 = SCRATCH_VA + 1024;
+    const STAT_VA: u64 = SCRATCH_VA + 2048;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+
+    let mut step = 0usize;
+    let mut opened: Vec<u64> = Vec::new();
+    let mut stat_pending = false;
+    run_kernel(
+        &[],
+        Box::new(move |asid, regs, mem| {
+            if step == 0 {
+                step = 1;
+                return syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE,
+                    PROT_RW,
+                    MAP_PRIV_ANON_FIXED,
+                    0,
+                    regs,
+                );
+            }
+            // The call before this one, whose result is in `rax`.
+            if let Some(call) = step.checked_sub(2).map(|i| &calls[i]) {
+                match call.want {
+                    AtResult::Done => assert_eq!(regs.rax, 0, "{}", call.path),
+                    AtResult::Fails(errno) => {
+                        assert_eq!(regs.rax, errno.to_linux_ret(), "{}", call.path);
+                    }
+                    AtResult::Opens(_) if !stat_pending => {
+                        assert!(regs.rax < 1024, "{}: {:#x}", call.path, regs.rax);
+                        opened.push(regs.rax);
+                        stat_pending = true;
+                        mem.copy_to_user(asid, EMPTY_VA, b"\0").unwrap();
+                        return syscall_exit(
+                            linux_abi::syscall::SYS_NEWFSTATAT,
+                            regs.rax,
+                            EMPTY_VA,
+                            STAT_VA,
+                            AT_EMPTY_PATH,
+                            0,
+                            regs,
+                        );
+                    }
+                    AtResult::Opens(file_type) => {
+                        stat_pending = false;
+                        assert_eq!(regs.rax, 0, "{}", call.path);
+                        let mut mode = [0u8; 4];
+                        mem.copy_from_user(asid, STAT_VA + 24, &mut mode).unwrap();
+                        let mode = u32::from_le_bytes(mode);
+                        assert_eq!(mode & 0o170_000, file_type, "{}", call.path);
+                    }
+                }
+            }
+            step += 1;
+            let Some(call) = calls.get(step - 2) else {
+                return syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs);
+            };
+            let dir = call.dir.map_or(AT_FDCWD, |i| opened[i]);
+            let mut path = call.path.as_bytes().to_vec();
+            path.push(0);
+            mem.copy_to_user(asid, PATH_VA, &path).unwrap();
+            if call.nr == linux_abi::syscall::SYS_RENAMEAT2 {
+                // Both names are `path`: what is tested here fails before the rename.
+                return syscall_exit(call.nr, dir, PATH_VA, dir, PATH_VA, 0, regs);
+            }
+            syscall_exit(call.nr, dir, PATH_VA, call.arg, 0o755, 0, regs)
+        }),
+    );
+}
+
+#[test]
+fn paths_relative_to_a_directory_descriptor_reach_dev_and_proc() {
+    use linux_abi::syscall::{SYS_MKDIRAT, SYS_RENAMEAT2, SYS_UNLINKAT};
+    use AtResult::{Done, Fails, Opens};
+
+    const DIR: u32 = 0o040_000;
+    const FILE: u32 = 0o100_000;
+    const DEVICE: u32 = 0o020_000;
+    const CREATE: u64 = 0o102; // O_CREAT | O_RDWR
+
+    let call = |nr, dir, path, arg, want| AtCall {
+        nr,
+        dir,
+        path,
+        arg,
+        want,
+    };
+    let open = |dir, path, want| call(SYS_OPENAT, dir, path, 0, want);
+    let create = |dir, path, want| call(SYS_OPENAT, dir, path, CREATE, want);
+    let mkdir = |dir, path, want| call(SYS_MKDIRAT, dir, path, 0o755, want);
+
+    let (low, root, proc, shm) = (Some(0), Some(1), Some(2), Some(3));
+    run_at_calls(vec![
+        mkdir(None, "/a", Done),
+        mkdir(None, "/a/b", Done),
+        open(None, "/a/b", Opens(DIR)),
+        open(None, "/", Opens(DIR)),
+        open(None, "/proc", Opens(DIR)),
+        // `/dev` also exists on SnapFS, for what is no device.
+        mkdir(root, "dev", Done),
+        mkdir(root, "dev", Fails(Errno::EEXIST)),
+        mkdir(low, "../../dev/shm", Done),
+        open(low, "../../dev/shm", Opens(DIR)),
+        // Devices and `/proc` files, not new files with their names.
+        create(low, "../../dev/null", Opens(DEVICE)),
+        create(low, "../../../dev/./null", Opens(DEVICE)),
+        create(root, "dev/null", Opens(DEVICE)),
+        create(root, "a/../dev/zero", Opens(DEVICE)),
+        create(shm, "../null", Opens(DEVICE)),
+        open(low, "../../proc/self/stat", Opens(FILE)),
+        open(root, "proc/self/stat", Opens(FILE)),
+        open(proc, "self/stat", Opens(FILE)),
+        open(proc, "self/../../dev/null", Opens(DEVICE)),
+        open(shm, "..", Opens(DIR)),
+        // Nothing there can be made, moved or removed.
+        create(low, "../../proc/new", Fails(Errno::ENOENT)),
+        create(proc, "new", Fails(Errno::ENOENT)),
+        mkdir(low, "../../dev/null", Fails(Errno::EEXIST)),
+        mkdir(proc, "new", Fails(Errno::EROFS)),
+        call(SYS_UNLINKAT, low, "../../dev/null", 0, Fails(Errno::EROFS)),
+        call(SYS_RENAMEAT2, root, "dev/null", 0, Fails(Errno::EROFS)),
+        // Other paths still go to SnapFS.
+        create(shm, "x", Opens(FILE)),
+        open(None, "/dev/shm/x", Opens(FILE)),
+        create(shm, "../shm/y", Opens(FILE)),
+        create(low, "null", Opens(FILE)),
+        create(low, "../dev", Opens(FILE)),
+        open(None, "/a/dev", Opens(FILE)),
+        open(low, "../../a", Opens(DIR)),
+        open(low, "../missing/../../dev", Opens(DIR)),
+        // Leaving `/proc` through its descriptor is not supported.
+        open(proc, "../a", Fails(Errno::ENOTDIR)),
+    ]);
+}

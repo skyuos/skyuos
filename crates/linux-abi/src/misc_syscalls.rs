@@ -1457,6 +1457,21 @@ impl PseudoNode {
         )
     }
 
+    /// Returns the path of this directory, or `None` if this node is not a directory.
+    pub const fn dir_path(self) -> Option<&'static [u8]> {
+        Some(match self {
+            Self::DevDir => b"/dev",
+            Self::ProcDir => b"/proc",
+            Self::ProcSelfDir => b"/proc/self",
+            Self::ProcSelfFdDir => b"/proc/self/fd",
+            Self::ProcSysDir => b"/proc/sys",
+            Self::ProcSysKernelDir => b"/proc/sys/kernel",
+            Self::ProcSysKernelRandomDir => b"/proc/sys/kernel/random",
+            Self::ProcSysVmDir => b"/proc/sys/vm",
+            _ => return None,
+        })
+    }
+
     /// Returns `true` if this node is a virtual symlink.
     pub const fn is_symlink(self) -> bool {
         matches!(self, Self::ProcSelfExe | Self::ProcSelfFdLink(_))

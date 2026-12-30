@@ -1339,6 +1339,20 @@ pub fn readdir<D: crate::block_io::BlockIo>(
     })
 }
 
+/// Returns whether directory `dir_handle` has an entry for `child`.
+pub(crate) fn holds<D: crate::block_io::BlockIo>(
+    objset: &ObjSet,
+    dir_handle: ObjHandle,
+    child: ObjHandle,
+    io: &mut D,
+    cache: &mut crate::cache::BlockCache,
+    layout: &PoolLayout,
+) -> Result<bool, DirError> {
+    let dnode = get_dir_dnode(objset, dir_handle, io, cache, layout)?;
+    let (_, entries) = read_and_decode_dir(&dnode, io, cache, layout)?;
+    Ok(entries.iter().any(|entry| entry.handle == child))
+}
+
 fn check_replace_compat<D: crate::block_io::BlockIo>(
     objset: &ObjSet,
     src: &DirEntry,

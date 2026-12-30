@@ -62,7 +62,7 @@ use crate::intent_log::{
     LogAppendEntry,
 };
 use crate::intent_log_replay::{replay_intent_log, ReplayStopReason};
-use crate::objset::{ObjHandle, ObjSetError};
+use crate::objset::{ObjHandle, ObjSetError, MAX_OBJECT_COUNT};
 use crate::tree::{read_object_block, TreeError};
 use crate::txg::{Pool, TxgCommitResult, TxgError, VolumeState};
 use crate::types::{BlockIoError, ObjectId, Txg, BLOCK_SIZE};
@@ -90,9 +90,6 @@ pub const MAX_UNCOMMITTED_TXG_BYTES: usize = 512 * 1024;
 
 /// Maximum symbolic link expansion depth during path traversal (Linux `SYMLOOP_MAX`).
 pub const MAX_SYMLINK_DEPTH: usize = 40;
-
-/// Directory entries read at a time when searching the tree for a parent.
-const PARENT_SEARCH_PAGE: usize = 256;
 
 /// Maximum addressable logical file size in bytes (`64 GiB`).
 pub const MAX_FILE_SIZE: u64 = (1u64 << (6 * (MAX_NLEVELS - 1) as u32)) * BLOCK_SIZE as u64;
@@ -1978,36 +1975,25 @@ impl<D: BlockIo> SnapFs<D> {
         Ok(Some(src_entry))
     }
 
-    /// Searches the tree for the directory that `dir` is in, and remembers the
-    /// parent of `dir` and of each directory above it.
+    /// Searches for the directory that `dir` is in, and remembers it.
+    ///
+    /// Looks at every directory in the object set instead of walking down the
+    /// tree. That needs no list of directories still to visit, however many
+    /// there are, and ends even if a damaged volume has directories in a loop.
     fn find_parent_dir(&mut self, dir: ObjHandle) -> Result<ObjHandle, FsError> {
-        // Depth-first, so `todo` only holds siblings of the directories in `path`.
-        let mut path: Vec<ObjHandle> = Vec::new();
-        let mut todo = vec![(0usize, self.root_handle)];
-        while let Some((depth, current)) = todo.pop() {
-            path.truncate(depth);
-            path.push(current);
-            let mut cursor: Option<Vec<u8>> = None;
-            loop {
-                let page = self.readdir(current, cursor.as_deref(), PARENT_SEARCH_PAGE)?;
-                for entry in page.entries {
-                    if entry.kind != DirEntryKind::Directory {
-                        continue;
-                    }
-                    if entry.handle == dir {
-                        let mut child = dir;
-                        for &parent in path.iter().rev() {
-                            self.dir_parents.record(child, parent);
-                            child = parent;
-                        }
-                        return Ok(current);
-                    }
-                    todo.push((depth + 1, entry.handle));
-                }
-                cursor = page.next_cursor;
-                if cursor.is_none() {
-                    break;
-                }
+        let (objset, cache, layout) = self.pool.split_dir_read();
+        for id in 1..objset.next_object_id().min(MAX_OBJECT_COUNT) {
+            let id = ObjectId::new(id);
+            let Some(dnode) = objset.read_dnode(id, &mut self.io, cache, layout)? else {
+                continue;
+            };
+            if dnode.obj_type != ObjectType::Directory {
+                continue;
+            }
+            let parent = ObjHandle::new(id, dnode.generation);
+            if dir::holds(objset, parent, dir, &mut self.io, cache, layout)? {
+                self.dir_parents.record(dir, parent);
+                return Ok(parent);
             }
         }
         Err(FsError::NotFound)
@@ -2675,27 +2661,28 @@ mod tests {
     }
 
     #[test]
-    fn a_forgotten_parent_is_found_by_searching_the_tree() {
+    fn a_forgotten_parent_is_searched_for() {
         let layout = PoolLayout::new(8192, 64).unwrap();
         let io = FaultMemIo::new(layout.total_blocks());
         let mut fs = SnapFs::format(io, layout, [0x42; 32], 32, 1_000, false).unwrap();
-        // More directories than one page of the search holds, on both sides.
-        for i in 0..PARENT_SEARCH_PAGE + 40 {
+        for i in 0..300 {
             fs.mkdir_path(format!("/d{i:03}").as_bytes(), dir_meta(1))
                 .unwrap();
         }
+        // The search also passes objects that are gone, not directories, or
+        // not written to the volume yet.
+        fs.rmdir_path(b"/d100", 2).unwrap();
         let top = fs.lookup_path(b"/d270").unwrap().handle;
         let mid = fs.mkdir_path(b"/d270/mid", dir_meta(2)).unwrap();
-        let low = fs.mkdir_path(b"/d270/mid/low", dir_meta(3)).unwrap();
-        fs.mkdir_path(b"/d005/other", dir_meta(4)).unwrap();
-        fs.create_path(b"/d270/f", file_meta(5)).unwrap();
+        fs.sync(3).unwrap();
+        fs.create_path(b"/d270/f", file_meta(3)).unwrap();
+        let low = fs.mkdir_path(b"/d270/mid/low", dir_meta(4)).unwrap();
 
-        fs.dir_parents = DirParents::default();
-        assert_eq!(fs.parent_dir(low), Ok(mid));
-        // The search remembers every directory on the way down.
-        assert_eq!(fs.dir_parents.get(low), Some(mid));
-        assert_eq!(fs.dir_parents.get(mid), Some(top));
-        assert_eq!(fs.dir_parents.get(top), Some(fs.root()));
+        for (dir, parent) in [(low, mid), (mid, top), (top, fs.root())] {
+            fs.dir_parents = DirParents::default();
+            assert_eq!(fs.parent_dir(dir), Ok(parent));
+            assert_eq!(fs.dir_parents.get(dir), Some(parent));
+        }
 
         fs.dir_parents = DirParents::default();
         let found = fs.lookup_path_at(low, b"../../f").unwrap();
