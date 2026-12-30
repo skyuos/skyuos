@@ -1503,18 +1503,6 @@ impl<D: BlockIo> SnapFs<D> {
         Ok(RECLAIM_STEP_BLOCKS)
     }
 
-    /// Fails a mutation that has used space, `before` being the headroom before it,
-    /// and leaves less than `least`. With `least` 0, it keeps the space for the next
-    /// commit. Without that, the volume would be stuck, because only the commit gives
-    /// freed blocks back.
-    fn check_space(&self, before: i64, least: i64) -> Result<(), FsError> {
-        let after = self.pool.headroom();
-        if after < before && after < least {
-            return Err(FsError::NoSpace);
-        }
-        Ok(())
-    }
-
     /// Returns the size to cut `dnode` to in the next step towards `new_size`, so
     /// that the step frees no more than about `max_blocks`.
     fn shrink_step(
@@ -1548,9 +1536,15 @@ impl<D: BlockIo> SnapFs<D> {
     ///
     /// An oversized open TXG is committed first, so memory use stays bounded
     /// without an `fsync`.
+    ///
+    /// An operation that uses space fails with [`FsError::NoSpace`] rather than
+    /// leave less than `least_headroom` for others, or 0 if it unlinks an object
+    /// whose blocks will be freed. It must not be negative: if there was no space
+    /// for the next commit, which gives freed blocks back, the volume would be stuck.
     fn run_atomic<T>(
         &mut self,
         now_ns: u64,
+        least_headroom: i64,
         mut f: impl FnMut(&mut Self) -> Result<T, FsError>,
     ) -> Result<T, FsError> {
         self.ensure_mut_clean()?;
@@ -1558,7 +1552,17 @@ impl<D: BlockIo> SnapFs<D> {
         loop {
             let snap = self.pool.txn_snapshot();
             let unlinked = self.unlinked.clone();
-            match f(self) {
+            let before = self.pool.headroom();
+            let result = f(self).and_then(|val| {
+                let unlinks = self.unlinked.len() > unlinked.len();
+                let least = if unlinks { 0 } else { least_headroom };
+                let after = self.pool.headroom();
+                if after < before && after < least {
+                    return Err(FsError::NoSpace);
+                }
+                Ok(val)
+            });
+            match result {
                 Ok(val) => return Ok(val),
                 Err(err) => {
                     if err.is_io_error() {
@@ -1592,27 +1596,6 @@ impl<D: BlockIo> SnapFs<D> {
                 }
             }
         }
-    }
-
-    /// Runs `f` as [`Self::run_atomic`] does, but fails with [`FsError::NoSpace`]
-    /// rather than let it use the last [`RESERVED_BLOCKS`], unless it unlinks an
-    /// object whose blocks will be freed.
-    ///
-    /// For every mutation that is not there to free space.
-    fn run_within_reserve<T>(
-        &mut self,
-        now_ns: u64,
-        mut f: impl FnMut(&mut Self) -> Result<T, FsError>,
-    ) -> Result<T, FsError> {
-        self.run_atomic(now_ns, |this| {
-            let before = this.pool.headroom();
-            let unlinked = this.unlinked.len();
-            let val = f(this)?;
-            if this.unlinked.len() == unlinked {
-                this.check_space(before, RESERVED_BLOCKS)?;
-            }
-            Ok(val)
-        })
     }
 
     #[cfg(test)]
@@ -1798,7 +1781,7 @@ impl<D: BlockIo> SnapFs<D> {
         kind: DirEntryKind,
         meta: CreateAttrs,
     ) -> Result<ObjHandle, FsError> {
-        let target = self.run_within_reserve(meta.now_ns, |this| {
+        let target = self.run_atomic(meta.now_ns, RESERVED_BLOCKS, |this| {
             this.create_entry_inner(parent, name, kind, meta, None)
         })?;
         self.record_intent_op(0, || IntentOp::Create {
@@ -2224,7 +2207,7 @@ impl<D: BlockIo> SnapFs<D> {
     fn reap_object(&mut self, handle: ObjHandle, now_ns: u64) -> Result<(), FsError> {
         loop {
             let max_blocks = self.prepare_shrink(handle, now_ns)?;
-            if self.run_atomic(now_ns, |this| this.reap_step(handle, max_blocks))? {
+            if self.run_atomic(now_ns, 0, |this| this.reap_step(handle, max_blocks))? {
                 return Ok(());
             }
         }
@@ -2234,7 +2217,6 @@ impl<D: BlockIo> SnapFs<D> {
     /// once the object itself is free.
     fn reap_step(&mut self, handle: ObjHandle, max_blocks: u64) -> Result<bool, FsError> {
         let dnode = self.read_checked_mut(handle)?;
-        let before = self.pool.headroom();
         let next_size = self.shrink_step(&dnode, 0, max_blocks)?;
         if next_size == 0 {
             self.free_unlinked(handle)?;
@@ -2243,7 +2225,6 @@ impl<D: BlockIo> SnapFs<D> {
         self.pool
             .truncate_object(&mut self.io, handle, next_size, self.try_lz4)
             .map_err(|e| self.latch_if_io(FsError::from(e)))?;
-        self.check_space(before, 0)?;
         Ok(false)
     }
 
@@ -2470,7 +2451,9 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
             .ctime_ns
             .or_else(|| self.pool.last_uberblock().map(|ub| ub.timestamp_ns))
             .unwrap_or(0);
-        let out = self.run_within_reserve(now_ns, |this| this.setattr_inner(handle, attr))?;
+        let out = self.run_atomic(now_ns, RESERVED_BLOCKS, |this| {
+            this.setattr_inner(handle, attr)
+        })?;
         self.record_intent_op(0, || IntentOp::SetAttr { handle, attr });
         Ok(out)
     }
@@ -2516,7 +2499,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         data: &[u8],
         now_ns: u64,
     ) -> Result<usize, FsError> {
-        let written = self.run_within_reserve(now_ns, |this| {
+        let written = self.run_atomic(now_ns, RESERVED_BLOCKS, |this| {
             this.write_inner(handle, offset, data, now_ns)
         })?;
         if written > 0 {
@@ -2533,17 +2516,12 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
     fn truncate(&mut self, handle: ObjHandle, new_size: u64, now_ns: u64) -> Result<(), FsError> {
         loop {
             let max_blocks = self.prepare_shrink(handle, now_ns)?;
-            let size = self.run_atomic(now_ns, |this| {
+            let shrinks = new_size < self.read_checked_mut(handle)?.size;
+            let least_headroom = if shrinks { 0 } else { RESERVED_BLOCKS };
+            let size = self.run_atomic(now_ns, least_headroom, |this| {
                 let dnode = this.read_checked_mut(handle)?;
-                let before = this.pool.headroom();
                 let size = this.shrink_step(&dnode, new_size, max_blocks)?;
                 this.truncate_inner(handle, size, now_ns)?;
-                let least = if size < dnode.size {
-                    0
-                } else {
-                    RESERVED_BLOCKS
-                };
-                this.check_space(before, least)?;
                 Ok(size)
             })?;
             self.record_intent_op(0, || IntentOp::Truncate {
@@ -2576,7 +2554,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
     }
 
     fn unlink(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
-        self.run_atomic(now_ns, |this| this.unlink_inner(parent, name, now_ns))?;
+        self.run_atomic(now_ns, 0, |this| this.unlink_inner(parent, name, now_ns))?;
         self.record_intent_op(0, || IntentOp::Unlink {
             parent,
             name: name.to_vec(),
@@ -2587,7 +2565,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
     }
 
     fn rmdir(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
-        self.run_atomic(now_ns, |this| this.rmdir_inner(parent, name, now_ns))?;
+        self.run_atomic(now_ns, 0, |this| this.rmdir_inner(parent, name, now_ns))?;
         self.record_intent_op(0, || IntentOp::Unlink {
             parent,
             name: name.to_vec(),
@@ -2605,7 +2583,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         dst_name: &[u8],
         now_ns: u64,
     ) -> Result<(), FsError> {
-        let did_mutate = self.run_within_reserve(now_ns, |this| {
+        let did_mutate = self.run_atomic(now_ns, RESERVED_BLOCKS, |this| {
             this.rename_inner(src_dir, src_name, dst_dir, dst_name, now_ns)
         })?;
         if did_mutate {
@@ -4078,6 +4056,47 @@ mod tests {
         fs.unlink_path(b"/log", 16).unwrap();
         fs.sync(17).unwrap();
         assert!(fs.pool().used_blocks() < 150, "{}", fs.pool().used_blocks());
+    }
+
+    #[test]
+    fn deleting_a_fragmented_file_leaves_space_for_the_commit() {
+        let layout = PoolLayout::new(4_000, 8).unwrap();
+        let (mut freed, mut kept) = (0, 0);
+        // Each freed block is an extent of its own. An allocation tree block holds 254.
+        for blocks in 240..=256 {
+            let io = FaultMemIo::new(layout.total_blocks());
+            let mut fs = SnapFs::format(io, layout, [0x2D; 32], 32, 1_000, false).unwrap();
+            // Their objects are in another block than the one of the root directory.
+            for i in 0..crate::dnode::DNODES_PER_BLOCK {
+                let path = alloc::format!("/{i}").into_bytes();
+                fs.create_path(&path, file_meta(10)).unwrap();
+            }
+            let files = [&b"/a"[..], b"/b"].map(|p| fs.create_path(p, file_meta(10)).unwrap());
+            for i in 0..blocks {
+                for file in files {
+                    fs.write_inner(file, i * BLOCK_SIZE as u64, &[1; BLOCK_SIZE], 11)
+                        .unwrap();
+                }
+            }
+            fs.sync(12).unwrap();
+            let (_pool, io) = fs.into_parts();
+            for free in 0..=12 {
+                let mut copy = FaultMemIo::new(0);
+                copy.durable.clone_from(&io.durable);
+                let mut fs = SnapFs::open(copy, layout, None, 32, false)
+                    .unwrap()
+                    .unwrap();
+                fs.pool_mut().take_space(free);
+                let _ = fs.unlink_path(b"/a", 13);
+                match fs.unlinked.len() {
+                    0 => freed += 1,
+                    _ => kept += 1,
+                }
+                fs.sync(14)
+                    .unwrap_or_else(|e| panic!("{blocks} blocks, {free} free: {e}"));
+            }
+        }
+        assert!(freed > 0 && kept > 0, "{freed} {kept}");
     }
 
     #[test]
