@@ -392,6 +392,36 @@ pub enum OfdKind {
 struct OfdState {
     flags: Cell<OpenFlags>,
     offset: Cell<u64>,
+    /// Set while an [`OffsetGuard`] exists.
+    offset_held: Cell<bool>,
+}
+
+/// Exclusive use of an open file description's offset, like `f_pos_lock` in Linux.
+///
+/// A call that moves the offset holds this from reading the offset until storing the new one, also
+/// across preemption points, so two calls never transfer the same range. Dropping it gives the
+/// offset back.
+#[derive(Debug)]
+pub struct OffsetGuard {
+    state: Rc<OfdState>,
+}
+
+impl OffsetGuard {
+    /// Returns the byte offset.
+    pub fn get(&self) -> u64 {
+        self.state.offset.get()
+    }
+
+    /// Sets the byte offset.
+    pub fn set(&mut self, offset: u64) {
+        self.state.offset.set(offset);
+    }
+}
+
+impl Drop for OffsetGuard {
+    fn drop(&mut self) {
+        self.state.offset_held.set(false);
+    }
 }
 
 /// Open file description shared across duplicated file descriptors.
@@ -426,6 +456,7 @@ impl<H> OpenFileDesc<H> {
             state: Rc::new(OfdState {
                 flags: Cell::new(flags.for_ofd()),
                 offset: Cell::new(offset),
+                offset_held: Cell::new(false),
             }),
             lock_id: 0,
         }
@@ -442,14 +473,25 @@ impl<H> OpenFileDesc<H> {
         self.state.flags.set(self.flags().with_status_flags(flags));
     }
 
-    /// Returns the byte offset for seekable files.
+    /// Returns the byte offset for seekable files. Use [`Self::hold_offset`] to change it.
     pub fn offset(&self) -> u64 {
         self.state.offset.get()
     }
 
-    /// Sets the byte offset for seekable files.
-    pub fn set_offset(&mut self, offset: u64) {
-        self.state.offset.set(offset);
+    /// Takes the offset for a call that moves it.
+    ///
+    /// Returns [`Errno::EAGAIN`] while another call holds it. That call is then waiting at one of
+    /// its preemption points, further down the same stack, so waiting here would never end. The
+    /// code that runs at the preemption point must repeat its call after that one has returned, and
+    /// must not pass this error on to user space. The agent kernel runs no other call at its
+    /// preemption points, so it never gets this error.
+    pub fn hold_offset(&self) -> Result<OffsetGuard, Errno> {
+        if self.state.offset_held.replace(true) {
+            return Err(Errno::EAGAIN);
+        }
+        Ok(OffsetGuard {
+            state: Rc::clone(&self.state),
+        })
     }
 }
 
@@ -1163,7 +1205,7 @@ mod tests {
         assert_eq!(table.get_fd_flags(fd1).unwrap(), FdFlags::EMPTY);
 
         // Offset and status flags live on the shared OFD.
-        table.get_mut(fd0).unwrap().set_offset(4096);
+        table.get(fd0).unwrap().hold_offset().unwrap().set(4096);
         assert_eq!(table.get(fd1).unwrap().offset(), 4096);
         table
             .fcntl(fd1, F_SETFL, u64::from(O_APPEND | O_NONBLOCK))
@@ -1181,20 +1223,32 @@ mod tests {
         let fd = parent
             .alloc(ofd(1, OpenFlags::RDWR), FdFlags::EMPTY)
             .unwrap();
-        parent.get_mut(fd).unwrap().set_offset(10);
+        let set_offset = |table: &FDTable, fd, offset| {
+            table.get(fd).unwrap().hold_offset().unwrap().set(offset);
+        };
+        set_offset(&parent, fd, 10);
         let mut child = parent.clone();
 
         // Both directions, including through a duplicate made after the fork.
-        child.get_mut(fd).unwrap().set_offset(20);
+        set_offset(&child, fd, 20);
         assert_eq!(parent.get(fd).unwrap().offset(), 20);
         let dup = parent.dup(fd).unwrap();
-        parent.get_mut(dup).unwrap().set_offset(30);
+        set_offset(&parent, dup, 30);
         assert_eq!(child.get(fd).unwrap().offset(), 30);
         child.fcntl(fd, F_SETFL, u64::from(O_APPEND)).unwrap();
         assert_eq!(
             parent.fcntl(fd, F_GETFL, 0).unwrap(),
             u64::from(O_RDWR | O_APPEND)
         );
+
+        // Only one call at a time can use the offset, whichever table it comes from.
+        let held = parent.get(fd).unwrap().hold_offset().unwrap();
+        assert_eq!(
+            child.get(fd).unwrap().hold_offset().unwrap_err(),
+            Errno::EAGAIN
+        );
+        drop(held);
+        assert_eq!(child.get(fd).unwrap().hold_offset().unwrap().get(), 30);
 
         // Descriptors, `FD_CLOEXEC`, reference counts and later opens stay separate.
         assert!(!child.is_open(dup));
@@ -1206,7 +1260,7 @@ mod tests {
             .alloc(ofd(2, OpenFlags::RDWR), FdFlags::EMPTY)
             .unwrap();
         assert_eq!(new, dup);
-        child.get_mut(new).unwrap().set_offset(99);
+        set_offset(&child, new, 99);
         assert_eq!(parent.get(dup).unwrap().offset(), 30);
 
         // Each table reports its own last close, and the state lives until the final one.
