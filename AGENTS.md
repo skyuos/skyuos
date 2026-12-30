@@ -58,6 +58,9 @@ Verus and Kani proofs ([docs/verification.md](docs/verification.md)).
 - [docs/skyuos-design.md](docs/skyuos-design.md) is the specification.
 - [docs/skyuos-task-pr-plan.md](docs/skyuos-task-pr-plan.md) splits it into
   tasks, one pull request each.
+- [docs/linux-calls.md](docs/linux-calls.md) lists the Linux calls that the
+  agent kernel supports, and those it doesn't. Update it with every change to
+  them.
 - `docs/skyuos-m*-notes.md` are the implementation notes for each milestone.
   Each task writes only in its own section, so parallel pull requests don't
   conflict.
