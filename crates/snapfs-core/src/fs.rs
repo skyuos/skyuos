@@ -457,6 +457,7 @@ fn map_checkpoint_to_fs_error(err: CheckpointError) -> FsError {
         | CheckpointError::BlkPtr(_)
         | CheckpointError::NoCommittedUberblock
         | CheckpointError::StepNotAttached
+        | CheckpointError::StepAlreadyAttached
         | CheckpointError::RingFull
         | CheckpointError::RingEmpty
         | CheckpointError::RingCorrupt
@@ -889,7 +890,7 @@ pub struct SnapFs<D: BlockIo> {
     checkpoint_step: Option<CheckpointStep>,
     /// `true` when a [`CheckpointStep`] outside this instance may have active
     /// holds, so that draining freed blocks could recycle one they still need.
-    /// Has no effect while a step is attached.
+    /// Has no effect while a step is attached, as that is then the only one.
     external_holds: bool,
     pending_revokes: Vec<hv_abi::snap_ctrl::SnapRevoke>,
     #[cfg(test)]
@@ -1198,7 +1199,8 @@ impl<D: BlockIo> SnapFs<D> {
     /// session key directly through `pool.commit_txg` (it does not route freed
     /// metadata blocks through the attached step).
     ///
-    /// A caller that used an external step with
+    /// Freed blocks are checked against the attached step only, so no other step
+    /// may have active holds. A caller that used an external step with
     /// [`Self::checkpoint_for_send_with_step`] must attach that same step.
     pub fn attach_checkpoint_step(&mut self, step: CheckpointStep) {
         self.checkpoint_step = Some(step);
@@ -1262,7 +1264,11 @@ impl<D: BlockIo> SnapFs<D> {
     /// Runs [`Self::checkpoint_for_send`] with an externally owned
     /// [`CheckpointStep`].
     ///
-    /// **Caveat:** If no step is attached via [`Self::attach_checkpoint_step`],
+    /// Fails with [`CheckpointError::StepAlreadyAttached`], without committing or
+    /// placing a hold, while a step is attached. Later commits would route freed
+    /// blocks through that one only and could reuse blocks that `step` holds.
+    ///
+    /// **Caveat:** Until `step` is attached via [`Self::attach_checkpoint_step`],
     /// subsequent non-doorbell commits (`fsync`, `sync`) still obey
     /// `auto_drain_deferred_frees` and will not route frees into `step`.
     ///
@@ -1277,6 +1283,9 @@ impl<D: BlockIo> SnapFs<D> {
         now_ns: u64,
         force: bool,
     ) -> Result<CheckpointAck, CheckpointError> {
+        if self.checkpoint_step.is_some() {
+            return Err(CheckpointError::StepAlreadyAttached);
+        }
         let res = self.checkpoint_with(step, now_ns, force);
         self.external_holds |= !step.holds().is_empty();
         res
@@ -3614,6 +3623,36 @@ mod tests {
         assert_eq!(fs.pool().committed_txg(), start);
         assert_eq!(fs.sync(9_001), Err(FsError::NoSpace));
         assert_eq!(fs.volume_state(), VolumeState::Clean);
+    }
+
+    #[test]
+    fn external_checkpoint_is_rejected_while_a_step_is_attached() {
+        let (mut fs, _, f) = mount_for_oversized_txg();
+        let attached = CheckpointStep::for_pool_with_nonce([7; 16], fs.pool(), 7, false);
+        let mut external = CheckpointStep::for_pool_with_nonce([7; 16], fs.pool(), 8, false);
+        fs.attach_checkpoint_step(attached);
+        fs.write(f, 0, b"unsynced", 40).unwrap();
+
+        // Nothing is written, not even with a dirty pool and `force`.
+        let txg = fs.pool().committed_txg();
+        fs.io_mut().fail_next_write = true;
+        assert!(matches!(
+            fs.checkpoint_for_send_with_step(&mut external, 50, true),
+            Err(CheckpointError::StepAlreadyAttached)
+        ));
+        assert!(fs.io().fail_next_write);
+        fs.io_mut().fail_next_write = false;
+        assert_eq!(fs.pool().committed_txg(), txg);
+        assert!(fs.pool().is_dirty());
+        assert!(external.holds().is_empty());
+
+        // The attached step still works, and detaching it allows the external one.
+        assert!(!fs.checkpoint_for_send(60, true).unwrap().is_skipped());
+        let mut detached = fs.detach_checkpoint_step().unwrap();
+        detached.drop_all_on_restart(fs.pool_mut()).unwrap();
+        fs.checkpoint_for_send_with_step(&mut external, 70, true)
+            .unwrap();
+        assert_eq!(external.holds().active_hold_count(), 1);
     }
 
     #[test]
