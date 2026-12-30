@@ -19,8 +19,7 @@ use crate::file_syscalls::{
     AT_SYMLINK_NOFOLLOW, DEFAULT_UMASK, STAT_SIZE_BYTES,
 };
 use crate::misc_syscalls::{
-    fstat_for_pseudo_node, readlink_pseudo_node, resolve_pseudo_path, ProcSnapshot, PseudoFs,
-    PseudoNode, PseudoPathMatch,
+    readlink_pseudo_node, resolve_pseudo_path, ProcSnapshot, PseudoFs, PseudoNode, PseudoPathMatch,
 };
 use crate::process::{Credentials, RUSAGE_SIZE};
 use crate::scheduler::NSEC_PER_SEC;
@@ -797,7 +796,7 @@ pub fn classify_at_path<S: FsOps>(
     };
     let from_pseudo_dir = !pseudo_dir.is_empty();
     match abs_path_near_root(fs, dir, pseudo_dir, path)? {
-        Some(abs) => classify_abs_path(abs, from_pseudo_dir, path),
+        Some(abs) => classify_abs_path(pseudo, abs, from_pseudo_dir, path),
         None if from_pseudo_dir => {
             preserve_escape_snapfs_path(pseudo_dir, path).map(ResolvedPathKind::SnapFs)
         }
@@ -808,6 +807,7 @@ pub fn classify_at_path<S: FsOps>(
 /// Classifies the normalized absolute path `abs`, which the caller of the system call wrote as
 /// `orig`. A SnapFS path stays as it was written unless it is relative to a pseudo directory.
 fn classify_abs_path(
+    pseudo: &PseudoFs,
     abs: Vec<u8>,
     from_pseudo_dir: bool,
     orig: &[u8],
@@ -817,11 +817,14 @@ fn classify_abs_path(
         with_slash.push(b'/');
     }
     match resolve_pseudo_path(&with_slash)? {
-        PseudoPathMatch::Node(node) => Ok(ResolvedPathKind::Pseudo(node, abs)),
+        PseudoPathMatch::Node(node) if pseudo.has_node(node) => {
+            Ok(ResolvedPathKind::Pseudo(node, abs))
+        }
+        PseudoPathMatch::Node(_) => Ok(ResolvedPathKind::MissingInPseudo),
         PseudoPathMatch::MissingInPseudo => {
             // `/proc` is pure virtual read-only; unknown paths under `/dev/...` (e.g.
             // `/dev/shm/x`) fall through to SnapFS resolved from root using `abs`.
-            if abs == b"/dev" || abs.starts_with(b"/dev/") {
+            if abs.starts_with(b"/dev/") && !abs.starts_with(b"/dev/pts/") {
                 Ok(ResolvedPathKind::SnapFs(with_slash))
             } else {
                 Ok(ResolvedPathKind::MissingInPseudo)
@@ -951,7 +954,7 @@ pub fn sys_newfstatat<F: VerifiedFrame, S: FsOps>(
     let st = if path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
         if dirfd == AT_FDCWD {
             if let Some(node) = pseudo_cwd {
-                fstat_for_pseudo_node(node, Some(snap))
+                pseudo.stat(node, Some(snap))
             } else {
                 let attr = fs.getattr(ctx.cwd()).map_err(Errno::from)?;
                 LinuxStat::from_file_attr(&attr)
@@ -963,9 +966,9 @@ pub fn sys_newfstatat<F: VerifiedFrame, S: FsOps>(
                     let attr = fs.getattr(h).map_err(Errno::from)?;
                     LinuxStat::from_file_attr(&attr)
                 }
-                OfdKind::Custom(_) => {
+                OfdKind::Custom(_) | OfdKind::Pty(_) => {
                     if let Some(node) = pseudo.node_for_ofd(ofd) {
-                        fstat_for_pseudo_node(node, Some(snap))
+                        pseudo.stat(node, Some(snap))
                     } else {
                         return Err(Errno::EBADF);
                     }
@@ -993,7 +996,7 @@ pub fn sys_newfstatat<F: VerifiedFrame, S: FsOps>(
             pseudo_cwd,
             &path,
         )? {
-            ResolvedPathKind::Pseudo(node, _) => fstat_for_pseudo_node(node, Some(snap)),
+            ResolvedPathKind::Pseudo(node, _) => pseudo.stat(node, Some(snap)),
             ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
             ResolvedPathKind::SnapFs(snap_path) => {
                 let base = resolve_base_dir(fs, fds, ctx, dirfd, &snap_path)?;
@@ -1051,7 +1054,7 @@ pub fn sys_faccessat<F: VerifiedFrame, S: FsOps>(
     let attr = if path.is_empty() {
         if dirfd == AT_FDCWD {
             if let Some(node) = pseudo_cwd {
-                let st = fstat_for_pseudo_node(node, None);
+                let st = pseudo.stat(node, None);
                 check_mode_access(
                     st.st_mode,
                     st.st_uid,
@@ -1069,19 +1072,12 @@ pub fn sys_faccessat<F: VerifiedFrame, S: FsOps>(
             let ofd = fds.get(dirfd)?;
             match ofd.kind {
                 OfdKind::File(h) | OfdKind::Dir(h) => fs.getattr(h).map_err(Errno::from)?,
-                OfdKind::Custom(_) => {
+                OfdKind::Custom(_) | OfdKind::Pty(_) => {
                     let Some(node) = pseudo.node_for_ofd(ofd) else {
                         return Err(Errno::EBADF);
                     };
-                    let st = fstat_for_pseudo_node(node, None);
-                    let ro = read_only_fs
-                        || !matches!(
-                            node,
-                            PseudoNode::DevNull
-                                | PseudoNode::DevZero
-                                | PseudoNode::DevRandom
-                                | PseudoNode::DevUrandom
-                        );
+                    let st = pseudo.stat(node, None);
+                    let ro = read_only_fs || !node.is_writable();
                     check_mode_access(
                         st.st_mode,
                         st.st_uid,
@@ -1109,15 +1105,8 @@ pub fn sys_faccessat<F: VerifiedFrame, S: FsOps>(
             &path,
         )? {
             ResolvedPathKind::Pseudo(node, _) => {
-                let st = fstat_for_pseudo_node(node, None);
-                let ro = read_only_fs
-                    || !matches!(
-                        node,
-                        PseudoNode::DevNull
-                            | PseudoNode::DevZero
-                            | PseudoNode::DevRandom
-                            | PseudoNode::DevUrandom
-                    );
+                let st = pseudo.stat(node, None);
+                let ro = read_only_fs || !node.is_writable();
                 check_mode_access(
                     st.st_mode,
                     st.st_uid,

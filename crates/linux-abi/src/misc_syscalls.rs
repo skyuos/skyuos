@@ -23,6 +23,7 @@ use crate::file_syscalls::{
     DT_REG, SEEK_CUR, SEEK_END, SEEK_SET, STATX_BASIC_STATS, S_IFDIR, S_IFLNK, S_IFREG,
 };
 use crate::process::{Credentials, ProcessTable};
+use crate::pty::{slave_device, PtyEnd, PtySide, PTS_MAJOR};
 use crate::scheduler::NSEC_PER_SEC;
 use crate::task::{Task, TaskId};
 use crate::user_copy::{copy_to_user_chunked, validate_user_range, PREEMPT_COPY_CHUNK};
@@ -119,6 +120,12 @@ pub const DEV_ZERO_RDEV: (u32, u32) = (1, 5);
 pub const DEV_RANDOM_RDEV: (u32, u32) = (1, 8);
 /// Character device `(major, minor)` for `/dev/urandom`.
 pub const DEV_URANDOM_RDEV: (u32, u32) = (1, 9);
+/// Linux character device numbers of `/dev/tty`.
+pub const DEV_TTY_RDEV: (u32, u32) = (5, 0);
+/// Linux character device numbers of `/dev/ptmx`.
+pub const DEV_PTMX_RDEV: (u32, u32) = (5, 2);
+/// The group `tty`, which files in `/dev/pts` belong to.
+const TTY_GID: u32 = 5;
 
 /// Default namespace base for `PseudoFs` [`ObjectId`] values inside [`OfdKind::Custom`],
 /// avoiding collisions with subsystems that start object IDs at `1`.
@@ -972,6 +979,7 @@ pub fn sys_setsid(procs: &mut ProcessTable, caller_tid: TaskId) -> Result<u64, E
     let tg = procs.thread_group_mut(tgid).ok_or(Errno::ESRCH)?;
     tg.pgid = tgid;
     tg.sid = tgid;
+    tg.terminal = None;
     Ok(u64::from(tgid.get()))
 }
 
@@ -1366,6 +1374,14 @@ pub enum PseudoNode {
     DevRandom,
     /// `/dev/urandom` (`1:9`)
     DevUrandom,
+    /// `/dev/tty` (`5:0`), the controlling terminal of whoever opens it
+    DevTty,
+    /// `/dev/ptmx` and `/dev/pts/ptmx` (`5:2`), which give a new pseudo-terminal
+    DevPtmx,
+    /// `/dev/pts`
+    DevPtsDir,
+    /// `/dev/pts/<n>` (`136:<n>`)
+    DevPts(u32),
     /// `/proc`
     ProcDir,
     /// `/proc/self`
@@ -1414,6 +1430,7 @@ impl PseudoNode {
         matches!(
             self,
             Self::DevDir
+                | Self::DevPtsDir
                 | Self::ProcDir
                 | Self::ProcSelfDir
                 | Self::ProcSelfFdDir
@@ -1428,6 +1445,7 @@ impl PseudoNode {
     pub const fn dir_path(self) -> Option<&'static [u8]> {
         Some(match self {
             Self::DevDir => b"/dev",
+            Self::DevPtsDir => b"/dev/pts",
             Self::ProcDir => b"/proc",
             Self::ProcSelfDir => b"/proc/self",
             Self::ProcSelfFdDir => b"/proc/self/fd",
@@ -1449,15 +1467,17 @@ impl PseudoNode {
         matches!(
             self,
             Self::DevNull | Self::DevZero | Self::DevRandom | Self::DevUrandom
-        )
+        ) || self.is_terminal()
+    }
+
+    /// Returns `true` if opening this node opens an end of a pseudo-terminal.
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::DevTty | Self::DevPtmx | Self::DevPts(_))
     }
 
     /// Returns `true` if this node belongs to `/proc`.
     pub const fn is_proc(self) -> bool {
-        !matches!(
-            self,
-            Self::DevDir | Self::DevNull | Self::DevZero | Self::DevRandom | Self::DevUrandom
-        )
+        !self.is_chr() && !matches!(self, Self::DevDir | Self::DevPtsDir)
     }
 
     /// Returns `true` if writes are permitted on this node (`/dev/*` devices only).
@@ -1472,6 +1492,9 @@ impl PseudoNode {
             Self::DevZero => DEV_ZERO_RDEV,
             Self::DevRandom => DEV_RANDOM_RDEV,
             Self::DevUrandom => DEV_URANDOM_RDEV,
+            Self::DevTty => DEV_TTY_RDEV,
+            Self::DevPtmx => DEV_PTMX_RDEV,
+            Self::DevPts(index) => (PTS_MAJOR, index),
             _ => (0, 0),
         }
     }
@@ -1487,7 +1510,9 @@ impl PseudoNode {
 
     /// Returns the POSIX `st_mode` / `stx_mode` bitmask for this node.
     pub const fn mode(self) -> u32 {
-        if self.is_chr() {
+        if matches!(self, Self::DevPts(_)) {
+            S_IFCHR | 0o620
+        } else if self.is_chr() {
             S_IFCHR | 0o666
         } else if self.is_dir() {
             S_IFDIR | 0o555
@@ -1520,6 +1545,9 @@ impl PseudoNode {
             Self::DevZero => BASE + 3,
             Self::DevRandom => BASE + 4,
             Self::DevUrandom => BASE + 5,
+            Self::DevTty => BASE + 6,
+            Self::DevPtmx => BASE + 7,
+            Self::DevPtsDir => BASE + 8,
             Self::ProcDir => BASE + 100,
             Self::ProcSelfDir => BASE + 101,
             Self::ProcSelfCmdline => BASE + 102,
@@ -1540,6 +1568,7 @@ impl PseudoNode {
             Self::ProcSysVmDir => BASE + 134,
             Self::ProcSysVmOvercommitMemory => BASE + 135,
             Self::ProcSelfFdLink(fd) => BASE + 0x0100_0000 + (fd as u64),
+            Self::DevPts(index) => BASE + 0x0200_0000_0000 + (index as u64),
         }
     }
 }
@@ -1641,6 +1670,13 @@ pub fn resolve_pseudo_path(path: &[u8]) -> Result<PseudoPathMatch, Errno> {
         [b"dev", b"zero"] => PseudoPathMatch::Node(PseudoNode::DevZero),
         [b"dev", b"random"] => PseudoPathMatch::Node(PseudoNode::DevRandom),
         [b"dev", b"urandom"] => PseudoPathMatch::Node(PseudoNode::DevUrandom),
+        [b"dev", b"tty"] => PseudoPathMatch::Node(PseudoNode::DevTty),
+        [b"dev", b"ptmx"] | [b"dev", b"pts", b"ptmx"] => PseudoPathMatch::Node(PseudoNode::DevPtmx),
+        [b"dev", b"pts"] => PseudoPathMatch::Node(PseudoNode::DevPtsDir),
+        [b"dev", b"pts", index] => match parse_canonical_fd(index) {
+            Some(index) => PseudoPathMatch::Node(PseudoNode::DevPts(index as u32)),
+            None => PseudoPathMatch::MissingInPseudo,
+        },
         [b"dev", ..] => PseudoPathMatch::MissingInPseudo,
 
         [b"proc"] => PseudoPathMatch::Node(PseudoNode::ProcDir),
@@ -1703,6 +1739,8 @@ pub struct ProcSnapshot<'a> {
     pub vmas: Option<&'a VmMapSet>,
     pub fds: Option<&'a FDTable<OfdKind>>,
     pub fd_targets: Option<&'a BTreeMap<i32, Vec<u8>>>,
+    /// Number of the controlling terminal, and its foreground process group.
+    pub terminal: Option<(u32, Option<TaskId>)>,
     pub total_mem_bytes: u64,
     pub free_mem_bytes: u64,
     pub monotonic_ns: u64,
@@ -1733,6 +1771,7 @@ impl<'a> ProcSnapshot<'a> {
             vmas: None,
             fds: None,
             fd_targets: None,
+            terminal: None,
             total_mem_bytes: 0,
             free_mem_bytes: 0,
             monotonic_ns: 0,
@@ -1787,6 +1826,12 @@ fn default_fd_target(desc: &OpenFileDesc<OfdKind>) -> Vec<u8> {
         OfdKind::EventFd(_) => buf.push_bytes_trunc(b"anon_inode:[eventfd]"),
         OfdKind::TimerFd(_) => buf.push_bytes_trunc(b"anon_inode:[timerfd]"),
         OfdKind::Inotify(_) => buf.push_bytes_trunc(b"anon_inode:inotify"),
+        OfdKind::Pty(PtyEnd { index, side }) => match side {
+            PtySide::Master => buf.push_bytes_trunc(b"/dev/ptmx"),
+            PtySide::Slave => {
+                let _ = write!(buf, "/dev/pts/{index}");
+            }
+        },
         OfdKind::Epoll(_) => buf.push_bytes_trunc(b"anon_inode:[eventpoll]"),
         OfdKind::Socket(id) => {
             let _ = write!(buf, "socket:[{}]", id.get());
@@ -1874,9 +1919,15 @@ pub fn render_proc_node(node: PseudoNode, snap: &ProcSnapshot<'_>) -> Result<Vec
             //  18 priority (20), 19 nice (0), 20 num_threads, 21 itrealvalue (0), 22 starttime (0),
             //  23 vsize, 24 rss, 25 rsslim, 26..37 (12 zeros), 38 exit_signal (17), 39 processor (0),
             //  40..52 (13 zeros).
+            let (tty_nr, tpgid) = snap.terminal.map_or((0, -1), |(index, group)| {
+                (
+                    slave_device(index),
+                    group.map_or(-1, |g| i64::from(g.get())),
+                )
+            });
             let _ = writeln!(
                 out,
-                "{} ({comm}) R {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 0 {vsize} {rss_pages} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0",
+                "{} ({comm}) R {} {} {} {tty_nr} {tpgid} 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 0 {vsize} {rss_pages} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0",
                 snap.pid.get(),
                 snap.ppid.get(),
                 snap.pgid.get(),
@@ -2026,7 +2077,10 @@ pub fn statx_for_pseudo_node(node: PseudoNode, snap: Option<&ProcSnapshot<'_>>) 
 
 /// Builds a [`LinuxStat`] record for a [`PseudoNode`].
 pub fn fstat_for_pseudo_node(node: PseudoNode, snap: Option<&ProcSnapshot<'_>>) -> LinuxStat {
-    let stx = statx_for_pseudo_node(node, snap);
+    stat_from_statx(&statx_for_pseudo_node(node, snap))
+}
+
+fn stat_from_statx(stx: &Statx) -> LinuxStat {
     LinuxStat {
         st_dev: makedev(stx.stx_dev_major, stx.stx_dev_minor),
         st_ino: stx.stx_ino,
@@ -2063,6 +2117,7 @@ fn slice_at_offset(data: &[u8], offset: u64, dst_len: usize) -> &[u8] {
 fn pseudo_dir_entries(
     node: PseudoNode,
     fds: Option<&FDTable<OfdKind>>,
+    terminals: &BTreeMap<u32, TerminalNode>,
 ) -> Result<Vec<(Vec<u8>, u64, u8)>, Errno> {
     let mut entries = Vec::new();
     entries.push((b".".to_vec(), node.ino(), DT_DIR));
@@ -2076,8 +2131,21 @@ fn pseudo_dir_entries(
                 (&b"zero"[..], PseudoNode::DevZero),
                 (&b"random"[..], PseudoNode::DevRandom),
                 (&b"urandom"[..], PseudoNode::DevUrandom),
+                (&b"tty"[..], PseudoNode::DevTty),
+                (&b"ptmx"[..], PseudoNode::DevPtmx),
+                (&b"pts"[..], PseudoNode::DevPtsDir),
             ] {
                 entries.push((name.to_vec(), child.ino(), child.d_type()));
+            }
+        }
+        PseudoNode::DevPtsDir => {
+            entries[1].1 = PseudoNode::DevDir.ino();
+            entries.push((b"ptmx".to_vec(), PseudoNode::DevPtmx.ino(), DT_CHR));
+            for &index in terminals.keys() {
+                let mut name = BoundedBuf::new(16);
+                let _ = write!(name, "{index}");
+                let ino = PseudoNode::DevPts(index).ino();
+                entries.push((name.into_vec(), ino, DT_CHR));
             }
         }
         PseudoNode::ProcDir => {
@@ -2164,6 +2232,16 @@ fn pseudo_dir_entries(
 pub struct PseudoFs {
     next_id: u64,
     open_files: BTreeMap<ObjectId, (PseudoNode, usize)>,
+    /// The files in `/dev/pts`, by their numbers.
+    terminals: BTreeMap<u32, TerminalNode>,
+}
+
+/// Owner and mode of a file in `/dev/pts`.
+#[derive(Clone, Copy, Debug)]
+struct TerminalNode {
+    mode: u32,
+    uid: u32,
+    gid: u32,
 }
 
 impl Default for PseudoFs {
@@ -2178,7 +2256,75 @@ impl PseudoFs {
         Self {
             next_id: PSEUDO_OBJECT_ID_BASE,
             open_files: BTreeMap::new(),
+            terminals: BTreeMap::new(),
         }
+    }
+
+    /// Makes `/dev/pts/<index>` appear. It belongs to the user `uid` and the group `tty`.
+    pub fn add_terminal(&mut self, index: u32, uid: u32) {
+        let node = TerminalNode {
+            mode: PseudoNode::DevPts(index).mode(),
+            uid,
+            gid: TTY_GID,
+        };
+        self.terminals.insert(index, node);
+    }
+
+    /// Makes `/dev/pts/<index>` disappear.
+    pub fn remove_terminal(&mut self, index: u32) {
+        self.terminals.remove(&index);
+    }
+
+    /// Returns `true` if `node` exists. Only the files in `/dev/pts` come and go.
+    pub fn has_node(&self, node: PseudoNode) -> bool {
+        match node {
+            PseudoNode::DevPts(index) => self.terminals.contains_key(&index),
+            _ => true,
+        }
+    }
+
+    /// Changes the permissions of a file in `/dev/pts`.
+    pub fn set_mode(&mut self, node: PseudoNode, mode: u32) {
+        if let Some(terminal) = self.terminal_mut(node) {
+            terminal.mode = S_IFCHR | (mode & 0o7777);
+        }
+    }
+
+    /// Changes the user and group of a file in `/dev/pts`, unless they are `u32::MAX`.
+    pub fn set_owner(&mut self, node: PseudoNode, uid: u32, gid: u32) {
+        if let Some(terminal) = self.terminal_mut(node) {
+            if uid != u32::MAX {
+                terminal.uid = uid;
+            }
+            if gid != u32::MAX {
+                terminal.gid = gid;
+            }
+        }
+    }
+
+    fn terminal_mut(&mut self, node: PseudoNode) -> Option<&mut TerminalNode> {
+        match node {
+            PseudoNode::DevPts(index) => self.terminals.get_mut(&index),
+            _ => None,
+        }
+    }
+
+    /// Returns what `statx` reports for `node`.
+    pub fn statx(&self, node: PseudoNode, snap: Option<&ProcSnapshot<'_>>) -> Statx {
+        let mut statx = statx_for_pseudo_node(node, snap);
+        if let PseudoNode::DevPts(index) = node {
+            if let Some(terminal) = self.terminals.get(&index) {
+                statx.stx_mode = terminal.mode as u16;
+                statx.stx_uid = terminal.uid;
+                statx.stx_gid = terminal.gid;
+            }
+        }
+        statx
+    }
+
+    /// Returns what `stat` reports for `node`.
+    pub fn stat(&self, node: PseudoNode, snap: Option<&ProcSnapshot<'_>>) -> LinuxStat {
+        stat_from_statx(&self.statx(node, snap))
     }
 
     /// Returns the number of live open pseudo-file descriptions.
@@ -2186,10 +2332,14 @@ impl PseudoFs {
         self.open_files.len()
     }
 
-    /// Returns the [`PseudoNode`] backing `desc` if owned by this [`PseudoFs`].
+    /// Returns the [`PseudoNode`] that `desc` was opened by, or `None` if there is none.
     pub fn node_for_ofd(&self, desc: &OpenFileDesc<OfdKind>) -> Option<PseudoNode> {
         match desc.kind {
             OfdKind::Custom(id) => self.open_files.get(&id).map(|(node, _)| *node),
+            OfdKind::Pty(PtyEnd { index, side }) => Some(match side {
+                PtySide::Master => PseudoNode::DevPtmx,
+                PtySide::Slave => PseudoNode::DevPts(index),
+            }),
             _ => None,
         }
     }
@@ -2283,6 +2433,10 @@ impl PseudoFs {
         }
         if (raw_flags & O_DIRECTORY) != 0 && !node.is_dir() {
             return Err(Errno::ENOTDIR);
+        }
+        if node.is_terminal() {
+            // `PtyTable` opens these.
+            return Err(Errno::ENXIO);
         }
         if node.is_symlink() {
             if (raw_flags & O_NOFOLLOW) != 0 {
@@ -2651,7 +2805,7 @@ impl PseudoFs {
         let Some(node) = self.node_for_ofd(desc) else {
             return Ok(None);
         };
-        let bytes = fstat_for_pseudo_node(node, Some(snap)).to_le_bytes();
+        let bytes = self.stat(node, Some(snap)).to_le_bytes();
         validate_user_range(stat_va, bytes.len())?;
         frame
             .user_space_mut()
@@ -2696,7 +2850,7 @@ impl PseudoFs {
             }
         }
 
-        let bytes = statx_for_pseudo_node(node, Some(snap)).to_le_bytes();
+        let bytes = self.statx(node, Some(snap)).to_le_bytes();
         validate_user_range(statx_va, bytes.len())?;
         frame
             .user_space_mut()
@@ -2763,7 +2917,7 @@ impl PseudoFs {
         validate_user_range(buf_va, buf_len)?;
         let mut position = position?;
         let start_idx = position.get() as usize;
-        let entries = pseudo_dir_entries(node, Some(fds))?;
+        let entries = pseudo_dir_entries(node, Some(fds), &self.terminals)?;
         if start_idx >= entries.len() {
             return Ok(Some(0));
         }
@@ -3930,6 +4084,7 @@ mod tests {
             monotonic_ns: 42 * NSEC_PER_SEC + 70_000_000,
             uts: misc.uts(),
             boot_id: misc.boot_id(),
+            terminal: None,
         };
 
         let mut pseudo = PseudoFs::new();
