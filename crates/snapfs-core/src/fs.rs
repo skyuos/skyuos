@@ -877,6 +877,10 @@ pub struct SnapFs<D: BlockIo> {
     last_fsync_summary: Option<GroupAppendSummary>,
     last_replay_stop_reason: Option<ReplayStopReason>,
     checkpoint_step: Option<CheckpointStep>,
+    /// `true` when a [`CheckpointStep`] outside this instance may have active
+    /// holds, so that draining freed blocks could recycle one they still need.
+    /// Has no effect while a step is attached.
+    external_holds: bool,
     pending_revokes: Vec<hv_abi::snap_ctrl::SnapRevoke>,
     #[cfg(test)]
     inject_post_dir_fault: Option<(PostDirStep, FsError)>,
@@ -895,6 +899,7 @@ impl<D: BlockIo> fmt::Debug for SnapFs<D> {
             .field("pending_log_bytes", &self.pending_log_bytes)
             .field("needs_txg_commit", &self.needs_txg_commit)
             .field("log_covers_dirty", &self.log_covers_dirty)
+            .field("external_holds", &self.external_holds)
             .field("last_replay_stop_reason", &self.last_replay_stop_reason)
             .finish()
     }
@@ -942,6 +947,7 @@ impl<D: BlockIo> SnapFs<D> {
             last_fsync_summary: None,
             last_replay_stop_reason: None,
             checkpoint_step: None,
+            external_holds: false,
             pending_revokes: Vec::new(),
             #[cfg(test)]
             inject_post_dir_fault: None,
@@ -1006,6 +1012,7 @@ impl<D: BlockIo> SnapFs<D> {
             last_fsync_summary: None,
             last_replay_stop_reason: Some(stop_reason),
             checkpoint_step: None,
+            external_holds: false,
             pending_revokes: Vec::new(),
             #[cfg(test)]
             inject_post_dir_fault: None,
@@ -1118,9 +1125,15 @@ impl<D: BlockIo> SnapFs<D> {
     /// attached [`CheckpointStep`] they must then also call `fsync` or `sync`
     /// often enough to bound the open TXG, because
     /// [`MAX_UNCOMMITTED_TXG_BYTES`] no longer commits it for them.
+    ///
+    /// Enabling it also states that no [`CheckpointStep`] outside this instance
+    /// has active holds, so mutations may commit an oversized TXG again.
     #[inline]
     pub fn set_auto_drain_deferred_frees(&mut self, enabled: bool) {
         self.auto_drain_deferred_frees = enabled;
+        if enabled {
+            self.external_holds = false;
+        }
     }
 
     /// Returns whether LZ4 compression is attempted for new data blocks.
@@ -1174,6 +1187,9 @@ impl<D: BlockIo> SnapFs<D> {
     /// Note: `IntentLogWriter::rotate_and_commit_log_key` commits its new
     /// session key directly through `pool.commit_txg` (it does not route freed
     /// metadata blocks through the attached step).
+    ///
+    /// A caller that used an external step with
+    /// [`Self::checkpoint_for_send_with_step`] must attach that same step.
     pub fn attach_checkpoint_step(&mut self, step: CheckpointStep) {
         self.checkpoint_step = Some(step);
     }
@@ -1184,8 +1200,13 @@ impl<D: BlockIo> SnapFs<D> {
     /// leaves those blocks in `on_disk_free \ allocatable` until remount unless
     /// released first via [`CheckpointStep::drop_all_on_restart`] (or until the
     /// returned step is re-attached / drained).
+    ///
+    /// If the step has active holds, mutations stop committing an oversized TXG,
+    /// as described for [`Self::checkpoint_for_send_with_step`].
     pub fn detach_checkpoint_step(&mut self) -> Option<CheckpointStep> {
-        self.checkpoint_step.take()
+        let step = self.checkpoint_step.take()?;
+        self.external_holds = !step.holds().is_empty();
+        Some(step)
     }
 
     /// Returns an immutable reference to the attached [`CheckpointStep`], if any.
@@ -1223,7 +1244,7 @@ impl<D: BlockIo> SnapFs<D> {
             .checkpoint_step
             .take()
             .ok_or(CheckpointError::StepNotAttached)?;
-        let res = self.checkpoint_for_send_with_step(&mut step, now_ns, force);
+        let res = self.checkpoint_with(&mut step, now_ns, force);
         self.checkpoint_step = Some(step);
         res
     }
@@ -1232,10 +1253,26 @@ impl<D: BlockIo> SnapFs<D> {
     /// [`CheckpointStep`].
     ///
     /// **Caveat:** If no step is attached via [`Self::attach_checkpoint_step`],
-    /// subsequent non-doorbell commits (`fsync`, `sync`, and mutations that
-    /// commit an oversized TXG) still obey `auto_drain_deferred_frees` and will
-    /// not route frees into `step`.
+    /// subsequent non-doorbell commits (`fsync`, `sync`) still obey
+    /// `auto_drain_deferred_frees` and will not route frees into `step`.
+    ///
+    /// Mutations never make such a commit on their own while `step` may have
+    /// active holds: once this has placed one, they stop committing an oversized
+    /// TXG until the step is attached or
+    /// [`Self::set_auto_drain_deferred_frees`] turns draining back on. Until
+    /// then the open TXG grows with every change.
     pub fn checkpoint_for_send_with_step(
+        &mut self,
+        step: &mut CheckpointStep,
+        now_ns: u64,
+        force: bool,
+    ) -> Result<CheckpointAck, CheckpointError> {
+        let res = self.checkpoint_with(step, now_ns, force);
+        self.external_holds |= !step.holds().is_empty();
+        res
+    }
+
+    fn checkpoint_with(
         &mut self,
         step: &mut CheckpointStep,
         now_ns: u64,
@@ -1294,7 +1331,7 @@ impl<D: BlockIo> SnapFs<D> {
             let (releases, decode_errors) =
                 step.drain_p2g_releases(&mut self.pool, p2g_data, p2g_head, p2g_tail)?;
             let ack = if checkpoint_tick {
-                Some(self.checkpoint_for_send_with_step(&mut step, now_ns, force)?)
+                Some(self.checkpoint_with(&mut step, now_ns, force)?)
             } else {
                 None
             };
@@ -1363,10 +1400,12 @@ impl<D: BlockIo> SnapFs<D> {
     /// Only an I/O error is returned. Any other failure, such as no space for
     /// the commit, leaves the TXG open and is reported by `fsync` or `sync`.
     ///
-    /// Does nothing when the caller routes [`TxgCommitResult::freed`] itself,
-    /// because this commit has no result to hand the freed blocks back in.
+    /// Does nothing when the caller routes [`TxgCommitResult::freed`] itself or
+    /// has holds in its own [`CheckpointStep`], because this commit has no result
+    /// to hand the freed blocks back in.
     fn commit_oversized_txg(&mut self, now_ns: u64) -> Result<(), FsError> {
-        let caller_routes_frees = self.checkpoint_step.is_none() && !self.auto_drain_deferred_frees;
+        let caller_routes_frees = self.checkpoint_step.is_none()
+            && (self.external_holds || !self.auto_drain_deferred_frees);
         if caller_routes_frees || self.pool.uncommitted_bytes() < MAX_UNCOMMITTED_TXG_BYTES {
             return Ok(());
         }
@@ -2096,17 +2135,20 @@ impl<D: BlockIo> SnapFs<D> {
             .max_log_record_bytes()
             .ok_or(FsError::IntentLog(IntentLogError::RecordTooLarge))?;
         let eff_max = effective_coalesce_max_bytes(self.coalesce_max_bytes, max_log_record_bytes);
-        let coalesced = coalesce_intent_ops(&self.pending_log_ops, eff_max);
-        if coalesced.is_empty() {
+        // Replace the queue rather than keep both, so that at most three copies of
+        // its data (queue, payloads, ring buffer) are in memory at once.
+        self.pending_log_ops = coalesce_intent_ops(&self.pending_log_ops, eff_max);
+        if self.pending_log_ops.is_empty() {
             self.clear_pending_log();
             return Ok(self.noop_commit_result());
         }
 
-        let mut payloads = Vec::with_capacity(coalesced.len());
-        for op in &coalesced {
+        let mut payloads = Vec::with_capacity(self.pending_log_ops.len());
+        for op in &self.pending_log_ops {
             payloads.push(encode_intent_op(op)?);
         }
-        let entries: Vec<LogAppendEntry<'_>> = coalesced
+        let entries: Vec<LogAppendEntry<'_>> = self
+            .pending_log_ops
             .iter()
             .zip(payloads.iter())
             .map(|(op, payload)| LogAppendEntry::new(op.record_kind(), payload.as_slice()))
@@ -3552,6 +3594,77 @@ mod tests {
         assert_eq!(fs.pool().committed_txg(), start);
         assert_eq!(fs.sync(9_001), Err(FsError::NoSpace));
         assert_eq!(fs.volume_state(), VolumeState::Clean);
+    }
+
+    #[test]
+    fn oversized_open_txg_never_recycles_externally_held_root() {
+        use hv_abi::snap_ctrl::{SnapRelease, SnapReleaseOutcome};
+
+        // The hold is outside `SnapFs` either because the caller always owned the
+        // step, or because it detached the step while the hold was active.
+        for detach in [false, true] {
+            let (mut fs, _, f) = mount_for_oversized_txg();
+            let mut step = CheckpointStep::for_pool([7; 16], fs.pool(), false);
+            let ack = if detach {
+                fs.attach_checkpoint_step(step);
+                let ack = fs.checkpoint_for_send(50, true).unwrap();
+                step = fs.detach_checkpoint_step().unwrap();
+                ack
+            } else {
+                fs.checkpoint_for_send_with_step(&mut step, 50, true)
+                    .unwrap()
+            };
+            let CheckpointAck::Committed {
+                hold_id, root_bp, ..
+            } = ack
+            else {
+                panic!("expected a committed checkpoint");
+            };
+            let root = root_bp.offset_blocks;
+            let held = fs.io().read_visible(root);
+            let txg = fs.pool().committed_txg();
+
+            // Mutations past the limit must not commit, which would free the root
+            // without asking the hold.
+            let mut extra = 0;
+            overwrite_until(&mut fs, f, |fs, _| {
+                extra += u32::from(fs.pool().uncommitted_bytes() >= MAX_UNCOMMITTED_TXG_BYTES);
+                extra == 20 || fs.pool().committed_txg() > txg
+            })
+            .unwrap();
+            assert_eq!(fs.pool().committed_txg(), txg, "detach={detach}");
+            assert!(!fs.pool().allocator().is_allocatable(root));
+
+            // With the step attached they commit again, and the hold keeps the root.
+            fs.attach_checkpoint_step(step);
+            fs.write(f, 0, b"attached", 9_000).unwrap();
+            assert!(fs.pool().committed_txg() > txg);
+            assert!(!fs.pool().allocator().is_allocatable(root));
+            assert_eq!(fs.io().read_visible(root), held);
+
+            // Releasing the hold frees it.
+            let mut step = fs.detach_checkpoint_step().unwrap();
+            let release = SnapRelease {
+                outcome: SnapReleaseOutcome::Staged,
+                hold_id,
+            };
+            step.apply_snap_release(release, fs.pool_mut()).unwrap();
+            assert!(fs.pool().allocator().is_allocatable(root));
+
+            // Two ways to say that no hold is left, so commits may resume.
+            if detach {
+                fs.attach_checkpoint_step(step);
+                fs.detach_checkpoint_step().unwrap();
+            } else {
+                fs.set_auto_drain_deferred_frees(true);
+            }
+            let txg = fs.pool().committed_txg();
+            overwrite_until(&mut fs, f, |fs, i| {
+                fs.pool().committed_txg() > txg || i > 5_000
+            })
+            .unwrap();
+            assert!(fs.pool().committed_txg() > txg);
+        }
     }
 
     #[test]
