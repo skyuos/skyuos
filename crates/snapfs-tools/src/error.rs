@@ -170,10 +170,19 @@ pub enum ToolsError {
     ObjectCountMismatch {
         /// Count recorded in `ObjSetRoot`.
         header: u64,
-        /// Count of live objects reachable from `root_dir_id`.
+        /// Count of live objects reachable from `root_dir_id` or unlinked.
         reachable: u64,
     },
-    /// One or more live dnode slots in `meta_dnode` are unreachable from root.
+    /// `ObjSetRoot::unlinked_count` disagrees with the live objects whose link
+    /// count is 0.
+    UnlinkedCountMismatch {
+        /// Count recorded in `ObjSetRoot`.
+        header: u64,
+        /// Count of live objects with `nlink == 0`.
+        found: u64,
+    },
+    /// One or more live dnode slots in `meta_dnode` are unreachable from root
+    /// although their link count is not 0.
     UnreachableObjects {
         /// Number of orphaned live dnode slots.
         count: usize,
@@ -347,6 +356,10 @@ impl fmt::Display for ToolsError {
             Self::ObjectCountMismatch { header, reachable } => write!(
                 f,
                 "ObjSetRoot object_count mismatch: header reports {header}, reachable live objects = {reachable}"
+            ),
+            Self::UnlinkedCountMismatch { header, found } => write!(
+                f,
+                "ObjSetRoot unlinked_count mismatch: header reports {header}, live objects with nlink 0 = {found}"
             ),
             Self::UnreachableObjects { count, first_id } => write!(
                 f,

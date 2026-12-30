@@ -1269,6 +1269,14 @@ mod tests {
             .alloc_object(&mut io, ObjectType::FileData, 0o100_644, 0, 0, 5_000)
             .unwrap();
 
+        // An object that was unlinked but is not freed yet.
+        let unlinked = pool
+            .alloc_object(&mut io, ObjectType::FileData, 0o100_644, 0, 0, 5_500)
+            .unwrap();
+        let mut dnode = pool.get_dnode_checked(&mut io, unlinked).unwrap();
+        dnode.nlink = 0;
+        pool.update_dnode(&mut io, unlinked, dnode).unwrap();
+
         // Allocate and free a middle slot to test free-slot preservation.
         let deleted = pool
             .alloc_object(&mut io, ObjectType::FileData, 0o100_644, 0, 0, 6_000)
@@ -1360,6 +1368,8 @@ mod tests {
             expected_logical
         );
         assert_eq!(reopened.objset().root_dir_id(), send_summary.root_dir_id);
+        // The receiver's own count tells its mount to free the unlinked object.
+        assert_eq!(reopened.objset().unlinked_count(), 1);
 
         // Verify every object's data matches sender byte-for-byte.
         let mut s_buf = [0u8; BLOCK_SIZE];

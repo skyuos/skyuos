@@ -15,9 +15,10 @@
 //! capacity promptly and avoid serving obsolete pointers that were not
 //! invalidated after revocation.
 
+use alloc::vec;
 use core::fmt;
 
-use crate::blkptr::{BlkPtr, BlkPtrError, BLKPTR_LEN};
+use crate::blkptr::{BlkPtr, BlkPtrError, BLKPTRS_PER_INDIRECT, BLKPTR_LEN};
 use crate::block_io::BlockIo;
 use crate::cache::{BlockCache, BlockProvenance, CacheError};
 use crate::codec::{decode_from_io_block, CodecError};
@@ -233,18 +234,7 @@ pub fn read_object_block<D: BlockIo>(
             out.fill(0);
             return Ok(());
         }
-        if bp.level != level {
-            return Err(TreeError::UnexpectedLevel {
-                expected: level,
-                found: bp.level,
-            });
-        }
-        if bp.obj_type != expected_type {
-            return Err(TreeError::UnexpectedObjectType {
-                expected: expected_type,
-                found: bp.obj_type,
-            });
-        }
+        check_position(&bp, level, expected_type)?;
 
         if level == 0 {
             return read_verified_block(io, cache, layout, &bp, out, &mut scratch);
@@ -253,29 +243,102 @@ pub fn read_object_block<D: BlockIo>(
         let parent_txg = bp.birth_txg;
         read_verified_block(io, cache, layout, &bp, &mut indirect, &mut scratch)?;
         let slot_idx = ((block_idx >> (6 * (level - 1) as u32)) & 0x3F) as usize;
-        let off = slot_idx * BLKPTR_LEN;
-        let slot_bytes: &[u8; BLKPTR_LEN] = indirect[off..off + BLKPTR_LEN]
-            .try_into()
-            .expect("BLOCK_SIZE is an exact multiple of BLKPTR_LEN");
-        bp = BlkPtr::decode(slot_bytes)?;
-        if !bp.is_hole() && bp.birth_txg > parent_txg {
-            return Err(TreeError::ChildBirthTxgAfterParent {
-                parent: parent_txg,
-                child: bp.birth_txg,
-            });
-        }
+        bp = child_pointer(&indirect, slot_idx, parent_txg)?;
     }
 
     Err(TreeError::InvalidBlockIndex)
 }
 
+/// Returns the logical block index from which on an object has `max_blocks`
+/// allocated blocks, or `0` if it does not have more than that.
+///
+/// Counts indirect blocks too, except that cutting the object there also
+/// rewrites the ones above the cut. Holes cost nothing, however many there are.
+/// `max_blocks` must be at least the height of a tree, or the result may be the
+/// end of the object.
+pub fn find_tail<D: BlockIo>(
+    io: &mut D,
+    cache: &mut BlockCache,
+    layout: &PoolLayout,
+    dnode: &Dnode,
+    max_blocks: u64,
+) -> Result<u64, TreeError> {
+    if dnode.is_free() {
+        return Err(TreeError::FreeDnode);
+    }
+    dnode.validate()?;
+
+    let expected_type = dnode.obj_type.as_u8();
+    let mut scratch = [0u8; BLOCK_SIZE];
+    let mut indirect = [0u8; BLOCK_SIZE];
+    let mut left = max_blocks;
+    // Subtrees that are still to be counted, the last one of the object on top.
+    let mut todo = vec![(dnode.root_bp, dnode.nlevels - 1, 0u64)];
+    while let Some((bp, level, first_block)) = todo.pop() {
+        if bp.is_hole() {
+            continue;
+        }
+        if left == 0 {
+            return Ok(first_block + (1 << (6 * u32::from(level))));
+        }
+        left -= 1;
+        check_position(&bp, level, expected_type)?;
+        if level == 0 {
+            continue;
+        }
+        read_verified_block(io, cache, layout, &bp, &mut indirect, &mut scratch)?;
+        let child_span = 1u64 << (6 * u32::from(level - 1));
+        for slot in 0..BLKPTRS_PER_INDIRECT {
+            let child = child_pointer(&indirect, slot, bp.birth_txg)?;
+            if !child.is_hole() {
+                todo.push((child, level - 1, first_block + slot as u64 * child_span));
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn check_position(bp: &BlkPtr, level: u8, expected_type: u8) -> Result<(), TreeError> {
+    if bp.level != level {
+        return Err(TreeError::UnexpectedLevel {
+            expected: level,
+            found: bp.level,
+        });
+    }
+    if bp.obj_type != expected_type {
+        return Err(TreeError::UnexpectedObjectType {
+            expected: expected_type,
+            found: bp.obj_type,
+        });
+    }
+    Ok(())
+}
+
+/// Decodes one slot of an indirect block that was written in `parent_txg`.
+fn child_pointer(
+    indirect: &[u8; BLOCK_SIZE],
+    slot: usize,
+    parent_txg: Txg,
+) -> Result<BlkPtr, TreeError> {
+    let off = slot * BLKPTR_LEN;
+    let slot_bytes: &[u8; BLKPTR_LEN] = indirect[off..off + BLKPTR_LEN]
+        .try_into()
+        .expect("BLOCK_SIZE is an exact multiple of BLKPTR_LEN");
+    let bp = BlkPtr::decode(slot_bytes)?;
+    if !bp.is_hole() && bp.birth_txg > parent_txg {
+        return Err(TreeError::ChildBirthTxgAfterParent {
+            parent: parent_txg,
+            child: bp.birth_txg,
+        });
+    }
+    Ok(bp)
+}
+
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
     use alloc::vec::Vec;
 
     use super::*;
-    use crate::blkptr::BLKPTRS_PER_INDIRECT;
     use crate::block_io::validate_block_range;
     use crate::codec::{encode_data_block, encode_indirect_block, EncodedBlock};
     use crate::types::Txg;
