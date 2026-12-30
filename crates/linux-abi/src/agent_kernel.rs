@@ -24,9 +24,9 @@ use hv_abi::{
 };
 use snapfs_core::{
     boot_hold_id_seed_with_nonce, encode_g2p_revoke_slot, read_p2g_slot, BlockId, BlockIo,
-    BlockIoError, CheckpointAck, CheckpointError, CheckpointStep, CreateAttrs, DirEntryKind,
-    FsError, FsOps, ObjHandle, PoolLayout, ReadRequest, RingRead, SnapFs, SnapReleaseApplied,
-    UberblockError, WriteRequest, DEFAULT_LOG_BLOCKS,
+    BlockIoError, CheckpointAck, CheckpointError, CheckpointStep, CreateAttrs, DirEntry,
+    DirEntryKind, FilePlace, FsError, FsOps, NameChange, ObjHandle, PoolLayout, ReadRequest,
+    RingRead, SnapFs, SnapReleaseApplied, UberblockError, WriteRequest, DEFAULT_LOG_BLOCKS,
 };
 use virtio_guest::{BlkTransport, VirtioBlk, VirtioBlkError, VIRTIO_BLK_SECTORS_PER_BLOCK};
 
@@ -37,10 +37,11 @@ use crate::console::{
 };
 use crate::epoll::{EpollEvent, EpollSource, EpollTable, EpollWaitOutcome, EPOLL_EVENT_SIZE};
 use crate::errno::Errno;
-use crate::eventfd::EventFdTable;
+use crate::event_objects::EventObjects;
 use crate::execve::{execve_elf_at, load_elf_image, ExecveParams, DEFAULT_RFLAGS, MAX_ARGS};
 use crate::fd_table::{
-    FDTable, OfdKind, OpenFileDesc, DEFAULT_MAX_FDS, O_ACCMODE, O_CREAT, O_TRUNC, O_WRONLY,
+    FDTable, ObjectId, OfdKind, OpenFileDesc, OpenFlags, DEFAULT_MAX_FDS, O_ACCMODE, O_CREAT,
+    O_TRUNC, O_WRONLY,
 };
 use crate::file_locks::{
     flock_from_conflict, FileLockEntry, FileLockTable, FlockArg, FlockError, LockOwner,
@@ -64,6 +65,11 @@ use crate::futex_rseq::{
     wake_cleared_child_tids_with_key_resolver, walk_robust_list_on_exit_with_cow_key_resolver,
     FutexKey, FutexTable, RseqTable, FUTEX_CMD_MASK, FUTEX_WAIT, FUTEX_WAIT_BITSET,
     SYS_GET_ROBUST_LIST, SYS_SET_ROBUST_LIST,
+};
+use crate::inotify::{
+    FileEvent, IN_ACCESS, IN_ATTRIB, IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE,
+    IN_DONT_FOLLOW, IN_EXCL_UNLINK, IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO, IN_MOVE_SELF,
+    IN_ONLYDIR, IN_OPEN,
 };
 use crate::local_socket::NoNicSocketOps;
 use crate::misc_syscalls::{
@@ -89,10 +95,10 @@ use crate::runtime_syscalls::{
     classify_at_path, classify_madvise, decode_sigstack, disabled_sigstack, encode_sigstack,
     on_alt_stack, preserve_escape_snapfs_path, sys_capget, sys_faccessat, sys_getrusage, sys_ioctl,
     sys_newfstatat, sys_readlinkat, sys_sched_getaffinity, validate_new_sigstack, FsInfoId,
-    FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage, MAX_POLL_FDS,
-    MAX_RUNTIME_PATH_LEN, POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS,
-    PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA, PR_SET_VMA_ANON_NAME,
-    SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
+    FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage, FIONREAD,
+    MAX_POLL_FDS, MAX_RUNTIME_PATH_LEN, POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME,
+    PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA,
+    PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
 };
 use crate::scheduler::{
     clock_gettime, IdleResult, Scheduler, SleepOutcome, TimeSpec, CLOCK_MONOTONIC, CLOCK_REALTIME,
@@ -122,8 +128,9 @@ use crate::syscall::{
     SYS_GETCWD, SYS_GETDENTS64, SYS_GETEGID, SYS_GETEUID, SYS_GETGID, SYS_GETGROUPS, SYS_GETITIMER,
     SYS_GETPEERNAME, SYS_GETPGID, SYS_GETPGRP, SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM,
     SYS_GETRESGID, SYS_GETRESUID, SYS_GETRLIMIT, SYS_GETRUSAGE, SYS_GETSID, SYS_GETSOCKNAME,
-    SYS_GETSOCKOPT, SYS_GETTID, SYS_GETTIMEOFDAY, SYS_GETUID, SYS_GETXATTR, SYS_IOCTL, SYS_KILL,
-    SYS_LCHOWN, SYS_LGETXATTR, SYS_LINK, SYS_LINKAT, SYS_LISTEN, SYS_LISTXATTR, SYS_LLISTXATTR,
+    SYS_GETSOCKOPT, SYS_GETTID, SYS_GETTIMEOFDAY, SYS_GETUID, SYS_GETXATTR, SYS_INOTIFY_ADD_WATCH,
+    SYS_INOTIFY_INIT, SYS_INOTIFY_INIT1, SYS_INOTIFY_RM_WATCH, SYS_IOCTL, SYS_KILL, SYS_LCHOWN,
+    SYS_LGETXATTR, SYS_LINK, SYS_LINKAT, SYS_LISTEN, SYS_LISTXATTR, SYS_LLISTXATTR,
     SYS_LREMOVEXATTR, SYS_LSEEK, SYS_LSETXATTR, SYS_LSTAT, SYS_MADVISE, SYS_MKDIR, SYS_MKDIRAT,
     SYS_MMAP, SYS_MPROTECT, SYS_MSYNC, SYS_MUNMAP, SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPEN,
     SYS_OPENAT, SYS_PAUSE, SYS_PIPE, SYS_PIPE2, SYS_POLL, SYS_PPOLL, SYS_PRCTL, SYS_PREAD64,
@@ -650,6 +657,11 @@ enum PendingSyscall {
         fd: i32,
         buf_va: u64,
     },
+    InotifyRead {
+        fd: i32,
+        buf_va: u64,
+        len: usize,
+    },
     TimerFdReadV {
         fd: i32,
         iov_slices: Vec<(u64, usize)>,
@@ -767,8 +779,7 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     sched: Scheduler,
     signals: SignalTable,
     pipes: PipeTable,
-    eventfds: EventFdTable,
-    timerfds: TimerFdTable,
+    events: EventObjects,
     process_timers: ProcessTimers,
     epolls: EpollTable,
     sockets: Option<SocketTable<BoxedSocketStack>>,
@@ -847,6 +858,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             // Without it, only programs that need shared memory fail.
             let _ = prepare_dev_shm(&mut fs, frame.wall_clock_ns());
             fs.keep_unlinked();
+            fs.collect_name_changes(true);
         }
 
         let fs_ctx = FsContext::from_fs(&fs);
@@ -963,8 +975,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             sched,
             signals: SignalTable::new(),
             pipes: PipeTable::with_max_total_bytes(config.max_total_pipe_bytes),
-            eventfds: EventFdTable::new(),
-            timerfds: TimerFdTable::new(),
+            events: EventObjects::default(),
             process_timers: ProcessTimers::default(),
             last_syscall_nr: 0,
             epolls: EpollTable::new(),
@@ -1013,16 +1024,17 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
     fn sync_extra_timer_deadline(&mut self) {
         self.sched.set_extra_timer_deadline(next_timer_deadline(
             self.net_poll_deadline_ns,
-            &self.timerfds,
+            &self.events.timerfds,
             &self.process_timers,
         ));
     }
 
     /// Handles the `timerfd` and process timers that have expired by `now_ns`.
     fn expire_timers(&mut self, now_ns: u64) {
-        let _ = self
-            .timerfds
-            .expire_due_with_hook(now_ns, &mut self.sched, &mut self.epolls);
+        let _ =
+            self.events
+                .timerfds
+                .expire_due_with_hook(now_ns, &mut self.sched, &mut self.epolls);
         let _ = self.epolls.flush_wakeups(&mut self.sched);
         let sent = self
             .process_timers
@@ -1778,8 +1790,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         // inside `resume_pending_syscall` so future readiness/exit events
                         // cannot spuriously wake `tid` while it sleeps elsewhere.
                         self.pipes.remove_waiter(tid);
-                        self.eventfds.remove_waiter(tid);
-                        self.timerfds.remove_waiter(tid);
+                        self.events.remove_waiter(tid);
                         self.epolls.remove_waiter(tid);
                         if let Some(sockets) = self.sockets.as_mut() {
                             sockets.remove_waiter(tid);
@@ -2191,7 +2202,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 let mut kbuf = [0u8; 8];
                 let res = {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                    self.eventfds.read_fd_for_task_with_hook(
+                    self.events.eventfds.read_fd_for_task_with_hook(
                         fds,
                         fd,
                         &mut kbuf,
@@ -2242,7 +2253,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 let mut kbuf = [0u8; 8];
                 let res = {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                    self.timerfds.read_fd_for_task_with_hook(
+                    self.events.timerfds.read_fd_for_task_with_hook(
                         fds,
                         fd,
                         &mut kbuf,
@@ -2279,6 +2290,44 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     }
                 }
             }
+            PendingSyscall::InotifyRead { fd, buf_va, len } => {
+                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                let OfdKind::Inotify(id) = fds.get(fd)?.kind else {
+                    return Err(Errno::EBADF);
+                };
+                let inotify = &mut self.events.inotify;
+                inotify.wait_queue_mut(id)?.remove_waiter(tid);
+                let len = match inotify.readable_len(id, len) {
+                    Err(Errno::EAGAIN) if has_signal => return Err(Errno::EINTR),
+                    Err(Errno::EAGAIN) => {
+                        let queue = inotify.wait_queue_mut(id)?;
+                        queue.wait_current(&mut self.sched, PollEvents::IN)?;
+                        self.pending_syscall
+                            .insert(tid, PendingSyscall::InotifyRead { fd, buf_va, len });
+                        task.state = TaskState::Blocked;
+                        return Ok(None);
+                    }
+                    other => other?,
+                };
+                ensure_user_writable_any(
+                    &mut self.frame,
+                    &mut self.procs,
+                    &mut self.frame_alloc,
+                    &mut self.file_cache,
+                    &mut self.fs,
+                    as_id,
+                    asid,
+                    buf_va,
+                    len,
+                )?;
+                let events = self.events.inotify.read(id, len)?;
+                let mut latch = EventLatchingFrame {
+                    inner: &mut self.frame,
+                    deferred_events: &mut self.deferred_events,
+                };
+                copy_to_user_chunked(&mut latch, asid, buf_va, &events, |_, _| Ok(()))?;
+                Ok(Some(len as u64))
+            }
             PendingSyscall::TimerFdReadV { fd, iov_slices } => {
                 for &(va, len) in &iov_slices {
                     ensure_user_writable_any(
@@ -2297,7 +2346,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 let mut kbuf = [0u8; 8];
                 let res = {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                    self.timerfds.read_fd_for_task_with_hook(
+                    self.events.timerfds.read_fd_for_task_with_hook(
                         fds,
                         fd,
                         &mut kbuf,
@@ -3360,8 +3409,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
             let mut src = CombinedEpollSource {
                 pipes: &mut self.pipes,
-                eventfds: &mut self.eventfds,
-                timerfds: &mut self.timerfds,
+                events: &mut self.events,
                 sockets: self.sockets.as_mut(),
             };
             self.epolls.epoll_pwait(
@@ -3419,8 +3467,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let mut src = CombinedEpollSource {
                     pipes: &mut self.pipes,
-                    eventfds: &mut self.eventfds,
-                    timerfds: &mut self.timerfds,
+                    events: &mut self.events,
                     sockets: self.sockets.as_mut(),
                 };
                 let reblock = self.epolls.epoll_pwait(
@@ -3533,8 +3580,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let mut hook = KernelOfdHook {
             pseudo_fs: &mut self.pseudo_fs,
             pipes: &mut self.pipes,
-            eventfds: &mut self.eventfds,
-            timerfds: &mut self.timerfds,
+            events: &mut self.events,
             epolls: &mut self.epolls,
             sockets: self.sockets.as_mut(),
             sched: &mut self.sched,
@@ -3693,6 +3739,106 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             now_ns,
         );
         self.free_unlinked_files();
+        self.finish_file_changes();
+    }
+
+    /// Applies the renames of a call to open files, and reports to `inotify` what the call did.
+    fn finish_file_changes(&mut self) {
+        let changes = self.fs.take_name_changes();
+        for change in &changes {
+            if let NameChange::Moved { from, to, file, .. } = change {
+                self.procs.follow_rename(*file, from, to);
+            }
+        }
+        if !self.events.inotify.has_watches() {
+            return;
+        }
+        let mut log = self.events.inotify.take_log();
+        for change in changes {
+            match change {
+                NameChange::Created { place, file, kind } => {
+                    // Opening a new file with `O_TRUNC` does not change it.
+                    log.retain(|e| e.file != Some(file) || e.event != IN_MODIFY);
+                    self.send_file_event(FileEvent::in_dir(IN_CREATE, place, kind));
+                }
+                NameChange::Linked { place, file, kind } => {
+                    self.send_file_event(FileEvent::new(IN_ATTRIB, file, None, false));
+                    self.send_file_event(FileEvent::in_dir(IN_CREATE, place, kind));
+                }
+                NameChange::Removed { place, file, kind } => {
+                    if kind != DirEntryKind::Directory {
+                        self.send_file_event(FileEvent::new(IN_ATTRIB, file, None, false));
+                    }
+                    self.report_deleted(file);
+                    self.send_file_event(FileEvent::in_dir(IN_DELETE, place, kind));
+                }
+                NameChange::Moved {
+                    from,
+                    to,
+                    file,
+                    kind,
+                    replaced,
+                } => {
+                    let cookie = self.events.inotify.next_cookie();
+                    for (event, place) in [(IN_MOVED_FROM, from), (IN_MOVED_TO, to)] {
+                        let mut event = FileEvent::in_dir(event, place, kind);
+                        event.cookie = cookie;
+                        self.send_file_event(event);
+                    }
+                    if let Some(old) = replaced {
+                        // Only a directory can replace a directory.
+                        let is_dir = kind == DirEntryKind::Directory;
+                        self.send_file_event(FileEvent::new(IN_ATTRIB, old, None, is_dir));
+                    }
+                    self.send_file_event(FileEvent::new(IN_MOVE_SELF, file, None, false));
+                    if let Some(old) = replaced {
+                        self.report_deleted(old);
+                    }
+                }
+            }
+        }
+        for event in log {
+            self.send_file_event(event);
+        }
+        for file in self.events.inotify.unlinked_files() {
+            self.report_deleted(file);
+        }
+        let _ = self.epolls.flush_wakeups(&mut self.sched);
+    }
+
+    /// Reports `event` to the watches of the file and of its directory.
+    fn send_file_event(&mut self, mut event: FileEvent) {
+        let inotify = &mut self.events.inotify;
+        if let (Some(file), None, true) = (event.file, &event.place, event.is_dir) {
+            // It was opened by a path without its name.
+            let parent = self.fs.parent_dir(file);
+            if parent.is_ok_and(|dir| dir != file && inotify.is_watched_for(dir, event.event)) {
+                event.place = self.fs.dir_place(file).unwrap_or(None);
+            }
+        }
+        if let (Some(file), Some(place), true) = (event.file, &event.place, event.by_open_file) {
+            if inotify.is_watched_for(place.dir, IN_EXCL_UNLINK)
+                || inotify.is_watched_for(file, IN_EXCL_UNLINK)
+            {
+                let named = self.fs.lookup_at(place.dir, &place.name);
+                event.unlinked = !named.is_ok_and(|entry| entry.handle == file);
+            }
+        }
+        inotify.send(&event, &mut self.sched, &mut self.epolls);
+    }
+
+    /// Reports that `file` was deleted, if it was. If it only has no name any more, that waits
+    /// until no process uses it.
+    fn report_deleted(&mut self, file: ObjHandle) {
+        let inotify = &mut self.events.inotify;
+        if !inotify.is_watched(file) {
+            return;
+        }
+        match self.fs.getattr(file) {
+            Err(_) => inotify.file_deleted(file, &mut self.sched, &mut self.epolls),
+            Ok(attr) if attr.nlink == 0 => inotify.add_unlinked(file),
+            Ok(_) => {}
+        }
     }
 
     /// Frees the files that have no name any more and that no process has open or mapped.
@@ -3724,8 +3870,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let mut hook = KernelOfdHook {
             pseudo_fs: &mut self.pseudo_fs,
             pipes: &mut self.pipes,
-            eventfds: &mut self.eventfds,
-            timerfds: &mut self.timerfds,
+            events: &mut self.events,
             epolls: &mut self.epolls,
             sockets: self.sockets.as_mut(),
             sched: &mut self.sched,
@@ -3769,8 +3914,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             detach_poll_waiters(
                 fds,
                 &mut self.pipes,
-                &mut self.eventfds,
-                &mut self.timerfds,
+                &mut self.events,
                 &mut self.epolls,
                 self.sockets.as_mut(),
                 tid,
@@ -3800,8 +3944,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             eval_poll_fds(
                 fds,
                 &self.pipes,
-                &self.eventfds,
-                &self.timerfds,
+                &self.events,
                 &self.epolls,
                 self.sockets.as_ref(),
                 &mut pfds,
@@ -3873,8 +4016,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             attach_poll_waiters(
                 fds,
                 &mut self.pipes,
-                &mut self.eventfds,
-                &mut self.timerfds,
+                &mut self.events,
                 &mut self.epolls,
                 self.sockets.as_mut(),
                 &pfds,
@@ -3916,8 +4058,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             detach_poll_waiters(
                 fds,
                 &mut self.pipes,
-                &mut self.eventfds,
-                &mut self.timerfds,
+                &mut self.events,
                 &mut self.epolls,
                 self.sockets.as_mut(),
                 tid,
@@ -3968,8 +4109,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             eval_poll_fds(
                 fds,
                 &self.pipes,
-                &self.eventfds,
-                &self.timerfds,
+                &self.events,
                 &self.epolls,
                 self.sockets.as_ref(),
                 &mut pfds,
@@ -4015,8 +4155,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             attach_poll_waiters(
                 fds,
                 &mut self.pipes,
-                &mut self.eventfds,
-                &mut self.timerfds,
+                &mut self.events,
                 &mut self.epolls,
                 self.sockets.as_mut(),
                 &pfds,
@@ -4096,8 +4235,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             let mut hook = KernelOfdHook {
                 pseudo_fs: &mut self.pseudo_fs,
                 pipes: &mut self.pipes,
-                eventfds: &mut self.eventfds,
-                timerfds: &mut self.timerfds,
+                events: &mut self.events,
                 epolls: &mut self.epolls,
                 sockets: self.sockets.as_mut(),
                 sched: &mut self.sched,
@@ -4122,8 +4260,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let mut hook = KernelOfdHook {
             pseudo_fs: &mut self.pseudo_fs,
             pipes: &mut self.pipes,
-            eventfds: &mut self.eventfds,
-            timerfds: &mut self.timerfds,
+            events: &mut self.events,
             epolls: &mut self.epolls,
             sockets: self.sockets.as_mut(),
             sched: &mut self.sched,
@@ -4198,8 +4335,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     file_locks: &mut self.file_locks,
                     signals: &mut self.signals,
                     pipes: &mut self.pipes,
-                    eventfds: &mut self.eventfds,
-                    timerfds: &mut self.timerfds,
+                    events: &mut self.events,
                     process_timers: &mut self.process_timers,
                     last_syscall_nr: &mut self.last_syscall_nr,
                     epolls: &mut self.epolls,
@@ -4297,6 +4433,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         if let StepOutcome::Syscall { nr, .. } = result.0 {
             if may_drop_a_file(nr) {
                 self.release_unused_files();
+            } else {
+                self.finish_file_changes();
             }
         }
 
@@ -4817,8 +4955,7 @@ fn build_select_output(nbytes: usize, pfds: &[PollFd]) -> Result<SelectOutput, E
 fn eval_poll_fds(
     fds: &FDTable,
     pipes: &PipeTable,
-    eventfds: &EventFdTable,
-    timerfds: &TimerFdTable,
+    events: &EventObjects,
     epolls: &EpollTable,
     sockets: Option<&SocketTable<BoxedSocketStack>>,
     pfds: &mut [PollFd],
@@ -4843,10 +4980,7 @@ fn eval_poll_fds(
             OfdKind::Pipe(_) => pipes
                 .readiness_for_fd(fds, pfd.fd)
                 .unwrap_or(PollEvents::from_bits_truncate(POLLERR)),
-            OfdKind::EventFd(_) => eventfds
-                .readiness_for_fd(fds, pfd.fd)
-                .unwrap_or(PollEvents::from_bits_truncate(POLLERR)),
-            OfdKind::TimerFd(_) => timerfds
+            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) => events
                 .readiness_for_fd(fds, pfd.fd)
                 .unwrap_or(PollEvents::from_bits_truncate(POLLERR)),
             OfdKind::Epoll(_) => epolls
@@ -4873,8 +5007,7 @@ fn eval_poll_fds(
 fn attach_poll_waiters(
     fds: &FDTable,
     pipes: &mut PipeTable,
-    eventfds: &mut EventFdTable,
-    timerfds: &mut TimerFdTable,
+    events: &mut EventObjects,
     epolls: &mut EpollTable,
     sockets: Option<&mut SocketTable<BoxedSocketStack>>,
     pfds: &[PollFd],
@@ -4896,13 +5029,8 @@ fn attach_poll_waiters(
                     q.add_waiter(tid, interest);
                 }
             }
-            OfdKind::EventFd(_) => {
-                if let Ok(q) = eventfds.wait_queue_mut_for_fd(fds, pfd.fd) {
-                    q.add_waiter(tid, interest);
-                }
-            }
-            OfdKind::TimerFd(_) => {
-                if let Ok(q) = timerfds.wait_queue_mut_for_fd(fds, pfd.fd) {
+            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) => {
+                if let Ok(q) = events.wait_queue_mut_for_fd(fds, pfd.fd) {
                     q.add_waiter(tid, interest);
                 }
             }
@@ -4926,15 +5054,13 @@ fn attach_poll_waiters(
 fn detach_poll_waiters(
     _fds: &FDTable,
     pipes: &mut PipeTable,
-    eventfds: &mut EventFdTable,
-    timerfds: &mut TimerFdTable,
+    events: &mut EventObjects,
     epolls: &mut EpollTable,
     sockets: Option<&mut SocketTable<BoxedSocketStack>>,
     tid: TaskId,
 ) {
     pipes.remove_waiter(tid);
-    eventfds.remove_waiter(tid);
-    timerfds.remove_waiter(tid);
+    events.remove_waiter(tid);
     epolls.remove_waiter(tid);
     if let Some(s) = sockets {
         s.remove_waiter(tid);
@@ -4944,8 +5070,7 @@ fn detach_poll_waiters(
 struct KernelOfdHook<'a> {
     pseudo_fs: &'a mut PseudoFs,
     pipes: &'a mut PipeTable,
-    eventfds: &'a mut EventFdTable,
-    timerfds: &'a mut TimerFdTable,
+    events: &'a mut EventObjects,
     epolls: &'a mut EpollTable,
     sockets: Option<&'a mut SocketTable<BoxedSocketStack>>,
     sched: &'a mut Scheduler,
@@ -4956,8 +5081,9 @@ impl OfdRefHook for KernelOfdHook<'_> {
     fn retain_ofd(&mut self, ofd: &OpenFileDesc) -> Result<(), Errno> {
         match ofd.kind {
             OfdKind::Pipe(_) => self.pipes.retain_ofd(ofd),
-            OfdKind::EventFd(_) => self.eventfds.retain_ofd(ofd),
-            OfdKind::TimerFd(_) => self.timerfds.retain_ofd(ofd),
+            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) => {
+                self.events.retain_ofd(ofd)
+            }
             OfdKind::Epoll(_) => self.epolls.retain_ofd(ofd),
             OfdKind::Socket(_) => {
                 let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
@@ -4980,17 +5106,13 @@ impl OfdRefHook for KernelOfdHook<'_> {
                     .release_ofd_with_hook(ofd, self.sched, self.epolls);
                 let _ = self.epolls.flush_wakeups(self.sched);
             }
-            OfdKind::EventFd(_) => {
-                let _ = self.eventfds.release_ofd(ofd);
-            }
-            OfdKind::TimerFd(_) => {
-                let _ = self.timerfds.release_ofd(ofd);
+            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) => {
+                self.events.release_ofd(ofd);
             }
             OfdKind::Epoll(_) => {
                 let mut src = CombinedEpollSource {
                     pipes: self.pipes,
-                    eventfds: self.eventfds,
-                    timerfds: self.timerfds,
+                    events: self.events,
                     sockets: self.sockets.as_deref_mut(),
                 };
                 let _ = self.epolls.release_ofd(ofd, &mut src);
@@ -5006,6 +5128,14 @@ impl OfdRefHook for KernelOfdHook<'_> {
                 for wtid in self.file_locks.release_ofd(handle, ofd.lock_id) {
                     let _ = self.sched.enqueue(wtid);
                 }
+                if !self.file_locks.is_ofd_live(ofd.lock_id) {
+                    let event = if ofd.flags().is_writable() {
+                        IN_CLOSE_WRITE
+                    } else {
+                        IN_CLOSE_NOWRITE
+                    };
+                    self.events.inotify.log_open_file(event, ofd);
+                }
             }
             OfdKind::Stdin | OfdKind::Stdout | OfdKind::Stderr => {}
         }
@@ -5014,25 +5144,24 @@ impl OfdRefHook for KernelOfdHook<'_> {
 
 struct CombinedEpollSource<'a> {
     pipes: &'a mut PipeTable,
-    eventfds: &'a mut EventFdTable,
-    timerfds: &'a mut TimerFdTable,
+    events: &'a mut EventObjects,
     sockets: Option<&'a mut SocketTable<BoxedSocketStack>>,
 }
 
 impl EpollSource for CombinedEpollSource<'_> {
     fn owns_kind(&self, kind: OfdKind) -> bool {
-        matches!(
-            kind,
-            OfdKind::Pipe(_) | OfdKind::EventFd(_) | OfdKind::TimerFd(_)
-        ) || (matches!(kind, OfdKind::Socket(_))
-            && self.sockets.as_ref().is_some_and(|s| s.owns_kind(kind)))
+        matches!(kind, OfdKind::Pipe(_))
+            || EventObjects::owns_kind(kind)
+            || (matches!(kind, OfdKind::Socket(_))
+                && self.sockets.as_ref().is_some_and(|s| s.owns_kind(kind)))
     }
 
     fn readiness_for_fd(&self, fds: &FDTable, fd: i32) -> Result<PollEvents, Errno> {
         match fds.get(fd)?.kind {
             OfdKind::Pipe(_) => self.pipes.readiness_for_fd(fds, fd),
-            OfdKind::EventFd(_) => self.eventfds.readiness_for_fd(fds, fd),
-            OfdKind::TimerFd(_) => self.timerfds.readiness_for_fd(fds, fd),
+            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) => {
+                self.events.readiness_for_fd(fds, fd)
+            }
             OfdKind::Socket(_) => self
                 .sockets
                 .as_ref()
@@ -5051,8 +5180,9 @@ impl EpollSource for CombinedEpollSource<'_> {
     ) -> Result<WaitQueueId, Errno> {
         match fds.get(fd)?.kind {
             OfdKind::Pipe(_) => self.pipes.attach_watcher(fds, fd, watcher_id, interest),
-            OfdKind::EventFd(_) => self.eventfds.attach_watcher(fds, fd, watcher_id, interest),
-            OfdKind::TimerFd(_) => self.timerfds.attach_watcher(fds, fd, watcher_id, interest),
+            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) => {
+                self.events.attach_watcher(fds, fd, watcher_id, interest)
+            }
             OfdKind::Socket(_) => self
                 .sockets
                 .as_deref_mut()
@@ -5070,8 +5200,9 @@ impl EpollSource for CombinedEpollSource<'_> {
     ) -> Result<bool, Errno> {
         match fds.get(fd)?.kind {
             OfdKind::Pipe(_) => self.pipes.detach_watcher(fds, fd, watcher_id),
-            OfdKind::EventFd(_) => self.eventfds.detach_watcher(fds, fd, watcher_id),
-            OfdKind::TimerFd(_) => self.timerfds.detach_watcher(fds, fd, watcher_id),
+            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) => {
+                self.events.detach_watcher(fds, fd, watcher_id)
+            }
             OfdKind::Socket(_) => self
                 .sockets
                 .as_deref_mut()
@@ -5083,8 +5214,7 @@ impl EpollSource for CombinedEpollSource<'_> {
 
     fn detach_watcher_by_queue(&mut self, queue_id: WaitQueueId, watcher_id: WatcherId) -> bool {
         self.pipes.detach_watcher_by_queue(queue_id, watcher_id)
-            || self.eventfds.detach_watcher_by_queue(queue_id, watcher_id)
-            || self.timerfds.detach_watcher_by_queue(queue_id, watcher_id)
+            || self.events.detach_watcher_by_queue(queue_id, watcher_id)
             || self
                 .sockets
                 .as_deref_mut()
@@ -5654,8 +5784,7 @@ struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
     file_locks: &'a mut FileLockTable,
     signals: &'a mut SignalTable,
     pipes: &'a mut PipeTable,
-    eventfds: &'a mut EventFdTable,
-    timerfds: &'a mut TimerFdTable,
+    events: &'a mut EventObjects,
     process_timers: &'a mut ProcessTimers,
     last_syscall_nr: &'a mut u64,
     epolls: &'a mut EpollTable,
@@ -5827,7 +5956,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     fn sync_extra_timer_deadline(&mut self) {
         self.sched.set_extra_timer_deadline(next_timer_deadline(
             *self.net_poll_deadline_ns,
-            self.timerfds,
+            &self.events.timerfds,
             self.process_timers,
         ));
     }
@@ -5930,8 +6059,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let mut hook = KernelOfdHook {
             pseudo_fs: self.pseudo_fs,
             pipes: self.pipes,
-            eventfds: self.eventfds,
-            timerfds: self.timerfds,
+            events: self.events,
             epolls: self.epolls,
             sockets: self.sockets.as_deref_mut(),
             sched: self.sched,
@@ -5974,8 +6102,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     ) -> Result<usize, Errno> {
         let (got, _) = {
             let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-            self.eventfds
-                .read_fd_and_wake_with_hook(fds, fd, dst, self.sched, self.epolls)?
+            self.events.eventfds.read_fd_and_wake_with_hook(
+                fds,
+                fd,
+                dst,
+                self.sched,
+                self.epolls,
+            )?
         };
         let _ = self.epolls.flush_wakeups(self.sched);
         Ok(got)
@@ -5989,12 +6122,120 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     ) -> Result<usize, Errno> {
         let (written, _) = {
             let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-            self.eventfds
-                .write_fd_and_wake_with_hook(fds, fd, src, self.sched, self.epolls)?
+            self.events.eventfds.write_fd_and_wake_with_hook(
+                fds,
+                fd,
+                src,
+                self.sched,
+                self.epolls,
+            )?
         };
         let _ = self.epolls.flush_wakeups(self.sched);
         Ok(written)
     }
+
+    /// Notes for `inotify` what a call that has returned `ret` did to the file behind its
+    /// descriptor. Calls that take a path do that themselves.
+    fn log_descriptor_events(&mut self, tid: TaskId, args: &SyscallArgs, ret: u64) {
+        if !self.events.inotify.has_watches() {
+            return;
+        }
+        let mut fd = args.args[0] as i32;
+        let mut truncated = false;
+        let event = match args.nr {
+            SYS_READ | SYS_READV | SYS_PREAD64 if ret > 0 => IN_ACCESS,
+            SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 if ret > 0 => IN_MODIFY,
+            SYS_GETDENTS64 => IN_ACCESS,
+            SYS_FALLOCATE | SYS_FTRUNCATE => IN_MODIFY,
+            SYS_FCHMOD | SYS_FCHOWN => IN_ATTRIB,
+            SYS_OPEN | SYS_OPENAT | SYS_CREAT => {
+                fd = ret as i32;
+                truncated = match args.nr {
+                    SYS_OPEN => args.args[1] as u32 & O_TRUNC != 0,
+                    SYS_OPENAT => args.args[2] as u32 & O_TRUNC != 0,
+                    _ => true,
+                };
+                IN_OPEN
+            }
+            _ => return,
+        };
+        let fd_id = self.procs.process(tid).map(|rec| rec.fd_table);
+        let Some((fds, _)) = fd_id.and_then(|id| self.procs.fd_table(id)) else {
+            return;
+        };
+        let Ok(ofd) = fds.get(fd) else {
+            return;
+        };
+        if matches!(args.nr, SYS_FTRUNCATE | SYS_FCHMOD | SYS_FCHOWN) {
+            // To Linux, these are changes to the file and not uses of the open file.
+            if let Some(event) = FileEvent::of_open_file(event, ofd) {
+                self.events.inotify.log(event);
+            }
+            return;
+        }
+        self.events.inotify.log_open_file(event, ofd);
+        if truncated && ofd.flags().is_writable() {
+            self.events.inotify.log_open_file(IN_MODIFY, ofd);
+        }
+    }
+
+    /// Reads events from the `inotify` object `id`, or blocks.
+    #[allow(clippy::too_many_arguments)]
+    fn read_inotify<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        task: &mut Task,
+        as_id: AddrSpaceId,
+        fd_id: FdTableId,
+        fd: i32,
+        id: ObjectId,
+        buf_va: u64,
+        len: usize,
+    ) -> Result<SyscallOutcome, Errno> {
+        let len = match self.events.inotify.readable_len(id, len) {
+            Err(Errno::EAGAIN) => {
+                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                if fds.get(fd)?.flags().contains(OpenFlags::NONBLOCK) {
+                    return Err(Errno::EAGAIN);
+                }
+                let queue = self.events.inotify.wait_queue_mut(id)?;
+                queue.wait_current(self.sched, PollEvents::IN)?;
+                self.pending_syscall
+                    .insert(task.tid, PendingSyscall::InotifyRead { fd, buf_va, len });
+                task.state = TaskState::Blocked;
+                return Ok(SyscallOutcome::Yield(0));
+            }
+            other => other?,
+        };
+        self.ensure_writable(frame, as_id, task.asid(), buf_va, len)?;
+        let events = self.events.inotify.read(id, len)?;
+        copy_to_user_chunked(frame, task.asid(), buf_va, &events, |_, _| Ok(()))?;
+        Ok(SyscallOutcome::Return(len as u64))
+    }
+
+    /// Finds the file that `path` leads to, and its name. `None` if it is in `/proc` or another
+    /// file system that the kernel makes up.
+    #[allow(clippy::too_many_arguments)]
+    fn find_snapfs_file(
+        &mut self,
+        fd_id: FdTableId,
+        dirfd: i32,
+        cwd_path: &[u8],
+        pseudo_cwd: Option<PseudoNode>,
+        path: &[u8],
+        follow_final: bool,
+    ) -> Result<Option<(DirEntry, Option<FilePlace>)>, Errno> {
+        let path = match self.classify_path(fd_id, dirfd, cwd_path, pseudo_cwd, path)? {
+            ResolvedPathKind::Pseudo(_, _) => return Ok(None),
+            ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
+            ResolvedPathKind::SnapFs(path) => path,
+        };
+        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+        let base = crate::file_syscalls::resolve_base_dir(self.fs, fds, self.fs_ctx, dirfd, &path)?;
+        let found = self.fs.lookup_place_at(base, &path, follow_final);
+        Ok(Some(found.map_err(Errno::from)?))
+    }
+
     fn check_rw(&self) -> Result<(), Errno> {
         if self.read_only {
             Err(Errno::EROFS)
@@ -6096,17 +6337,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     let _ = self.sched.enqueue(wtid);
                 }
                 if let Some(ofd) = closed {
-                    for wtid in self.file_locks.release_ofd(handle, ofd.lock_id) {
-                        let _ = self.sched.enqueue(wtid);
-                    }
+                    self.release_ofd(&ofd);
                 }
             }
-            OfdKind::Dir(handle) => {
-                let closed = fds.close(fd)?;
-                if let Some(ofd) = closed {
-                    for wtid in self.file_locks.release_ofd(handle, ofd.lock_id) {
-                        let _ = self.sched.enqueue(wtid);
-                    }
+            OfdKind::Dir(_) | OfdKind::Inotify(_) => {
+                if let Some(ofd) = fds.close(fd)? {
+                    self.release_ofd(&ofd);
                 }
             }
             OfdKind::Pipe(_) => {
@@ -6116,17 +6352,16 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let _ = self.epolls.flush_wakeups(self.sched);
             }
             OfdKind::EventFd(_) => {
-                let _ = self.eventfds.close_fd(fds, fd)?;
+                let _ = self.events.eventfds.close_fd(fds, fd)?;
             }
             OfdKind::TimerFd(_) => {
-                let _ = self.timerfds.close_fd(fds, fd)?;
+                let _ = self.events.timerfds.close_fd(fds, fd)?;
                 self.sync_extra_timer_deadline();
             }
             OfdKind::Epoll(_) => {
                 let mut src = CombinedEpollSource {
                     pipes: self.pipes,
-                    eventfds: self.eventfds,
-                    timerfds: self.timerfds,
+                    events: self.events,
                     sockets: self.sockets.as_deref_mut(),
                 };
                 let _ = self.epolls.close_fd(fds, fd, &mut src)?;
@@ -6315,6 +6550,21 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
     for KernelSyscallDispatch<'_, B, E>
 {
     fn handle_syscall(
+        &mut self,
+        frame: &mut F,
+        task: &mut Task,
+        args: &SyscallArgs,
+    ) -> Result<SyscallOutcome, Errno> {
+        let outcome = self.run_syscall(frame, task, args)?;
+        if let SyscallOutcome::Return(ret) = outcome {
+            self.log_descriptor_events(task.tid, args, ret);
+        }
+        Ok(outcome)
+    }
+}
+
+impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
+    fn run_syscall<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
         task: &mut Task,
@@ -6511,7 +6761,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         let mut kbuf = [0u8; 8];
                         let res = {
                             let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                            self.eventfds.read_fd_for_task_with_hook(
+                            self.events.eventfds.read_fd_for_task_with_hook(
                                 fds,
                                 fd,
                                 &mut kbuf,
@@ -6535,6 +6785,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             }
                         }
                     }
+                    OfdKind::Inotify(id) => {
+                        return self.read_inotify(frame, task, as_id, fd_id, fd, id, buf_va, len);
+                    }
                     OfdKind::TimerFd(_) => {
                         if len < 8 {
                             return Err(Errno::EINVAL);
@@ -6544,7 +6797,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         let mut kbuf = [0u8; 8];
                         let res = {
                             let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                            self.timerfds.read_fd_for_task_with_hook(
+                            self.events.timerfds.read_fd_for_task_with_hook(
                                 fds,
                                 fd,
                                 &mut kbuf,
@@ -6856,9 +7109,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         }
                     }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
-                    OfdKind::Stdin | OfdKind::Epoll(_) | OfdKind::TimerFd(_) => {
-                        return Err(Errno::EBADF)
-                    }
+                    OfdKind::Stdin
+                    | OfdKind::Epoll(_)
+                    | OfdKind::TimerFd(_)
+                    | OfdKind::Inotify(_) => return Err(Errno::EBADF),
                 };
                 Ok(SyscallOutcome::Return(n))
             }
@@ -6944,6 +7198,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         )?;
                         got as u64
                     }
+                    OfdKind::Inotify(id) => {
+                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                        // A read may return less than there is room for.
+                        let first = iovs.iter().find(|v| v.iov_len > 0);
+                        let (buf_va, len) = first.map_or((0, 0), |v| (v.iov_base, v.iov_len));
+                        let len = usize::try_from(len).map_err(|_| Errno::EINVAL)?;
+                        return self.read_inotify(frame, task, as_id, fd_id, fd, id, buf_va, len);
+                    }
                     OfdKind::TimerFd(_) => {
                         let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
                         let mut iov_slices: Vec<(u64, usize)> = Vec::new();
@@ -6969,7 +7231,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         let now_ns = frame.monotonic_ns();
                         let mut kbuf = [0u8; 8];
                         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                        let res = self.timerfds.read_fd_for_task_with_hook(
+                        let res = self.events.timerfds.read_fd_for_task_with_hook(
                             fds,
                             fd,
                             &mut kbuf,
@@ -7288,9 +7550,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         }
                     }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
-                    OfdKind::Stdin | OfdKind::Epoll(_) | OfdKind::TimerFd(_) => {
-                        return Err(Errno::EBADF)
-                    }
+                    OfdKind::Stdin
+                    | OfdKind::Epoll(_)
+                    | OfdKind::TimerFd(_)
+                    | OfdKind::Inotify(_) => return Err(Errno::EBADF),
                 };
                 Ok(SyscallOutcome::Return(n))
             }
@@ -7888,11 +8151,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 }
                 let path =
                     copy_cstr_from_user(frame.user_space(), asid, args.args[0], MAX_EXEC_PATH_LEN)?;
-                let maybe_handle = self
-                    .fs
-                    .lookup_path_at(self.fs_ctx.cwd(), &path)
-                    .ok()
-                    .map(|entry| entry.handle);
+                let found = self.fs.lookup_place_at(self.fs_ctx.cwd(), &path, true).ok();
+                let maybe_handle = found.as_ref().map(|(entry, _)| entry.handle);
                 let old_size = match maybe_handle {
                     Some(h) => self.prepare_file_write(frame, h)?,
                     None => None,
@@ -7905,8 +8165,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     args.args[0],
                     args.args[1] as i64,
                 )?;
-                if let Some(h) = maybe_handle {
-                    self.finish_file_resize(frame, h, old_size);
+                if let Some((entry, place)) = found {
+                    self.finish_file_resize(frame, entry.handle, old_size);
+                    let event = FileEvent::of_entry(IN_MODIFY, &entry, place);
+                    self.events.inotify.log(event);
                 }
                 Ok(SyscallOutcome::Return(n))
             }
@@ -8630,16 +8892,57 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
             SYS_EVENTFD2 => {
                 let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                let fd = self
-                    .eventfds
-                    .eventfd2(fds, args.args[0] as u32, args.args[1] as u32)?;
+                let fd =
+                    self.events
+                        .eventfds
+                        .eventfd2(fds, args.args[0] as u32, args.args[1] as u32)?;
                 Ok(SyscallOutcome::Return(fd as u64))
+            }
+            SYS_INOTIFY_INIT | SYS_INOTIFY_INIT1 => {
+                let flags = if args.nr == SYS_INOTIFY_INIT1 {
+                    args.args[0] as u32
+                } else {
+                    0
+                };
+                let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                let fd = self.events.inotify.init(fds, flags)?;
+                Ok(SyscallOutcome::Return(fd as u64))
+            }
+            SYS_INOTIFY_ADD_WATCH => {
+                let fd = args.args[0] as i32;
+                let mask = args.args[2] as u32;
+                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                self.events.inotify.check_watch(fds, fd, mask)?;
+                let path_va = args.args[1];
+                let path =
+                    self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
+                let follow = mask & IN_DONT_FOLLOW == 0;
+                let (entry, _) = self
+                    .find_snapfs_file(fd_id, AT_FDCWD, &cwd_path, pseudo_cwd, &path, follow)?
+                    .ok_or(Errno::EACCES)?;
+                if mask & IN_ONLYDIR != 0 && entry.kind != DirEntryKind::Directory {
+                    return Err(Errno::ENOTDIR);
+                }
+                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                let inotify = &mut self.events.inotify;
+                let watch = inotify.add_watch(fds, fd, entry.handle, mask)?;
+                Ok(SyscallOutcome::Return(watch as u64))
+            }
+            SYS_INOTIFY_RM_WATCH => {
+                let (fd, watch) = (args.args[0] as i32, args.args[1] as i32);
+                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                let inotify = &mut self.events.inotify;
+                inotify.remove_watch(fds, fd, watch, self.sched, self.epolls)?;
+                let _ = self.epolls.flush_wakeups(self.sched);
+                Ok(SyscallOutcome::Return(0))
             }
             SYS_TIMERFD_CREATE => {
                 let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                let fd =
-                    self.timerfds
-                        .timerfd_create(fds, args.args[0] as i32, args.args[1] as u32)?;
+                let fd = self.events.timerfds.timerfd_create(
+                    fds,
+                    args.args[0] as i32,
+                    args.args[1] as u32,
+                )?;
                 Ok(SyscallOutcome::Return(fd as u64))
             }
             SYS_TIMERFD_SETTIME => {
@@ -8658,7 +8961,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let wall_offset_ns = wall_clock_offset_ns(frame, now_ns)?;
                 let (old_spec, _) = {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                    self.timerfds.timerfd_settime_with_hook(
+                    self.events.timerfds.timerfd_settime_with_hook(
                         fds,
                         fd,
                         flags,
@@ -8685,7 +8988,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let now_ns = frame.monotonic_ns();
                 let cur_spec = {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                    self.timerfds.timerfd_gettime(fds, fd, now_ns)?
+                    self.events.timerfds.timerfd_gettime(fds, fd, now_ns)?
                 };
                 copy_to_user_chunked(frame, asid, cur_va, &cur_spec.to_le_bytes(), |_, _| Ok(()))?;
                 Ok(SyscallOutcome::Return(0))
@@ -8714,8 +9017,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let mut src = CombinedEpollSource {
                     pipes: self.pipes,
-                    eventfds: self.eventfds,
-                    timerfds: self.timerfds,
+                    events: self.events,
                     sockets: self.sockets.as_deref_mut(),
                 };
                 self.epolls.epoll_ctl(
@@ -8747,8 +9049,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                     let mut src = CombinedEpollSource {
                         pipes: self.pipes,
-                        eventfds: self.eventfds,
-                        timerfds: self.timerfds,
+                        events: self.events,
                         sockets: self.sockets.as_deref_mut(),
                     };
                     self.epolls.epoll_pwait(
@@ -9444,8 +9745,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let mut hook = KernelOfdHook {
                     pseudo_fs: self.pseudo_fs,
                     pipes: self.pipes,
-                    eventfds: self.eventfds,
-                    timerfds: self.timerfds,
+                    events: self.events,
                     epolls: self.epolls,
                     sockets: self.sockets.as_deref_mut(),
                     sched: self.sched,
@@ -9528,8 +9828,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let mut hook = KernelOfdHook {
                     pseudo_fs: self.pseudo_fs,
                     pipes: self.pipes,
-                    eventfds: self.eventfds,
-                    timerfds: self.timerfds,
+                    events: self.events,
                     epolls: self.epolls,
                     sockets: self.sockets.as_deref_mut(),
                     sched: self.sched,
@@ -9606,8 +9905,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let mut hook = KernelOfdHook {
                     pseudo_fs: self.pseudo_fs,
                     pipes: self.pipes,
-                    eventfds: self.eventfds,
-                    timerfds: self.timerfds,
+                    events: self.events,
                     epolls: self.epolls,
                     sockets: self.sockets.as_deref_mut(),
                     sched: self.sched,
@@ -9773,8 +10071,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     let mut hook = KernelOfdHook {
                         pseudo_fs: self.pseudo_fs,
                         pipes: self.pipes,
-                        eventfds: self.eventfds,
-                        timerfds: self.timerfds,
+                        events: self.events,
                         epolls: self.epolls,
                         sockets: self.sockets.as_deref_mut(),
                         sched: self.sched,
@@ -9792,8 +10089,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     self.pending_syscall.remove(&sib);
                     let _ = self.futexes.interrupt_waiter(sib, self.sched);
                     self.pipes.remove_waiter(sib);
-                    self.eventfds.remove_waiter(sib);
-                    self.timerfds.remove_waiter(sib);
+                    self.events.remove_waiter(sib);
                     self.epolls.remove_waiter(sib);
                     if let Some(sockets) = self.sockets.as_deref_mut() {
                         sockets.remove_waiter(sib);
@@ -10135,8 +10431,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         let mut hook = KernelOfdHook {
                             pseudo_fs: self.pseudo_fs,
                             pipes: self.pipes,
-                            eventfds: self.eventfds,
-                            timerfds: self.timerfds,
+                            events: self.events,
                             epolls: self.epolls,
                             sockets: self.sockets.as_deref_mut(),
                             sched: self.sched,
@@ -10519,25 +10814,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 };
                 let raw =
                     self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
-                let kind = self.classify_path(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw)?;
-                let norm = match kind {
-                    ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
-                    ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                    ResolvedPathKind::SnapFs(p) => p,
-                };
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                let base = crate::file_syscalls::resolve_base_dir(
-                    self.fs,
-                    fds,
-                    self.fs_ctx,
-                    dirfd,
-                    &norm,
-                )?;
-                let handle = self
-                    .fs
-                    .lookup_path_at(base, &norm)
-                    .map_err(Errno::from)?
-                    .handle;
+                let (entry, place) = self
+                    .find_snapfs_file(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw, true)?
+                    .ok_or(Errno::EROFS)?;
+                let handle = entry.handle;
                 let cur = self.fs.getattr(handle).map_err(Errno::from)?;
                 let attr = snapfs_core::SetAttr {
                     mode: Some((cur.mode & 0o170000) | (mode & 0o7777)),
@@ -10549,6 +10829,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     ctime_ns: Some(frame.wall_clock_ns()),
                 };
                 let _ = self.fs.setattr(handle, attr).map_err(Errno::from)?;
+                let event = FileEvent::of_entry(IN_ATTRIB, &entry, place);
+                self.events.inotify.log(event);
                 Ok(SyscallOutcome::Return(0))
             }
             SYS_FCHOWN => {
@@ -10600,40 +10882,25 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 };
                 let raw =
                     self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
-                let handle = if raw.is_empty() && (flags & crate::file_syscalls::AT_EMPTY_PATH) != 0
+                let event = if raw.is_empty() && (flags & crate::file_syscalls::AT_EMPTY_PATH) != 0
                 {
                     if dirfd == AT_FDCWD {
-                        self.fs_ctx.cwd()
+                        FileEvent::new(IN_ATTRIB, self.fs_ctx.cwd(), None, true)
                     } else {
                         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                        match fds.get(dirfd)?.kind {
-                            OfdKind::File(h) | OfdKind::Dir(h) => h,
-                            _ => return Ok(SyscallOutcome::Return(0)),
+                        match FileEvent::of_open_file(IN_ATTRIB, fds.get(dirfd)?) {
+                            Some(event) => event,
+                            None => return Ok(SyscallOutcome::Return(0)),
                         }
                     }
                 } else {
-                    let kind = self.classify_path(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw)?;
-                    let norm = match kind {
-                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
-                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                        ResolvedPathKind::SnapFs(p) => p,
-                    };
-                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                    let base = crate::file_syscalls::resolve_base_dir(
-                        self.fs,
-                        fds,
-                        self.fs_ctx,
-                        dirfd,
-                        &norm,
-                    )?;
-                    if (flags & 0x100u32) != 0 {
-                        self.fs.lookup_path_at_nofollow(base, &norm)
-                    } else {
-                        self.fs.lookup_path_at(base, &norm)
-                    }
-                    .map_err(Errno::from)?
-                    .handle
+                    let follow = flags & 0x100u32 == 0;
+                    let (entry, place) = self
+                        .find_snapfs_file(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw, follow)?
+                        .ok_or(Errno::EROFS)?;
+                    FileEvent::of_entry(IN_ATTRIB, &entry, place)
                 };
+                let handle = event.file.ok_or(Errno::EBADF)?;
                 let attr = snapfs_core::SetAttr {
                     mode: None,
                     uid: (uid != u32::MAX).then_some(uid),
@@ -10643,7 +10910,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     mtime_ns: None,
                     ctime_ns: Some(frame.wall_clock_ns()),
                 };
-                let _ = self.fs.setattr(handle, attr).map_err(Errno::from)?;
+                self.fs.setattr(handle, attr).map_err(Errno::from)?;
+                self.events.inotify.log(event);
                 Ok(SyscallOutcome::Return(0))
             }
             SYS_UTIMENSAT => {
@@ -10683,37 +10951,27 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 if atime_ns.is_none() && mtime_ns.is_none() {
                     return Ok(SyscallOutcome::Return(0));
                 }
-                let handle = if path_va == 0 {
+                let changed = match (atime_ns, mtime_ns) {
+                    (Some(_), None) => IN_ACCESS,
+                    (None, Some(_)) => IN_MODIFY,
+                    _ => IN_ATTRIB,
+                };
+                let event = if path_va == 0 {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                    match fds.get(dirfd)?.kind {
-                        OfdKind::File(h) | OfdKind::Dir(h) => h,
-                        _ => return Ok(SyscallOutcome::Return(0)),
+                    match FileEvent::of_open_file(changed, fds.get(dirfd)?) {
+                        Some(event) => event,
+                        None => return Ok(SyscallOutcome::Return(0)),
                     }
                 } else {
                     let raw =
                         self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
-                    let kind = self.classify_path(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw)?;
-                    let norm = match kind {
-                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EROFS),
-                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                        ResolvedPathKind::SnapFs(p) => p,
-                    };
-                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                    let base = crate::file_syscalls::resolve_base_dir(
-                        self.fs,
-                        fds,
-                        self.fs_ctx,
-                        dirfd,
-                        &norm,
-                    )?;
-                    if (flags & 0x100u32) != 0 {
-                        self.fs.lookup_path_at_nofollow(base, &norm)
-                    } else {
-                        self.fs.lookup_path_at(base, &norm)
-                    }
-                    .map_err(Errno::from)?
-                    .handle
+                    let follow = flags & 0x100u32 == 0;
+                    let (entry, place) = self
+                        .find_snapfs_file(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw, follow)?
+                        .ok_or(Errno::EROFS)?;
+                    FileEvent::of_entry(changed, &entry, place)
                 };
+                let handle = event.file.ok_or(Errno::EBADF)?;
                 let attr = snapfs_core::SetAttr {
                     mode: None,
                     uid: None,
@@ -10723,7 +10981,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     mtime_ns,
                     ctime_ns: Some(now_ns),
                 };
-                let _ = self.fs.setattr(handle, attr).map_err(Errno::from)?;
+                self.fs.setattr(handle, attr).map_err(Errno::from)?;
+                self.events.inotify.log(event);
                 Ok(SyscallOutcome::Return(0))
             }
             SYS_UNAME => {
@@ -11163,6 +11422,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(ret))
             }
             SYS_IOCTL => {
+                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                let kind = fds.get(args.args[0] as i32)?.kind;
+                if let (OfdKind::Inotify(id), FIONREAD) = (kind, args.args[1]) {
+                    let unread = self.events.inotify.unread_bytes(id)? as u32;
+                    self.ensure_writable(frame, as_id, asid, args.args[2], 4)?;
+                    let bytes = unread.to_le_bytes();
+                    copy_to_user_chunked(frame, asid, args.args[2], &bytes, |_, _| Ok(()))?;
+                    return Ok(SyscallOutcome::Return(0));
+                }
                 let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
                 let ret = sys_ioctl(
                     frame,
@@ -11482,8 +11750,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     eval_poll_fds(
                         fds,
                         self.pipes,
-                        self.eventfds,
-                        self.timerfds,
+                        self.events,
                         self.epolls,
                         self.sockets.as_deref(),
                         &mut pfds,
@@ -11537,8 +11804,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     attach_poll_waiters(
                         fds,
                         self.pipes,
-                        self.eventfds,
-                        self.timerfds,
+                        self.events,
                         self.epolls,
                         self.sockets.as_deref_mut(),
                         &pfds,
@@ -11677,8 +11943,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     eval_poll_fds(
                         fds,
                         self.pipes,
-                        self.eventfds,
-                        self.timerfds,
+                        self.events,
                         self.epolls,
                         self.sockets.as_deref(),
                         &mut pfds,
@@ -11735,8 +12000,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     attach_poll_waiters(
                         fds,
                         self.pipes,
-                        self.eventfds,
-                        self.timerfds,
+                        self.events,
                         self.epolls,
                         self.sockets.as_deref_mut(),
                         &pfds,
@@ -11852,6 +12116,10 @@ mod tests {
     };
     use crate::fd_table::{O_APPEND, O_CREAT, O_RDONLY, O_RDWR};
     use crate::file_syscalls::{SEEK_SET, STATX_BASIC_STATS, STATX_SIZE_BYTES, STAT_SIZE_BYTES};
+    use crate::inotify::{
+        INOTIFY_EVENT_SIZE, IN_ALL_EVENTS, IN_DELETE_SELF, IN_IGNORED, IN_ISDIR, IN_MASK_ADD,
+        IN_MASK_CREATE, IN_NONBLOCK,
+    };
     use crate::misc_syscalls::{DeterministicEntropySource, UTSNAME_SIZE};
     use crate::process::{wexitstatus, wifexited};
     use crate::scheduler::CLOCK_MONOTONIC;
@@ -12923,6 +13191,345 @@ mod tests {
                 self.fault(va, 4)?;
             }
         }
+
+        /// Stores `path` and returns its address. Paths with different `slot` don't overwrite
+        /// each other.
+        fn path(&mut self, slot: u64, path: &str) -> u64 {
+            let va = TEST_SCRATCH_VA + 256 * slot;
+            self.store(va, &[path.as_bytes(), b"\0"].concat()).unwrap();
+            va
+        }
+
+        /// Makes the directory `dir` with the file `f`.
+        fn make_dir(&mut self, dir: &str, f: &str) {
+            let path = self.path(0, dir);
+            assert_eq!(self.call(SYS_MKDIR, &[path, 0o755]), Ok(0));
+            let fd = self.open(&std::format!("{dir}/{f}"), O_CREAT);
+            assert_eq!(self.call(SYS_WRITE, &[fd, path, 3]), Ok(3));
+            assert_eq!(self.call(SYS_CLOSE, &[fd]), Ok(0));
+        }
+
+        /// Makes the scheduler run the current process, so that its calls can block.
+        fn schedule(&mut self) {
+            let k = &mut self.kernel;
+            while k.sched.pick_next(&mut k.frame) != Some(self.task.tid) {
+                assert!(k.sched.yield_current().is_some());
+            }
+        }
+
+        /// Watches `path` for all events and `flags`.
+        fn watch(&mut self, inotify: u64, path: &str, flags: u32) -> Result<u64, i64> {
+            let args = [
+                inotify,
+                self.path(0, path),
+                u64::from(IN_ALL_EVENTS | flags),
+            ];
+            self.call(SYS_INOTIFY_ADD_WATCH, &args)
+        }
+
+        /// Reads the events of the non-blocking descriptor `inotify` as watch, event and name.
+        fn events(&mut self, inotify: u64) -> Vec<(i32, u32, std::string::String)> {
+            let buf = TEST_SCRATCH_VA + 1024;
+            let mut events = Vec::new();
+            loop {
+                let len = match self.call(SYS_READ, &[inotify, buf, 2048]) {
+                    Ok(len) => len as usize,
+                    Err(errno) => {
+                        assert_eq!(errno, Errno::EAGAIN as i64);
+                        return events;
+                    }
+                };
+                let bytes = self.load(buf, len).unwrap();
+                let mut rest = &bytes[..];
+                while !rest.is_empty() {
+                    let word =
+                        |i: usize| u32::from_le_bytes(rest[4 * i..][..4].try_into().unwrap());
+                    let (event, renamed) = (word(1), word(2) != 0);
+                    assert_eq!(renamed, event & (IN_MOVED_FROM | IN_MOVED_TO) != 0);
+                    let name = rest[INOTIFY_EVENT_SIZE..][..word(3) as usize].split(|&b| b == 0);
+                    let name = std::str::from_utf8(name.clone().next().unwrap()).unwrap();
+                    events.push((word(0) as i32, event, name.into()));
+                    rest = &rest[INOTIFY_EVENT_SIZE + word(3) as usize..];
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inotify_reports_what_calls_do() {
+        let mut p = Stepped::boot(&[]);
+        p.make_dir("/dir", "old");
+        let fd = p
+            .call(SYS_INOTIFY_INIT1, &[u64::from(IN_NONBLOCK)])
+            .unwrap();
+        assert_eq!(p.watch(fd, "/dir", 0), Ok(1));
+        assert_eq!(p.watch(fd, "/dir/old", 0), Ok(2));
+        let buf = TEST_SCRATCH_VA + 1024;
+        let check = |p: &mut Stepped, want: &[(i32, u32, &str)]| {
+            let got = p.events(fd);
+            let got: Vec<_> = got.iter().map(|(w, e, n)| (*w, *e, n.as_str())).collect();
+            assert_eq!(got, want);
+        };
+
+        // The expected events are what Linux 6.18 gives for the same calls.
+        let new = p.open("/dir/new", O_CREAT | O_TRUNC);
+        check(&mut p, &[(1, IN_CREATE, "new"), (1, IN_OPEN, "new")]);
+        for _ in 0..2 {
+            assert_eq!(p.call(SYS_WRITE, &[new, buf, 5]), Ok(5));
+        }
+        assert_eq!(p.call(SYS_WRITE, &[new, buf, 0]), Ok(0));
+        check(&mut p, &[(1, IN_MODIFY, "new")]);
+        assert_eq!(p.call(SYS_PREAD64, &[new, buf, 5, 0]), Ok(5));
+        assert_eq!(p.call(SYS_PREAD64, &[new, buf, 5, 10]), Ok(0));
+        assert_eq!(p.call(SYS_FCHMOD, &[new, 0o600]), Ok(0));
+        assert_eq!(p.call(SYS_FTRUNCATE, &[new, 0]), Ok(0));
+        let want = [
+            (1, IN_ACCESS, "new"),
+            (1, IN_ATTRIB, "new"),
+            (1, IN_MODIFY, "new"),
+        ];
+        check(&mut p, &want);
+
+        let old = p.open("/dir/old", O_TRUNC);
+        let want = [
+            (1, IN_OPEN, "old"),
+            (2, IN_OPEN, ""),
+            (1, IN_MODIFY, "old"),
+            (2, IN_MODIFY, ""),
+        ];
+        check(&mut p, &want);
+        let path = p.path(0, "/dir/old");
+        let root = p.path(1, "/");
+        assert_eq!(p.call(SYS_TRUNCATE, &[path, 9]), Ok(0));
+        assert_eq!(p.call(SYS_CHMOD, &[path, 0o600]), Ok(0));
+        assert_eq!(p.call(SYS_CHOWN, &[path, 0, 0]), Ok(0));
+        // Only the modification time, only the access time, and both.
+        const OMIT: i64 = 0x3fff_fffe;
+        for (atime, mtime) in [(OMIT, 0), (0, OMIT), (0, 0)] {
+            let times = [1, atime, 1, mtime].map(i64::to_le_bytes).concat();
+            p.store(buf, &times).unwrap();
+            assert_eq!(p.call(SYS_UTIMENSAT, &[root, path, buf, 0]), Ok(0));
+        }
+        let mut want = Vec::new();
+        for event in [
+            IN_MODIFY, IN_ATTRIB, IN_ATTRIB, IN_MODIFY, IN_ACCESS, IN_ATTRIB,
+        ] {
+            want.extend([(1, event, "old"), (2, event, "")]);
+        }
+        check(&mut p, &want);
+
+        let link = p.path(1, "/dir/link");
+        assert_eq!(p.call(SYS_LINK, &[path, link]), Ok(0));
+        assert_eq!(p.call(SYS_UNLINK, &[path]), Ok(0));
+        let want = [
+            (2, IN_ATTRIB, ""),
+            (1, IN_CREATE, "link"),
+            (2, IN_ATTRIB, ""),
+            (1, IN_DELETE, "old"),
+        ];
+        check(&mut p, &want);
+        // The last name goes while the file is open.
+        assert_eq!(p.call(SYS_UNLINK, &[link]), Ok(0));
+        check(&mut p, &[(2, IN_ATTRIB, ""), (1, IN_DELETE, "link")]);
+        assert_eq!(p.call(SYS_CLOSE, &[old]), Ok(0));
+        let want = [
+            (1, IN_CLOSE_WRITE, "old"),
+            (2, IN_CLOSE_WRITE, ""),
+            (2, IN_DELETE_SELF, ""),
+            (2, IN_IGNORED, ""),
+        ];
+        check(&mut p, &want);
+
+        let sub = p.path(0, "/dir/sub");
+        assert_eq!(p.call(SYS_MKDIR, &[sub, 0o755]), Ok(0));
+        assert_eq!(p.watch(fd, "/dir/sub", 0), Ok(3));
+        let flags = u64::from(crate::fd_table::O_DIRECTORY);
+        let dir = p.call(SYS_OPEN, &[sub, flags, 0]).unwrap();
+        assert!(p.call(SYS_GETDENTS64, &[dir, buf, 1024]).is_ok());
+        assert_eq!(p.call(SYS_CLOSE, &[dir]), Ok(0));
+        assert_eq!(p.call(SYS_RMDIR, &[sub]), Ok(0));
+        let want = [
+            (1, IN_CREATE | IN_ISDIR, "sub"),
+            (1, IN_OPEN | IN_ISDIR, "sub"),
+            (3, IN_OPEN | IN_ISDIR, ""),
+            (1, IN_ACCESS | IN_ISDIR, "sub"),
+            (3, IN_ACCESS | IN_ISDIR, ""),
+            (1, IN_CLOSE_NOWRITE | IN_ISDIR, "sub"),
+            (3, IN_CLOSE_NOWRITE | IN_ISDIR, ""),
+            (3, IN_DELETE_SELF, ""),
+            (3, IN_IGNORED, ""),
+            (1, IN_DELETE | IN_ISDIR, "sub"),
+        ];
+        check(&mut p, &want);
+        assert_eq!(p.call(SYS_CLOSE, &[new]), Ok(0));
+        check(&mut p, &[(1, IN_CLOSE_WRITE, "new")]);
+        assert!(p.kernel.events.inotify.unlinked_files().is_empty());
+    }
+
+    #[test]
+    fn inotify_knows_the_new_names_of_open_files() {
+        let mut p = Stepped::boot(&[]);
+        p.make_dir("/a", "log");
+        p.make_dir("/b", "log");
+        let fd = p
+            .call(SYS_INOTIFY_INIT1, &[u64::from(IN_NONBLOCK)])
+            .unwrap();
+        let log = p.open("/a/log", 0);
+        let replaced = p.open("/b/log", 0);
+        // The rename comes before the watches.
+        let paths = [p.path(0, "/a/log"), p.path(1, "/b/log.1")];
+        assert_eq!(p.call(SYS_RENAME, &paths), Ok(0));
+        assert_eq!(p.watch(fd, "/a", 0), Ok(1));
+        assert_eq!(p.watch(fd, "/b", 0), Ok(2));
+        let mut child = p.fork();
+        assert_eq!(p.call(SYS_WRITE, &[log, TEST_SCRATCH_VA, 1]), Ok(1));
+        assert_eq!(p.events(fd), [(2, IN_MODIFY, "log.1".into())]);
+
+        // The child has the same open file, so it is closed when both have closed it.
+        assert_eq!(p.call(SYS_CLOSE, &[log]), Ok(0));
+        let paths = [p.path(0, "/b/log.1"), p.path(1, "/b/log")];
+        assert_eq!(p.call(SYS_RENAME, &paths), Ok(0));
+        let want = [
+            (2, IN_MOVED_FROM, "log.1".into()),
+            (2, IN_MOVED_TO, "log".into()),
+        ];
+        assert_eq!(p.events(fd), want);
+        p.switch(&mut child);
+        assert_eq!(p.call(SYS_CLOSE, &[log]), Ok(0));
+        assert_eq!(p.call(SYS_CLOSE, &[replaced]), Ok(0));
+        p.switch(&mut child);
+        assert_eq!(p.events(fd), [(2, IN_CLOSE_WRITE, "log".into())]);
+
+        // This one has lost its name, which only counts with `IN_EXCL_UNLINK`.
+        assert_eq!(p.call(SYS_WRITE, &[replaced, TEST_SCRATCH_VA, 1]), Ok(1));
+        assert_eq!(p.events(fd), [(2, IN_MODIFY, "log".into())]);
+        assert_eq!(p.watch(fd, "/b", IN_EXCL_UNLINK), Ok(2));
+        assert_eq!(p.call(SYS_WRITE, &[replaced, TEST_SCRATCH_VA, 1]), Ok(1));
+        assert_eq!(p.call(SYS_CLOSE, &[replaced]), Ok(0));
+        assert_eq!(p.events(fd), []);
+        let log = p.open("/b/log", 0);
+        assert_eq!(p.call(SYS_CLOSE, &[log]), Ok(0));
+        let want = [
+            (2, IN_OPEN, "log".into()),
+            (2, IN_CLOSE_WRITE, "log".into()),
+        ];
+        assert_eq!(p.events(fd), want);
+    }
+
+    #[test]
+    fn inotify_finds_the_names_of_directories() {
+        let mut p = Stepped::boot(&[]);
+        p.make_dir("/dir", "f");
+        p.make_dir("/dir/sub", "f");
+        let fd = p
+            .call(SYS_INOTIFY_INIT1, &[u64::from(IN_NONBLOCK)])
+            .unwrap();
+        assert_eq!(p.watch(fd, "/dir", 0), Ok(1));
+        let sub = p.path(0, "/dir/sub");
+        assert_eq!(p.call(SYS_CHDIR, &[sub]), Ok(0));
+        let dot = p.path(0, ".");
+        let dir = p.call(SYS_OPEN, &[dot, 0, 0]).unwrap();
+        assert_eq!(p.call(SYS_CHMOD, &[dot, 0o700]), Ok(0));
+        assert_eq!(p.call(SYS_FCHMOD, &[dir, 0o700]), Ok(0));
+        let paths = [p.path(0, "/dir/sub"), p.path(1, "/dir/renamed")];
+        assert_eq!(p.call(SYS_RENAME, &paths), Ok(0));
+        assert_eq!(p.call(SYS_CLOSE, &[dir]), Ok(0));
+        let want = [
+            (IN_OPEN, "sub"),
+            (IN_ATTRIB, "sub"),
+            (IN_MOVED_FROM, "sub"),
+            (IN_MOVED_TO, "renamed"),
+            (IN_CLOSE_NOWRITE, "renamed"),
+        ];
+        let want = want.map(|(event, name)| (1, event | IN_ISDIR, name.into()));
+        assert_eq!(p.events(fd), want);
+    }
+
+    #[test]
+    fn inotify_checks_arguments() {
+        let mut p = Stepped::boot(&[]);
+        p.make_dir("/dir", "f");
+        let err = |errno: Errno| Err(errno as i64);
+        assert_eq!(p.call(SYS_INOTIFY_INIT1, &[1]), err(Errno::EINVAL));
+        let fd = p.call(SYS_INOTIFY_INIT, &[]).unwrap();
+        let file = p.open("/dir/f", 0);
+        assert_eq!(p.watch(file, "/dir", 0), err(Errno::EINVAL));
+        assert_eq!(p.watch(99, "/dir", 0), err(Errno::EBADF));
+        assert_eq!(p.watch(fd, "/none", 0), err(Errno::ENOENT));
+        assert_eq!(p.watch(fd, "/proc/self", 0), err(Errno::EACCES));
+        assert_eq!(p.watch(fd, "/dir/f", IN_ONLYDIR), err(Errno::ENOTDIR));
+        let both = IN_MASK_ADD | IN_MASK_CREATE;
+        assert_eq!(p.watch(fd, "/dir", both), err(Errno::EINVAL));
+        let args = [fd, p.path(0, "/dir"), 0];
+        assert_eq!(p.call(SYS_INOTIFY_ADD_WATCH, &args), err(Errno::EINVAL));
+
+        let link = [p.path(0, "/dir"), p.path(1, "/link")];
+        assert_eq!(p.call(SYS_SYMLINK, &link), Ok(0));
+        assert_eq!(p.watch(fd, "/dir", IN_ONLYDIR), Ok(1));
+        assert_eq!(p.watch(fd, "/link", 0), Ok(1));
+        assert_eq!(p.watch(fd, "/link", IN_DONT_FOLLOW), Ok(2));
+        assert_eq!(p.watch(fd, "/dir", IN_MASK_CREATE), err(Errno::EEXIST));
+        assert_eq!(p.call(SYS_INOTIFY_RM_WATCH, &[fd, 1]), Ok(0));
+        assert_eq!(p.call(SYS_INOTIFY_RM_WATCH, &[fd, 1]), err(Errno::EINVAL));
+        assert_eq!(p.watch(fd, "/dir", 0), Ok(3));
+
+        assert_eq!(
+            p.call(SYS_WRITE, &[fd, TEST_SCRATCH_VA, 1]),
+            err(Errno::EBADF)
+        );
+        // The unread event is `IN_IGNORED`, which has no name.
+        let size = TEST_SCRATCH_VA + 512;
+        assert_eq!(p.call(SYS_IOCTL, &[fd, FIONREAD, size]), Ok(0));
+        assert_eq!(p.load(size, 4).unwrap(), 16u32.to_le_bytes());
+        assert_eq!(p.call(SYS_READ, &[fd, size, 15]), err(Errno::EINVAL));
+        assert_eq!(p.call(SYS_READ, &[fd, size, 16]), Ok(16));
+    }
+
+    #[test]
+    fn inotify_wakes_those_who_wait() {
+        let mut p = Stepped::boot(&[("/f", &[0; BLOCK_SIZE])]);
+        let fd = p.call(SYS_INOTIFY_INIT, &[]).unwrap();
+        let file = p.open("/f", 0);
+        let map = p.call(SYS_MMAP, &[0, PAGE_SIZE, 3, 1, file]).unwrap();
+        assert_eq!(p.watch(fd, "/f", 0), Ok(1));
+        let mut child = p.fork();
+
+        // `epoll_wait` and `poll` without a timeout, and a read that blocks.
+        let epoll = p.call(SYS_EPOLL_CREATE1, &[0]).unwrap();
+        let event = TEST_SCRATCH_VA + 512;
+        p.store(event, &[1, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        assert_eq!(p.call(SYS_EPOLL_CTL, &[epoll, 1, fd, event]), Ok(0));
+        assert_eq!(p.call(SYS_EPOLL_WAIT, &[epoll, event, 1, 0]), Ok(0));
+        let pollfd = TEST_SCRATCH_VA + 600;
+        p.store(pollfd, &[fd as u8, 0, 0, 0, 1, 0, 0, 0]).unwrap();
+        assert_eq!(p.call(SYS_POLL, &[pollfd, 1, 0]), Ok(0));
+        let buf = TEST_SCRATCH_VA + 1024;
+        p.schedule();
+        assert_eq!(p.call(SYS_READ, &[fd, buf, 1024]), Ok(0));
+        assert_eq!(p.task.state, TaskState::Blocked);
+        let blocked = p.task.tid;
+        let state = |p: &Stepped| p.kernel.sched.task(blocked).unwrap().state;
+        assert_eq!(state(&p), TaskState::Blocked);
+
+        // Saving a shared mapping is no change, as in Linux.
+        p.switch(&mut child);
+        p.store(map, b"x").unwrap();
+        assert_eq!(p.call(SYS_MSYNC, &[map, PAGE_SIZE, 4]), Ok(0));
+        assert_eq!(state(&p), TaskState::Blocked);
+        assert_eq!(p.call(SYS_FTRUNCATE, &[file, 1]), Ok(0));
+        assert_eq!(state(&p), TaskState::Runnable);
+        p.switch(&mut child);
+
+        p.task.state = TaskState::Runnable;
+        let pending = p.kernel.pending_syscall.remove(&blocked).unwrap();
+        assert_eq!(p.call(SYS_POLL, &[pollfd, 1, 0]), Ok(1));
+        assert_eq!(p.call(SYS_EPOLL_WAIT, &[epoll, event, 1, 0]), Ok(1));
+        let read = p.kernel.resume_pending_syscall(&mut p.task, pending);
+        assert_eq!(read, Ok(Some(16)));
+        let got = p.load(buf, 8).unwrap();
+        assert_eq!(got, [1u32, IN_MODIFY].map(u32::to_le_bytes).concat());
+        assert_eq!(p.call(SYS_EPOLL_WAIT, &[epoll, event, 1, 0]), Ok(0));
     }
 
     #[test]
@@ -19031,8 +19638,7 @@ mod tests {
                 let mut hook = KernelOfdHook {
                     pseudo_fs: &mut kernel.pseudo_fs,
                     pipes: &mut kernel.pipes,
-                    eventfds: &mut kernel.eventfds,
-                    timerfds: &mut kernel.timerfds,
+                    events: &mut kernel.events,
                     epolls: &mut kernel.epolls,
                     sockets: kernel.sockets.as_mut(),
                     sched: &mut kernel.sched,
@@ -19472,8 +20078,7 @@ mod tests {
             let mut hook = KernelOfdHook {
                 pseudo_fs: &mut kernel.pseudo_fs,
                 pipes: &mut kernel.pipes,
-                eventfds: &mut kernel.eventfds,
-                timerfds: &mut kernel.timerfds,
+                events: &mut kernel.events,
                 epolls: &mut kernel.epolls,
                 sockets: kernel.sockets.as_mut(),
                 sched: &mut kernel.sched,
@@ -19501,8 +20106,7 @@ mod tests {
             let mut hook = KernelOfdHook {
                 pseudo_fs: &mut kernel.pseudo_fs,
                 pipes: &mut kernel.pipes,
-                eventfds: &mut kernel.eventfds,
-                timerfds: &mut kernel.timerfds,
+                events: &mut kernel.events,
                 epolls: &mut kernel.epolls,
                 sockets: kernel.sockets.as_mut(),
                 sched: &mut kernel.sched,
@@ -19674,8 +20278,7 @@ mod tests {
             let mut hook = KernelOfdHook {
                 pseudo_fs: &mut kernel.pseudo_fs,
                 pipes: &mut kernel.pipes,
-                eventfds: &mut kernel.eventfds,
-                timerfds: &mut kernel.timerfds,
+                events: &mut kernel.events,
                 epolls: &mut kernel.epolls,
                 sockets: kernel.sockets.as_mut(),
                 sched: &mut kernel.sched,
@@ -19701,8 +20304,7 @@ mod tests {
             let mut hook = KernelOfdHook {
                 pseudo_fs: &mut kernel.pseudo_fs,
                 pipes: &mut kernel.pipes,
-                eventfds: &mut kernel.eventfds,
-                timerfds: &mut kernel.timerfds,
+                events: &mut kernel.events,
                 epolls: &mut kernel.epolls,
                 sockets: kernel.sockets.as_mut(),
                 sched: &mut kernel.sched,

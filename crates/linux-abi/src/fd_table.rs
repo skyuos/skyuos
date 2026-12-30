@@ -2,9 +2,11 @@
 
 use alloc::rc::Rc;
 use alloc::vec::Vec;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
+
+use snapfs_core::FilePlace;
 
 use crate::errno::Errno;
 
@@ -375,6 +377,8 @@ pub enum OfdKind {
     EventFd(ObjectId),
     /// Linux `timerfd` timer object managed by [`crate::timerfd::TimerFdTable`].
     TimerFd(ObjectId),
+    /// Linux `inotify` object managed by [`crate::inotify::InotifyTable`].
+    Inotify(ObjectId),
     /// Linux `epoll` instance managed by [`crate::epoll::EpollTable`].
     Epoll(ObjectId),
     /// Network socket managed by [`crate::socket_syscalls::SocketTable`].
@@ -394,6 +398,8 @@ struct OfdState {
     offset: Cell<u64>,
     /// Set while an [`OffsetGuard`] exists.
     offset_held: Cell<bool>,
+    /// See [`OpenFileDesc::place`].
+    place: RefCell<Option<FilePlace>>,
 }
 
 /// Exclusive use of an open file description's offset, like `f_pos_lock` in Linux.
@@ -457,8 +463,29 @@ impl<H> OpenFileDesc<H> {
                 flags: Cell::new(flags.for_ofd()),
                 offset: Cell::new(offset),
                 offset_held: Cell::new(false),
+                place: RefCell::new(None),
             }),
             lock_id: 0,
+        }
+    }
+
+    /// Sets the name that the file was opened by, for [`Self::place`].
+    pub fn opened_at(self, place: Option<FilePlace>) -> Self {
+        self.state.place.replace(place);
+        self
+    }
+
+    /// Returns the name that the file was opened by. It follows renames, and stays the same if
+    /// that name is deleted. Directories opened by a path such as `.` have none.
+    pub fn place(&self) -> Option<FilePlace> {
+        self.state.place.borrow().clone()
+    }
+
+    /// Changes [`Self::place`] to `to` if it is `from`.
+    pub fn follow_rename(&self, from: &FilePlace, to: &FilePlace) {
+        let mut place = self.state.place.borrow_mut();
+        if place.as_ref() == Some(from) {
+            *place = Some(to.clone());
         }
     }
 

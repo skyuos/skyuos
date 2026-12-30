@@ -9,8 +9,8 @@ use alloc::vec::Vec;
 
 use frame_api::{EventMask, VerifiedFrame};
 use snapfs_core::{
-    CreateAttrs, DirEntryKind, FileAttr, FsError, FsOps, ObjHandle, ObjectType, BLOCK_SIZE,
-    MAX_DIR_NAME_LEN, MAX_PATH_LEN, MAX_SYMLINK_DEPTH,
+    CreateAttrs, DirEntryKind, FileAttr, FilePlace, FsError, FsOps, ObjHandle, ObjectType,
+    BLOCK_SIZE, MAX_DIR_NAME_LEN, MAX_PATH_LEN, MAX_SYMLINK_DEPTH,
 };
 
 use crate::console::{IoVec, IOVEC_SIZE, UIO_MAXIOV};
@@ -644,13 +644,8 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
         }
     }
 
-    let found = if exclusive {
-        fs.lookup_path_at_nofollow(base, &path)
-    } else {
-        fs.lookup_path_at(base, &path)
-    };
-    match found {
-        Ok(entry) => {
+    match fs.lookup_place_at(base, &path, !exclusive) {
+        Ok((entry, place)) => {
             if exclusive {
                 return Err(Errno::EEXIST);
             }
@@ -660,7 +655,7 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
                         return Err(Errno::EISDIR);
                     }
                     let fd = fds.alloc(
-                        OpenFileDesc::new(OfdKind::Dir(entry.handle), ofd_flags),
+                        OpenFileDesc::new(OfdKind::Dir(entry.handle), ofd_flags).opened_at(place),
                         fd_flags,
                     )?;
                     Ok(fd as u64)
@@ -676,7 +671,7 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
                         fs.truncate(entry.handle, 0, now_ns).map_err(Errno::from)?;
                     }
                     let fd = fds.alloc(
-                        OpenFileDesc::new(OfdKind::File(entry.handle), ofd_flags),
+                        OpenFileDesc::new(OfdKind::File(entry.handle), ofd_flags).opened_at(place),
                         fd_flags,
                     )?;
                     Ok(fd as u64)
@@ -696,14 +691,12 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
             }
             let file_mode = S_IFREG | (mode & 0o7777 & !ctx.umask());
             let attrs = CreateAttrs::new(file_mode, ctx.uid(), ctx.gid(), now_ns);
-            let (parent, leaf, handle) = create_file_at(fs, base, path, attrs)?;
-            match fds.alloc(
-                OpenFileDesc::new(OfdKind::File(handle), ofd_flags),
-                fd_flags,
-            ) {
+            let (place, handle) = create_file_at(fs, base, path, attrs)?;
+            let ofd = OpenFileDesc::new(OfdKind::File(handle), ofd_flags);
+            match fds.alloc(ofd.opened_at(Some(place.clone())), fd_flags) {
                 Ok(fd) => Ok(fd as u64),
                 Err(err) => {
-                    let _ = fs.unlink(parent, &leaf, now_ns);
+                    let _ = fs.unlink(place.dir, &place.name, now_ns);
                     Err(err)
                 }
             }
@@ -715,13 +708,13 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
 /// Creates the file `path`, which an earlier lookup did not find. If the last name
 /// is a symbolic link, creates the file it leads to.
 ///
-/// Returns the new file's directory, name and handle.
+/// Returns the new file's name and handle.
 fn create_file_at<S: FsOps>(
     fs: &mut S,
     mut base: ObjHandle,
     mut path: Vec<u8>,
     attrs: CreateAttrs,
-) -> Result<(ObjHandle, Vec<u8>, ObjHandle), Errno> {
+) -> Result<(FilePlace, ObjHandle), Errno> {
     for _ in 0..=MAX_SYMLINK_DEPTH {
         let split = split_parent_and_leaf(&path)?;
         let leaf = split.leaf.ok_or(Errno::EISDIR)?;
@@ -740,7 +733,13 @@ fn create_file_at<S: FsOps>(
             return Err(Errno::ENOENT);
         }
         match fs.create(parent.handle, leaf, attrs) {
-            Ok(handle) => return Ok((parent.handle, leaf.to_vec(), handle)),
+            Ok(handle) => {
+                let place = FilePlace {
+                    dir: parent.handle,
+                    name: leaf.to_vec(),
+                };
+                return Ok((place, handle));
+            }
             // The lookup found nothing, so this can only be a link to a missing file.
             Err(FsError::AlreadyExists) => {}
             Err(err) => return Err(Errno::from(err)),

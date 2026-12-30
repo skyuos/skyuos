@@ -10,9 +10,9 @@
 >
 > On 100% pass, `/init` prints `LX30_SUITE_OK` alongside `IT02_FIRST_BOOT_MARKER` (retained solely so `cvm-hv`'s existing `It02SerialConsoleSink` detects completion without changing `it02_runner.rs`) and exits via `exit_group(42)`. Any failure exits `1`.
 
-## Included Cases (34 Cases, 5 Categories)
+## Included Cases (35 Cases, 5 Categories)
 
-### 1. Filesystem & SnapFS (12)
+### 1. Filesystem & SnapFS (13)
 
 | Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
 |---|---|---|
@@ -25,6 +25,7 @@
 | `fs_fchdir` | `fchdir01`, `fchdir02`, `getcwd01`, `creat01`, `epoll_create01` | `fchdir` down to a directory and back up, as `find` and `tar` do; `getcwd` after the directory above was renamed; `creat`; `epoll_create` |
 | `fs_links_and_xattr` | `symlink01`, `symlinkat01`, `readlinkat01`, `link02`, `linkat01`, `listxattr02`, `llistxattr02`, `flistxattr02`, `getxattr01`, `getcwd01` | Symbolic and hard links: made, followed, counted and removed; `O_CREAT` through a broken link; `getcwd` after `chdir` through a link; empty lists of extended attributes, and `-EOPNOTSUPP` for the rest |
 | `fs_open_deleted_file` | `unlink05`, `unlinkat01`, `renameat201`, `fstat02`, `mmap02` | A file that `unlinkat` or `renameat2` takes the last name from stays usable through descriptors, a child's descriptor and a mapping, until the last of them is gone |
+| `fs_inotify` | `inotify_init1_01`, `inotify01`, `inotify02` | A process that blocks in `read` gets the events of a directory while another process writes a new file and renames it over an old one, as editors do. `epoll_wait` reports the descriptor when there is an unread event. `inotify_rm_watch` ends with `IN_IGNORED` |
 | `fs_fsync_fdatasync` | `fsync01`, `fdatasync01` | `fsync` and `fdatasync` on regular SnapFS file |
 | `fs_truncate_unlink_large` | `ftruncate01`, `unlinkat01` | `ftruncate` to half its size and `unlinkat` of a file that has more blocks (128 MiB) than the kernel heap can list at once. Debug builds use 256 KiB |
 | `fs_negative_errnos` | `openat01`, `read01` | Negative errno contract: `ENOENT`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EBADF`, `EFAULT` |
