@@ -5,20 +5,19 @@
 //! entries, and `fsync` durability barriers directly onto any `S: FsOps`
 //! implementation without coupling `linux-abi` to a concrete `BlockIo` driver.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use frame_api::{EventMask, VerifiedFrame};
 use snapfs_core::{
-    CreateAttrs, DirEntryKind, FileAttr, FsError, FsOps, ObjHandle, ObjectId as SnapObjectId,
-    ObjectType, BLOCK_SIZE, MAX_DIR_NAME_LEN, MAX_PATH_LEN,
+    CreateAttrs, DirEntryKind, FileAttr, FsError, FsOps, ObjHandle, ObjectType, BLOCK_SIZE,
+    MAX_DIR_NAME_LEN, MAX_PATH_LEN,
 };
 
 use crate::console::{IoVec, IOVEC_SIZE, UIO_MAXIOV};
 use crate::errno::Errno;
 use crate::fd_table::{
-    FDTable, FdFlags, OfdId, OfdKind, OpenFileDesc, OpenFlags, O_CLOEXEC, O_CREAT, O_DIRECTORY,
-    O_EXCL, O_TRUNC,
+    FDTable, FdFlags, OfdKind, OpenFileDesc, OpenFlags, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL,
+    O_TRUNC,
 };
 use crate::task::Task;
 use crate::user_copy::{
@@ -391,7 +390,6 @@ pub struct FsContext {
     uid: u32,
     gid: u32,
     umask: u32,
-    dir_parents: BTreeMap<OfdId, SnapObjectId>,
 }
 
 impl FsContext {
@@ -404,7 +402,6 @@ impl FsContext {
             uid: 0,
             gid: 0,
             umask: 0o022,
-            dir_parents: BTreeMap::new(),
         }
     }
 
@@ -460,34 +457,6 @@ impl FsContext {
     #[inline]
     pub fn set_umask(&mut self, umask: u32) {
         self.umask = umask & 0o777;
-    }
-
-    /// Records the parent directory object ID for an open directory description (for `..` in
-    /// `getdents64`).
-    #[inline]
-    pub fn record_dir_parent(&mut self, ofd_id: OfdId, parent_id: SnapObjectId) {
-        self.dir_parents.insert(ofd_id, parent_id);
-    }
-
-    /// Returns the recorded parent directory object ID for `ofd_id`, defaulting to `root.id`.
-    #[inline]
-    pub fn dir_parent_id(&self, ofd_id: OfdId) -> SnapObjectId {
-        self.dir_parents
-            .get(&ofd_id)
-            .copied()
-            .unwrap_or(self.root.id)
-    }
-
-    /// Cleans up per-OFD state when the last file descriptor referencing `ofd_id` is closed.
-    #[inline]
-    pub fn on_ofd_closed(&mut self, ofd_id: OfdId) {
-        self.dir_parents.remove(&ofd_id);
-    }
-
-    /// Returns the number of tracked open directory parent entries.
-    #[inline]
-    pub fn tracked_dir_count(&self) -> usize {
-        self.dir_parents.len()
     }
 }
 
@@ -614,41 +583,6 @@ fn validate_file_writable(fds: &FDTable, fd: i32) -> Result<(ObjHandle, bool), E
     }
 }
 
-fn resolve_dir_parent_for_open<S: FsOps>(
-    fs: &mut S,
-    fds: &FDTable,
-    ctx: &FsContext,
-    dirfd: i32,
-    base: ObjHandle,
-    path: &[u8],
-    opened: ObjHandle,
-) -> SnapObjectId {
-    if opened.id == fs.root().id {
-        return fs.root().id;
-    }
-    let Ok(split) = split_parent_and_leaf(path) else {
-        return ctx.root().id;
-    };
-    let Some(leaf) = split.leaf else {
-        return fs.root().id;
-    };
-    if leaf == b"." {
-        if dirfd != AT_FDCWD && !path.starts_with(b"/") {
-            if let Ok(ofd_id) = fds.ofd_id(dirfd) {
-                return ctx.dir_parent_id(ofd_id);
-            }
-        }
-        return ctx.root().id;
-    }
-    if leaf == b".." {
-        return ctx.root().id;
-    }
-    match fs.lookup_path_at(base, split.parent_path) {
-        Ok(parent) => parent.handle.id,
-        Err(_) => ctx.root().id,
-    }
-}
-
 /// Handles Linux `openat(dirfd, path_va, flags, mode)` over [`FsOps`].
 ///
 /// Supports `AT_FDCWD`, open directory `dirfd`, `O_RDONLY`/`O_WRONLY`/`O_RDWR`,
@@ -712,14 +646,10 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
                     if ofd_flags.is_writable() || has_trunc {
                         return Err(Errno::EISDIR);
                     }
-                    let parent_id =
-                        resolve_dir_parent_for_open(fs, fds, ctx, dirfd, base, &path, entry.handle);
                     let fd = fds.alloc(
                         OpenFileDesc::new(OfdKind::Dir(entry.handle), ofd_flags),
                         fd_flags,
                     )?;
-                    let ofd_id = fds.ofd_id(fd)?;
-                    ctx.record_dir_parent(ofd_id, parent_id);
                     Ok(fd as u64)
                 }
                 DirEntryKind::FileData => {
@@ -1674,7 +1604,6 @@ pub fn sys_getdents64<F: VerifiedFrame, S: FsOps>(
     task: &Task,
     fds: &mut FDTable,
     fs: &mut S,
-    ctx: &FsContext,
     fd: i32,
     buf_va: u64,
     count: usize,
@@ -1684,7 +1613,6 @@ pub fn sys_getdents64<F: VerifiedFrame, S: FsOps>(
         OfdKind::Dir(h) => h,
         _ => return Err(Errno::ENOTDIR),
     };
-    let ofd_id = fds.ofd_id(fd)?;
     let mut offset = ofd.hold_offset()?;
     let start_off = offset.get();
     validate_user_range(buf_va, count)?;
@@ -1727,8 +1655,8 @@ pub fn sys_getdents64<F: VerifiedFrame, S: FsOps>(
 
     if !full && start_off <= cur_ord {
         saw_pending = true;
-        let parent_id = ctx.dir_parent_id(ofd_id).get();
-        if !try_push(&mut out, parent_id, 2, DT_DIR, b"..")? {
+        let parent = fs.parent_dir(dir_handle).map_err(Errno::from)?;
+        if !try_push(&mut out, parent.id.get(), 2, DT_DIR, b"..")? {
             full = true;
         } else {
             next_off = 2;
@@ -2086,21 +2014,6 @@ pub fn sys_truncate<F: VerifiedFrame, S: FsOps>(
     fs.truncate(entry.handle, length as u64, frame.wall_clock_ns())
         .map_err(Errno::from)?;
     Ok(0)
-}
-
-/// Handles Linux `close(fd)` while cleaning up [`FsContext`] state when the last reference to an
-/// open file description drops.
-pub fn sys_close_file(
-    fds: &mut FDTable,
-    ctx: &mut FsContext,
-    fd: i32,
-) -> Result<Option<OpenFileDesc>, Errno> {
-    let ofd_id = fds.ofd_id(fd)?;
-    let closed = fds.close(fd)?;
-    if closed.is_some() {
-        ctx.on_ofd_closed(ofd_id);
-    }
-    Ok(closed)
 }
 
 #[cfg(test)]
@@ -2604,9 +2517,9 @@ mod tests {
             Err(FsError::NotFound)
         );
 
-        sys_close_file(&mut h.fds, &mut h.ctx, fd).unwrap();
-        sys_close_file(&mut h.fds, &mut h.ctx, fd2).unwrap();
-        sys_close_file(&mut h.fds, &mut h.ctx, fd_ro).unwrap();
+        h.fds.close(fd).unwrap();
+        h.fds.close(fd2).unwrap();
+        h.fds.close(fd_ro).unwrap();
     }
 
     #[test]
@@ -3095,7 +3008,7 @@ mod tests {
                 0o644,
             )
             .unwrap() as i32;
-            sys_close_file(&mut h.fds, &mut h.ctx, f).unwrap();
+            h.fds.close(f).unwrap();
         }
         h.put_cstr(path_va, b"/sub/nested");
         sys_mkdirat(
@@ -3110,7 +3023,6 @@ mod tests {
                 &h.task,
                 &mut h.fds,
                 &mut h.fs,
-                &h.ctx,
                 dirfd,
                 buf_va,
                 23
@@ -3125,7 +3037,6 @@ mod tests {
                 &h.task,
                 &mut h.fds,
                 &mut h.fs,
-                &h.ctx,
                 dirfd,
                 unmapped,
                 128
@@ -3142,7 +3053,6 @@ mod tests {
                 &h.task,
                 &mut h.fds,
                 &mut h.fs,
-                &h.ctx,
                 dirfd,
                 buf_va,
                 48,
@@ -3184,7 +3094,6 @@ mod tests {
             &h.task,
             &mut h.fds,
             &mut h.fs,
-            &h.ctx,
             dirfd,
             buf_va,
             512,
@@ -3218,7 +3127,6 @@ mod tests {
                 &h.task,
                 &mut h.fds,
                 &mut h.fs,
-                &h.ctx,
                 filefd,
                 buf_va,
                 128
@@ -3226,14 +3134,66 @@ mod tests {
             Err(Errno::ENOTDIR)
         );
 
-        // Closing dirfd cleans up tracked parent entry on last ref drop.
-        assert_eq!(h.ctx.tracked_dir_count(), 1);
-        let dirfd_dup = h.fds.dup(dirfd).unwrap();
-        sys_close_file(&mut h.fds, &mut h.ctx, dirfd).unwrap();
-        assert_eq!(h.ctx.tracked_dir_count(), 1);
-        sys_close_file(&mut h.fds, &mut h.ctx, dirfd_dup).unwrap();
-        assert_eq!(h.ctx.tracked_dir_count(), 0);
-        sys_close_file(&mut h.fds, &mut h.ctx, filefd).unwrap();
+        h.fds.close(dirfd).unwrap();
+        h.fds.close(filefd).unwrap();
+    }
+
+    #[test]
+    fn relative_paths_go_above_the_working_directory() {
+        let mut h = Harness::new();
+        let meta = CreateAttrs::new(0o040_755, 0, 0, 1);
+        let old = h.fs.mkdir_path(b"/old", meta).unwrap();
+        let new = h.fs.mkdir_path(b"/new", meta).unwrap();
+        let cwd = h.fs.mkdir_path(b"/old/cwd", meta).unwrap();
+        h.ctx.set_cwd(cwd);
+
+        let open = |h: &mut Harness, path: &[u8], flags: u32| {
+            h.put_cstr(USER_BASE, path);
+            sys_openat(
+                &mut h.frame,
+                &h.task,
+                &mut h.fds,
+                &mut h.fs,
+                &mut h.ctx,
+                AT_FDCWD,
+                USER_BASE,
+                flags,
+                0o644,
+            )
+            .map(|fd| fd as i32)
+        };
+        open(&mut h, b"../../f", O_CREAT | O_EXCL | O_RDWR).unwrap();
+        assert!(h.fs.lookup_path(b"/f").is_ok());
+        assert_eq!(open(&mut h, b"../f", O_RDONLY), Err(Errno::ENOENT));
+        h.put_cstr(USER_BASE, b"../made");
+        sys_mkdirat(
+            &h.frame, &h.task, &h.fds, &mut h.fs, &h.ctx, AT_FDCWD, USER_BASE, 0o755,
+        )
+        .unwrap();
+        assert!(h.fs.lookup_path(b"/old/made").is_ok());
+
+        // `getdents64` reports the current parent, also after the directory moved.
+        let dirfd = open(&mut h, b".", O_RDONLY | O_DIRECTORY).unwrap();
+        let dotdot_ino = |h: &mut Harness| {
+            sys_lseek(&mut h.fds, &mut h.fs, dirfd, 0, SEEK_SET).unwrap();
+            let buf_va = USER_BASE + 512;
+            let n = sys_getdents64(
+                &mut h.frame,
+                &h.task,
+                &mut h.fds,
+                &mut h.fs,
+                dirfd,
+                buf_va,
+                512,
+            )
+            .unwrap() as usize;
+            let entries = decode_dirents(&h.get_bytes(buf_va, n));
+            assert_eq!(entries[1].name, b"..");
+            entries[1].d_ino
+        };
+        assert_eq!(dotdot_ino(&mut h), old.id.get());
+        h.fs.rename_path(b"/old/cwd", b"/new/cwd", 2).unwrap();
+        assert_eq!(dotdot_ino(&mut h), new.id.get());
     }
 
     #[test]
@@ -3350,7 +3310,7 @@ mod tests {
             0o644,
         )
         .unwrap() as i32;
-        sys_close_file(&mut h.fds, &mut h.ctx, fd_other).unwrap();
+        h.fds.close(fd_other).unwrap();
 
         assert_eq!(
             sys_renameat2(
@@ -3427,8 +3387,8 @@ mod tests {
             sys_fdatasync(&h.frame, &h.fds, &mut h.fs, 1),
             Err(Errno::EINVAL)
         );
-        sys_close_file(&mut h.fds, &mut h.ctx, fd).unwrap();
-        sys_close_file(&mut h.fds, &mut h.ctx, dirfd).unwrap();
+        h.fds.close(fd).unwrap();
+        h.fds.close(dirfd).unwrap();
     }
 
     #[test]
@@ -3512,6 +3472,10 @@ mod tests {
             name: &[u8],
         ) -> Result<snapfs_core::DirEntry, FsError> {
             self.0.borrow_mut().lookup_at(parent, name)
+        }
+
+        fn parent_dir(&mut self, dir: ObjHandle) -> Result<ObjHandle, FsError> {
+            self.0.borrow_mut().parent_dir(dir)
         }
 
         fn readlink(&mut self, handle: ObjHandle) -> Result<Vec<u8>, FsError> {
@@ -4034,16 +3998,7 @@ mod tests {
         assert_eq!(shared.borrow_mut().getattr(handle).unwrap().size, sum);
         let mut list = || {
             let mut fs = SharedFs(Rc::clone(&shared));
-            sys_getdents64(
-                &mut frame,
-                &task,
-                &mut parent,
-                &mut fs,
-                &h.ctx,
-                dir_fd,
-                a_va,
-                512,
-            )
+            sys_getdents64(&mut frame, &task, &mut parent, &mut fs, dir_fd, a_va, 512)
         };
         assert_eq!(list(), Err(Errno::EAGAIN));
         drop(held);
