@@ -13,9 +13,9 @@
 >
 > On 100% pass, `/init` prints `LX30_SUITE_OK` alongside `IT02_FIRST_BOOT_MARKER` (retained solely so `cvm-hv`'s existing `It02SerialConsoleSink` detects completion without changing `it02_runner.rs`) and exits via `exit_group(42)`. Any failure exits `1`.
 
-## Included Cases (25 Cases, 5 Categories)
+## Included Cases (26 Cases, 5 Categories)
 
-### 1. Filesystem & SnapFS (8)
+### 1. Filesystem & SnapFS (9)
 
 | Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
 |---|---|---|
@@ -26,6 +26,7 @@
 | `fs_dir_rename_unlink_rmdir` | `mkdirat01`, `renameat201`, `unlinkat01`, `rmdir01` | `mkdirat`, file creation (`write == 2`), `renameat2`, old-path `-ENOENT`, `unlinkat`, `rmdir` |
 | `fs_parent_dir_paths` | `openat01`, `chdir01`, `truncate01`, `renameat201`, `unlinkat01`, `statx01`, `execve01` | `..` that goes above the working directory or a directory fd, in each call that takes a path; past `/`; from a directory fd into `/dev` and `/proc`; after the working directory moved |
 | `fs_fsync_fdatasync` | `fsync01`, `fdatasync01` | `fsync` and `fdatasync` on regular SnapFS file |
+| `fs_truncate_unlink_large` | `ftruncate01`, `unlinkat01` | `ftruncate` to half its size and `unlinkat` of a file that has more blocks (128 MiB) than the kernel heap can list at once. Debug builds use 256 KiB |
 | `fs_negative_errnos` | `openat01`, `read01` | Negative errno contract: `ENOENT`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EBADF`, `EFAULT` |
 
 ### 2. Memory (4)

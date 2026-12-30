@@ -767,6 +767,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         }
         .map_err(AgentKernelError::SnapFs)?
         .ok_or(AgentKernelError::MissingRootVolume)?;
+        if !config.read_only {
+            fs.recover_unlinked(frame.wall_clock_ns())
+                .map_err(AgentKernelError::SnapFs)?;
+        }
 
         let fs_ctx = FsContext::from_fs(&fs);
         let root_handle = fs_ctx.root();
@@ -11528,6 +11532,47 @@ mod tests {
         let n = reopened.read(out_entry.handle, 0, &mut persisted).unwrap();
         assert_eq!(n, 24);
         assert_eq!(&persisted, b"seed-payload-from-snapfs");
+    }
+
+    #[test]
+    fn a_writable_boot_frees_files_that_a_crash_left_unlinked() {
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"x", 0);
+        for session_log_key in [None, Some([0x33; 32])] {
+            let (disk, layout) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+            let io = || MemBlockIo {
+                disk: Rc::clone(&disk),
+                num_blocks: TEST_TOTAL_BLOCKS,
+            };
+            let mount = || {
+                SnapFs::open(io(), layout, None, 16, false)
+                    .unwrap()
+                    .unwrap()
+            };
+
+            // The crash comes after the intent log has the `unlink`, before a commit.
+            let mut fs =
+                SnapFs::open_with_session_key(io(), layout, None, [0x22; 32], 16, false, 1)
+                    .unwrap()
+                    .unwrap();
+            let meta = CreateAttrs::new(0o100_644, 0, 0, 2);
+            let gone = fs.create_path(b"/gone", meta).unwrap();
+            fs.write(gone, 0, &[7; BLOCK_SIZE], 3).unwrap();
+            fs.sync(4).unwrap();
+            fs.unlink_path(b"/gone", 5).unwrap();
+            assert!(!fs.fsync(fs.root(), 6).unwrap().wrote_uberblock);
+            drop(fs);
+            assert_eq!(mount().pool().objset().unlinked_count(), 1);
+
+            let frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+            let (blk, _) = make_blk(Rc::clone(&disk), REQUIRED_BLK_FEATURES, false, false);
+            let config = AgentKernelConfig {
+                session_log_key,
+                ..test_config(TEST_LOG_BLOCKS, false)
+            };
+            let rng = DeterministicEntropySource::from_u64(7);
+            drop(AgentKernel::boot(frame, blk, config, rng).unwrap());
+            assert_eq!(mount().pool().objset().unlinked_count(), 0);
+        }
     }
 
     #[test]

@@ -14,6 +14,7 @@ EXPECTED_CASES=(
   fs_dir_rename_unlink_rmdir
   fs_parent_dir_paths
   fs_fsync_fdatasync
+  fs_truncate_unlink_large
   fs_negative_errnos
   mm_mmap_anon_demand
   mm_mmap_file_private
@@ -41,11 +42,17 @@ IT02_DEK_HEX="495430325f464958545552455f44454b9173553719fbddbf20426486a8caec0e"
 
 PROFILE="debug"
 CARGO_PROFILE_ARGS=()
+LARGE_FILE_KIB=256
+IMAGE_MIB=16
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --release)
       PROFILE="release"
       CARGO_PROFILE_ARGS=(--release)
+      # Freeing this many blocks at once needs more than the agent kernel's heap.
+      # A debug kernel would take minutes to send it with the first checkpoint.
+      LARGE_FILE_KIB=$((128 * 1024))
+      IMAGE_MIB=160
       shift
       ;;
     *)
@@ -136,6 +143,7 @@ done
 
 # 2. Package encrypted FS28 SnapFS root image via it02-fixture --init-bin/--extra-file.
 echo "==> Building LX30 encrypted FS28 SnapFS fixture"
+head -c "${LARGE_FILE_KIB}K" /dev/zero | tr '\0' 'x' > "${WORK_DIR}/large.bin"
 cargo run --locked \
   --manifest-path "${MANIFEST_PATH}" \
   -p snapfs-tools \
@@ -144,6 +152,8 @@ cargo run --locked \
   -- "${WORK_DIR}/lx30-root.img" \
   --init-bin "${WORK_DIR}/init" \
   --extra-file "/bin/echo_exit=${WORK_DIR}/echo_exit" \
+  --extra-file "/large.bin=${WORK_DIR}/large.bin" \
+  --size "${IMAGE_MIB}M" \
   --force
 
 # 3. Build bare-metal Partition 0 kernel (`p0-kernel`) using software crypto backends.

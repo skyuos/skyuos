@@ -95,7 +95,8 @@ const ROOT_DIR_ID_RANGE: Range<usize> = 16..24;
 const NEXT_OBJECT_ID_RANGE: Range<usize> = 24..32;
 const NEXT_GENERATION_RANGE: Range<usize> = 32..40;
 const OBJECT_COUNT_RANGE: Range<usize> = 40..48;
-const RESERVED0_RANGE: Range<usize> = 48..64;
+const UNLINKED_COUNT_RANGE: Range<usize> = 48..56;
+const RESERVED0_RANGE: Range<usize> = 56..64;
 const META_DNODE_RANGE: Range<usize> = 64..(64 + DNODE_LEN);
 const RESERVED1_RANGE: Range<usize> = (64 + DNODE_LEN)..OBJSET_ROOT_CHECKSUM_OFFSET;
 const CHECKSUM_RANGE: Range<usize> = OBJSET_ROOT_CHECKSUM_OFFSET..OBJSET_ROOT_LEN;
@@ -146,6 +147,9 @@ pub struct ObjSetRoot {
     pub next_generation: u64,
     /// Number of live non-meta objects (pool-local accounting counter).
     pub object_count: u64,
+    /// Number of live objects with `nlink == 0`, which no directory names any
+    /// more and which still have to be freed (pool-local accounting counter).
+    pub unlinked_count: u64,
     /// Root dnode describing the dnode array (`ObjectType::MetaDnode`).
     pub meta_dnode: Dnode,
 }
@@ -167,6 +171,7 @@ impl ObjSetRoot {
             next_object_id: 1,
             next_generation: 1,
             object_count: 0,
+            unlinked_count: 0,
             meta_dnode: Dnode {
                 obj_type: ObjectType::MetaDnode,
                 nlevels: 1,
@@ -229,6 +234,7 @@ impl ObjSetRoot {
         out[NEXT_OBJECT_ID_RANGE].copy_from_slice(&self.next_object_id.to_le_bytes());
         out[NEXT_GENERATION_RANGE].copy_from_slice(&self.next_generation.to_le_bytes());
         out[OBJECT_COUNT_RANGE].copy_from_slice(&self.object_count.to_le_bytes());
+        out[UNLINKED_COUNT_RANGE].copy_from_slice(&self.unlinked_count.to_le_bytes());
         out[RESERVED0_RANGE].fill(0);
         out[META_DNODE_RANGE].copy_from_slice(&meta_bytes);
         out[RESERVED1_RANGE].fill(0);
@@ -283,6 +289,7 @@ impl ObjSetRoot {
             next_object_id: read_u64_le(&src[NEXT_OBJECT_ID_RANGE]),
             next_generation: read_u64_le(&src[NEXT_GENERATION_RANGE]),
             object_count: read_u64_le(&src[OBJECT_COUNT_RANGE]),
+            unlinked_count: read_u64_le(&src[UNLINKED_COUNT_RANGE]),
             meta_dnode,
         };
         root.validate()?;
@@ -294,8 +301,8 @@ impl ObjSetRoot {
     ///
     /// Includes `flags`, `root_dir_id`, and `meta_dnode`'s 72-byte logical
     /// projection; excludes pool-local `next_object_id`, `next_generation`,
-    /// `object_count`, `meta_dnode.generation`, `meta_dnode.used_blocks`, and
-    /// all physical `BlkPtr` fields (§§6.1, 6.3).
+    /// `object_count`, `unlinked_count`, `meta_dnode.generation`,
+    /// `meta_dnode.used_blocks`, and all physical `BlkPtr` fields (§§6.1, 6.3).
     pub fn logical_blake3(&self) -> Result<[u8; 16], ObjSetError> {
         self.validate()?;
 
@@ -722,6 +729,7 @@ pub struct ObjSet {
     pending_next_object_id: u64,
     pending_next_generation: u64,
     pending_object_count: u64,
+    pending_unlinked_count: u64,
     pending_meta_attrs: DnodeAttrs,
 }
 
@@ -743,6 +751,7 @@ impl ObjSet {
             pending_next_object_id: root.next_object_id,
             pending_next_generation: root.next_generation,
             pending_object_count: root.object_count,
+            pending_unlinked_count: root.unlinked_count,
             pending_meta_attrs: DnodeAttrs::from_dnode(&root.meta_dnode),
             root,
             root_bp: BlkPtr::hole(),
@@ -816,6 +825,7 @@ impl ObjSet {
             pending_next_object_id: root.next_object_id,
             pending_next_generation: root.next_generation,
             pending_object_count: root.object_count,
+            pending_unlinked_count: root.unlinked_count,
             pending_meta_attrs: DnodeAttrs::from_dnode(&root.meta_dnode),
             root,
             root_bp: *root_bp,
@@ -856,6 +866,13 @@ impl ObjSet {
         self.pending_object_count
     }
 
+    /// Returns the current (possibly staged) number of live objects with
+    /// `nlink == 0`.
+    #[inline]
+    pub const fn unlinked_count(&self) -> u64 {
+        self.pending_unlinked_count
+    }
+
     /// Returns the current (possibly staged) fresh-object cursor hint.
     #[inline]
     pub const fn next_object_id(&self) -> u64 {
@@ -874,6 +891,28 @@ impl ObjSet {
         self.dirty_slots.len()
     }
 
+    /// Returns the most blocks that [`Self::flush`] allocates for the staged dnodes: the
+    /// blocks they are in, all the indirect blocks above, and the root.
+    pub fn flush_blocks(&self) -> u64 {
+        let mut dirty = 0;
+        let mut last = None;
+        for id in self.dirty_slots.keys() {
+            let block = id.get() / DNODES_PER_BLOCK as u64;
+            if last.replace(block) != Some(block) {
+                dirty += 1;
+            }
+        }
+        let mut width = self
+            .pending_next_object_id
+            .div_ceil(DNODES_PER_BLOCK as u64);
+        let mut total = 1 + dirty;
+        while width > 1 {
+            width = width.div_ceil(BLKPTRS_PER_INDIRECT as u64);
+            total += width.min(dirty);
+        }
+        total
+    }
+
     /// Returns `true` if any staged dnode or root metadata change awaits [`Self::flush`].
     #[inline]
     pub fn has_dirty(&self) -> bool {
@@ -882,6 +921,7 @@ impl ObjSet {
             || self.pending_next_object_id != self.root.next_object_id
             || self.pending_next_generation != self.root.next_generation
             || self.pending_object_count != self.root.object_count
+            || self.pending_unlinked_count != self.root.unlinked_count
             || self.pending_meta_attrs != DnodeAttrs::from_dnode(&self.root.meta_dnode)
     }
 
@@ -896,6 +936,7 @@ impl ObjSet {
         self.pending_next_object_id = self.root.next_object_id;
         self.pending_next_generation = self.root.next_generation;
         self.pending_object_count = self.root.object_count;
+        self.pending_unlinked_count = self.root.unlinked_count;
         self.pending_meta_attrs = DnodeAttrs::from_dnode(&self.root.meta_dnode);
     }
 
@@ -1169,8 +1210,51 @@ impl ObjSet {
             });
         }
 
+        match (current.nlink, dnode.nlink) {
+            (1.., 0) => self.pending_unlinked_count += 1,
+            (0, 1..) => self.forget_unlinked(),
+            _ => {}
+        }
         self.dirty_slots.insert(handle.id, dnode);
         Ok(())
+    }
+
+    /// Lowers `unlinked_count` for an object that is freed or linked again. The
+    /// count from disk is only a hint, so a wrong one must not cause an underflow.
+    fn forget_unlinked(&mut self) {
+        self.pending_unlinked_count = self.pending_unlinked_count.saturating_sub(1);
+    }
+
+    /// Returns the live objects with `nlink == 0`, reading the dnodes only while
+    /// `unlinked_count` says that some are still to be found.
+    pub(crate) fn find_unlinked<D: BlockIo>(
+        &self,
+        io: &mut D,
+        cache: &mut BlockCache,
+        layout: &PoolLayout,
+    ) -> Result<Vec<ObjHandle>, ObjSetError> {
+        let mut found = Vec::new();
+        let limit = self.pending_next_object_id.min(MAX_OBJECT_COUNT);
+        let mut block = [0u8; BLOCK_SIZE];
+        for block_idx in 0..limit.div_ceil(DNODES_PER_BLOCK as u64) {
+            if found.len() as u64 >= self.pending_unlinked_count {
+                break;
+            }
+            let mut dnodes = [Dnode::free(); DNODES_PER_BLOCK];
+            if !self.root.meta_dnode.root_bp.is_hole() {
+                let meta = &self.root.meta_dnode;
+                read_object_block(io, cache, layout, meta, block_idx, &mut block)?;
+                dnodes = decode_dnode_block(&block)?;
+            }
+            for (id, on_disk) in (block_idx * DNODES_PER_BLOCK as u64..).zip(&dnodes) {
+                let id = ObjectId::new(id);
+                let dnode = self.dirty_slots.get(&id).unwrap_or(on_disk);
+                if !dnode.is_free() && dnode.nlink == 0 {
+                    found.push(ObjHandle::new(id, dnode.generation));
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// Returns the pending monotonic `next_generation` counter.
@@ -1259,6 +1343,9 @@ impl ObjSet {
         self.dirty_slots.insert(handle.id, Dnode::free());
         self.free_ids.insert(handle.id);
         self.pending_object_count = next_count;
+        if current.nlink == 0 {
+            self.forget_unlinked();
+        }
         if self.pending_root_dir_id == handle.id {
             self.pending_root_dir_id = ObjectId::META_DNODE;
         }
@@ -1460,6 +1547,7 @@ impl ObjSet {
             next_object_id: committed_next_object_id,
             next_generation: self.pending_next_generation,
             object_count: self.pending_object_count,
+            unlinked_count: self.pending_unlinked_count,
             meta_dnode: next_meta_dnode,
         };
 
@@ -1708,6 +1796,9 @@ impl ObjSet {
         self.pending_next_object_id = next_obj_id;
         self.pending_next_generation = next_generation;
         self.pending_object_count = next_count;
+        if dnode.nlink == 0 {
+            self.pending_unlinked_count += 1;
+        }
         Ok(ObjHandle::new(id, generation))
     }
 
@@ -2067,9 +2158,20 @@ mod tests {
         let mut buf = [0xFFu8; OBJSET_ROOT_LEN];
         empty.encode(&mut buf).unwrap();
         assert_eq!(&buf[MAGIC_RANGE], &OBJSET_ROOT_MAGIC);
-        assert_eq!(&buf[RESERVED0_RANGE], &[0u8; 16]);
+        assert_eq!(&buf[UNLINKED_COUNT_RANGE], &[0u8; 8]);
+        assert_eq!(&buf[RESERVED0_RANGE], &[0u8; 8]);
         assert_eq!(&buf[RESERVED1_RANGE], &[0u8; 3744]);
         assert_eq!(ObjSetRoot::decode(&buf), Ok(empty));
+
+        // `unlinked_count` is stored but, like `object_count`, not in the digest.
+        let counted = ObjSetRoot {
+            unlinked_count: 0x0102_0304_0506_0708,
+            ..empty
+        };
+        let counted_bytes = counted.to_bytes().unwrap();
+        assert_eq!(counted_bytes[48..56], [8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(ObjSetRoot::decode(&counted_bytes), Ok(counted));
+        assert_eq!(counted.logical_blake3(), empty.logical_blake3());
 
         // Bad magic.
         let mut bad_magic = buf;
@@ -2097,7 +2199,7 @@ mod tests {
 
         // Nonzero reserved byte with recomputed checksum rejected.
         let mut bad_res = buf;
-        bad_res[48] = 0xAA;
+        bad_res[56] = 0xAA;
         let h = blake3::hash(&bad_res[..OBJSET_ROOT_CHECKSUM_OFFSET]);
         bad_res[CHECKSUM_RANGE].copy_from_slice(h.as_bytes());
         assert_eq!(
@@ -3199,6 +3301,49 @@ mod tests {
             allocated: vec![BlkPtr::hole()],
         };
         assert!(alloc::format!("{f}").contains("1 block(s)"));
+    }
+
+    #[test]
+    fn unlinked_count_follows_nlink_and_finds_objects_after_reopen() {
+        let layout = make_layout(128);
+        let mut io = MemIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(16).unwrap();
+        let mut alloc = BumpAlloc::new(&layout);
+        let mut os = ObjSet::empty();
+        let set_nlink = |os: &mut ObjSet, h, nlink, io: &mut MemIo, cache: &mut BlockCache| {
+            let mut dnode = os.get_dnode_checked(h, io, cache, &layout).unwrap();
+            dnode.nlink = nlink;
+            os.update_dnode(h, dnode, io, cache, &layout).unwrap();
+            os.unlinked_count()
+        };
+        // More than two blocks of dnodes.
+        let handles: Vec<ObjHandle> = (0..40)
+            .map(|i| {
+                let ty = ObjectType::FileData;
+                os.alloc_object(ty, 0o100_644, 0, 0, i, &mut io, &mut cache, &layout)
+                    .unwrap()
+            })
+            .collect();
+        for (h, nlink, count) in [(3, 0, 1), (3, 0, 1), (37, 0, 2), (3, 2, 1), (20, 0, 2)] {
+            let got = set_nlink(&mut os, handles[h], nlink, &mut io, &mut cache);
+            assert_eq!(got, count);
+        }
+        let found = os.find_unlinked(&mut io, &mut cache, &layout).unwrap();
+        assert_eq!(found, [handles[20], handles[37]]);
+
+        let mut ctx = CowCtx::new(&layout, Txg::new(1), false, &mut io, &mut cache, &mut alloc);
+        let commit = os.flush(&mut ctx).unwrap();
+        assert_eq!(commit.root.unlinked_count, 2);
+        let mut os = ObjSet::open(&commit.root_bp, &mut io, &mut cache, &layout).unwrap();
+        // Staged changes count as well as committed ones.
+        set_nlink(&mut os, handles[39], 0, &mut io, &mut cache);
+        let mut ctx = CowCtx::new(&layout, Txg::new(2), false, &mut io, &mut cache, &mut alloc);
+        os.free_object(handles[20], &mut ctx).unwrap();
+        assert_eq!(os.unlinked_count(), 2);
+        let found = os.find_unlinked(&mut io, &mut cache, &layout).unwrap();
+        assert_eq!(found, [handles[37], handles[39]]);
+        os.discard_dirty();
+        assert_eq!(os.unlinked_count(), 2);
     }
 
     #[test]
