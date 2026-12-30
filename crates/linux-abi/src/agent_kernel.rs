@@ -110,8 +110,9 @@ use crate::runtime_syscalls::{
     PR_SET_VMA, PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
 };
 use crate::scheduler::{
-    clock_gettime, IdleResult, Scheduler, SleepOutcome, TimeSpec, CLOCK_MONOTONIC, CLOCK_REALTIME,
-    DEFAULT_QUANTUM_NS, NSEC_PER_SEC,
+    clock_gettime, IdleResult, Scheduler, SleepOutcome, TimeSpec, CLOCK_MONOTONIC,
+    CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_THREAD_CPUTIME_ID, DEFAULT_QUANTUM_NS,
+    NSEC_PER_SEC,
 };
 use crate::signals::{
     deliver_pending_signal_with_xsave_and_hook, discard_ignored_signals, discard_timer_signals,
@@ -129,33 +130,34 @@ use crate::socket_syscalls::{
 use crate::syscall::{
     SyscallArgs, SyscallHandler, SyscallOutcome, SYS_ACCEPT, SYS_ACCEPT4, SYS_ACCESS, SYS_ALARM,
     SYS_ARCH_PRCTL, SYS_BIND, SYS_BRK, SYS_CAPGET, SYS_CHDIR, SYS_CHMOD, SYS_CHOWN,
-    SYS_CLOCK_GETTIME, SYS_CLOCK_NANOSLEEP, SYS_CLONE, SYS_CLONE3, SYS_CLOSE, SYS_CONNECT,
-    SYS_CREAT, SYS_DUP, SYS_DUP2, SYS_DUP3, SYS_EPOLL_CREATE, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL,
-    SYS_EPOLL_PWAIT, SYS_EPOLL_WAIT, SYS_EVENTFD2, SYS_EXECVE, SYS_EXIT, SYS_EXIT_GROUP,
-    SYS_FACCESSAT, SYS_FACCESSAT2, SYS_FALLOCATE, SYS_FCHDIR, SYS_FCHMOD, SYS_FCHMODAT, SYS_FCHOWN,
-    SYS_FCHOWNAT, SYS_FCNTL, SYS_FDATASYNC, SYS_FGETXATTR, SYS_FLISTXATTR, SYS_FLOCK, SYS_FORK,
-    SYS_FREMOVEXATTR, SYS_FSETXATTR, SYS_FSTAT, SYS_FSYNC, SYS_FTRUNCATE, SYS_FUTEX, SYS_GETCPU,
-    SYS_GETCWD, SYS_GETDENTS64, SYS_GETEGID, SYS_GETEUID, SYS_GETGID, SYS_GETGROUPS, SYS_GETITIMER,
-    SYS_GETPEERNAME, SYS_GETPGID, SYS_GETPGRP, SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM,
-    SYS_GETRESGID, SYS_GETRESUID, SYS_GETRLIMIT, SYS_GETRUSAGE, SYS_GETSID, SYS_GETSOCKNAME,
-    SYS_GETSOCKOPT, SYS_GETTID, SYS_GETTIMEOFDAY, SYS_GETUID, SYS_GETXATTR, SYS_INOTIFY_ADD_WATCH,
-    SYS_INOTIFY_INIT, SYS_INOTIFY_INIT1, SYS_INOTIFY_RM_WATCH, SYS_IOCTL, SYS_KILL, SYS_LCHOWN,
-    SYS_LGETXATTR, SYS_LINK, SYS_LINKAT, SYS_LISTEN, SYS_LISTXATTR, SYS_LLISTXATTR,
-    SYS_LREMOVEXATTR, SYS_LSEEK, SYS_LSETXATTR, SYS_LSTAT, SYS_MADVISE, SYS_MKDIR, SYS_MKDIRAT,
-    SYS_MMAP, SYS_MPROTECT, SYS_MSYNC, SYS_MUNMAP, SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPEN,
-    SYS_OPENAT, SYS_PAUSE, SYS_PIPE, SYS_PIPE2, SYS_POLL, SYS_PPOLL, SYS_PRCTL, SYS_PREAD64,
-    SYS_PRLIMIT64, SYS_PSELECT6, SYS_PWRITE64, SYS_READ, SYS_READLINK, SYS_READLINKAT, SYS_READV,
-    SYS_RECVFROM, SYS_RECVMSG, SYS_REMOVEXATTR, SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR,
-    SYS_RSEQ, SYS_RT_SIGACTION, SYS_RT_SIGPENDING, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN,
-    SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, SYS_SCHED_GETAFFINITY, SYS_SCHED_YIELD, SYS_SELECT,
-    SYS_SENDMSG, SYS_SENDTO, SYS_SETGID, SYS_SETGROUPS, SYS_SETITIMER, SYS_SETPGID, SYS_SETREGID,
-    SYS_SETRESGID, SYS_SETRESUID, SYS_SETREUID, SYS_SETRLIMIT, SYS_SETSID, SYS_SETSOCKOPT,
-    SYS_SETUID, SYS_SETXATTR, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SIGALTSTACK, SYS_SOCKET,
-    SYS_SOCKETPAIR, SYS_STAT, SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT, SYS_SYSINFO, SYS_TGKILL,
-    SYS_TIMERFD_CREATE, SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TIMER_CREATE,
-    SYS_TIMER_DELETE, SYS_TIMER_GETOVERRUN, SYS_TIMER_GETTIME, SYS_TIMER_SETTIME, SYS_TKILL,
-    SYS_TRUNCATE, SYS_UMASK, SYS_UNAME, SYS_UNLINK, SYS_UNLINKAT, SYS_UTIMENSAT, SYS_VFORK,
-    SYS_WAIT4, SYS_WRITE, SYS_WRITEV,
+    SYS_CLOCK_GETRES, SYS_CLOCK_GETTIME, SYS_CLOCK_NANOSLEEP, SYS_CLONE, SYS_CLONE3, SYS_CLOSE,
+    SYS_CONNECT, SYS_CREAT, SYS_DUP, SYS_DUP2, SYS_DUP3, SYS_EPOLL_CREATE, SYS_EPOLL_CREATE1,
+    SYS_EPOLL_CTL, SYS_EPOLL_PWAIT, SYS_EPOLL_WAIT, SYS_EVENTFD2, SYS_EXECVE, SYS_EXIT,
+    SYS_EXIT_GROUP, SYS_FACCESSAT, SYS_FACCESSAT2, SYS_FALLOCATE, SYS_FCHDIR, SYS_FCHMOD,
+    SYS_FCHMODAT, SYS_FCHOWN, SYS_FCHOWNAT, SYS_FCNTL, SYS_FDATASYNC, SYS_FGETXATTR,
+    SYS_FLISTXATTR, SYS_FLOCK, SYS_FORK, SYS_FREMOVEXATTR, SYS_FSETXATTR, SYS_FSTAT, SYS_FSYNC,
+    SYS_FTRUNCATE, SYS_FUTEX, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS64, SYS_GETEGID, SYS_GETEUID,
+    SYS_GETGID, SYS_GETGROUPS, SYS_GETITIMER, SYS_GETPEERNAME, SYS_GETPGID, SYS_GETPGRP,
+    SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM, SYS_GETRESGID, SYS_GETRESUID, SYS_GETRLIMIT,
+    SYS_GETRUSAGE, SYS_GETSID, SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_GETTID, SYS_GETTIMEOFDAY,
+    SYS_GETUID, SYS_GETXATTR, SYS_INOTIFY_ADD_WATCH, SYS_INOTIFY_INIT, SYS_INOTIFY_INIT1,
+    SYS_INOTIFY_RM_WATCH, SYS_IOCTL, SYS_KILL, SYS_LCHOWN, SYS_LGETXATTR, SYS_LINK, SYS_LINKAT,
+    SYS_LISTEN, SYS_LISTXATTR, SYS_LLISTXATTR, SYS_LREMOVEXATTR, SYS_LSEEK, SYS_LSETXATTR,
+    SYS_LSTAT, SYS_MADVISE, SYS_MKDIR, SYS_MKDIRAT, SYS_MMAP, SYS_MPROTECT, SYS_MSYNC, SYS_MUNMAP,
+    SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPEN, SYS_OPENAT, SYS_PAUSE, SYS_PIPE, SYS_PIPE2, SYS_POLL,
+    SYS_PPOLL, SYS_PRCTL, SYS_PREAD64, SYS_PRLIMIT64, SYS_PSELECT6, SYS_PWRITE64, SYS_READ,
+    SYS_READLINK, SYS_READLINKAT, SYS_READV, SYS_RECVFROM, SYS_RECVMSG, SYS_REMOVEXATTR,
+    SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ, SYS_RT_SIGACTION,
+    SYS_RT_SIGPENDING, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_RT_SIGSUSPEND,
+    SYS_RT_SIGTIMEDWAIT, SYS_SCHED_GETAFFINITY, SYS_SCHED_YIELD, SYS_SELECT, SYS_SENDMSG,
+    SYS_SENDTO, SYS_SETGID, SYS_SETGROUPS, SYS_SETITIMER, SYS_SETPGID, SYS_SETREGID, SYS_SETRESGID,
+    SYS_SETRESUID, SYS_SETREUID, SYS_SETRLIMIT, SYS_SETSID, SYS_SETSOCKOPT, SYS_SETUID,
+    SYS_SETXATTR, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SIGALTSTACK, SYS_SOCKET, SYS_SOCKETPAIR,
+    SYS_STAT, SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT, SYS_SYSINFO, SYS_TGKILL, SYS_TIMERFD_CREATE,
+    SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TIMER_CREATE, SYS_TIMER_DELETE,
+    SYS_TIMER_GETOVERRUN, SYS_TIMER_GETTIME, SYS_TIMER_SETTIME, SYS_TKILL, SYS_TRUNCATE, SYS_UMASK,
+    SYS_UNAME, SYS_UNLINK, SYS_UNLINKAT, SYS_UTIMENSAT, SYS_VFORK, SYS_WAIT4, SYS_WRITE,
+    SYS_WRITEV,
 };
 use crate::task::{Task, TaskId, TaskState};
 use crate::timerfd::{ITimerSpec, TimerFdTable, ITIMERSPEC_SIZE};
@@ -6162,6 +6164,51 @@ struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
 }
 
 impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
+    /// Returns the time that the threads of a process have run, also those that have ended.
+    fn process_cpu_ns(&self, tgid: TaskId) -> u64 {
+        let ended = self.tg_rusage.get(&tgid);
+        let ended_ns = ended.map_or(0, |usage| usage.exited_threads_cpu_ns);
+        let group = self.procs.thread_group(tgid);
+        let threads = group.into_iter().flat_map(|group| &group.threads);
+        threads.fold(ended_ns, |sum, &tid| {
+            sum.saturating_add(self.thread_cpu_ns(tid))
+        })
+    }
+
+    fn thread_cpu_ns(&self, tid: TaskId) -> u64 {
+        self.task_runtime.get(&tid).map_or(0, |rt| rt.user_cpu_ns)
+    }
+
+    /// Reads any clock, also those that measure how long a process or a thread has run.
+    fn read_clock<F: VerifiedFrame>(
+        &self,
+        frame: &F,
+        task: &Task,
+        clock_id: i32,
+    ) -> Result<TimeSpec, Errno> {
+        let (is_thread, id) = match clock_id {
+            CLOCK_PROCESS_CPUTIME_ID => (false, 0),
+            CLOCK_THREAD_CPUTIME_ID => (true, 0),
+            // `clock_getcpuclockid` and `pthread_getcpuclockid` make such a number of an ID.
+            ..0 if clock_id & 3 != 3 => (clock_id & 4 != 0, !(clock_id >> 3)),
+            _ => return clock_gettime(frame, clock_id),
+        };
+        let own = if is_thread { task.tid } else { task.tgid };
+        let id = match id {
+            0 => own,
+            _ => TaskId::new(id as u32).ok_or(Errno::EINVAL)?,
+        };
+        let tgid = if is_thread { task.tgid } else { id };
+        let group = self.procs.thread_group(tgid).ok_or(Errno::EINVAL)?;
+        Ok(TimeSpec::from_ns(if !is_thread {
+            self.process_cpu_ns(id)
+        } else if group.threads.contains(&id) {
+            self.thread_cpu_ns(id)
+        } else {
+            return Err(Errno::EINVAL);
+        }))
+    }
+
     fn ensure_writable<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
@@ -11206,9 +11253,18 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 Ok(SyscallOutcome::Return(0))
             }
             SYS_CLOCK_GETTIME => {
-                let ts = clock_gettime(frame, args.args[0] as i32)?;
+                let ts = self.read_clock(frame, task, args.args[0] as i32)?;
                 self.ensure_writable(frame, as_id, asid, args.args[1], 16)?;
                 copy_to_user_chunked(frame, asid, args.args[1], &ts.to_le_bytes(), |_, _| Ok(()))?;
+                Ok(SyscallOutcome::Return(0))
+            }
+            SYS_CLOCK_GETRES => {
+                self.read_clock(frame, task, args.args[0] as i32)?;
+                if args.args[1] != 0 {
+                    let ts = TimeSpec::from_ns(1).to_le_bytes();
+                    self.ensure_writable(frame, as_id, asid, args.args[1], ts.len())?;
+                    copy_to_user_chunked(frame, asid, args.args[1], &ts, |_, _| Ok(()))?;
+                }
                 Ok(SyscallOutcome::Return(0))
             }
             SYS_GETTIMEOFDAY => {
@@ -12313,20 +12369,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             SYS_GETRUSAGE => {
                 let who = args.args[0] as i32;
                 let usage_va = args.args[1];
-                let thread_ns = self.task_runtime.get(&tid).map_or(0, |rt| rt.user_cpu_ns);
+                let thread_ns = self.thread_cpu_ns(tid);
                 let grp_ru = self.tg_rusage.get(&task.tgid).copied().unwrap_or_default();
-                let exited_ns = grp_ru.exited_threads_cpu_ns;
-                let self_ns: u64 = self
-                    .procs
-                    .thread_group(task.tgid)
-                    .map(|g| {
-                        g.threads.iter().fold(exited_ns, |acc, t| {
-                            acc.saturating_add(
-                                self.task_runtime.get(t).map_or(0, |rt| rt.user_cpu_ns),
-                            )
-                        })
-                    })
-                    .unwrap_or_else(|| exited_ns.saturating_add(thread_ns));
+                let self_ns = self.process_cpu_ns(task.tgid);
                 let children_ns = grp_ru.reaped_children_cpu_ns;
                 let ret = sys_getrusage(
                     frame,
@@ -23311,6 +23356,45 @@ mod tests {
         let rest = [reader, map[0], LEN - first, 0x100];
         assert_eq!(c.call(child, SYS_RECVFROM, rest), Ok(LEN - first));
         assert_eq!(c.finish(1), Some(Ok(LEN)));
+    }
+
+    #[test]
+    fn clocks_measure_processes_and_threads() {
+        let mut c = Crowd::boot();
+        let child = c.fork(1);
+        for (pid, ns) in [(1, 7_000_000_003), (child, 5)] {
+            let tid = TaskId::new(pid).unwrap();
+            c.kernel.task_runtime.get_mut(&tid).unwrap().user_cpu_ns = ns;
+        }
+        let mut read = |nr, pid: u32, clock: i32| {
+            let args = [clock as u64, TEST_SCRATCH_VA, 0, 0];
+            let result = c.call(pid, nr, args);
+            result.map(|_| TimeSpec::from_le_bytes(c.load(pid)).to_ns().unwrap())
+        };
+        // As `clock_getcpuclockid` and `pthread_getcpuclockid` make them.
+        let of_process = |pid: u32| (!(pid as i32) << 3) | 2;
+        let of_thread = |tid: u32| of_process(tid) | 4;
+        let invalid = Err(Errno::EINVAL as i64);
+        for (pid, clock, ns) in [
+            (1, CLOCK_PROCESS_CPUTIME_ID, Ok(7_000_000_003)),
+            (1, CLOCK_THREAD_CPUTIME_ID, Ok(7_000_000_003)),
+            (1, of_process(0), Ok(7_000_000_003)),
+            (1, of_thread(1), Ok(7_000_000_003)),
+            (1, of_process(child), Ok(5)),
+            (1, of_thread(child), invalid),
+            (child, of_thread(child), Ok(5)),
+            (1, of_process(99), invalid),
+            (1, 3 - 8, invalid),
+            (1, 99, invalid),
+        ] {
+            assert_eq!(read(SYS_CLOCK_GETTIME, pid, clock), ns, "clock {clock}");
+            assert_eq!(read(SYS_CLOCK_GETRES, pid, clock), ns.map(|_| 1));
+        }
+        for clock in [CLOCK_REALTIME, CLOCK_MONOTONIC] {
+            assert_eq!(read(SYS_CLOCK_GETRES, 1, clock), Ok(1));
+        }
+        let args = [CLOCK_MONOTONIC as u64, 0, 0, 0];
+        assert_eq!(c.call(1, SYS_CLOCK_GETRES, args), Ok(0));
     }
 
     #[test]

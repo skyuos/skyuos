@@ -143,6 +143,7 @@ pub const SYS_TIMER_GETTIME: u64 = 224;
 pub const SYS_TIMER_GETOVERRUN: u64 = 225;
 pub const SYS_TIMER_DELETE: u64 = 226;
 pub const SYS_CLOCK_GETTIME: u64 = 228;
+pub const SYS_CLOCK_GETRES: u64 = 229;
 pub const SYS_CLOCK_NANOSLEEP: u64 = 230;
 pub const SYS_EXIT_GROUP: u64 = 231;
 pub const SYS_EPOLL_WAIT: u64 = 232;

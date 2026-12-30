@@ -109,6 +109,7 @@ typedef i64 ssize_t;
 #define SYS_TIMER_GETOVERRUN 225
 #define SYS_TIMER_DELETE   226
 #define SYS_CLOCK_GETTIME  228
+#define SYS_CLOCK_GETRES   229
 #define SYS_EXIT_GROUP     231
 #define SYS_EPOLL_WAIT     232
 #define SYS_EPOLL_CTL      233
@@ -270,6 +271,7 @@ typedef i64 ssize_t;
 
 #define CLOCK_REALTIME  0
 #define CLOCK_MONOTONIC 1
+#define CLOCK_PROCESS_CPUTIME_ID 2
 #define RLIMIT_NOFILE   7
 #define STATX_BASIC_STATS 0x7ffu
 
@@ -2899,6 +2901,18 @@ static int case_misc_clock_getrandom(void) {
     }
     if (sc2(SYS_CLOCK_GETTIME, CLOCK_REALTIME, (long)&rt) != 0) return fail("CLOCK_REALTIME");
     if (rt.tv_nsec < 0 || rt.tv_nsec >= 1000000000L) return fail_val("CLOCK_REALTIME tv_nsec", rt.tv_nsec);
+
+    /* Python's asyncio asks for the resolution before it does anything else. */
+    struct timespec res = {-1, -1}, c1, c2;
+    long r = sc2(SYS_CLOCK_GETRES, CLOCK_MONOTONIC, (long)&res);
+    if (r != 0 || res.tv_sec != 0 || res.tv_nsec <= 0) return fail_val("clock_getres", r);
+    r = sc2(SYS_CLOCK_GETRES, 99, (long)&res);
+    if (r != -EINVAL) return fail_val("clock_getres of no clock", r);
+    r = sc2(SYS_CLOCK_GETTIME, CLOCK_PROCESS_CPUTIME_ID, (long)&c1);
+    if (r != 0) return fail_val("CLOCK_PROCESS_CPUTIME_ID", r);
+    for (volatile int i = 0; i < 1000000; i++) {}
+    r = sc2(SYS_CLOCK_GETTIME, CLOCK_PROCESS_CPUTIME_ID, (long)&c2);
+    if (r != 0 || (c2.tv_sec == c1.tv_sec && c2.tv_nsec <= c1.tv_nsec)) return fail("no CPU time for a loop");
 
     u8 rbuf[32];
     memset(rbuf, 0, sizeof(rbuf));

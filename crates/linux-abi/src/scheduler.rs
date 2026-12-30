@@ -21,6 +21,12 @@ pub const CLOCK_REALTIME: i32 = 0;
 /// Linux `CLOCK_MONOTONIC` identifier (`1`).
 pub const CLOCK_MONOTONIC: i32 = 1;
 
+/// Linux `CLOCK_PROCESS_CPUTIME_ID` identifier (`2`).
+pub const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+
+/// Linux `CLOCK_THREAD_CPUTIME_ID` identifier (`3`).
+pub const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+
 /// Linux `CLOCK_MONOTONIC_RAW` identifier (`4`).
 pub const CLOCK_MONOTONIC_RAW: i32 = 4;
 
