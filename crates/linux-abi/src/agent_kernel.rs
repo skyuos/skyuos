@@ -4,6 +4,7 @@
 //! Strictly `#![no_std]` (`extern crate alloc`) and `#![forbid(unsafe_code)]`.
 //! Bare-metal entry glue lives in `crates/ostd-hv/src/bin/agent-kernel.rs`.
 
+mod message_batches;
 mod unix_calls;
 
 use alloc::boxed::Box;
@@ -146,18 +147,18 @@ use crate::syscall::{
     SYS_LSTAT, SYS_MADVISE, SYS_MKDIR, SYS_MKDIRAT, SYS_MMAP, SYS_MPROTECT, SYS_MSYNC, SYS_MUNMAP,
     SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPEN, SYS_OPENAT, SYS_PAUSE, SYS_PIPE, SYS_PIPE2, SYS_POLL,
     SYS_PPOLL, SYS_PRCTL, SYS_PREAD64, SYS_PRLIMIT64, SYS_PSELECT6, SYS_PWRITE64, SYS_READ,
-    SYS_READLINK, SYS_READLINKAT, SYS_READV, SYS_RECVFROM, SYS_RECVMSG, SYS_REMOVEXATTR,
-    SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ, SYS_RT_SIGACTION,
-    SYS_RT_SIGPENDING, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_RT_SIGSUSPEND,
-    SYS_RT_SIGTIMEDWAIT, SYS_SCHED_GETAFFINITY, SYS_SCHED_YIELD, SYS_SELECT, SYS_SENDMSG,
-    SYS_SENDTO, SYS_SETGID, SYS_SETGROUPS, SYS_SETITIMER, SYS_SETPGID, SYS_SETREGID, SYS_SETRESGID,
-    SYS_SETRESUID, SYS_SETREUID, SYS_SETRLIMIT, SYS_SETSID, SYS_SETSOCKOPT, SYS_SETUID,
-    SYS_SETXATTR, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SIGALTSTACK, SYS_SOCKET, SYS_SOCKETPAIR,
-    SYS_STAT, SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT, SYS_SYSINFO, SYS_TGKILL, SYS_TIMERFD_CREATE,
-    SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TIMER_CREATE, SYS_TIMER_DELETE,
-    SYS_TIMER_GETOVERRUN, SYS_TIMER_GETTIME, SYS_TIMER_SETTIME, SYS_TKILL, SYS_TRUNCATE, SYS_UMASK,
-    SYS_UNAME, SYS_UNLINK, SYS_UNLINKAT, SYS_UTIMENSAT, SYS_VFORK, SYS_WAIT4, SYS_WRITE,
-    SYS_WRITEV,
+    SYS_READLINK, SYS_READLINKAT, SYS_READV, SYS_RECVFROM, SYS_RECVMMSG, SYS_RECVMSG,
+    SYS_REMOVEXATTR, SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ,
+    SYS_RT_SIGACTION, SYS_RT_SIGPENDING, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_RT_SIGSUSPEND,
+    SYS_RT_SIGTIMEDWAIT, SYS_SCHED_GETAFFINITY, SYS_SCHED_YIELD, SYS_SELECT, SYS_SENDMMSG,
+    SYS_SENDMSG, SYS_SENDTO, SYS_SETGID, SYS_SETGROUPS, SYS_SETITIMER, SYS_SETPGID, SYS_SETREGID,
+    SYS_SETRESGID, SYS_SETRESUID, SYS_SETREUID, SYS_SETRLIMIT, SYS_SETSID, SYS_SETSOCKOPT,
+    SYS_SETUID, SYS_SETXATTR, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SIGALTSTACK, SYS_SOCKET,
+    SYS_SOCKETPAIR, SYS_STAT, SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT, SYS_SYSINFO, SYS_TGKILL,
+    SYS_TIMERFD_CREATE, SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TIMER_CREATE,
+    SYS_TIMER_DELETE, SYS_TIMER_GETOVERRUN, SYS_TIMER_GETTIME, SYS_TIMER_SETTIME, SYS_TKILL,
+    SYS_TRUNCATE, SYS_UMASK, SYS_UNAME, SYS_UNLINK, SYS_UNLINKAT, SYS_UTIMENSAT, SYS_VFORK,
+    SYS_WAIT4, SYS_WRITE, SYS_WRITEV,
 };
 use crate::task::{Task, TaskId, TaskState};
 use crate::timerfd::{ITimerSpec, TimerFdTable, ITIMERSPEC_SIZE};
@@ -774,8 +775,8 @@ struct TerminalIo {
 fn restarts_after_handler(nr: u64, regs: &UserRegs) -> bool {
     match nr {
         SYS_READ | SYS_READV | SYS_WRITE | SYS_WRITEV | SYS_WAIT4 | SYS_ACCEPT | SYS_ACCEPT4
-        | SYS_SENDTO | SYS_RECVFROM | SYS_SENDMSG | SYS_RECVMSG | SYS_FCNTL | SYS_FLOCK
-        | SYS_IOCTL => true,
+        | SYS_SENDTO | SYS_RECVFROM | SYS_SENDMSG | SYS_RECVMSG | SYS_SENDMMSG | SYS_RECVMMSG
+        | SYS_FCNTL | SYS_FLOCK | SYS_IOCTL => true,
         SYS_FUTEX => regs.r10 == 0 && restarts_without_handler(nr, regs),
         _ => false,
     }
@@ -1805,7 +1806,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 self.collect_and_flush_snap_revokes(0);
                 match resume_res {
                     Ok(Some(ret)) => {
-                        task.regs.rax = ret;
+                        task.regs.rax = match self.finish_message(&task, ret) {
+                            Ok(ret) => ret,
+                            Err(errno) => errno.to_linux_ret(),
+                        };
                         if let Some(rec) = self.procs.process_mut(tid) {
                             rec.task = task.clone();
                         }
@@ -3696,7 +3700,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
     fn signal_broken_pipe(&mut self, task: &Task, nr: u64) {
         let flags = match nr {
             SYS_WRITE | SYS_WRITEV => 0,
-            SYS_SENDTO => task.regs.r10 as u32,
+            SYS_SENDTO | SYS_SENDMMSG => task.regs.r10 as u32,
             SYS_SENDMSG => task.regs.rdx as u32,
             _ => return,
         };
@@ -10117,8 +10121,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 if msg_va == 0 {
                     return Err(Errno::EFAULT);
                 }
-                let mut raw_msg = [0u8; MSGHDR_SIZE];
-                copy_from_user_chunked(frame, asid, msg_va, &mut raw_msg, |_, _| Ok(()))?;
+                let raw_msg = self.read_user(frame, as_id, asid, msg_va)?;
                 let hdr = MsgHdr::from_le_bytes(raw_msg);
                 validate_msg_control(frame, asid, hdr.msg_control, hdr.msg_controllen)?;
                 let dest = if hdr.msg_name != 0 {
@@ -10131,6 +10134,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 } else {
                     None
                 };
+                let iovs_len = (hdr.msg_iovlen as usize).min(MAX_MSG_IOV) * 16;
+                self.ensure_readable(frame, as_id, asid, hdr.msg_iov, iovs_len)?;
                 let iovs = read_msg_iovecs(frame, asid, hdr.msg_iov, hdr.msg_iovlen)?;
                 let mut payload = Vec::new();
                 for iov in &iovs {
@@ -10144,6 +10149,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     if l == 0 {
                         continue;
                     }
+                    self.ensure_readable(frame, as_id, asid, iov.iov_base, l)?;
                     let start = payload.len();
                     payload.resize(start + l, 0);
                     copy_from_user_chunked(
@@ -10208,6 +10214,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         self.ensure_writable(frame, as_id, asid, hdr.msg_name, name_cap)?;
                     }
                 }
+                let iovs_len = (hdr.msg_iovlen as usize).min(MAX_MSG_IOV) * 16;
+                self.ensure_readable(frame, as_id, asid, hdr.msg_iov, iovs_len)?;
                 let iovs = read_msg_iovecs(frame, asid, hdr.msg_iov, hdr.msg_iovlen)?;
                 // P2-9: Cap faulted/validated iovec bytes at MAX_SOCKET_IO_BYTES.
                 let mut total_cap = 0usize;
@@ -10292,6 +10300,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     }
                 }
             }
+            SYS_SENDMMSG | SYS_RECVMMSG => self.transfer_messages(frame, task, args),
             SYS_SHUTDOWN => {
                 let fd = args.args[0] as i32;
                 let how = args.args[1] as i32;
@@ -10351,6 +10360,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     if optval_va == 0 {
                         return Err(Errno::EFAULT);
                     }
+                    self.ensure_readable(frame, as_id, asid, optval_va, raw.len())?;
                     copy_from_user_chunked(frame, asid, optval_va, &mut raw, |_, _| Ok(()))?;
                 }
                 let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
@@ -22370,6 +22380,65 @@ mod tests {
             [ends[0], ends[4]].map(u64::from)
         }
 
+        /// Returns two UDP sockets. The first one is connected to the second one.
+        fn udp_pair(&mut self, pid: u32) -> [u64; 2] {
+            let args = [2, SOCK_DGRAM as u64, 0, 0];
+            let ends = [0; 2].map(|_| self.call(pid, SYS_SOCKET, args).unwrap());
+            // An address of 127.0.0.1 after the length of it.
+            let raw = [
+                &16u64.to_le_bytes()[..],
+                &[2, 0, 0, 0, 127, 0, 0, 1],
+                &[0; 8],
+            ]
+            .concat();
+            let len = self.store(pid, &raw);
+            assert_eq!(self.call(pid, SYS_BIND, [ends[1], len + 8, 16, 0]), Ok(0));
+            let args = [ends[1], len + 8, len, 0];
+            assert_eq!(self.call(pid, SYS_GETSOCKNAME, args), Ok(0));
+            assert_eq!(
+                self.call(pid, SYS_CONNECT, [ends[0], len + 8, 16, 0]),
+                Ok(0)
+            );
+            ends
+        }
+
+        /// Stores four `struct mmsghdr`, each with a buffer of up to 128 bytes. The first ones have
+        /// the lengths and the contents of `messages`.
+        fn store_batch(&mut self, pid: u32, messages: &[&[u8]]) -> u64 {
+            let mut raw = std::vec![0; 1024];
+            let word = |raw: &mut Vec<u8>, at: usize, value: u64| {
+                raw[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            };
+            for (i, data) in messages.iter().enumerate() {
+                word(&mut raw, i * 64 + 16, TEST_SCRATCH_VA + 256 + i as u64 * 16);
+                word(&mut raw, i * 64 + 24, 1);
+                word(
+                    &mut raw,
+                    256 + i * 16,
+                    TEST_SCRATCH_VA + 512 + i as u64 * 128,
+                );
+                word(&mut raw, 256 + i * 16 + 8, data.len() as u64);
+                raw[512 + i * 128..][..data.len()].copy_from_slice(data);
+            }
+            for i in 0..4 {
+                raw[i * 64 + 56] = 77;
+            }
+            self.store(pid, &raw)
+        }
+
+        /// Gives a message that `store_batch` has stored a buffer that is not there.
+        fn break_message(&mut self, pid: u32, index: usize) {
+            let mut raw: [u8; 1024] = self.load(pid);
+            raw[256 + index * 16..][..8].copy_from_slice(&16u64.to_le_bytes());
+            self.store(pid, &raw);
+        }
+
+        /// Returns the lengths that a call has noted in the messages.
+        fn batch_lens(&mut self, pid: u32) -> [u8; 4] {
+            let raw: [u8; 256] = self.load(pid);
+            [56, 120, 184, 248].map(|at| raw[at])
+        }
+
         /// Returns a pipe: the end for reading and the one for writing.
         fn pipe(&mut self, pid: u32) -> [u64; 2] {
             assert_eq!(self.call(pid, SYS_PIPE, [TEST_SCRATCH_VA, 0, 0, 0]), Ok(0));
@@ -23356,6 +23425,84 @@ mod tests {
         let rest = [reader, map[0], LEN - first, 0x100];
         assert_eq!(c.call(child, SYS_RECVFROM, rest), Ok(LEN - first));
         assert_eq!(c.finish(1), Some(Ok(LEN)));
+    }
+
+    #[test]
+    fn several_messages_go_in_one_call() {
+        let mut c = Crowd::boot();
+        let again = Err(Errno::EAGAIN as i64);
+        let dont_wait = u64::from(crate::socket_syscalls::MSG_DONTWAIT);
+        for (family, kind) in [(1, SOCK_DGRAM), (1, SOCK_SEQPACKET), (2, SOCK_DGRAM)] {
+            let [a, b] = if family == 1 {
+                c.socket_pair(1, kind)
+            } else {
+                c.udp_pair(1)
+            };
+            let va = c.store_batch(1, &[b"one", b"", b"three"]);
+            assert_eq!(c.call(1, SYS_SENDMMSG, [a, va, 3, 0]), Ok(3));
+            assert_eq!(c.batch_lens(1), [3, 0, 5, 77]);
+            assert_eq!(c.call(1, SYS_SENDMMSG, [a, va, 0, 0]), Ok(0));
+            let va = c.store_batch(1, &[&[0; 4][..]; 4]);
+            assert_eq!(c.call(1, SYS_RECVMMSG, [b, va, 4, dont_wait]), Ok(3));
+            assert_eq!(c.batch_lens(1), [3, 0, 4, 77]);
+            assert_eq!(c.call(1, SYS_RECVMMSG, [b, va, 4, dont_wait]), again);
+
+            // A call that has to wait returns with the first message.
+            let child = c.fork(1);
+            let va = c.store_batch(child, &[&[0; 4][..]; 4]);
+            c.start(child, SYS_RECVMMSG, [b, va, 4, 0]);
+            assert_eq!(c.finish(child), None);
+            assert_eq!(c.write(1, a, b"xy"), Ok(2));
+            assert_eq!(c.finish(child), Some(Ok(1)));
+            assert_eq!(c.batch_lens(child), [2, 77, 77, 77]);
+            // It starts over after a handler.
+            c.handle(child, &[SIGUSR1]);
+            c.store_batch(child, &[&[0; 4][..]; 4]);
+            c.start(child, SYS_RECVMMSG, [b, va, 4, 0]);
+            let sent = c.call(1, SYS_KILL, [child.into(), SIGUSR1.into(), 0, 0]);
+            assert_eq!((sent, c.finish(child)), (Ok(0), None));
+            assert_eq!(c.handled(child), [u64::from(SIGUSR1)]);
+            assert_eq!(c.write(1, a, b"z"), Ok(1));
+            assert_eq!(c.finish(child), Some(Ok(1)));
+            assert_eq!(c.batch_lens(child)[0], 1);
+
+            // Only an error of the first message is one of the call.
+            let va = c.store_batch(1, &[b"ok", b"bad", b"never"]);
+            c.break_message(1, 1);
+            assert_eq!(c.call(1, SYS_SENDMMSG, [a, va, 3, 0]), Ok(1));
+            let fault = Err(Errno::EFAULT as i64);
+            let second = va + crate::socket_syscalls::MMSGHDR_SIZE as u64;
+            assert_eq!(c.call(1, SYS_SENDMMSG, [a, second, 2, 0]), fault);
+        }
+
+        // It stops at a message that doesn't fit.
+        let [a, b] = c.socket_pair(1, SOCK_STREAM);
+        c.set_option(1, a, 7, &4608u32.to_le_bytes());
+        let va = c.store_batch(1, &[&[1; 100][..]; 4]);
+        let mut calls = (0..1_000).map(|_| c.call(1, SYS_SENDMMSG, [a, va, 4, dont_wait]));
+        let last = calls.find(|&sent| sent != Ok(4)).unwrap();
+        drop(calls);
+        let lens = c.batch_lens(1);
+        let sent = last.map_or(0, |sent| sent as usize);
+        assert!(sent < 4 && lens[..sent].iter().rev().skip(1).all(|&len| len == 100));
+
+        // The flags of the call reach the messages.
+        c.handle(1, &[SIGPIPE]);
+        c.close(1, b);
+        c.store_batch(1, &[b"x"]);
+        let epipe = Err(Errno::EPIPE as i64);
+        let quiet = u64::from(MSG_NOSIGNAL);
+        assert_eq!(c.call(1, SYS_SENDMMSG, [a, va, 1, quiet]), epipe);
+        assert!(c.handled(1).is_empty());
+        assert_eq!(c.call(1, SYS_SENDMMSG, [a, va, 1, 0]), epipe);
+        assert_eq!(c.handled(1), [u64::from(SIGPIPE)]);
+
+        let [reader, _] = c.pipe(1);
+        for (fd, err) in [(99, Errno::EBADF), (reader, Errno::ENOTSOCK)] {
+            for nr in [SYS_SENDMMSG, SYS_RECVMMSG] {
+                assert_eq!(c.call(1, nr, [fd, va, 0, 0]), Err(err as i64));
+            }
+        }
     }
 
     #[test]

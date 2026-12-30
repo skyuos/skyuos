@@ -1890,37 +1890,21 @@ fn lx31b_fable_dgram_caps_tcp_dup_bind_nofollow_dotdot_root_fault_ptrs_and_share
         peek: false,
         trunc: false,
     };
-    for _ in 0..LOCAL_MAX_DGRAMS {
+    // Linux drops what a full receiver has no room for, and the sender doesn't get to know.
+    let to = Some(SocketAddrV4::new([127, 0, 0, 1], 7001));
+    let mut dummy = [0u8; 4];
+    for _ in 0..2 {
+        for _ in 0..LOCAL_MAX_DGRAMS + 3 {
+            assert_eq!(ls.sendto(tx, b"", no_send, to), Ok(0));
+        }
+        for _ in 0..LOCAL_MAX_DGRAMS {
+            assert!(ls.recvfrom(rx, &mut dummy, no_recv).is_ok());
+        }
         assert_eq!(
-            ls.sendto(
-                tx,
-                b"",
-                no_send,
-                Some(SocketAddrV4::new([127, 0, 0, 1], 7001))
-            ),
-            Ok(0)
+            ls.recvfrom(rx, &mut dummy, no_recv).map(|(len, _)| len),
+            Err(SocketError::WouldBlock)
         );
     }
-    assert_eq!(
-        ls.sendto(
-            tx,
-            b"",
-            no_send,
-            Some(SocketAddrV4::new([127, 0, 0, 1], 7001))
-        ),
-        Err(SocketError::WouldBlock)
-    );
-    let mut dummy = [0u8; 4];
-    assert!(ls.recvfrom(rx, &mut dummy, no_recv).is_ok());
-    assert_eq!(
-        ls.sendto(
-            tx,
-            b"",
-            no_send,
-            Some(SocketAddrV4::new([127, 0, 0, 1], 7001))
-        ),
-        Ok(0)
-    );
     let _ = ls.close(rx);
     let _ = ls.close(tx);
 

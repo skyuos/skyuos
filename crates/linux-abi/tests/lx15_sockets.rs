@@ -591,6 +591,13 @@ fn tcp_nonblocking_connect_epoll_data_and_shutdown_end_to_end() {
             .unwrap(),
         42u32.to_le_bytes().to_vec()
     );
+    // It may also be a byte, and -1 is the default.
+    for (raw, ttl) in [(&[9][..], 9u32), (&[0xff; 4], 64)] {
+        let set = server.sys_setsockopt(&s_fds, acc_fd, IPPROTO_IP, IP_TTL, raw);
+        assert_eq!(set, Ok(()));
+        let kept = server.sys_getsockopt(&s_fds, acc_fd, IPPROTO_IP, IP_TTL);
+        assert_eq!(kept, Ok(ttl.to_le_bytes().to_vec()));
+    }
     assert_eq!(
         server
             .sys_getsockopt(&s_fds, acc_fd, SOL_SOCKET, SO_RCVBUF)

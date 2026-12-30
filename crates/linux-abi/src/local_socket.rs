@@ -11,10 +11,11 @@ use alloc::vec::Vec;
 
 use net_core::{
     PollOutcome, RecvFlags, SendFlags, ShutdownHow, SocketAddrV4, SocketError, SocketHandleId,
-    SocketOps, SocketOption, SocketOptionValue, SocketReadiness, SOCK_DGRAM, SOCK_STREAM,
+    SocketOps, SocketOption, SocketOptionValue, SocketReadiness, DEFAULT_MTU_DISCOVER, SOCK_DGRAM,
+    SOCK_STREAM,
 };
 
-use crate::socket_syscalls::SocketPollOps;
+use crate::socket_syscalls::{SocketPollOps, DEFAULT_IP_TTL};
 
 /// Local IPv4 loopback address (`127.0.0.1`).
 pub const LOOPBACK_IP: [u8; 4] = [127, 0, 0, 1];
@@ -352,7 +353,8 @@ struct LocalSock {
     ip_ttl: u32,
     rcvbuf: i32,
     sndbuf: i32,
-    so_error: i32,
+    /// Error that the next call on the socket returns, as `SO_ERROR` does.
+    so_error: Option<SocketError>,
     linger_onoff: bool,
     linger_secs: u32,
     set_options: Vec<(SocketOption, SocketOptionValue)>,
@@ -381,13 +383,23 @@ impl LocalSock {
             broadcast: false,
             tcp_nodelay: false,
             tcp_keep_idle: 7200,
-            ip_ttl: 64,
+            ip_ttl: DEFAULT_IP_TTL,
             rcvbuf: LOCAL_BUF_CAP as i32,
             sndbuf: LOCAL_BUF_CAP as i32,
-            so_error: 0,
+            so_error: None,
             linger_onoff: false,
             linger_secs: 0,
             set_options: Vec::new(),
+        }
+    }
+
+    /// Returns the value of an option that is only kept.
+    fn kept(&self, option: SocketOption) -> i32 {
+        let mut options = self.set_options.iter();
+        match options.find(|(o, _)| *o == option) {
+            Some((_, SocketOptionValue::Int(value))) => *value,
+            _ if option == SocketOption::IpMtuDiscover => DEFAULT_MTU_DISCOVER,
+            _ => 0,
         }
     }
 
@@ -1012,15 +1024,17 @@ impl LocalSocketState {
                     a
                 }
             };
-            let target_h = *self
-                .udp_bindings
-                .get(&target_addr.port)
-                .ok_or(SocketError::ConnectionRefused)?;
+            if let Some(error) = self.sockets.get_mut(&key).and_then(|s| s.so_error.take()) {
+                self.mark_dirty(handle);
+                return Err(error);
+            }
             let charge = data.len().saturating_add(LOCAL_DGRAM_OVERHEAD);
-            let target = self
-                .sockets
-                .get_mut(&LocalSock::key_of(target_h))
-                .ok_or(SocketError::ConnectionRefused)?;
+            let target_h = self.udp_bindings.get(&target_addr.port).copied();
+            let target = target_h.and_then(|h| self.sockets.get_mut(&LocalSock::key_of(h)));
+            let (Some(target_h), Some(target)) = (target_h, target) else {
+                self.refuse_datagram(handle, target_addr);
+                return Ok(data.len());
+            };
             // Connected AF_INET UDP filters out datagrams from unrelated senders before queueing
             // or marking readiness (matching net-core recv_udp semantics).
             if let Some(expected_peer) = target.peer_addr {
@@ -1033,17 +1047,14 @@ impl LocalSocketState {
                 || target.rx_bytes.saturating_add(data.len()) > LOCAL_BUF_CAP
                 || global_full
             {
-                // Linux SOCK_DGRAM semantics: blocking AF_INET UDP drops on full receive buffer
-                // rather than hanging forever; nonblocking returns WouldBlock.
-                if !flags.dont_wait {
+                // Linux drops what a receiver has no space for, and tells nobody.
+                if !flags.dont_wait || !global_full {
                     return Ok(data.len());
                 }
-                if global_full {
-                    self.global_mem_waiters
-                        .entry(key)
-                        .and_modify(|cur| *cur = (*cur).min(charge))
-                        .or_insert(charge);
-                }
+                self.global_mem_waiters
+                    .entry(key)
+                    .and_modify(|cur| *cur = (*cur).min(charge))
+                    .or_insert(charge);
                 return Err(SocketError::WouldBlock);
             }
             let mut payload = Vec::new();
@@ -1124,6 +1135,10 @@ impl LocalSocketState {
                 }
                 return Ok((n, peer_addr));
             } else {
+                if let Some(error) = s.so_error.take() {
+                    self.mark_dirty(handle);
+                    return Err(error);
+                }
                 if s.shut_rd && s.rx_dgram.is_empty() {
                     return Ok((0, None));
                 }
@@ -1191,6 +1206,24 @@ impl LocalSocketState {
         {
             let _ = peer_h;
             Err(SocketError::WouldBlock)
+        }
+    }
+
+    /// Notes that nobody listens at `target`, to which `handle` has sent a datagram.
+    ///
+    /// As on Linux, where an ICMP message says so, the sender only gets to know if it is
+    /// connected to `target`, or if it is not connected and has `IP_RECVERR`.
+    fn refuse_datagram(&mut self, handle: SocketHandleId, target: SocketAddrV4) {
+        let Some(s) = self.sockets.get_mut(&LocalSock::key_of(handle)) else {
+            return;
+        };
+        let gets_errors = match s.peer_addr {
+            Some(peer) => peer == target,
+            None => s.kept(SocketOption::IpRecvErr) != 0,
+        };
+        if gets_errors {
+            s.so_error = Some(SocketError::ConnectionRefused);
+            self.mark_dirty(handle);
         }
     }
 
@@ -1264,6 +1297,9 @@ impl LocalSocketState {
             .get(&LocalSock::key_of(handle))
             .ok_or(SocketError::BadFileDescriptor)?;
         let mut r = SocketReadiness::EMPTY;
+        if s.so_error.is_some() {
+            r |= SocketReadiness::ERR;
+        }
         if s.listening {
             if !s.accept_queue.is_empty() {
                 r |= SocketReadiness::READABLE;
@@ -1344,7 +1380,7 @@ impl LocalSocketState {
         &mut self,
         handle: SocketHandleId,
         option: SocketOption,
-        value: SocketOptionValue,
+        mut value: SocketOptionValue,
     ) -> Result<(), SocketError> {
         let s = self
             .sockets
@@ -1420,6 +1456,10 @@ impl LocalSocketState {
                     return Err(SocketError::InvalidArgument);
                 }
             }
+            SocketOption::IpTos | SocketOption::IpMtuDiscover | SocketOption::IpRecvErr => {
+                let is_tcp = s.sock_type == SOCK_STREAM;
+                value = SocketOptionValue::Int(value.kept(option, is_tcp, s.kept(option))?);
+            }
             SocketOption::Linger => match value {
                 SocketOptionValue::Linger { onoff, linger_secs } => {
                     s.linger_onoff = onoff;
@@ -1458,6 +1498,9 @@ impl LocalSocketState {
             SocketOption::SendBuf => SocketOptionValue::Int(s.sndbuf),
             SocketOption::RecvBuf => SocketOptionValue::Int(s.rcvbuf),
             SocketOption::IpTtl => SocketOptionValue::U32(s.ip_ttl),
+            SocketOption::IpTos | SocketOption::IpMtuDiscover | SocketOption::IpRecvErr => {
+                SocketOptionValue::Int(s.kept(option))
+            }
             SocketOption::TcpKeepIdle => SocketOptionValue::U32(s.tcp_keep_idle),
             SocketOption::TcpKeepIntvl => {
                 if s.sock_type != SOCK_STREAM {
@@ -1480,9 +1523,8 @@ impl LocalSocketState {
             SocketOption::TcpMaxSeg => SocketOptionValue::U32(1460),
             SocketOption::Type => SocketOptionValue::Int(s.sock_type),
             SocketOption::Error => {
-                let e = s.so_error;
-                s.so_error = 0;
-                SocketOptionValue::Int(e)
+                let error = s.so_error.take();
+                SocketOptionValue::Int(error.map_or(0, SocketError::to_errno))
             }
             SocketOption::Linger => SocketOptionValue::Linger {
                 onoff: s.linger_onoff,
@@ -1496,6 +1538,71 @@ impl LocalSocketState {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn a_refused_datagram_is_an_error_of_the_next_call() {
+        let refused = Err(SocketError::ConnectionRefused);
+        let again = Err(SocketError::WouldBlock);
+        let nobody = SocketAddrV4::new(LOOPBACK_IP, 7);
+        let mut ls = LocalSocketState::new();
+        let listener = ls.create_inet(SOCK_DGRAM).unwrap();
+        let addr = SocketAddrV4::new(LOOPBACK_IP, 8);
+        ls.bind(listener, addr).unwrap();
+        let send = |ls: &mut LocalSocketState, s, to| {
+            let flags = SendFlags {
+                dont_wait: true,
+                ..SendFlags::default()
+            };
+            ls.sendto(s, b"x", flags, to)
+        };
+        let receive = |ls: &mut LocalSocketState, s| {
+            let flags = RecvFlags {
+                dont_wait: true,
+                ..RecvFlags::default()
+            };
+            ls.recvfrom(s, &mut [0; 4], flags).map(|(len, _)| len)
+        };
+        let error = |ls: &mut LocalSocketState, s| ls.getsockopt(s, SocketOption::Error).unwrap();
+        let has_error = |ls: &LocalSocketState, s| {
+            let readiness = ls.poll_readiness(s).unwrap();
+            readiness.contains(SocketReadiness::ERR)
+        };
+
+        // A socket without a peer gets to know only with `IP_RECVERR`.
+        let s = ls.create_inet(SOCK_DGRAM).unwrap();
+        assert_eq!(send(&mut ls, s, Some(nobody)), Ok(1));
+        assert_eq!(receive(&mut ls, s), again);
+        let on = SocketOptionValue::Int(1);
+        ls.setsockopt(s, SocketOption::IpRecvErr, on).unwrap();
+        assert_eq!(send(&mut ls, s, Some(nobody)), Ok(1));
+        assert!(has_error(&ls, s));
+        assert_eq!(receive(&mut ls, s), refused);
+        assert!(!has_error(&ls, s));
+
+        // One that is connected gets to know about its peer, and only once.
+        let s = ls.create_inet(SOCK_DGRAM).unwrap();
+        ls.connect(s, nobody).unwrap();
+        for call in 0..3 {
+            assert_eq!(send(&mut ls, s, None), Ok(1));
+            match call {
+                0 => assert_eq!(send(&mut ls, s, None), refused),
+                1 => assert_eq!(receive(&mut ls, s), refused),
+                _ => assert_eq!(error(&mut ls, s), SocketOptionValue::Int(111)),
+            }
+            assert_eq!(receive(&mut ls, s), again);
+            assert_eq!(error(&mut ls, s), SocketOptionValue::Int(0));
+        }
+        ls.connect(s, addr).unwrap();
+        assert_eq!(send(&mut ls, s, Some(nobody)), Ok(1));
+        assert_eq!(receive(&mut ls, s), again);
+
+        // Nobody gets to know that a receiver has no space.
+        for _ in 0..=LOCAL_MAX_DGRAMS {
+            assert_eq!(send(&mut ls, s, None), Ok(1));
+        }
+        let received = (0..).take_while(|_| receive(&mut ls, listener) == Ok(1));
+        assert_eq!(received.count(), LOCAL_MAX_DGRAMS);
+    }
 
     #[test]
     fn stream_buf_partial_commit_and_first_chunk_enobufs() {

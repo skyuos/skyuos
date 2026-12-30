@@ -105,8 +105,14 @@ pub const SO_LINGER: i32 = 13;
 /// `SO_REUSEPORT`.
 pub const SO_REUSEPORT: i32 = 15;
 
+/// `IP_TOS`.
+pub const IP_TOS: i32 = 1;
 /// `IP_TTL`.
 pub const IP_TTL: i32 = 2;
+/// `IP_MTU_DISCOVER`.
+pub const IP_MTU_DISCOVER: i32 = 10;
+/// `IP_RECVERR`.
+pub const IP_RECVERR: i32 = 11;
 
 /// `TCP_NODELAY`.
 pub const TCP_NODELAY: i32 = 1;
@@ -167,6 +173,8 @@ pub const DEFAULT_UDP_TX_PACKETS: usize = 16;
 pub const DEFAULT_EPHEMERAL_PORT_START: u16 = 32_768;
 /// Default inclusive end of the ephemeral port range.
 pub const DEFAULT_EPHEMERAL_PORT_END: u16 = 39_999;
+/// Default of `IP_MTU_DISCOVER` (`IP_PMTUDISC_WANT`).
+pub const DEFAULT_MTU_DISCOVER: i32 = 1;
 /// Default TCP keepalive interval in seconds when `SO_KEEPALIVE` is enabled.
 pub const DEFAULT_TCP_KEEPALIVE_SECS: u32 = 7_200;
 /// Default interval between TCP keepalive probes in seconds (`TCP_KEEPINTVL`).
@@ -451,6 +459,12 @@ pub enum SocketOption {
     Linger,
     /// `IPPROTO_IP` / `IP_TTL` (`1..=255`).
     IpTtl,
+    /// `IPPROTO_IP` / `IP_TOS`. The value is kept, but packets don't carry it.
+    IpTos,
+    /// `IPPROTO_IP` / `IP_MTU_DISCOVER` (`0..=5`). The value is kept, but has no effect.
+    IpMtuDiscover,
+    /// `IPPROTO_IP` / `IP_RECVERR`. The value is kept, but no errors are queued.
+    IpRecvErr,
     /// `IPPROTO_TCP` / `TCP_NODELAY`.
     TcpNoDelay,
     /// `IPPROTO_TCP` / `TCP_KEEPIDLE` (seconds).
@@ -477,6 +491,9 @@ impl SocketOption {
             (SOL_SOCKET, SO_RCVBUF) => Some(Self::RecvBuf),
             (SOL_SOCKET, SO_LINGER) => Some(Self::Linger),
             (IPPROTO_IP, IP_TTL) => Some(Self::IpTtl),
+            (IPPROTO_IP, IP_TOS) => Some(Self::IpTos),
+            (IPPROTO_IP, IP_MTU_DISCOVER) => Some(Self::IpMtuDiscover),
+            (IPPROTO_IP, IP_RECVERR) => Some(Self::IpRecvErr),
             (IPPROTO_TCP, TCP_NODELAY) => Some(Self::TcpNoDelay),
             (IPPROTO_TCP, TCP_KEEPIDLE) => Some(Self::TcpKeepIdle),
             (IPPROTO_TCP, TCP_KEEPINTVL) => Some(Self::TcpKeepIntvl),
@@ -512,6 +529,26 @@ impl SocketOptionValue {
             Self::Int(v) => Ok(v != 0),
             Self::U32(v) => Ok(v != 0),
             Self::Linger { .. } => Err(SocketError::InvalidArgument),
+        }
+    }
+
+    /// Checks the value of an option that only keeps it, as Linux does, and returns what a socket
+    /// of type TCP (`is_tcp`) then has. `old` is the value from before.
+    pub fn kept(self, option: SocketOption, is_tcp: bool, old: i32) -> Result<i32, SocketError> {
+        let Self::Int(value) = self else {
+            return Err(SocketError::InvalidArgument);
+        };
+        // TCP sets these two bits of each packet itself.
+        const ECN_MASK: i32 = 3;
+        match option {
+            SocketOption::IpTos if is_tcp => Ok((value & 0xFF & !ECN_MASK) | (old & ECN_MASK)),
+            SocketOption::IpTos => Ok(value & 0xFF),
+            SocketOption::IpMtuDiscover if !(0..=5).contains(&value) => {
+                Err(SocketError::InvalidArgument)
+            }
+            SocketOption::IpMtuDiscover => Ok(value),
+            SocketOption::IpRecvErr => Ok(i32::from(value != 0)),
+            _ => Err(SocketError::NoProtocolOption),
         }
     }
 
@@ -880,6 +917,9 @@ struct SocketOptions {
     linger_on: bool,
     linger_secs: u32,
     hop_limit: Option<u8>,
+    tos: i32,
+    mtu_discover: i32,
+    recv_err: i32,
     nodelay: bool,
     tcp_timeout_ns: u64,
 }
@@ -897,6 +937,9 @@ impl SocketOptions {
             linger_on: false,
             linger_secs: 0,
             hop_limit: None,
+            tos: 0,
+            mtu_discover: DEFAULT_MTU_DISCOVER,
+            recv_err: 0,
             nodelay: false,
             tcp_timeout_ns: config.tcp_timeout_ns,
         }
@@ -2581,6 +2624,9 @@ impl SmoltcpSocketTable {
             SocketOption::IpTtl => {
                 SocketOptionValue::U32(u32::from(entry.options.hop_limit.unwrap_or(64)))
             }
+            SocketOption::IpTos => SocketOptionValue::Int(entry.options.tos),
+            SocketOption::IpMtuDiscover => SocketOptionValue::Int(entry.options.mtu_discover),
+            SocketOption::IpRecvErr => SocketOptionValue::Int(entry.options.recv_err),
             SocketOption::TcpNoDelay => {
                 if !is_tcp {
                     return Err(SocketError::NoProtocolOption);
@@ -2654,6 +2700,15 @@ impl SmoltcpSocketTable {
                         return Err(SocketError::InvalidArgument);
                     }
                     entry.options.hop_limit = Some(ttl as u8);
+                }
+                SocketOption::IpTos => {
+                    entry.options.tos = value.kept(opt, is_tcp, entry.options.tos)?;
+                }
+                SocketOption::IpMtuDiscover => {
+                    entry.options.mtu_discover = value.kept(opt, is_tcp, 0)?;
+                }
+                SocketOption::IpRecvErr => {
+                    entry.options.recv_err = value.kept(opt, is_tcp, 0)?;
                 }
                 SocketOption::TcpNoDelay => {
                     if !is_tcp {

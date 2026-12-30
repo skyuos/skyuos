@@ -19,10 +19,11 @@ use net_core::{
 };
 
 pub use net_core::{
-    AF_INET, AF_INET6, AF_UNSPEC, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, IP_TTL, SHUT_RD, SHUT_RDWR,
-    SHUT_WR, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
-    SOCK_TYPE_MASK, SOL_SOCKET, SO_BROADCAST, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_RCVBUF,
-    SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_TYPE, TCP_KEEPIDLE, TCP_MAXSEG, TCP_NODELAY,
+    AF_INET, AF_INET6, AF_UNSPEC, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, IP_MTU_DISCOVER,
+    IP_RECVERR, IP_TOS, IP_TTL, SHUT_RD, SHUT_RDWR, SHUT_WR, SOCK_CLOEXEC, SOCK_DGRAM,
+    SOCK_NONBLOCK, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM, SOCK_TYPE_MASK, SOL_SOCKET, SO_BROADCAST,
+    SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_RCVBUF, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_TYPE,
+    TCP_KEEPIDLE, TCP_MAXSEG, TCP_NODELAY,
 };
 
 use crate::epoll::EpollSource;
@@ -42,18 +43,26 @@ pub const MSG_PEEK: u32 = 0x0002;
 pub const MSG_TRUNC: u32 = 0x0020;
 /// Linux `MSG_DONTWAIT`: request non-blocking operation for this call only.
 pub const MSG_DONTWAIT: u32 = 0x0040;
+/// Linux `MSG_ERRQUEUE`: receive an error from the queue that `IP_RECVERR` turns on.
+pub const MSG_ERRQUEUE: u32 = 0x2000;
 /// Linux `MSG_NOSIGNAL`: suppress `SIGPIPE` on broken stream writes.
 pub const MSG_NOSIGNAL: u32 = 0x4000;
 
 /// Valid flags accepted by `sendto`/`sendmsg`.
 pub const MSG_VALID_SEND_MASK: u32 = MSG_DONTWAIT | MSG_NOSIGNAL;
 /// Valid flags accepted by `recvfrom`/`recvmsg`.
-pub const MSG_VALID_RECV_MASK: u32 = MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT;
+pub const MSG_VALID_RECV_MASK: u32 = MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT | MSG_ERRQUEUE;
 
 /// Byte length of Linux x86-64 `struct sockaddr_in`.
 pub const SOCKADDR_IN_SIZE: usize = 16;
 /// Byte length of Linux x86-64 `struct msghdr`.
 pub const MSGHDR_SIZE: usize = 56;
+/// Byte length of Linux x86-64 `struct mmsghdr`, a `struct msghdr` with the bytes transferred.
+pub const MMSGHDR_SIZE: usize = 64;
+/// Most messages that one `sendmmsg` or `recvmmsg` transfers (`UIO_MAXIOV`).
+pub const MAX_MMSG: usize = 1_024;
+/// `IP_TTL` of a new socket.
+pub const DEFAULT_IP_TTL: u32 = 64;
 /// Byte length of Linux `struct linger`.
 pub const LINGER_SIZE: usize = 8;
 
@@ -509,9 +518,22 @@ pub fn decode_sockopt_value(opt: SocketOption, raw: &[u8]) -> Result<SocketOptio
             Ok(SocketOptionValue::Int(v))
         }
         SocketOption::IpTtl
-        | SocketOption::TcpKeepIdle
-        | SocketOption::TcpKeepIntvl
-        | SocketOption::TcpKeepCnt => {
+        | SocketOption::IpTos
+        | SocketOption::IpMtuDiscover
+        | SocketOption::IpRecvErr => {
+            // These options may also be a single byte.
+            let value = match *raw {
+                [a, b, c, d, ..] => i32::from_le_bytes([a, b, c, d]),
+                [byte, ..] => i32::from(byte),
+                [] => 0,
+            };
+            Ok(match (opt, value) {
+                (SocketOption::IpTtl, -1) => SocketOptionValue::U32(DEFAULT_IP_TTL),
+                (SocketOption::IpTtl, _) => SocketOptionValue::U32(value as u32),
+                _ => SocketOptionValue::Int(value),
+            })
+        }
+        SocketOption::TcpKeepIdle | SocketOption::TcpKeepIntvl | SocketOption::TcpKeepCnt => {
             if raw.len() < 4 {
                 return Err(Errno::EINVAL);
             }
@@ -1340,6 +1362,10 @@ impl<S: SocketOps> SocketTable<S> {
         sched: Option<&mut Scheduler>,
     ) -> Result<SocketOpOutcome<SocketRecvResult>, Errno> {
         let (obj_id, ofd_flags) = self.lookup_fd(fds, fd)?;
+        if msg_flags & MSG_ERRQUEUE != 0 {
+            // No errors are ever queued, and this never waits for one.
+            return Err(Errno::EAGAIN);
+        }
         let nonblock = ofd_flags.contains(OpenFlags::NONBLOCK) || (msg_flags & MSG_DONTWAIT) != 0;
         let caller_trunc = (msg_flags & MSG_TRUNC) != 0;
         let (handle, is_dgram, is_record) = {
