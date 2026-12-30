@@ -35,6 +35,7 @@ EXPECTED_CASES=(
   proc_ids_and_umask
   proc_signals
   proc_timers
+  proc_restart
   misc_ids_session_umask
   misc_uname_prlimit_sysinfo
   misc_clock_getrandom

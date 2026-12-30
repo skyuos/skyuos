@@ -363,6 +363,8 @@ pub struct TaskRuntimeState {
     pub fs_info: FsInfoId,
     /// Original signal mask saved by `ppoll` across `-EINTR` until signal delivery / return.
     pub pending_sigmask_restore: Option<u64>,
+    /// Number of the system call that the thread is blocked in.
+    pub blocked_syscall: Option<u64>,
     /// Accumulated user-mode execution time in nanoseconds (`getrusage`).
     pub user_cpu_ns: u64,
     /// Normalized executable path updated by `execve` (falls back to `init_cmdline` when `None`).
@@ -392,6 +394,7 @@ impl TaskRuntimeState {
             alt_stack: disabled_sigstack(),
             fs_info,
             pending_sigmask_restore: None,
+            blocked_syscall: None,
             user_cpu_ns: 0,
             exe_path: None,
             xsave_ctx_id: 0,

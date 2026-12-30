@@ -1287,7 +1287,16 @@ pub struct SignalTable {
     /// Signals that threads wait for in `rt_sigtimedwait`. They wake the thread although it
     /// blocks them.
     waited: BTreeMap<TaskId, SigSet>,
+    /// The system call that the next handler interrupts and that it may restart.
+    restart_nr: Option<u64>,
     max_rt_queued: usize,
+}
+
+/// Sets `regs` back to the `syscall` instruction (2 bytes) that made the system call `nr`. The
+/// call has changed no other register that it takes arguments in.
+pub(crate) fn rewind_to_syscall(regs: &mut UserRegs, nr: u64) {
+    regs.rip = regs.rip.wrapping_sub(2);
+    regs.rax = nr;
 }
 
 /// The pending queue that a signal goes to.
@@ -1319,6 +1328,7 @@ impl SignalTable {
             pending_by_group: BTreeMap::new(),
             stopped_groups: BTreeMap::new(),
             waited: BTreeMap::new(),
+            restart_nr: None,
             max_rt_queued,
         }
     }
@@ -1449,6 +1459,12 @@ impl SignalTable {
     /// Borrows group-directed pending signals for `tgid`.
     pub fn group_pending(&self, tgid: TaskId) -> Option<&PendingSignals> {
         self.pending_by_group.get(&tgid)
+    }
+
+    /// Sets the number of the system call that the next handler interrupts. A handler with
+    /// `SA_RESTART` returns to the call itself, any other to `EINTR`.
+    pub fn set_restart_nr(&mut self, nr: Option<u64>) {
+        self.restart_nr = nr;
     }
 
     /// Returns the signals that `tid` waits for in `rt_sigtimedwait`.
@@ -3299,7 +3315,12 @@ fn deliver_signal_inner<F: VerifiedFrame, H: OfdRefHook>(
             );
         }
 
-        let saved_regs = procs.process(tid).ok_or(Errno::ESRCH)?.task.regs;
+        let mut saved_regs = procs.process(tid).ok_or(Errno::ESRCH)?.task.regs;
+        if let Some(nr) = signals.restart_nr.take() {
+            if flags.contains(SigFlags::RESTART) {
+                rewind_to_syscall(&mut saved_regs, nr);
+            }
+        }
         let already_on_alt = alt_stack.is_some_and(|ss| {
             if (ss.ss_flags & SS_DISABLE) != 0 || ss.ss_sp == 0 || ss.ss_size == 0 {
                 return false;

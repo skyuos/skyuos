@@ -4,6 +4,7 @@
 //! Strictly `#![no_std]` (`extern crate alloc`) and `#![forbid(unsafe_code)]`.
 //! Bare-metal entry glue lives in `crates/ostd-hv/src/bin/agent-kernel.rs`.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -61,7 +62,8 @@ use crate::futex_rseq::{
     sys_arch_prctl_with_cow, sys_futex_with_key_resolver, sys_get_robust_list_with_cow,
     sys_rseq_with_cow, sys_set_robust_list, sys_set_tid_address,
     wake_cleared_child_tids_with_key_resolver, walk_robust_list_on_exit_with_cow_key_resolver,
-    FutexKey, FutexTable, RseqTable, SYS_GET_ROBUST_LIST, SYS_SET_ROBUST_LIST,
+    FutexKey, FutexTable, RseqTable, FUTEX_CMD_MASK, FUTEX_WAIT, FUTEX_WAIT_BITSET,
+    SYS_GET_ROBUST_LIST, SYS_SET_ROBUST_LIST,
 };
 use crate::local_socket::NoNicSocketOps;
 use crate::misc_syscalls::{
@@ -98,7 +100,7 @@ use crate::scheduler::{
 };
 use crate::signals::{
     deliver_pending_signal_with_xsave_and_hook, discard_ignored_signals, discard_timer_signals,
-    has_signal_to_take, kill_with_outcome, sys_rt_sigaction, sys_rt_sigprocmask,
+    has_signal_to_take, kill_with_outcome, rewind_to_syscall, sys_rt_sigaction, sys_rt_sigprocmask,
     sys_rt_sigreturn_with_xsave, take_waited_signal, tgkill_with_outcome, tkill_with_outcome,
     SigInfo, SigSet, SignalDelivery, SignalSendOutcome, SignalTable, SigreturnError, SIGBUS,
     SIGSET_SIZE,
@@ -708,6 +710,37 @@ enum PendingSyscall {
         info_va: u64,
         deadline_ns: Option<u64>,
     },
+    /// A signal has ended `wait` with `EINTR`. The wait goes on, with the signal mask that it
+    /// had, unless a handler runs.
+    Interrupted {
+        wait: Box<PendingSyscall>,
+        sigmask: u64,
+    },
+}
+
+/// Returns `true` if the system call `nr` runs again after a handler with `SA_RESTART` has
+/// interrupted it. `regs` still has its arguments.
+///
+/// As on Linux, the calls with a timeout and those that wait for a signal don't. Neither does
+/// `connect`, which would fail because the connection is already being made.
+fn restarts_after_handler(nr: u64, regs: &UserRegs) -> bool {
+    match nr {
+        SYS_READ | SYS_READV | SYS_WRITE | SYS_WRITEV | SYS_WAIT4 | SYS_ACCEPT | SYS_ACCEPT4
+        | SYS_SENDTO | SYS_RECVFROM | SYS_SENDMSG | SYS_RECVMSG | SYS_FCNTL | SYS_FLOCK => true,
+        SYS_FUTEX => regs.r10 == 0 && restarts_without_handler(nr, regs),
+        _ => false,
+    }
+}
+
+/// Returns `true` if the futex call `nr` can run again after a signal without a handler, such as
+/// `SIGSTOP`. A wait with a relative timeout would start over.
+fn restarts_without_handler(nr: u64, regs: &UserRegs) -> bool {
+    nr == SYS_FUTEX
+        && match regs.rsi as u32 & FUTEX_CMD_MASK {
+            FUTEX_WAIT => regs.r10 == 0,
+            FUTEX_WAIT_BITSET => true,
+            _ => false,
+        }
 }
 
 /// Safe guest agent kernel managing the root `SnapFs` volume, processes,
@@ -733,6 +766,8 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     epolls: EpollTable,
     sockets: Option<SocketTable<BoxedSocketStack>>,
     net_poll_deadline_ns: Option<u64>,
+    /// Number of the last system call of any thread.
+    last_syscall_nr: u64,
     futexes: FutexTable,
     rseqs: RseqTable,
     misc: MiscProcessState,
@@ -922,6 +957,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             eventfds: EventFdTable::new(),
             timerfds: TimerFdTable::new(),
             process_timers: ProcessTimers::default(),
+            last_syscall_nr: 0,
             epolls: EpollTable::new(),
             sockets: Some(SocketTable::new(BoxedSocketStack::new(NoNicSocketOps))),
             net_poll_deadline_ns: None,
@@ -1678,7 +1714,16 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             // Complete any pending blocked syscall (`epoll_wait`, `read`/`write(pipe)`,
             // `read(eventfd)`, `wait4`) BEFORE delivering a pending signal handler frame so
             // the handler frame's `rax` is never overwritten by a resumed syscall return value.
-            if let Some(pending) = self.pending_syscall.remove(&tid) {
+            let mut interrupted = None;
+            let mut pending = self.pending_syscall.remove(&tid);
+            if let Some(PendingSyscall::Interrupted { wait, sigmask }) = pending {
+                interrupted = Some((*wait, sigmask));
+                pending = None;
+            }
+            if let Some(pending) = pending {
+                let sigmask = self.procs.sigmask(tid).unwrap_or(0);
+                let signals = self.signals.pending_mask(tid, group_tgid).bits();
+                let wait = ((signals & !sigmask) != 0).then(|| pending.clone());
                 let resume_res = self.resume_pending_syscall(&mut task, pending);
                 self.service_deferred_snap_doorbell();
                 self.collect_and_flush_snap_revokes(0);
@@ -1722,10 +1767,18 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         if let Some(st) = self.sched.task_mut(tid) {
                             *st = task.clone();
                         }
+                        if errno == Errno::EINTR {
+                            interrupted = wait.map(|wait| (wait, sigmask));
+                        }
                         // N1: If `resume_pending_syscall` re-parked `tid` inside `sched`
                         // before returning `EINTR`, re-enqueue it and let the next iteration
                         // pick `tid` cleanly (never fall through with `current_id != Some(tid)`).
                         if self.sched.current_id() != Some(tid) {
+                            if let Some((wait, sigmask)) = interrupted {
+                                let wait = Box::new(wait);
+                                self.pending_syscall
+                                    .insert(tid, PendingSyscall::Interrupted { wait, sigmask });
+                            }
                             let _ = self.sched.enqueue(tid);
                             steps += 1;
                             continue;
@@ -1739,7 +1792,46 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             } else {
                 BTreeMap::new()
             };
-            if let Some(delivery) = self.try_deliver_pending_signal(tid) {
+            // The call that the thread is blocked in, if a signal has just ended it.
+            let interrupted_nr = self
+                .task_runtime
+                .get_mut(&tid)
+                .and_then(|rt| rt.blocked_syscall.take())
+                .filter(|_| task.regs.rax == Errno::EINTR.to_linux_ret());
+            let restart_nr = interrupted_nr.filter(|&nr| restarts_after_handler(nr, &task.regs));
+            self.signals.set_restart_nr(restart_nr);
+            let delivery = self.try_deliver_pending_signal(tid);
+            self.signals.set_restart_nr(None);
+            let is_handled = matches!(
+                delivery,
+                Some(
+                    SignalDelivery::HandlerInvoked { .. }
+                        | SignalDelivery::Terminated { .. }
+                        | SignalDelivery::Faulted { .. }
+                )
+            );
+            let mut resumes_wait = false;
+            if !is_handled {
+                if let Some((wait, sigmask)) = interrupted {
+                    let _ = self.procs.set_sigmask(tid, sigmask);
+                    self.pending_syscall.insert(tid, wait);
+                    if let Some(rt) = self.task_runtime.get_mut(&tid) {
+                        rt.blocked_syscall = interrupted_nr;
+                    }
+                    resumes_wait = true;
+                } else if let Some(nr) =
+                    interrupted_nr.filter(|&nr| restarts_without_handler(nr, &task.regs))
+                {
+                    let tasks = [
+                        self.procs.process_mut(tid).map(|rec| &mut rec.task),
+                        self.sched.task_mut(tid),
+                    ];
+                    for task in tasks.into_iter().flatten() {
+                        rewind_to_syscall(&mut task.regs, nr);
+                    }
+                }
+            }
+            if let Some(delivery) = delivery {
                 match delivery {
                     SignalDelivery::Terminated { exit_outcome, .. }
                     | SignalDelivery::Faulted { exit_outcome, .. } => {
@@ -1817,6 +1909,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     task = updated;
                 }
             }
+            if resumes_wait {
+                steps += 1;
+                continue;
+            }
 
             let (step_outcome, rt_sigreturn_exit) = self.step_task(&mut task)?;
             steps += 1;
@@ -1851,6 +1947,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             }
             if let Some(st) = self.sched.task_mut(tid) {
                 *st = task.clone();
+            }
+            let was_syscall = matches!(
+                step_outcome,
+                StepOutcome::Syscall { .. } | StepOutcome::Yield
+            );
+            if was_syscall && task.state == TaskState::Blocked {
+                if let Some(rt) = self.task_runtime.get_mut(&tid) {
+                    rt.blocked_syscall = Some(self.last_syscall_nr);
+                }
             }
 
             match step_outcome {
@@ -1950,6 +2055,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         // Only unmasked deliverable signals may interrupt a still-blocked syscall.
         let has_signal = (self.signals.pending_mask(tid, task.tgid).bits() & !blocked_mask) != 0;
         match pending {
+            PendingSyscall::Interrupted { .. } => Err(Errno::EINTR),
             PendingSyscall::EpollWait(wait) => {
                 self.resume_pending_epoll(task, as_id, wait, has_signal)
             }
@@ -4055,6 +4161,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     eventfds: &mut self.eventfds,
                     timerfds: &mut self.timerfds,
                     process_timers: &mut self.process_timers,
+                    last_syscall_nr: &mut self.last_syscall_nr,
                     epolls: &mut self.epolls,
                     sockets: self.sockets.as_mut(),
                     net_poll_deadline_ns: &mut self.net_poll_deadline_ns,
@@ -5377,6 +5484,7 @@ struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
     eventfds: &'a mut EventFdTable,
     timerfds: &'a mut TimerFdTable,
     process_timers: &'a mut ProcessTimers,
+    last_syscall_nr: &'a mut u64,
     epolls: &'a mut EpollTable,
     sockets: Option<&'a mut SocketTable<BoxedSocketStack>>,
     net_poll_deadline_ns: &'a mut Option<u64>,
@@ -5962,6 +6070,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
         args: &SyscallArgs,
     ) -> Result<SyscallOutcome, Errno> {
         let tid = task.tid;
+        *self.last_syscall_nr = args.nr;
         // Sync live register frame and task pointers into ProcessTable before any
         // ProcessTable-backed syscall (`fork`, `clone`, `clone3`, `rt_sigreturn`, etc.).
         let (as_id, fd_id, sighand_id, creds, ppid) = {
@@ -19728,6 +19837,8 @@ mod tests {
         memory: Vec<u8>,
         /// The signals that the handler got.
         handled: Vec<u64>,
+        /// The numbers of the calls that ran again after a handler.
+        restarted: Vec<u64>,
         /// The time on the monotonic clock.
         now_ns: u64,
     }
@@ -19751,6 +19862,8 @@ mod tests {
         let mut frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
         let handled = Arc::new(std::sync::Mutex::new(Vec::new()));
         let handled_cb = Arc::clone(&handled);
+        let restarted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let restarted_cb = Arc::clone(&restarted);
         let computing = Arc::clone(&frame.computing);
         let mut step = 0usize;
         frame
@@ -19760,6 +19873,15 @@ mod tests {
                     handled_cb.lock().unwrap().push(regs.rdi);
                     regs.rsp += 8;
                     return syscall_exit(SYS_RT_SIGRETURN, 0, 0, 0, 0, 0, regs);
+                }
+                // Calls leave `rip` where it is, so a restarted one is 2 bytes before the entry.
+                if regs.rip == 0x40_1000 - 2 {
+                    let (nr, [a0, a1, a2, a3], _) = calls[step - 1];
+                    assert_eq!(regs.rax, nr);
+                    assert_eq!([regs.rdi, regs.rsi, regs.rdx, regs.r10], [a0, a1, a2, a3]);
+                    restarted_cb.lock().unwrap().push(nr);
+                    regs.rip += 2;
+                    return syscall_exit(nr, a0, a1, a2, a3, 0, regs);
                 }
                 if let Some(&(nr, _, expected)) = step.checked_sub(1).and_then(|i| calls.get(i)) {
                     let expected = expected.unwrap_or_else(Errno::to_linux_ret);
@@ -19800,9 +19922,11 @@ mod tests {
         }
         assert_eq!(kernel.init_exit_code(), Some(0));
         let handled = handled.lock().unwrap().clone();
+        let restarted = restarted.lock().unwrap().clone();
         ScriptEnd {
             memory,
             handled,
+            restarted,
             now_ns: kernel.frame().monotonic_ns(),
         }
     }
@@ -19865,6 +19989,65 @@ mod tests {
         assert_eq!(raw[64..], left);
         // The two signals came after 5 ms and 7 ms.
         assert_eq!(end.now_ns, 12_000_000);
+    }
+
+    #[test]
+    fn a_handler_with_sa_restart_restarts_most_calls() {
+        const RESTART: u64 = 14;
+        const NO_RESTART: u64 = 34;
+        let mut restart = script_sigaction();
+        let flags = crate::signals::SA_RESTORER | crate::signals::SA_RESTART;
+        restart[8..16].copy_from_slice(&flags.to_le_bytes());
+        let mut event = [0u8; SIGEVENT_SIZE];
+        event[8..12].copy_from_slice(&(NO_RESTART as i32).to_le_bytes());
+        let after = |ns| ITimerSpec {
+            it_interval: TimeSpec::ZERO,
+            it_value: TimeSpec::from_ns(ns),
+        };
+        let mut first = after(5_000_000);
+        first.it_value.tv_nsec /= 1_000;
+        let (data, [restart, act, event, first, second, nap, zero, out, fds]) = script_data([
+            &restart,
+            &script_sigaction(),
+            &event,
+            &first.to_le_bytes(),
+            &after(9_000_000).to_le_bytes(),
+            &TimeSpec::from_ns(20_000_000).to_le_bytes(),
+            &[0; 8],
+            &[0; 8],
+            &[0; 8],
+        ]);
+        let mut calls = vec![
+            (SYS_RT_SIGACTION, [RESTART, restart, 0, 8], Ok(0)),
+            (SYS_RT_SIGACTION, [NO_RESTART, act, 0, 8], Ok(0)),
+            (SYS_TIMER_CREATE, [1, event, out, 0], Ok(0)),
+            (SYS_PIPE2, [fds, 0, 0, 0], Ok(0)),
+        ];
+        // `RESTART` comes after 5 ms, and `NO_RESTART` after 9 ms.
+        let restarts = [
+            (SYS_READ, [3, out, 1, 0]),
+            (SYS_FUTEX, [zero, u64::from(FUTEX_WAIT), 0, 0]),
+        ];
+        let ends = [
+            (SYS_FUTEX, [zero, u64::from(FUTEX_WAIT), 0, nap]),
+            (SYS_NANOSLEEP, [nap, 0, 0, 0]),
+            (SYS_POLL, [0, 0, 1_000, 0]),
+            (SYS_PAUSE, [0; 4]),
+        ];
+        for (nr, args) in restarts.into_iter().chain(ends) {
+            calls.push((SYS_SETITIMER, [0, first, 0, 0], Ok(0)));
+            calls.push((SYS_TIMER_SETTIME, [0, 0, second, 0], Ok(0)));
+            calls.push((nr, args, Err(Errno::EINTR)));
+            calls.push((COMPUTE, [2, 0, 0, 0], Ok(0)));
+        }
+        let mut signals = 0;
+        for call in calls.iter_mut().filter(|call| call.0 == COMPUTE) {
+            signals += 2;
+            call.1[0] = signals;
+        }
+        let end = run_script(&data, calls);
+        assert_eq!(end.handled, [RESTART, NO_RESTART].repeat(6));
+        assert_eq!(end.restarted, restarts.map(|(nr, _)| nr));
     }
 
     #[test]
