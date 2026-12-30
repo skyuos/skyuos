@@ -151,12 +151,14 @@ typedef i64 ssize_t;
 #define ECHILD  10
 #define EAGAIN  11
 #define ETIMEDOUT 110
+#define ENOEXEC 8
 #define EACCES  13
 #define EFAULT  14
 #define EEXIST  17
 #define ENOTDIR 20
 #define EISDIR  21
 #define EINVAL  22
+#define ELOOP   40
 #define EOPNOTSUPP 95
 #define EADDRINUSE 98
 #define ECONNREFUSED 111
@@ -2536,6 +2538,56 @@ static int case_proc_execve_helper(void) {
     return 0;
 }
 
+static long make_file(const char *path, const char *text, long mode) {
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_CREAT | O_EXCL | O_WRONLY, mode);
+    if (fd < 0) return fd;
+    long len = (long)c_strlen(text);
+    long r = sc3(SYS_WRITE, fd, (long)text, len);
+    sc1(SYS_CLOSE, fd);
+    return r == len ? 0 : r;
+}
+
+static int script_checks(void) {
+    /* `echo_exit` checks that its first argument is the one in the script. */
+    int status = run_echo("/ltp_script");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 73) return fail_val("script", status);
+    status = run_echo("/ltp_nested");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 73) return fail_val("nested script", status);
+
+    static const struct { const char *path; long want; } bad[] = {
+        { "/ltp_loop", -ELOOP }, { "/ltp_lost", -ENOENT },
+        { "/ltp_plain", -ENOEXEC }, { "/ltp_data", -EACCES },
+    };
+    const char *argv[] = { "x", NULL };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        long r = sc3(SYS_EXECVE, (long)bad[i].path, (long)argv, 0);
+        if (r != bad[i].want) return fail_val(bad[i].path, r);
+    }
+    return 0;
+}
+
+static int case_proc_execve_script(void) {
+    static const struct { const char *path, *text; long mode; } files[] = {
+        { "/ltp_script", "#! /bin/echo_exit skyuos\nignored\n", 0755 },
+        { "/ltp_nested", "#!/ltp_script", 0755 },
+        { "/ltp_loop", "#!/ltp_loop\n", 0755 },
+        { "/ltp_lost", "#!/bin/no_such_file\n", 0755 },
+        { "/ltp_plain", "echo hello\n", 0755 },
+        { "/ltp_data", "#!/bin/echo_exit skyuos\n", 0644 },
+    };
+    const size_t count = sizeof(files) / sizeof(files[0]);
+    long r = 0;
+    for (size_t i = 0; i < count && r == 0; i++) {
+        r = make_file(files[i].path, files[i].text, files[i].mode);
+    }
+    int rc = r == 0 ? script_checks() : fail_val("make the scripts", r);
+    for (size_t i = 0; i < count; i++) {
+        long gone = sc3(SYS_UNLINKAT, AT_FDCWD, (long)files[i].path, 0);
+        if (rc == 0 && gone != 0) return fail_val("unlink a script", gone);
+    }
+    return rc;
+}
+
 static int case_proc_fork_shared_offset(void) {
     const char *path = "/ltp_fork_offset.txt";
     static const char want[] = "ECHO_EXIT_OK\nECHO_EXIT_OK\nECHO_EXIT_OK\n";
@@ -3245,6 +3297,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("proc_fork_cow_wait4", case_proc_fork_cow_wait4);
     run_case("proc_clone3_futex", case_proc_clone3_futex);
     run_case("proc_execve_helper", case_proc_execve_helper);
+    run_case("proc_execve_script", case_proc_execve_script);
     run_case("proc_fork_shared_offset", case_proc_fork_shared_offset);
     run_case("proc_job_control", case_proc_job_control);
     run_case("proc_ids_and_umask", case_proc_ids_and_umask);

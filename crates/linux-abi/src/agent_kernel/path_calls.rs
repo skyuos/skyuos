@@ -467,21 +467,48 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             },
             _ => return Ok(None),
         };
-        let Some(FilePlace { dir, name }) = ofd.place() else {
-            return Ok(None);
-        };
-        let Ok(mut path) = self.fs.dir_path(dir) else {
-            return Ok(None);
-        };
+        let place = ofd.place();
+        Ok(place.and_then(|place| self.file_path(file, &place)))
+    }
+
+    /// Returns the path of `file`, which was found at `place`, as [`Self::open_file_path`] does.
+    fn file_path(&mut self, file: ObjHandle, place: &FilePlace) -> Option<Vec<u8>> {
+        let mut path = self.fs.dir_path(place.dir).ok()?;
         if !path.ends_with(b"/") {
             path.push(b'/');
         }
-        path.extend_from_slice(&name);
-        let found = self.fs.lookup_at(dir, &name);
+        path.extend_from_slice(&place.name);
+        let found = self.fs.lookup_at(place.dir, &place.name);
         if !found.is_ok_and(|entry| entry.handle == file) {
             path.extend_from_slice(b" (deleted)");
         }
-        Ok(Some(path))
+        Some(path)
+    }
+
+    /// Finds the program that `execve` of `path` has to load, and the path of that program. See
+    /// [`find_program`].
+    pub(super) fn find_program(
+        &mut self,
+        caller: &Caller<'_>,
+        path: &[u8],
+        argv: &mut Vec<Vec<u8>>,
+    ) -> Result<(ObjHandle, Vec<u8>), Errno> {
+        let process = self.procs.process(caller.tid).ok_or(Errno::ESRCH)?;
+        let (creds, groups) = (process.creds, process.groups.clone());
+        let (file, place) = find_program(path, argv, |path| {
+            let found = self.find_snapfs_file(caller, AT_FDCWD, path, true)?;
+            let (entry, place) = found.ok_or(Errno::EACCES)?;
+            let attr = self.fs.getattr(entry.handle)?;
+            let mode = u32::from(Statx::from_file_attr(&attr).stx_mode);
+            if mode & S_IFMT != S_IFREG {
+                return Err(Errno::EACCES);
+            }
+            check_mode_access(mode, attr.uid, attr.gid, creds, &groups, X_OK, true, false)?;
+            let head = read_script_head(self.fs, entry.handle)?;
+            Ok(((entry.handle, place), head))
+        })?;
+        let exe_path = place.and_then(|place| self.file_path(file, &place));
+        Ok((file, exe_path.unwrap_or_else(|| path.to_vec())))
     }
 
     /// Runs `chdir`.

@@ -45,7 +45,7 @@ use crate::console::{
 use crate::epoll::{EpollEvent, EpollSource, EpollTable, EpollWaitOutcome, EPOLL_EVENT_SIZE};
 use crate::errno::Errno;
 use crate::event_objects::EventObjects;
-use crate::execve::{execve_elf_at, load_elf_image, ExecveParams, DEFAULT_RFLAGS, MAX_ARGS};
+use crate::execve::{execve_elf_file, load_elf_image, ExecveParams, DEFAULT_RFLAGS, MAX_ARGS};
 use crate::fd_table::{
     FDTable, FdFlags, ObjectId, OfdKind, OpenFileDesc, OpenFlags, DEFAULT_MAX_FDS, O_ACCMODE,
     O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOCTTY, O_TRUNC, O_WRONLY,
@@ -116,6 +116,7 @@ use crate::scheduler::{
     CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_THREAD_CPUTIME_ID, DEFAULT_QUANTUM_NS,
     NSEC_PER_SEC,
 };
+use crate::script::{find_program, read_script_head};
 use crate::signals::{
     deliver_pending_signal_with_xsave_and_hook, discard_ignored_signals, discard_timer_signals,
     has_signal_to_take, kill_with_outcome, rewind_to_syscall, send_signal_group,
@@ -895,8 +896,16 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
         let fs_ctx = FsContext::from_fs(&fs);
         let root_handle = fs_ctx.root();
-        let init_handle = resolve_abs_path(&mut fs, root_handle, &cmdline.path)
-            .map_err(AgentKernelError::SnapFs)?;
+        let mut init_argv = cmdline.argv.clone();
+        let init_file = find_program(&cmdline.path, &mut init_argv, |path| {
+            if !path.starts_with(b"/") {
+                return Err(Errno::EINVAL);
+            }
+            let (entry, exe_path) = (fs.lookup_real_path(root_handle, b"/", path))?;
+            let head = read_script_head(&mut fs, entry.handle)?;
+            Ok(((entry.handle, exe_path), head))
+        });
+        let (init_handle, init_exe_path) = init_file.map_err(AgentKernelError::InitLoad)?;
 
         let mut frame_alloc =
             FrameAllocator::from_vm_space(frame.user_space()).map_err(AgentKernelError::Frame)?;
@@ -943,7 +952,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             fs.attach_checkpoint_step(step);
         }
 
-        let argv_slices: Vec<&[u8]> = cmdline.argv.iter().map(Vec::as_slice).collect();
+        let argv_slices: Vec<&[u8]> = init_argv.iter().map(Vec::as_slice).collect();
         let envp_slices: Vec<&[u8]> = config.envp.iter().map(Vec::as_slice).collect();
         let exec_params = ExecveParams::new(
             &cmdline.path,
@@ -994,6 +1003,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let mut task_runtime = BTreeMap::new();
         let mut init_rt = TaskRuntimeState::new(b"init", init_fs_info);
         init_rt.xsave_ctx_id = 1;
+        init_rt.exe_path = Some(init_exe_path);
         task_runtime.insert(init_tid, init_rt);
         // `handle_syscall` takes care of them.
         fs.report_exits(true);
@@ -4860,28 +4870,6 @@ fn prepare_dev_shm<S: FsOps>(fs: &mut S, now_ns: u64) -> Result<(), FsError> {
             return Ok(());
         }
     }
-}
-
-/// Resolves an absolute SnapFS path from `root` without symlinks.
-fn resolve_abs_path<S: FsOps>(
-    fs: &mut S,
-    root: ObjHandle,
-    abs_path: &[u8],
-) -> Result<ObjHandle, FsError> {
-    if abs_path.is_empty() || abs_path[0] != b'/' {
-        return Err(FsError::InvalidArgument);
-    }
-    let mut cur = root;
-    for comp in abs_path[1..].split(|&b| b == b'/') {
-        if comp.is_empty() || comp == b"." {
-            continue;
-        }
-        if comp == b".." {
-            return Err(FsError::InvalidArgument);
-        }
-        cur = fs.lookup_at(cur, comp)?.handle;
-    }
-    Ok(cur)
 }
 
 /// Parses Linux `PROT_*` bits into `hv_abi::ProtFlags`.
@@ -10204,28 +10192,16 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 self.save_shared_pages(frame, None)?;
                 let raw_path =
                     self.copy_cstr_faulting(frame, as_id, asid, args.args[0], MAX_EXEC_PATH_LEN)?;
-                let path = match self.classify_path(&caller, AT_FDCWD, &raw_path, true)? {
-                    ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EACCES),
-                    ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                    ResolvedPathKind::Descriptor(fd) => {
-                        self.open_file_path(fd_id, fd)?.ok_or(Errno::EACCES)?
-                    }
-                    ResolvedPathKind::SnapFs(path) => path,
-                };
-                let base_dir = if path.starts_with(b"/") {
-                    self.fs_ctx.root()
-                } else {
-                    self.fs_ctx.cwd()
-                };
-                let argv = self.copy_str_vec(frame, as_id, asid, args.args[1], MAX_ARGS)?;
+                let mut argv = self.copy_str_vec(frame, as_id, asid, args.args[1], MAX_ARGS)?;
                 let envp = self.copy_str_vec(frame, as_id, asid, args.args[2], MAX_ARGS)?;
+                let (file, exe_path) = self.find_program(&caller, &raw_path, &mut argv)?;
                 let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
                 let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
                 let mut random16 = [0u8; 16];
                 self.entropy
                     .fill_bytes(&mut random16, EntropyMode::NonBlock)
                     .map_err(Errno::from)?;
-                let params = ExecveParams::new(&path, &argv_refs, &envp_refs, creds, random16);
+                let params = ExecveParams::new(&raw_path, &argv_refs, &envp_refs, creds, random16);
                 let detached = self.procs.detach_shared_addr_space(tid)?;
                 let (exec_as_id, exec_asid) = match detached {
                     Some((_, _, new_as_id, new_asid)) => {
@@ -10254,7 +10230,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                                 }
                             }
                         }
-                        let inner = execve_elf_at(
+                        let inner = execve_elf_file(
                             frame.user_space_mut(),
                             self.frame_alloc,
                             self.file_cache,
@@ -10263,8 +10239,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             &mut old_vmas,
                             fds,
                             exec_asid,
-                            base_dir,
-                            &path,
+                            file,
                             &params,
                         );
                         (inner, cloexec_files)
@@ -10363,22 +10338,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     rec.creds.sgid = rec.creds.egid;
                 }
                 self.rseqs.remove_task(tid);
-                // `/proc/self/exe` leads to the file itself, not to a symbolic link to it.
-                let base_path = if base_dir == self.fs_ctx.root() {
-                    Ok(b"/".to_vec())
-                } else {
-                    self.current_cwd_path(cwd_path, pseudo_cwd, fs_info_id)
-                };
-                let exe_path = base_path
-                    .and_then(|base_path| {
-                        let found = self.fs.lookup_real_path(base_dir, &base_path, &path);
-                        found.map_err(Errno::from)
-                    })
-                    .map_or_else(|_| path.clone(), |(_, real)| real);
                 let wake_parent = if let Some(rt) = self.task_runtime.get_mut(&tid) {
                     rt.alt_stack = disabled_sigstack();
                     rt.pending_sigmask_restore = None;
                     rt.exe_path = Some(exe_path);
+                    // A script gives the process its own name, not that of the interpreter.
+                    let name = raw_path.rsplit(|&byte| byte == b'/').next();
+                    rt.set_comm(name.unwrap_or(&raw_path));
                     frame.user_space_mut().reset_task_xsave(rt.xsave_ctx_id);
                     rt.vfork_parent.take()
                 } else {
@@ -12029,6 +11995,7 @@ mod tests {
 
     use alloc::format;
     use alloc::rc::Rc;
+    use alloc::string::String;
     use core::cell::RefCell;
     use core::mem::offset_of;
     use std::boxed::Box;
@@ -13030,6 +12997,8 @@ mod tests {
         /// The current process.
         task: Task,
         disk: Rc<RefCell<Vec<u8>>>,
+        /// The arguments that `init` was started with.
+        first_argv: Vec<String>,
     }
 
     impl Stepped {
@@ -13043,8 +13012,12 @@ mod tests {
         }
 
         fn boot_from(disk: Rc<RefCell<Vec<u8>>>) -> Self {
+            Self::boot_with(disk, b"/bin/init\0")
+        }
+
+        fn boot_with(disk: Rc<RefCell<Vec<u8>>>, cmdline: &[u8]) -> Self {
             let (blk, _) = make_blk(Rc::clone(&disk), REQUIRED_BLK_FEATURES, false, false);
-            let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+            let mut frame = TestFrame::new(cmdline, TEST_TOTAL_BLOCKS);
             frame
                 .user_space_mut()
                 .set_run_user_callback(Some(Box::new(|_, regs| {
@@ -13055,9 +13028,14 @@ mod tests {
             let rng = DeterministicEntropySource::from_u64(7);
             let kernel = AgentKernel::boot(frame, blk, config, rng).unwrap();
             let task = kernel.procs.process(init_pid()).unwrap().task.clone();
-            let mut this = Self { kernel, task, disk };
-            let map = [TEST_SCRATCH_VA, PAGE_SIZE, 3, MAP_PRIVATE_ANON_FIXED, 0];
-            assert_eq!(this.call(SYS_MMAP, &map), Ok(TEST_SCRATCH_VA));
+            let mut this = Self {
+                kernel,
+                task,
+                disk,
+                first_argv: Vec::new(),
+            };
+            this.first_argv = this.argv();
+            this.map_scratch();
             this
         }
 
@@ -14218,7 +14196,7 @@ mod tests {
                 DeterministicEntropySource::from_u64(5),
             )
             .err(),
-            Some(AgentKernelError::SnapFs(FsError::NotFound))
+            Some(AgentKernelError::InitLoad(Errno::ENOENT))
         );
 
         let (bad_elf_disk, _) = build_root_snapfs_image(&[("/bin/init", b"not-an-elf-binary")]);
@@ -22872,6 +22850,125 @@ mod tests {
                 err => Err(-err),
             }
         }
+    }
+
+    impl Stepped {
+        /// Runs `path` in the current process, with `argv`.
+        fn exec(&mut self, path: &str, argv: &[&str]) -> Result<u64, i64> {
+            let mut pointers = Vec::new();
+            let mut strings = Vec::new();
+            for arg in argv {
+                pointers.extend((TEST_SCRATCH_VA + 512 + strings.len() as u64).to_le_bytes());
+                strings.extend([arg.as_bytes(), b"\0"].concat());
+            }
+            pointers.extend([0; 8]);
+            self.store(TEST_SCRATCH_VA + 512, &strings).unwrap();
+            self.store(TEST_SCRATCH_VA + 1024, &pointers).unwrap();
+            let path = self.path(0, path);
+            self.call(SYS_EXECVE, &[path, TEST_SCRATCH_VA + 1024, 0])
+        }
+
+        /// Returns the arguments that a program finds on its stack when it starts.
+        fn argv(&mut self) -> Vec<String> {
+            let mut va = self.task.regs.rsp;
+            let mut next = |this: &mut Self| {
+                let word = this.load(va, 8).unwrap();
+                va += 8;
+                u64::from_le_bytes(word.try_into().unwrap())
+            };
+            let argc = next(self);
+            let args: Vec<u64> = (0..argc).map(|_| next(self)).collect();
+            assert_eq!(next(self), 0);
+            args.into_iter()
+                .map(|arg| {
+                    let bytes = (arg..).map(|va| self.load(va, 1).unwrap()[0]);
+                    let bytes: Vec<u8> = bytes.take_while(|&byte| byte != 0).collect();
+                    String::from_utf8(bytes).unwrap()
+                })
+                .collect()
+        }
+
+        fn map_scratch(&mut self) {
+            let map = [TEST_SCRATCH_VA, PAGE_SIZE, 3, MAP_PRIVATE_ANON_FIXED, 0];
+            assert_eq!(self.call(SYS_MMAP, &map), Ok(TEST_SCRATCH_VA));
+        }
+    }
+
+    #[test]
+    fn execve_runs_the_interpreter_of_a_script() {
+        let mut k = Stepped::boot(&[
+            ("/bin/tool", b"#!/bin/init -c x\n"),
+            ("/bin/outer", b"#! /bin/tool\n"),
+            ("/bin/loop", b"#!/bin/loop\n"),
+            ("/bin/lost", b"#!/bin/none\n"),
+            ("/bin/text", b"echo hello\n"),
+        ]);
+        for (path, argv, want) in [
+            ("/bin/init", &["a", "b"][..], &["a", "b"][..]),
+            (
+                "/bin/tool",
+                &["a", "b"],
+                &["/bin/init", "-c x", "/bin/tool", "b"],
+            ),
+            ("/bin/tool", &[], &["/bin/init", "-c x", "/bin/tool"]),
+            (
+                "bin/outer",
+                &["a"],
+                &["/bin/init", "-c x", "/bin/tool", "bin/outer"],
+            ),
+        ] {
+            assert_eq!(k.exec(path, argv), Ok(0));
+            assert_eq!(k.argv(), want);
+            k.map_scratch();
+            // The process has the name of the script, and runs the interpreter.
+            let name = [path.rsplit('/').next().unwrap().as_bytes(), b"\0"].concat();
+            assert_eq!(k.call(SYS_PRCTL, &[PR_GET_NAME, TEST_SCRATCH_VA]), Ok(0));
+            assert_eq!(k.load(TEST_SCRATCH_VA, name.len()).unwrap(), name);
+            let exe = k.path(0, "/proc/self/exe");
+            let link = k.call(SYS_READLINK, &[exe, TEST_SCRATCH_VA, 64]);
+            assert_eq!(link, Ok(9));
+            assert_eq!(k.load(TEST_SCRATCH_VA, 9).unwrap(), b"/bin/init");
+        }
+
+        // A file by its descriptor. The interpreter gets that path.
+        let fd = k.open("/bin/tool", 0);
+        let by_fd = format!("/proc/self/fd/{fd}");
+        assert_eq!(k.exec(&by_fd, &["a"]), Ok(0));
+        assert_eq!(k.argv(), ["/bin/init", "-c x", &by_fd]);
+        k.map_scratch();
+
+        let mode = |k: &mut Stepped, mode| {
+            let path = k.path(0, "/bin/init");
+            assert_eq!(k.call(SYS_CHMOD, &[path, mode]), Ok(0));
+        };
+        for (path, errno) in [
+            ("/bin/loop", Errno::ELOOP),
+            ("/bin/lost", Errno::ENOENT),
+            ("/bin/text", Errno::ENOEXEC),
+            ("/bin", Errno::EACCES),
+            ("/dev/null", Errno::EACCES),
+        ] {
+            assert_eq!(k.exec(path, &["a"]), Err(errno as i64), "{path}");
+        }
+        mode(&mut k, 0o644);
+        assert_eq!(k.exec("/bin/init", &["a"]), Err(Errno::EACCES as i64));
+        assert_eq!(k.exec("/bin/tool", &["a"]), Err(Errno::EACCES as i64));
+        mode(&mut k, 0o100);
+        assert_eq!(k.exec("/bin/tool", &["a"]), Ok(0));
+    }
+
+    #[test]
+    fn init_can_be_a_script_or_a_link() {
+        let elf = make_static_elf64(b"\x0f\x05\xc3", b"x", 0);
+        let files: [(&str, &[u8]); 2] = [("/bin/sh", &elf), ("/bin/start", b"#!/bin/sh -e\n")];
+        let (disk, _) = build_root_snapfs_image(&files);
+        let mut k = Stepped::boot_with(Rc::clone(&disk), b"/bin/start\0now\0");
+        assert_eq!(k.first_argv, ["/bin/sh", "-e", "/bin/start", "now"]);
+        let [target, path] = [k.path(0, "bin/start"), k.path(1, "/init")];
+        assert_eq!(k.call(SYS_SYMLINK, &[target, path]), Ok(0));
+        k.kernel.fs.sync(2000).unwrap();
+        let k = Stepped::boot_with(disk, b"/init\0");
+        assert_eq!(k.first_argv, ["/bin/sh", "-e", "/init"]);
     }
 
     #[test]

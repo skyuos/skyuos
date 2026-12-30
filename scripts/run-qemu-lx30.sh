@@ -36,6 +36,7 @@ EXPECTED_CASES=(
   proc_fork_cow_wait4
   proc_clone3_futex
   proc_execve_helper
+  proc_execve_script
   proc_fork_shared_offset
   proc_job_control
   proc_ids_and_umask
