@@ -112,8 +112,8 @@ const READDIR_BATCH_SIZE: usize = 32;
 const NSEC_PER_SEC: u64 = 1_000_000_000;
 
 /// Device minor number reported for the single mounted SnapFS root.
-const ROOT_DEV_MAJOR: u32 = 0;
-const ROOT_DEV_MINOR: u32 = 1;
+pub(crate) const ROOT_DEV_MAJOR: u32 = 0;
+pub(crate) const ROOT_DEV_MINOR: u32 = 1;
 
 /// Linux `AT_NO_AUTOMOUNT` flag (`0x800`, accepted as a no-op since SnapFS has no automounts).
 pub const AT_NO_AUTOMOUNT: u32 = 0x800;

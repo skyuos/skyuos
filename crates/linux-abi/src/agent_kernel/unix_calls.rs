@@ -1070,15 +1070,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             UnixAddress::Path(path) => path,
         };
         self.check_rw()?;
-        let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
-        guard_pseudo_mut_path(
-            self.fs,
-            self.fs_ctx,
-            fds,
-            self.pseudo_fs,
+        self.guard_pseudo_mut_path(
+            caller,
             AT_FDCWD,
-            caller.cwd_path,
-            caller.pseudo_cwd,
             &path,
             Errno::EADDRINUSE,
             Errno::EROFS,

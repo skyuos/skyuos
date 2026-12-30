@@ -1,7 +1,7 @@
 //! Calls that find a file by its path, or by a descriptor instead of one.
 //!
 //! A path can leave SnapFS and come back: `/dev` and `/proc` are files that the kernel makes up,
-//! links in SnapFS can lead there, and `/proc/self/fd/<n>` is a link to any open file.
+//! links in SnapFS can lead there, and `/proc/<pid>/fd/<n>` is a link to any open file.
 //! [`KernelSyscallDispatch::classify_path`] finds out what a path stands for.
 
 use super::*;
@@ -11,8 +11,10 @@ use crate::file_syscalls::{
     S_IFREG, S_IFSOCK,
 };
 use crate::misc_syscalls::{default_fd_target, fixed_link_target, O_NOFOLLOW, S_IFCHR};
+use crate::proc_files::{FdPlace, LinkTarget, ProcTask, ProcessFile, Processes};
 use crate::runtime_syscalls::{
-    check_mode_access, AT_EACCESS, MAX_RUNTIME_PATH_LEN, R_OK, W_OK, X_OK,
+    check_mode_access, classify_at_path, PathContext, AT_EACCESS, MAX_RUNTIME_PATH_LEN, R_OK, W_OK,
+    X_OK,
 };
 
 const S_IFIFO: u32 = 0o010_000;
@@ -20,16 +22,59 @@ const S_IFIFO: u32 = 0o010_000;
 /// What a call knows about the process that makes it.
 pub(super) struct Caller<'a> {
     pub tid: TaskId,
+    pub tgid: TaskId,
     pub addr_space: AddrSpaceId,
     pub fd_table: FdTableId,
     pub cwd_path: &'a [u8],
     pub pseudo_cwd: Option<PseudoNode>,
 }
 
+/// The program that `execve` loads.
+pub(super) struct Program {
+    pub file: ObjHandle,
+    /// Its full path.
+    pub path: Vec<u8>,
+    /// Where it was found. The root directory isn't in another one.
+    pub place: Option<FilePlace>,
+}
+
+/// Returns the path of `file`, which was found at `place`, with ` (deleted)` at the end if that name
+/// is gone.
+pub(super) fn file_path<S: FsOps>(
+    fs: &mut S,
+    file: ObjHandle,
+    place: &FilePlace,
+) -> Option<Vec<u8>> {
+    let mut path = fs.dir_path(place.dir).ok()?;
+    if !path.ends_with(b"/") {
+        path.push(b'/');
+    }
+    path.extend_from_slice(&place.name);
+    let found = fs.lookup_at(place.dir, &place.name);
+    if !found.is_ok_and(|entry| entry.handle == file) {
+        path.extend_from_slice(b" (deleted)");
+    }
+    Some(path)
+}
+
+impl Caller<'_> {
+    /// Returns `true` if `path` starts in a working directory in `/dev` or `/proc`.
+    fn starts_in_pseudo_cwd(&self, dirfd: i32, path: &[u8]) -> bool {
+        self.pseudo_cwd.is_some() && dirfd == AT_FDCWD && !path.starts_with(b"/")
+    }
+
+    fn fd_place(&self, fd: i32) -> FdPlace {
+        FdPlace {
+            table: self.fd_table,
+            fd,
+        }
+    }
+}
+
 /// A file that a call is about.
 enum FoundFile {
     Node(PseudoNode),
-    Descriptor(i32),
+    Descriptor(FdPlace),
     SnapFs(ObjHandle),
 }
 
@@ -43,30 +88,98 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         follow: bool,
     ) -> Result<ResolvedPathKind, Errno> {
         let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
-        let kind = classify_at_path(
-            self.fs,
+        let context = PathContext {
             fds,
-            self.pseudo_fs,
-            dirfd,
-            self.fs_ctx.cwd(),
-            caller.cwd_path,
-            caller.pseudo_cwd,
-            path,
-            follow,
-        )?;
-        Ok(match kind {
-            ResolvedPathKind::Pseudo(PseudoNode::ProcSelfExe, _) if follow => {
-                ResolvedPathKind::SnapFs(self.exe_path(caller.tid))
-            }
-            kind => kind,
-        })
+            pseudo: self.pseudo_fs,
+            processes: Processes {
+                table: self.procs,
+                runtimes: self.task_runtime,
+                fs_infos: self.fs_infos,
+                reader: caller.proc_task(),
+            },
+            cwd: self.fs_ctx.cwd(),
+            cwd_path: caller.cwd_path,
+            pseudo_cwd: caller.pseudo_cwd,
+        };
+        classify_at_path(self.fs, &context, dirfd, path, follow)
     }
 
-    /// Returns the path that the program of a task had when it was started.
-    fn exe_path(&self, tid: TaskId) -> Vec<u8> {
-        let runtime = self.task_runtime.get(&tid);
-        let path = runtime.and_then(|runtime| runtime.exe_path.clone());
-        path.unwrap_or_else(|| self.init_cmdline.to_vec())
+    /// Makes sure that a call may change the name `raw`, which it may not in `/dev` and `/proc`. The
+    /// error is `pseudo_err` for a file there, and `missing_err` for a name that isn't there.
+    pub(super) fn guard_pseudo_mut_path(
+        &mut self,
+        caller: &Caller<'_>,
+        dirfd: i32,
+        raw: &[u8],
+        pseudo_err: Errno,
+        missing_err: Errno,
+        allow_mkdir_missing_dev: bool,
+    ) -> Result<(), Errno> {
+        match self.classify_path(caller, dirfd, raw, false)? {
+            ResolvedPathKind::Descriptor(_) => Err(pseudo_err),
+            ResolvedPathKind::Pseudo(node) => {
+                let root = self.fs_ctx.root();
+                if allow_mkdir_missing_dev
+                    && node == PseudoNode::DevDir
+                    && self.fs.lookup_path_at(root, b"/dev").is_err()
+                {
+                    return Ok(());
+                }
+                Err(pseudo_err)
+            }
+            ResolvedPathKind::MissingInPseudo => Err(missing_err),
+            ResolvedPathKind::SnapFs(path) => {
+                if caller.starts_in_pseudo_cwd(dirfd, raw) {
+                    if self.is_dev_without_dir(caller, &path) {
+                        return Err(Errno::ENOENT);
+                    }
+                    if !path.starts_with(b"/dev/") {
+                        self.fs_ctx.set_cwd(self.fs_ctx.root());
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns the name that `renameat2` is to change or to use, and the directory that it starts in.
+    pub(super) fn find_name_to_change(
+        &mut self,
+        caller: &Caller<'_>,
+        dirfd: i32,
+        raw: Vec<u8>,
+    ) -> Result<(ObjHandle, Vec<u8>), Errno> {
+        let path = match self.classify_path(caller, dirfd, &raw, false)? {
+            ResolvedPathKind::Pseudo(_) | ResolvedPathKind::Descriptor(_) => {
+                return Err(Errno::EROFS)
+            }
+            ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
+            ResolvedPathKind::SnapFs(path) => path,
+        };
+        let mut name = raw.as_slice();
+        while name.len() > 1 && name.ends_with(b"/") {
+            name = &name[..name.len() - 1];
+        }
+        if let Some(b"." | b"..") = name.rsplit(|&byte| byte == b'/').next() {
+            return Err(Errno::EINVAL);
+        }
+        if caller.starts_in_pseudo_cwd(dirfd, &raw) {
+            let escaped = preserve_escape_snapfs_path(caller.cwd_path, &raw)?;
+            if self.is_dev_without_dir(caller, &path) {
+                return Err(Errno::ENOENT);
+            }
+            return Ok((self.fs_ctx.root(), escaped));
+        }
+        let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
+        let base = resolve_base_dir(self.fs, fds, self.fs_ctx, dirfd, &raw)?;
+        Ok((base, raw))
+    }
+
+    /// Returns `true` if `path` is in `/dev`, which is the working directory, but SnapFS has no `/dev`.
+    fn is_dev_without_dir(&self, caller: &Caller<'_>, path: &[u8]) -> bool {
+        caller.pseudo_cwd == Some(PseudoNode::DevDir)
+            && path.starts_with(b"/dev/")
+            && self.fs_ctx.cwd() == self.fs_ctx.root()
     }
 
     /// Finds the file that `path` leads to, and its name. `None` if it is no file of SnapFS.
@@ -77,13 +190,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         path: &[u8],
         follow: bool,
     ) -> Result<Option<(DirEntry, Option<FilePlace>)>, Errno> {
-        let kind = self.classify_path(caller, dirfd, path, follow)?;
-        let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
-        match kind {
+        match self.classify_path(caller, dirfd, path, follow)? {
             ResolvedPathKind::Pseudo(..) => Ok(None),
             ResolvedPathKind::MissingInPseudo => Err(Errno::ENOENT),
-            ResolvedPathKind::Descriptor(fd) => {
-                let ofd = fds.get(fd)?;
+            ResolvedPathKind::Descriptor(place) => {
+                let ofd = self.open_file(place)?;
                 let (handle, kind) = match ofd.kind {
                     OfdKind::File(file) => (file, DirEntryKind::FileData),
                     OfdKind::Dir(dir) => (dir, DirEntryKind::Directory),
@@ -96,11 +207,16 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 Ok(Some((DirEntry { name, handle, kind }, place)))
             }
             ResolvedPathKind::SnapFs(path) => {
+                let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
                 let base = resolve_base_dir(self.fs, fds, self.fs_ctx, dirfd, &path)?;
                 let found = self.fs.lookup_place_at(base, &path, follow);
                 Ok(Some(found.map_err(Errno::from)?))
             }
         }
+    }
+
+    fn open_file(&self, FdPlace { table, fd }: FdPlace) -> Result<&OpenFileDesc<OfdKind>, Errno> {
+        self.procs.fd_table(table).ok_or(Errno::EBADF)?.0.get(fd)
     }
 
     /// Returns the file in `/dev/pts` that `path` leads to, if it does.
@@ -112,8 +228,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         follow: bool,
     ) -> Result<Option<PseudoNode>, Errno> {
         match self.classify_path(caller, dirfd, path, follow)? {
-            ResolvedPathKind::Pseudo(node @ PseudoNode::DevPts(_), _) => Ok(Some(node)),
-            ResolvedPathKind::Descriptor(fd) => self.open_terminal_node(caller.fd_table, fd),
+            ResolvedPathKind::Pseudo(node @ PseudoNode::DevPts(_)) => Ok(Some(node)),
+            ResolvedPathKind::Descriptor(place) => self.open_terminal_node(place.table, place.fd),
             _ => Ok(None),
         }
     }
@@ -135,16 +251,16 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         )?;
         if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
             return Ok(match caller.pseudo_cwd {
-                _ if dirfd != AT_FDCWD => FoundFile::Descriptor(dirfd),
+                _ if dirfd != AT_FDCWD => FoundFile::Descriptor(caller.fd_place(dirfd)),
                 Some(node) => FoundFile::Node(node),
                 None => FoundFile::SnapFs(self.fs_ctx.cwd()),
             });
         }
         let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
         match self.classify_path(caller, dirfd, &path, follow)? {
-            ResolvedPathKind::Pseudo(node, _) => Ok(FoundFile::Node(node)),
+            ResolvedPathKind::Pseudo(node) => Ok(FoundFile::Node(node)),
             ResolvedPathKind::MissingInPseudo => Err(Errno::ENOENT),
-            ResolvedPathKind::Descriptor(fd) => Ok(FoundFile::Descriptor(fd)),
+            ResolvedPathKind::Descriptor(place) => Ok(FoundFile::Descriptor(place)),
             ResolvedPathKind::SnapFs(path) => {
                 let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
                 let base = resolve_base_dir(self.fs, fds, self.fs_ctx, dirfd, &path)?;
@@ -161,13 +277,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     /// Returns what `statx` reports for `file`.
     fn statx(&mut self, caller: &Caller<'_>, file: &FoundFile) -> Result<Statx, Errno> {
         let (handle, mode, inode) = match *file {
-            FoundFile::Node(node) => return Ok(self.pseudo_fs.statx(node, None)),
+            FoundFile::Node(node) => return Ok(self.statx_of_node(caller, node)),
             FoundFile::SnapFs(handle) => (Some(handle), 0, 0),
-            FoundFile::Descriptor(fd) => {
-                let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
-                let ofd = fds.get(fd)?;
+            FoundFile::Descriptor(place) => {
+                let ofd = self.open_file(place)?;
                 if let Some(node) = self.pseudo_fs.node_for_ofd(ofd) {
-                    return Ok(self.pseudo_fs.statx(node, None));
+                    return Ok(self.statx_of_node(caller, node));
                 }
                 match ofd.kind {
                     OfdKind::File(handle) | OfdKind::Dir(handle) => (Some(handle), 0, 0),
@@ -225,7 +340,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         };
         let file = match place {
             Some(place) => self.find_file(frame, task, caller, place)?,
-            None => FoundFile::Descriptor(a0 as i32),
+            None => FoundFile::Descriptor(caller.fd_place(a0 as i32)),
         };
         let statx = self.statx(caller, &file)?;
         let (addr_space, asid) = (caller.addr_space, task.asid());
@@ -298,11 +413,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let follow = flags & O_NOFOLLOW == 0 && flags & EXCLUSIVE != EXCLUSIVE;
         let path = match self.classify_path(caller, dirfd, &path, follow)? {
             ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-            ResolvedPathKind::Pseudo(node, _) => {
-                return self.open_node(task, caller.fd_table, node, flags);
+            ResolvedPathKind::Pseudo(node) => {
+                return self.open_node(task, caller, node, flags);
             }
-            ResolvedPathKind::Descriptor(fd) => {
-                return self.reopen(frame, task, caller.fd_table, fd, flags);
+            ResolvedPathKind::Descriptor(place) => {
+                return self.reopen(frame, task, caller, place, flags);
             }
             ResolvedPathKind::SnapFs(path) => path,
         };
@@ -342,26 +457,35 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     fn open_node(
         &mut self,
         task: &Task,
-        fd_table: FdTableId,
+        caller: &Caller<'_>,
         node: PseudoNode,
         flags: u32,
     ) -> Result<SyscallOutcome, Errno> {
         if node.is_terminal() {
-            return self.open_terminal(task, fd_table, node, flags);
+            return self.open_terminal(task, caller.fd_table, node, flags);
         }
-        let (fds, _) = self.procs.fd_table_mut(fd_table).ok_or(Errno::EBADF)?;
+        if let PseudoNode::Process(target, file) = node {
+            let writes = OpenFlags::from_bits_truncate(flags).is_writable();
+            if (file.is_private() || writes) && !self.processes(caller).may_inspect(target) {
+                return Err(Errno::EACCES);
+            }
+        }
+        let (fds, _) = self
+            .procs
+            .fd_table_mut(caller.fd_table)
+            .ok_or(Errno::EBADF)?;
         let fd = self.pseudo_fs.open_node(fds, node, flags)?;
         Ok(SyscallOutcome::Return(fd as u64))
     }
 
-    /// Opens the file of `fd` again, as `open` does for `/proc/self/fd/<fd>`. The new descriptor
-    /// has its own offset and flags.
+    /// Opens an open file again, as `open` does for `/proc/<pid>/fd/<fd>`. The new descriptor has
+    /// its own offset and flags.
     fn reopen<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
         task: &Task,
-        fd_table: FdTableId,
-        fd: i32,
+        caller: &Caller<'_>,
+        place: FdPlace,
         flags: u32,
     ) -> Result<SyscallOutcome, Errno> {
         let now_ns = frame.wall_clock_ns();
@@ -370,11 +494,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             return Err(Errno::EINVAL);
         }
         let read_only = self.check_open_flags(flags);
-        let (fds, _) = self.procs.fd_table_mut(fd_table).ok_or(Errno::EBADF)?;
-        let ofd = fds.get(fd)?;
-        if let Some(node) = self.pseudo_fs.node_for_ofd(ofd) {
-            return self.open_node(task, fd_table, node, flags);
+        let ofd = self.open_file(place)?.clone();
+        if let Some(node) = self.pseudo_fs.node_for_ofd(&ofd) {
+            return self.open_node(task, caller, node, flags);
         }
+        let table = self.procs.fd_table_mut(caller.fd_table);
+        let (fds, _) = table.ok_or(Errno::EBADF)?;
         let (file, kind) = match ofd.kind {
             OfdKind::File(file) => (file, DirEntryKind::FileData),
             OfdKind::Dir(dir) => (dir, DirEntryKind::Directory),
@@ -395,7 +520,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         read_only?;
         let place = ofd.place();
         let new_fd = open_found_file(fds, self.fs, file, kind, place, flags, now_ns)?;
-        self.finish_open(frame, fd_table, new_fd, flags)
+        self.finish_open(frame, caller.fd_table, new_fd, flags)
     }
 
     /// Runs `readlink` or `readlinkat`.
@@ -419,23 +544,22 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let (addr_space, asid) = (caller.addr_space, task.asid());
         let path =
             self.copy_cstr_faulting(frame, addr_space, asid, path_va, MAX_RUNTIME_PATH_LEN)?;
-        let kind = self.classify_path(caller, dirfd, &path, false)?;
-        let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
-        let mut target = match kind {
+        let mut target = match self.classify_path(caller, dirfd, &path, false)? {
             ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-            ResolvedPathKind::Pseudo(PseudoNode::ProcSelfExe, _) => self.exe_path(caller.tid),
-            ResolvedPathKind::Pseudo(PseudoNode::ProcSelfFdLink(fd), _)
-            | ResolvedPathKind::Descriptor(fd) => match self.open_file_path(caller.fd_table, fd)? {
-                Some(path) => path,
-                None => {
-                    let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
-                    default_fd_target(fds.get(fd)?)
-                }
-            },
-            ResolvedPathKind::Pseudo(node, _) => {
-                fixed_link_target(node).ok_or(Errno::EINVAL)?.to_vec()
+            ResolvedPathKind::Pseudo(PseudoNode::Process(target, link)) if link.is_link() => {
+                self.link_target(caller, target, link)?
             }
+            ResolvedPathKind::Pseudo(node) => {
+                let target = fixed_link_target(node, caller.proc_task()).ok_or(Errno::EINVAL)?;
+                match target.strip_prefix(b"/proc/") {
+                    // The link itself is in `/proc`, too.
+                    Some(name) if node.is_proc() => name.to_vec(),
+                    _ => target,
+                }
+            }
+            ResolvedPathKind::Descriptor(_) => return Err(Errno::EINVAL),
             ResolvedPathKind::SnapFs(path) => {
+                let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
                 let base = resolve_base_dir(self.fs, fds, self.fs_ctx, dirfd, &path)?;
                 let entry = self.fs.lookup_path_at_nofollow(base, &path);
                 let entry = entry.map_err(Errno::from)?;
@@ -450,16 +574,36 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         Ok(SyscallOutcome::Return(target.len() as u64))
     }
 
-    /// Returns the path of the file that is open as `fd`, with ` (deleted)` at the end if that
-    /// name is gone. `None` if it is no file of SnapFS.
-    pub(super) fn open_file_path(
+    /// Returns what `readlink` reports for a link of `target`.
+    fn link_target(
         &mut self,
-        fd_table: FdTableId,
-        fd: i32,
-    ) -> Result<Option<Vec<u8>>, Errno> {
-        let (fds, _) = self.procs.fd_table(fd_table).ok_or(Errno::EBADF)?;
-        let ofd = fds.get(fd)?;
-        let file = match ofd.kind {
+        caller: &Caller<'_>,
+        target: ProcTask,
+        link: ProcessFile,
+    ) -> Result<Vec<u8>, Errno> {
+        Ok(match self.processes(caller).follow(target, link)? {
+            LinkTarget::Root => b"/".to_vec(),
+            LinkTarget::Dir(dir) => self.fs.dir_path(dir).map_err(Errno::from)?,
+            LinkTarget::Node(node) => node.dir_path().ok_or(Errno::ENOENT)?,
+            LinkTarget::Program(path) => path.to_vec(),
+            LinkTarget::Open(place, _) => match self.open_file_path(place)? {
+                Some(path) => path,
+                None => {
+                    let ofd = self.open_file(place)?;
+                    let node = self.pseudo_fs.node_for_ofd(ofd);
+                    let path = node.and_then(PseudoNode::path);
+                    path.unwrap_or_else(|| default_fd_target(ofd))
+                }
+            },
+        })
+    }
+
+    /// Returns the path of an open file, with ` (deleted)` at the end if that name is gone. `None` if
+    /// it is no file of SnapFS.
+    fn open_file_path(&mut self, place: FdPlace) -> Result<Option<Vec<u8>>, Errno> {
+        let ofd = self.open_file(place)?;
+        let (kind, place) = (ofd.kind, ofd.place());
+        let file = match kind {
             OfdKind::File(file) => file,
             OfdKind::Dir(dir) => match self.fs.dir_path(dir) {
                 Ok(path) => return Ok(Some(path)),
@@ -467,22 +611,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             },
             _ => return Ok(None),
         };
-        let place = ofd.place();
-        Ok(place.and_then(|place| self.file_path(file, &place)))
-    }
-
-    /// Returns the path of `file`, which was found at `place`, as [`Self::open_file_path`] does.
-    fn file_path(&mut self, file: ObjHandle, place: &FilePlace) -> Option<Vec<u8>> {
-        let mut path = self.fs.dir_path(place.dir).ok()?;
-        if !path.ends_with(b"/") {
-            path.push(b'/');
-        }
-        path.extend_from_slice(&place.name);
-        let found = self.fs.lookup_at(place.dir, &place.name);
-        if !found.is_ok_and(|entry| entry.handle == file) {
-            path.extend_from_slice(b" (deleted)");
-        }
-        Some(path)
+        Ok(place.and_then(|place| file_path(self.fs, file, &place)))
     }
 
     /// Finds the program that `execve` of `path` has to load, and the path of that program. See
@@ -492,7 +621,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         caller: &Caller<'_>,
         path: &[u8],
         argv: &mut Vec<Vec<u8>>,
-    ) -> Result<(ObjHandle, Vec<u8>), Errno> {
+    ) -> Result<Program, Errno> {
         let process = self.procs.process(caller.tid).ok_or(Errno::ESRCH)?;
         let (creds, groups) = (process.creds, process.groups.clone());
         let (file, place) = find_program(path, argv, |path| {
@@ -507,8 +636,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             let head = read_script_head(self.fs, entry.handle)?;
             Ok(((entry.handle, place), head))
         })?;
-        let exe_path = place.and_then(|place| self.file_path(file, &place));
-        Ok((file, exe_path.unwrap_or_else(|| path.to_vec())))
+        let found_path = place.as_ref();
+        let found_path = found_path.and_then(|place| file_path(self.fs, file, place));
+        Ok(Program {
+            file,
+            path: found_path.unwrap_or_else(|| path.to_vec()),
+            place,
+        })
     }
 
     /// Runs `chdir`.
@@ -525,13 +659,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             self.copy_cstr_faulting(frame, addr_space, asid, path_va, MAX_RUNTIME_PATH_LEN)?;
         let path = match self.classify_path(caller, AT_FDCWD, &path, true)? {
             ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-            ResolvedPathKind::Pseudo(node, _) => {
+            ResolvedPathKind::Pseudo(node) => {
                 let path = node.dir_path().ok_or(Errno::ENOTDIR)?;
-                self.set_pseudo_cwd(fs_info_id, node, path.to_vec());
+                self.set_pseudo_cwd(fs_info_id, node, path);
                 return Ok(SyscallOutcome::Return(0));
             }
-            ResolvedPathKind::Descriptor(fd) => {
-                return self.change_dir_to_open(caller.fd_table, fs_info_id, fd);
+            ResolvedPathKind::Descriptor(place) => {
+                return self.change_dir_to_open(place, fs_info_id);
             }
             ResolvedPathKind::SnapFs(path) => path,
         };
@@ -555,18 +689,16 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     /// Runs `fchdir`.
     pub(super) fn change_dir_to_open(
         &mut self,
-        fd_table: FdTableId,
+        place: FdPlace,
         fs_info_id: FsInfoId,
-        fd: i32,
     ) -> Result<SyscallOutcome, Errno> {
-        let (fds, _) = self.procs.fd_table(fd_table).ok_or(Errno::EBADF)?;
-        let ofd = fds.get(fd)?;
+        let ofd = self.open_file(place)?;
         if let OfdKind::Dir(dir) = ofd.kind {
             self.set_cwd(fs_info_id, dir, Vec::new());
         } else {
             let node = self.pseudo_fs.node_for_ofd(ofd).ok_or(Errno::ENOTDIR)?;
             let path = node.dir_path().ok_or(Errno::ENOTDIR)?;
-            self.set_pseudo_cwd(fs_info_id, node, path.to_vec());
+            self.set_pseudo_cwd(fs_info_id, node, path);
         }
         Ok(SyscallOutcome::Return(0))
     }
@@ -588,10 +720,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let found = self.find_snapfs_file(caller, AT_FDCWD, &path, true)?;
         let Some((entry, place)) = found else {
             let kind = self.classify_path(caller, AT_FDCWD, &path, true)?;
-            let ResolvedPathKind::Pseudo(node, _) = kind else {
+            let ResolvedPathKind::Pseudo(node) = kind else {
                 return Err(Errno::EINVAL);
             };
-            let mode = u32::from(self.pseudo_fs.statx(node, None).stx_mode);
+            let mode = u32::from(self.pseudo_fs.statx(node).stx_mode);
             return Err(match mode & S_IFMT {
                 S_IFDIR => Errno::EISDIR,
                 S_IFREG => Errno::EROFS,

@@ -24,6 +24,7 @@ pub mod local_socket;
 pub mod misc_syscalls;
 pub mod page_fault;
 pub mod pipe;
+pub mod proc_files;
 pub mod process;
 pub mod process_timers;
 pub mod pty;
@@ -132,24 +133,23 @@ pub use inotify::{
     MAX_INOTIFY_EVENTS, MAX_INOTIFY_INSTANCES, MAX_INOTIFY_WATCHES,
 };
 pub use misc_syscalls::{
-    copy_uts_field, fstat_for_pseudo_node, generate_boot_id, getrandom_entropy_mode, makedev,
-    readlink_pseudo_node, render_proc_maps, render_proc_node, resolve_pseudo_path,
-    statx_for_pseudo_node, sys_getcpu, sys_getcpu_with_id, sys_getegid, sys_geteuid, sys_getgid,
-    sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid, sys_getrandom, sys_getrandom_with_preempt,
-    sys_getresgid, sys_getresuid, sys_getrlimit, sys_getsid, sys_gettid, sys_getuid, sys_prlimit64,
-    sys_setpgid, sys_setrlimit, sys_setsid, sys_sysinfo, sys_umask, sys_uname,
-    validate_getrandom_flags, EntropyError, EntropyIoOutcome, EntropyMode, EntropySource,
-    MiscProcessState, ProcSnapshot, PseudoFs, PseudoNode, PseudoPathMatch, RLimit, ResourceLimits,
-    SysInfo, UtsName, DEFAULT_RLIMIT_MEMLOCK, DEFAULT_RLIMIT_MSGQUEUE, DEFAULT_RLIMIT_NOFILE_MAX,
-    DEFAULT_RLIMIT_NPROC, DEFAULT_RLIMIT_STACK_CUR, DEVFS_DEV_MINOR, DEV_NULL_RDEV,
-    DEV_RANDOM_RDEV, DEV_URANDOM_RDEV, DEV_ZERO_RDEV, DT_CHR, DT_CHR_TYPE, GETRANDOM_CHUNK_SIZE,
-    GETRANDOM_MAX_LEN, GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM, GRND_VALID_FLAGS, O_NOFOLLOW,
-    PROCFS_DEV_MINOR, PSEUDO_DEV_MAJOR, PSEUDO_MAX_COMPONENTS, PSEUDO_MAX_PATH_LEN,
-    PSEUDO_MAX_RENDER_BYTES, PSEUDO_OBJECT_ID_BASE, RLIMIT_AS, RLIMIT_CORE, RLIMIT_CPU,
-    RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_LOCKS, RLIMIT_MEMLOCK, RLIMIT_MSGQUEUE, RLIMIT_NICE,
-    RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_RSS, RLIMIT_RTPRIO, RLIMIT_RTTIME, RLIMIT_SIGPENDING,
-    RLIMIT_SIZE, RLIMIT_STACK, RLIM_INFINITY, RLIM_NLIMITS, SYSINFO_SIZE, S_IFCHR,
-    UTSNAME_FIELD_LEN, UTSNAME_SIZE,
+    copy_uts_field, generate_boot_id, getrandom_entropy_mode, makedev, render_proc_node,
+    resolve_pseudo_path, statx_for_pseudo_node, sys_getcpu, sys_getcpu_with_id, sys_getegid,
+    sys_geteuid, sys_getgid, sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid, sys_getrandom,
+    sys_getrandom_with_preempt, sys_getresgid, sys_getresuid, sys_getrlimit, sys_getsid,
+    sys_gettid, sys_getuid, sys_prlimit64, sys_setpgid, sys_setrlimit, sys_setsid, sys_sysinfo,
+    sys_umask, sys_uname, validate_getrandom_flags, EntropyError, EntropyIoOutcome, EntropyMode,
+    EntropySource, KernelParameter, MiscProcessState, PseudoFs, PseudoNode, PseudoPathMatch,
+    RLimit, ResourceLimits, SysInfo, SystemView, UtsName, DEFAULT_RLIMIT_MEMLOCK,
+    DEFAULT_RLIMIT_MSGQUEUE, DEFAULT_RLIMIT_NOFILE_MAX, DEFAULT_RLIMIT_NPROC,
+    DEFAULT_RLIMIT_STACK_CUR, DEVFS_DEV_MINOR, DEV_NULL_RDEV, DEV_RANDOM_RDEV, DEV_URANDOM_RDEV,
+    DEV_ZERO_RDEV, DT_CHR, DT_CHR_TYPE, GETRANDOM_CHUNK_SIZE, GETRANDOM_MAX_LEN, GRND_INSECURE,
+    GRND_NONBLOCK, GRND_RANDOM, GRND_VALID_FLAGS, O_NOFOLLOW, PROCFS_DEV_MINOR, PSEUDO_DEV_MAJOR,
+    PSEUDO_MAX_COMPONENTS, PSEUDO_MAX_PATH_LEN, PSEUDO_MAX_RENDER_BYTES, PSEUDO_OBJECT_ID_BASE,
+    RLIMIT_AS, RLIMIT_CORE, RLIMIT_CPU, RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_LOCKS, RLIMIT_MEMLOCK,
+    RLIMIT_MSGQUEUE, RLIMIT_NICE, RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_RSS, RLIMIT_RTPRIO,
+    RLIMIT_RTTIME, RLIMIT_SIGPENDING, RLIMIT_SIZE, RLIMIT_STACK, RLIM_INFINITY, RLIM_NLIMITS,
+    SYSINFO_SIZE, S_IFCHR, UTSNAME_FIELD_LEN, UTSNAME_SIZE,
 };
 pub use page_fault::{
     resolve_page_fault, resolve_page_fault_with_rip, PageFaultErrorCode, PageFaultOutcome,
@@ -160,15 +160,19 @@ pub use pipe::{
     validate_pipe_flags, Pipe, PipeTable, PipeWriteError, DEFAULT_PIPE_CAPACITY,
     MAX_TOTAL_PIPE_BYTES, PIPE_BUF, PIPE_VALID_FLAGS,
 };
+pub use proc_files::{
+    FdPlace, LinkTarget, ProcTask, ProcessFile, ProcessState, ProcessView, Processes, SignalSets,
+    TextWindow,
+};
 pub use process::{
     copy_clone_args_from_user, init_pid, w_exitcode, w_termsig, wcoredump, wexitstatus, wifexited,
-    wifsignaled, wtermsig, AddrSpaceId, AsidAllocator, CloneArgs, Credentials, ExitOutcome,
-    ExitStatus, FdTableId, NoopOfdRefHook, OfdRefHook, ProcessRecord, ProcessTable, SighandId,
-    TeardownStepOutcome, ThreadGroup, WaitResult, CLONE_ARGS_SIZE_VER0, CLONE_ARGS_SIZE_VER1,
-    CLONE_ARGS_SIZE_VER2, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS,
-    CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_SIGHAND, CLONE_SUPPORTED_FLAGS, CLONE_SYSVSEM,
-    CLONE_THREAD, CLONE_VM, INIT_PID_RAW, MAX_SIGNAL, RUSAGE_SIZE, SIGCHLD, SIGKILL, SIGSEGV,
-    SIGTERM, WAIT4_VALID_OPTIONS, WCONTINUED, WNOHANG, WUNTRACED,
+    wifsignaled, wtermsig, AddrSpaceId, AsidAllocator, CloneArgs, Credentials, EndedLeader,
+    ExitOutcome, ExitStatus, FdTableId, NoopOfdRefHook, OfdRefHook, ProcessRecord, ProcessTable,
+    SighandId, TeardownStepOutcome, ThreadGroup, WaitResult, CLONE_ARGS_SIZE_VER0,
+    CLONE_ARGS_SIZE_VER1, CLONE_ARGS_SIZE_VER2, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID,
+    CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_SIGHAND, CLONE_SUPPORTED_FLAGS,
+    CLONE_SYSVSEM, CLONE_THREAD, CLONE_VM, INIT_PID_RAW, MAX_SIGNAL, PID_MAX, RUSAGE_SIZE, SIGCHLD,
+    SIGKILL, SIGSEGV, SIGTERM, WAIT4_VALID_OPTIONS, WCONTINUED, WNOHANG, WUNTRACED,
 };
 pub use run_loop::{
     DefaultPageFaultHandler, EventDisposition, EventHandler, KernelLoop, NoopEventHandler,
@@ -177,8 +181,8 @@ pub use run_loop::{
 pub use runtime_syscalls::{
     check_mode_access, classify_at_path, classify_madvise, decode_sigstack, disabled_sigstack,
     encode_sigstack, normalize_posix_path, on_alt_stack, sys_capget, sys_getrusage, sys_ioctl,
-    sys_sched_getaffinity, validate_new_sigstack, FsInfo, FsInfoId, FsInfoTable, PollFd,
-    ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage, _LINUX_CAPABILITY_VERSION_1,
+    sys_sched_getaffinity, validate_new_sigstack, FsInfo, FsInfoId, FsInfoTable, PathContext,
+    PollFd, ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage, _LINUX_CAPABILITY_VERSION_1,
     _LINUX_CAPABILITY_VERSION_2, _LINUX_CAPABILITY_VERSION_3, AT_EACCESS, CAP_DATA_SIZE,
     CAP_HEADER_SIZE, FIOCLEX, FIONBIO, FIONCLEX, F_OK, MADV_DONTNEED, MADV_FREE, MADV_NORMAL,
     MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED, MAX_POLL_FDS, MAX_RUNTIME_PATH_LEN, MINSIGSTKSZ,

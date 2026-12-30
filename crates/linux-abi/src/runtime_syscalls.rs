@@ -15,7 +15,10 @@ use snapfs_core::{DirEntryKind, FsOps, ObjHandle, MAX_SYMLINK_DEPTH};
 use crate::errno::Errno;
 use crate::fd_table::{FDTable, OfdKind, FD_CLOEXEC, F_GETFL, F_SETFD, F_SETFL, O_NONBLOCK};
 use crate::file_syscalls::{AT_FDCWD, DEFAULT_UMASK};
-use crate::misc_syscalls::{resolve_pseudo_path, PseudoFs, PseudoNode, PseudoPathMatch};
+use crate::misc_syscalls::{
+    fixed_link_target, resolve_pseudo_path, PseudoFs, PseudoNode, PseudoPathMatch,
+};
+use crate::proc_files::{FdPlace, LinkTarget, ProcTask, ProcessFile, Processes};
 use crate::process::{Credentials, RUSAGE_SIZE};
 use crate::scheduler::NSEC_PER_SEC;
 use crate::signals::{SigStack, SS_DISABLE};
@@ -336,7 +339,7 @@ pub fn validate_new_sigstack(new_ss: SigStack) -> Result<SigStack, Errno> {
 /// `RUSAGE_CHILDREN` reaped children), freed only when the entire thread group is reaped.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ThreadGroupRusage {
-    /// Accumulated user-mode CPU time of non-leader threads that have exited in this group.
+    /// Accumulated user-mode CPU time of threads that have exited in this group.
     pub exited_threads_cpu_ns: u64,
     /// Accumulated user-mode CPU time of child processes reaped via `wait4` by any thread in this
     /// group (including those children's own reaped descendants).
@@ -363,6 +366,8 @@ pub struct TaskRuntimeState {
     pub blocked_syscall: Option<u64>,
     /// Accumulated user-mode execution time in nanoseconds (`getrusage`).
     pub user_cpu_ns: u64,
+    /// When the thread started, in nanoseconds since the kernel did.
+    pub start_ns: u64,
     /// Normalized executable path updated by `execve` (falls back to `init_cmdline` when `None`).
     pub exe_path: Option<Vec<u8>>,
     /// Stable monotonic context ID identifying this task lifetime for per-task XSAVE slots.
@@ -392,6 +397,7 @@ impl TaskRuntimeState {
             pending_sigmask_restore: None,
             blocked_syscall: None,
             user_cpu_ns: 0,
+            start_ns: 0,
             exe_path: None,
             xsave_ctx_id: 0,
             vfork_parent: None,
@@ -740,44 +746,93 @@ pub fn check_mode_access(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedPathKind {
     /// Matched a concrete pseudo-filesystem node (`/proc/...` or `/dev/...`).
-    Pseudo(PseudoNode, Vec<u8>),
+    Pseudo(PseudoNode),
     /// Stays under `/proc` or `/dev` and does not exist (must never fall through to SnapFS).
     MissingInPseudo,
-    /// The file that the caller has open as this descriptor, by way of a link in `/proc/self/fd`.
-    Descriptor(i32),
+    /// A file that a process has open, by way of a link in `/proc/<pid>/fd`.
+    Descriptor(FdPlace),
     /// SnapFS path. It is absolute if a link or a directory of `/proc` or `/dev` is on the way,
     /// and what the caller wrote otherwise.
     SnapFs(Vec<u8>),
 }
 
-/// Finds out what `path` stands for, relative to `dirfd` or to the current directory. That is
-/// `cwd`, with the path `cwd_path`, or `pseudo_cwd`.
+/// What the meaning of a path depends on, besides the files in SnapFS.
+#[derive(Clone, Copy)]
+pub struct PathContext<'a> {
+    /// Descriptors of the process that uses the path.
+    pub fds: &'a FDTable,
+    pub pseudo: &'a PseudoFs,
+    pub processes: Processes<'a>,
+    /// The current directory, and its path.
+    pub cwd: ObjHandle,
+    pub cwd_path: &'a [u8],
+    /// The current directory if that is in `/dev` or `/proc`.
+    pub pseudo_cwd: Option<PseudoNode>,
+}
+
+/// The directory that a link of a process leads to.
+enum LinkedDir {
+    SnapFs(ObjHandle),
+    /// Path of a directory in `/dev` or `/proc`.
+    Pseudo(Vec<u8>),
+}
+
+impl PathContext<'_> {
+    fn has_node(&self, node: PseudoNode) -> bool {
+        match node {
+            PseudoNode::Process(task, _) => self.processes.exists(task),
+            node => self.pseudo.has_node(node),
+        }
+    }
+
+    fn resolve_pseudo_path(&self, path: &[u8]) -> Result<PseudoPathMatch, Errno> {
+        resolve_pseudo_path(path, self.processes.reader)
+    }
+
+    /// Returns the directory that a path behind `link` goes on in.
+    fn linked_dir<S: FsOps>(
+        &self,
+        fs: &S,
+        task: ProcTask,
+        link: ProcessFile,
+    ) -> Result<LinkedDir, Errno> {
+        let node = match self.processes.follow(task, link)? {
+            LinkTarget::Root => return Ok(LinkedDir::SnapFs(fs.root())),
+            LinkTarget::Dir(dir) => return Ok(LinkedDir::SnapFs(dir)),
+            LinkTarget::Program(_) => None,
+            LinkTarget::Node(node) => Some(node),
+            LinkTarget::Open(_, ofd) => match ofd.kind {
+                OfdKind::Dir(dir) => return Ok(LinkedDir::SnapFs(dir)),
+                _ => self.pseudo.node_for_ofd(ofd),
+            },
+        };
+        let path = node.and_then(PseudoNode::dir_path).ok_or(Errno::ENOTDIR)?;
+        Ok(LinkedDir::Pseudo(path))
+    }
+}
+
+/// Finds out what `path` stands for, relative to `dirfd` or to the current directory.
 ///
 /// Follows the links in `/dev` and `/proc`, and the links in SnapFS that lead there. Those at the
-/// end of `path` only if `follow`, and `/proc/self/exe` not at all. If the lookups of `fs` fail at
-/// such links ([`FsOps::reports_exits`]), this doesn't search for them in SnapFS.
+/// end of `path` only if `follow`. If the lookups of `fs` fail at such links
+/// ([`FsOps::reports_exits`]), this doesn't search for them in SnapFS.
 ///
 /// A `dirfd` that is no directory gives [`ResolvedPathKind::SnapFs`]. Whoever looks up the path
 /// reports it.
-#[allow(clippy::too_many_arguments)]
 pub fn classify_at_path<S: FsOps>(
     fs: &mut S,
-    fds: &FDTable,
-    pseudo: &PseudoFs,
+    context: &PathContext<'_>,
     dirfd: i32,
-    cwd: ObjHandle,
-    cwd_path: &[u8],
-    pseudo_cwd: Option<PseudoNode>,
     path: &[u8],
     follow: bool,
 ) -> Result<ResolvedPathKind, Errno> {
-    let mut kind = classify_as_written(fs, fds, pseudo, dirfd, cwd, cwd_path, pseudo_cwd, path)?;
+    let mut kind = classify_as_written(fs, context, dirfd, path)?;
     for _ in 0..=MAX_SYMLINK_DEPTH {
         let target = match kind {
             ResolvedPathKind::SnapFs(ref path) if !fs.reports_exits() => {
                 let base = match dirfd {
-                    AT_FDCWD => cwd,
-                    _ => match fds.get(dirfd).map(|ofd| ofd.kind) {
+                    AT_FDCWD => context.cwd,
+                    _ => match context.fds.get(dirfd).map(|ofd| ofd.kind) {
                         Ok(OfdKind::Dir(dir)) => dir,
                         _ => fs.root(),
                     },
@@ -785,34 +840,36 @@ pub fn classify_at_path<S: FsOps>(
                 // Whoever uses the path gets the same errors.
                 fs.find_exit(base, path, follow).unwrap_or(None)
             }
-            ResolvedPathKind::Pseudo(PseudoNode::DevFd, _) if follow => {
-                Some(b"/proc/self/fd".to_vec())
+            ResolvedPathKind::Pseudo(PseudoNode::Process(task, link)) if link.is_link() => {
+                if !follow && !matches!(link, ProcessFile::FdLink(_)) {
+                    return Ok(kind);
+                }
+                return match context.processes.follow(task, link) {
+                    Ok(_) if !follow => Ok(kind),
+                    Ok(LinkTarget::Open(place, _)) => Ok(ResolvedPathKind::Descriptor(place)),
+                    Ok(LinkTarget::Root) => Ok(ResolvedPathKind::SnapFs(b"/".to_vec())),
+                    Ok(LinkTarget::Dir(dir)) => {
+                        let path = fs.dir_path(dir).map_err(Errno::from)?;
+                        Ok(ResolvedPathKind::SnapFs(path))
+                    }
+                    Ok(LinkTarget::Node(node)) => Ok(ResolvedPathKind::Pseudo(node)),
+                    Ok(LinkTarget::Program(path)) => Ok(ResolvedPathKind::SnapFs(path.to_vec())),
+                    Err(Errno::ENOENT) => Ok(ResolvedPathKind::MissingInPseudo),
+                    Err(err) => Err(err),
+                };
             }
-            ResolvedPathKind::Pseudo(PseudoNode::DevStd(fd), _) if follow => {
-                return Ok(open_descriptor(fds, fd));
-            }
-            ResolvedPathKind::Pseudo(PseudoNode::ProcSelfFdLink(fd), _) => {
-                return Ok(match open_descriptor(fds, fd) {
-                    ResolvedPathKind::Descriptor(_) if !follow => kind,
-                    result => result,
-                });
+            ResolvedPathKind::Pseudo(node) if follow => {
+                fixed_link_target(node, context.processes.reader)
             }
             _ => None,
         };
         let Some(target) = target else {
             return Ok(kind);
         };
-        kind = classify_as_written(fs, fds, pseudo, AT_FDCWD, cwd, cwd_path, None, &target)?;
+        // The target is an absolute path.
+        kind = classify_as_written(fs, context, AT_FDCWD, &target)?;
     }
     Err(Errno::ELOOP)
-}
-
-fn open_descriptor(fds: &FDTable, fd: i32) -> ResolvedPathKind {
-    if fds.is_open(fd) {
-        ResolvedPathKind::Descriptor(fd)
-    } else {
-        ResolvedPathKind::MissingInPseudo
-    }
 }
 
 /// Classifies `path` without a look at the links after its last `..`.
@@ -821,43 +878,37 @@ fn open_descriptor(fds: &FDTable, fd: i32) -> ResolvedPathKind {
 /// real SnapFS paths under `/dev/...` (e.g. `/dev/shm/x`) to resolve from root, preserves
 /// trailing-slash `ENOTDIR` on non-directory pseudo nodes, and honors relative `proc/...` or
 /// `dev/...` from `/`.
-#[allow(clippy::too_many_arguments)]
 fn classify_as_written<S: FsOps>(
     fs: &mut S,
-    fds: &FDTable,
-    pseudo: &PseudoFs,
+    context: &PathContext<'_>,
     dirfd: i32,
-    cwd: ObjHandle,
-    cwd_path: &[u8],
-    pseudo_cwd: Option<PseudoNode>,
     path: &[u8],
 ) -> Result<ResolvedPathKind, Errno> {
-    const NO_NAMES: &[u8] = b"";
     if path.is_empty() && dirfd == AT_FDCWD {
         return Err(Errno::ENOENT);
     }
     // `path` starts at the directory `pseudo_dir` of `/dev` or `/proc`, or else at `dir`.
     let (dir, pseudo_dir) = if path.starts_with(b"/") {
-        (fs.root(), NO_NAMES)
+        (fs.root(), Vec::new())
     } else if dirfd == AT_FDCWD {
-        match pseudo_cwd {
-            Some(_) => (fs.root(), cwd_path),
-            None => (cwd, NO_NAMES),
+        match context.pseudo_cwd {
+            Some(_) => (fs.root(), context.cwd_path.to_vec()),
+            None => (context.cwd, Vec::new()),
         }
     } else {
-        let ofd = fds.get(dirfd)?;
-        let pseudo_dir = pseudo.node_for_ofd(ofd).and_then(PseudoNode::dir_path);
-        match (ofd.kind, pseudo_dir) {
-            (OfdKind::Dir(dir), _) => (dir, NO_NAMES),
+        let ofd = context.fds.get(dirfd)?;
+        let node = context.pseudo.node_for_ofd(ofd);
+        match (ofd.kind, node.and_then(PseudoNode::dir_path)) {
+            (OfdKind::Dir(dir), _) => (dir, Vec::new()),
             (_, Some(pseudo_dir)) if !path.is_empty() => (fs.root(), pseudo_dir),
             _ => return Ok(ResolvedPathKind::SnapFs(path.to_vec())),
         }
     };
-    let place = place_after_ups(fs, fds, pseudo, dir, pseudo_dir, path)?;
+    let place = place_after_ups(fs, context, dir, &pseudo_dir, path)?;
     let mut path = if pseudo_dir.is_empty() {
         path.to_vec()
     } else {
-        preserve_escape_snapfs_path(pseudo_dir, path)?
+        preserve_escape_snapfs_path(&pseudo_dir, path)?
     };
     let Some(place) = place else {
         return Ok(ResolvedPathKind::SnapFs(path));
@@ -874,17 +925,17 @@ fn classify_as_written<S: FsOps>(
         path = abs.clone();
         path.extend_from_slice(if has_slash { b"/" } else { b"" });
     }
-    classify_abs_path(fs, fds, pseudo, abs, &path)
+    classify_abs_path(fs, context, abs, &path)
 }
 
 /// Returns `true` if `abs` goes on behind a file in `/dev` or `/proc`, as `/dev/null/x` does.
-fn is_behind_file(pseudo: &PseudoFs, abs: &[u8]) -> bool {
+fn is_behind_file(context: &PathContext<'_>, abs: &[u8]) -> bool {
     let slashes = abs.iter().enumerate().filter(|&(_, &byte)| byte == b'/');
     slashes
         .skip(1)
-        .any(|(end, _)| match resolve_pseudo_path(&abs[..end]) {
+        .any(|(end, _)| match context.resolve_pseudo_path(&abs[..end]) {
             Ok(PseudoPathMatch::Node(node)) => {
-                pseudo.has_node(node) && !node.is_dir() && node != PseudoNode::DevFd
+                context.has_node(node) && !node.is_dir() && !node.is_dir_link()
             }
             _ => false,
         })
@@ -894,8 +945,7 @@ fn is_behind_file(pseudo: &PseudoFs, abs: &[u8]) -> bool {
 /// stays, and tells if there is a slash at the end.
 fn classify_abs_path<S: FsOps>(
     fs: &mut S,
-    fds: &FDTable,
-    pseudo: &PseudoFs,
+    context: &PathContext<'_>,
     mut abs: Vec<u8>,
     orig: &[u8],
 ) -> Result<ResolvedPathKind, Errno> {
@@ -905,13 +955,13 @@ fn classify_abs_path<S: FsOps>(
         if orig.len() > 1 && orig.ends_with(b"/") && !with_slash.ends_with(b"/") {
             with_slash.push(b'/');
         }
-        let fd = match resolve_pseudo_path(&with_slash)? {
-            PseudoPathMatch::Node(node) if pseudo.has_node(node) => {
-                return Ok(ResolvedPathKind::Pseudo(node, abs));
+        let (task, link, names) = match context.resolve_pseudo_path(&with_slash)? {
+            PseudoPathMatch::Node(node) if context.has_node(node) => {
+                return Ok(ResolvedPathKind::Pseudo(node));
             }
             PseudoPathMatch::Node(_) => return Ok(ResolvedPathKind::MissingInPseudo),
             PseudoPathMatch::MissingInPseudo => {
-                if is_behind_file(pseudo, &abs) {
+                if is_behind_file(context, &abs) {
                     return Err(Errno::ENOTDIR);
                 }
                 // `/proc` is pure virtual read-only; unknown paths under `/dev/...` (e.g.
@@ -925,23 +975,14 @@ fn classify_abs_path<S: FsOps>(
                 );
             }
             PseudoPathMatch::NotPseudo => return Ok(ResolvedPathKind::SnapFs(orig)),
-            PseudoPathMatch::BehindDescriptor(fd) => fd,
+            PseudoPathMatch::BehindLink { task, link, names } => (task, link, names),
         };
-        // The path goes on in the directory that is open as `fd`. Each round takes a name away.
-        let Ok(ofd) = fds.get(fd) else {
-            return Ok(ResolvedPathKind::MissingInPseudo);
-        };
-        let mut path = match ofd.kind {
-            OfdKind::Dir(dir) => fs.dir_path(dir).map_err(Errno::from)?,
-            _ => {
-                let dir = pseudo.node_for_ofd(ofd).and_then(PseudoNode::dir_path);
-                dir.ok_or(Errno::ENOTDIR)?.to_vec()
-            }
-        };
-        let names = if with_slash.starts_with(b"/dev/") {
-            3
-        } else {
-            4
+        // The path goes on in the directory that the link leads to. Each round takes a name away.
+        let mut path = match context.linked_dir(fs, task, link) {
+            Ok(LinkedDir::SnapFs(dir)) => fs.dir_path(dir).map_err(Errno::from)?,
+            Ok(LinkedDir::Pseudo(path)) => path,
+            Err(Errno::ENOENT) => return Ok(ResolvedPathKind::MissingInPseudo),
+            Err(err) => return Err(err),
         };
         for name in with_slash.split(|&b| b == b'/').skip(1 + names) {
             path.push(b'/');
@@ -970,8 +1011,7 @@ struct PlaceAfterUps {
 /// same reason.
 fn place_after_ups<S: FsOps>(
     fs: &mut S,
-    fds: &FDTable,
-    pseudo: &PseudoFs,
+    context: &PathContext<'_>,
     dir: ObjHandle,
     pseudo_dir: &[u8],
     path: &[u8],
@@ -991,34 +1031,42 @@ fn place_after_ups<S: FsOps>(
             let found = abs
                 .as_deref()
                 .map_or(Ok(PseudoPathMatch::NotPseudo), |abs| {
-                    resolve_pseudo_path(&[abs, b"/"].concat())
+                    context.resolve_pseudo_path(&[abs, b"/"].concat())
                 });
             match found {
                 Ok(PseudoPathMatch::Node(node)) => {
+                    if !context.has_node(node) {
+                        return Err(Errno::ENOENT);
+                    }
                     left_pseudo_dir = true;
                     top = fs.root();
-                    names = path_names(node.dir_path().ok_or(Errno::ENOTDIR)?);
+                    names = path_names(&node.dir_path().ok_or(Errno::ENOTDIR)?);
                     names.pop();
                     continue 'names;
                 }
-                Ok(PseudoPathMatch::BehindDescriptor(fd)) => {
+                Ok(PseudoPathMatch::BehindLink {
+                    task,
+                    link,
+                    names: link_names,
+                }) => {
                     left_pseudo_dir = true;
-                    let link_names = if names[0] == b"dev" { 3 } else { 4 };
                     let behind = names.split_off(link_names);
-                    let ofd = fds.get(fd).map_err(|_| Errno::ENOENT)?;
-                    if let OfdKind::Dir(dir) = ofd.kind {
-                        top = dir;
-                        names = behind;
-                    } else {
-                        let dir = pseudo.node_for_ofd(ofd).and_then(PseudoNode::dir_path);
-                        names = path_names(dir.ok_or(Errno::ENOTDIR)?);
-                        names.extend(behind);
+                    match context.linked_dir(fs, task, link)? {
+                        LinkedDir::SnapFs(dir) => {
+                            top = dir;
+                            names = behind;
+                        }
+                        LinkedDir::Pseudo(path) => {
+                            top = fs.root();
+                            names = path_names(&path);
+                            names.extend(behind);
+                        }
                     }
                 }
                 Err(Errno::ENOTDIR) => return Err(Errno::ENOTDIR),
                 Ok(PseudoPathMatch::MissingInPseudo) if names[0] == b"proc" => {
                     let abs = abs.unwrap_or_default();
-                    return Err(if is_behind_file(pseudo, &abs) {
+                    return Err(if is_behind_file(context, &abs) {
                         Errno::ENOTDIR
                     } else {
                         Errno::ENOENT

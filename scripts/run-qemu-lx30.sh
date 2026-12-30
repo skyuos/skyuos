@@ -47,6 +47,7 @@ EXPECTED_CASES=(
   misc_uname_prlimit_sysinfo
   misc_clock_getrandom
   misc_pseudofs
+  misc_proc_processes
 )
 EXPECTED_SUITE_OK="LX30_SUITE_OK"
 EXPECTED_SUMMARY="LX30_LTP_SUMMARY: ${#EXPECTED_CASES[@]}/${#EXPECTED_CASES[@]} TPASS"

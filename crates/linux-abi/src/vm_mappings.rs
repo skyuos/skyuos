@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use frame_api::{FrameError, VmSpaceOps};
 use hv_abi::{HvStatus, MmuOp, ProtFlags, MMU_WORK_BUDGET, PAGE_SIZE, USER_VA_LIMIT};
-use snapfs_core::ObjHandle;
+use snapfs_core::{FilePlace, ObjHandle};
 
 use crate::errno::Errno;
 use crate::file_mmap::{FileCacheKey, FileMmapBacking};
@@ -551,6 +551,23 @@ pub struct VmMapSet {
     /// Pages of shared file mappings that the kernel has made writable without access to
     /// [`crate::shared_files::SharedFilePages`], which has to know.
     changed_file_pages: Vec<FileCacheKey>,
+    /// What `execve` has put on the stack.
+    initial_stack: InitialStack,
+    /// The names that the mapped files were opened by.
+    file_places: BTreeMap<ObjHandle, Rc<FilePlace>>,
+}
+
+/// Where `execve` has put the strings for a program on its stack.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InitialStack {
+    /// The stack pointer that the program starts with.
+    pub pointer: u64,
+    /// Start of the arguments. Each ends with a NUL byte, and there is nothing between them.
+    pub args_start: u64,
+    /// Start of the environment, right behind the arguments.
+    pub env_start: u64,
+    /// End of the environment.
+    pub env_end: u64,
 }
 
 impl Default for VmMapSet {
@@ -764,7 +781,38 @@ impl VmMapSet {
             rwx_modes: BTreeMap::new(),
             last_rwx_fault: None,
             changed_file_pages: Vec::new(),
+            initial_stack: InitialStack::default(),
+            file_places: BTreeMap::new(),
         }
+    }
+
+    /// Returns what `execve` has put on the stack.
+    pub const fn initial_stack(&self) -> InitialStack {
+        self.initial_stack
+    }
+
+    /// Sets what [`Self::initial_stack`] returns.
+    pub fn set_initial_stack(&mut self, stack: InitialStack) {
+        self.initial_stack = stack;
+    }
+
+    /// Returns the name that the mapped `file` was opened by, if there is one.
+    pub fn file_place(&self, file: ObjHandle) -> Option<&FilePlace> {
+        self.file_places.get(&file).map(Rc::as_ref)
+    }
+
+    /// Sets what [`Self::file_place`] returns for `file`, which is mapped now. Forgets the names
+    /// of files that aren't mapped any more.
+    pub fn set_file_place(&mut self, file: ObjHandle, place: FilePlace) {
+        if self.file_place(file) == Some(&place) {
+            return;
+        }
+        let mapped = |file| {
+            let mut backings = self.mappings.values().map(|vma| vma.file_backing);
+            backings.any(|backing| backing.is_some_and(|backing| backing.handle == file))
+        };
+        self.file_places.retain(|&file, _| mapped(file));
+        self.file_places.insert(file, Rc::new(place));
     }
 
     /// Returns `(backing_id, obj_offset_bytes)` when `va` lies within a `MAP_SHARED | MAP_ANONYMOUS`
@@ -2178,6 +2226,8 @@ impl VmMapSet {
         dst.mmap_base = self.mmap_base;
         dst.brk_base = self.brk_base;
         dst.brk_cur = self.brk_cur;
+        dst.initial_stack = self.initial_stack;
+        dst.file_places.clone_from(&self.file_places);
         Ok(())
     }
 

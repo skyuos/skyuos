@@ -38,8 +38,8 @@ use crate::process::Credentials;
 use crate::task::{is_valid_user_asid, Task, TaskState};
 use crate::user_copy::validate_user_range;
 use crate::vm_mappings::{
-    align_down_page, align_up_page, run_map_batch_resumable, MmapFlags, PageSlot, VmMapSet,
-    VmMapping, USER_MMAP_MIN,
+    align_down_page, align_up_page, run_map_batch_resumable, InitialStack, MmapFlags, PageSlot,
+    VmMapSet, VmMapping, USER_MMAP_MIN,
 };
 
 // -----------------------------------------------------------------------------
@@ -1529,7 +1529,7 @@ fn build_initial_stack<S: VmSpaceOps>(
     interp_base: u64,
     stack_bottom: u64,
     stack_executable: bool,
-) -> Result<u64, Errno> {
+) -> Result<InitialStack, Errno> {
     let stack_top = params.stack_top;
     let stack_size = params.stack_size;
 
@@ -1589,6 +1589,7 @@ fn build_initial_stack<S: VmSpaceOps>(
         envp_vas.push(push_cstr(&mut cursor, &mut buf, s)?);
     }
     envp_vas.reverse();
+    let env_start = cursor;
 
     let mut argv_vas = Vec::new();
     argv_vas
@@ -1598,6 +1599,7 @@ fn build_initial_stack<S: VmSpaceOps>(
         argv_vas.push(push_cstr(&mut cursor, &mut buf, s)?);
     }
     argv_vas.reverse();
+    let args_start = cursor;
 
     // Write 16-byte random seed (16-byte aligned).
     cursor = (cursor & !0xFu64)
@@ -1718,7 +1720,12 @@ fn build_initial_stack<S: VmSpaceOps>(
         pages: slots,
     })?;
 
-    Ok(rsp)
+    Ok(InitialStack {
+        pointer: rsp,
+        args_start,
+        env_start,
+        env_end: execfn_va,
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -1808,11 +1815,12 @@ fn stage_full_image<S: VmSpaceOps, F: FsOps>(
 
     // Parse and validate optional dynamic interpreter (nested PT_INTERP strictly rejected).
     let interp_pair = if let Some(ref interp_path) = main_elf.interp {
-        let entry = fs.lookup_path(interp_path).map_err(Errno::from)?;
+        let found = fs.lookup_place_at(fs.root(), interp_path, true);
+        let (entry, place) = found.map_err(Errno::from)?;
         let (interp_elf, interp_stamp) =
             parse_elf64_from_fs_with_stamp(fs, entry.handle, params.interp_load_bias, false)?;
         check_no_overlap_with_segments(&main_elf, &interp_elf)?;
-        Some((entry.handle, interp_elf, interp_stamp))
+        Some((entry.handle, interp_elf, interp_stamp, place))
     } else {
         None
     };
@@ -1821,13 +1829,13 @@ fn stage_full_image<S: VmSpaceOps, F: FsOps>(
         params.stack_top,
         params.stack_size,
         &main_elf,
-        interp_pair.as_ref().map(|(_, e, _)| e),
+        interp_pair.as_ref().map(|(_, e, ..)| e),
     )?;
 
     let stack_executable = main_elf.stack_executable
         || interp_pair
             .as_ref()
-            .is_some_and(|(_, e, _)| e.stack_executable);
+            .is_some_and(|(_, e, ..)| e.stack_executable);
 
     let mut scratch = alloc_page_scratch()?;
     let mut staged = StagedImage::new();
@@ -1849,7 +1857,7 @@ fn stage_full_image<S: VmSpaceOps, F: FsOps>(
         return Err(err);
     }
 
-    let (entry_rip, interp_base) = if let Some((ihandle, ref ielf, istamp)) = interp_pair {
+    let (entry_rip, interp_base) = if let Some((ihandle, ref ielf, istamp, place)) = interp_pair {
         if let Err(err) = stage_elf_segments(
             &mut staged,
             space,
@@ -1865,12 +1873,15 @@ fn stage_full_image<S: VmSpaceOps, F: FsOps>(
             staged.rollback(space, alloc, cache);
             return Err(err);
         }
+        if let Some(place) = place {
+            staged.vmas.set_file_place(ihandle, place);
+        }
         (ielf.entry, ielf.load_bias)
     } else {
         (main_elf.entry, 0)
     };
 
-    let rsp = match build_initial_stack(
+    let stack = match build_initial_stack(
         &mut staged,
         space,
         alloc,
@@ -1880,12 +1891,14 @@ fn stage_full_image<S: VmSpaceOps, F: FsOps>(
         stack_bottom,
         stack_executable,
     ) {
-        Ok(sp) => sp,
+        Ok(stack) => stack,
         Err(err) => {
             staged.rollback(space, alloc, cache);
             return Err(err);
         }
     };
+
+    staged.vmas.set_initial_stack(stack);
 
     // Set initial brk base immediately above the main executable's highest PT_LOAD page.
     let brk_base = main_elf.brk_base();
@@ -1898,7 +1911,7 @@ fn stage_full_image<S: VmSpaceOps, F: FsOps>(
         entry_rip,
         main_entry: main_elf.entry,
         interp_base,
-        rsp,
+        rsp: stack.pointer,
         brk_base,
         phdr_vaddr: main_elf.phdr_vaddr,
         phnum: main_elf.header.e_phnum,

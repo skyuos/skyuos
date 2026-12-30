@@ -28,6 +28,7 @@ use crate::frame_alloc::FrameAllocator;
 use crate::page_fault::{
     resolve_page_fault, PageFaultOutcome, PF_ERR_PRESENT, PF_ERR_USER, PF_ERR_WRITE,
 };
+use crate::runtime_syscalls::TASK_COMM_LEN;
 use crate::scheduler::Scheduler;
 use crate::syscall::SyscallOutcome;
 use crate::task::{is_valid_user_asid, Task, TaskId, TaskState};
@@ -472,6 +473,10 @@ impl AsidAllocator {
     }
 }
 
+/// One more than the highest ID of a process or thread, as `/proc/sys/kernel/pid_max` shows it. It is
+/// the highest limit that Linux has.
+pub const PID_MAX: u32 = 4 * 1024 * 1024;
+
 /// Allocator issuing unique nonzero Linux PID/TID values without reusing live or zombie IDs.
 #[derive(Clone, Debug)]
 struct PidAllocator {
@@ -510,14 +515,14 @@ impl PidAllocator {
             if cursor >= INIT_PID_RAW && !self.active.contains(&cursor) {
                 let tid = TaskId::new(cursor).ok_or(Errno::EAGAIN)?;
                 self.active.insert(cursor);
-                self.next = if cursor == i32::MAX as u32 {
+                self.next = if cursor >= PID_MAX - 1 {
                     INIT_PID_RAW + 1
                 } else {
                     cursor + 1
                 };
                 return Ok(tid);
             }
-            cursor = if cursor >= i32::MAX as u32 {
+            cursor = if cursor >= PID_MAX - 1 {
                 INIT_PID_RAW + 1
             } else {
                 cursor + 1
@@ -818,6 +823,32 @@ pub struct ThreadGroup {
     pub exiting: bool,
     /// `true` once all threads have exited and the group awaits `wait4` reaping.
     pub zombie: bool,
+    /// When the process started, in nanoseconds since the kernel did.
+    pub start_ns: u64,
+    /// What stays of the first thread, `leader_tid`, once that has ended.
+    pub ended_leader: Option<EndedLeader>,
+}
+
+/// What `/proc` still shows of the first thread of a process after it has ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EndedLeader {
+    /// Name of the thread, with NUL bytes at the end.
+    pub comm: [u8; TASK_COMM_LEN],
+    /// User and groups of the thread.
+    pub creds: Credentials,
+}
+
+impl ThreadGroup {
+    /// Takes a thread that has ended off the list.
+    fn remove_thread(&mut self, thread: &ProcessRecord) {
+        self.threads.remove(&thread.task.tid);
+        if thread.task.tid == self.leader_tid {
+            self.ended_leader = Some(EndedLeader {
+                creds: thread.creds,
+                ..EndedLeader::default()
+            });
+        }
+    }
 }
 
 /// Summary returned by `exit`, `exit_group`, and `terminate_by_signal`.
@@ -1513,6 +1544,8 @@ impl ProcessTable {
                 job_event: None,
                 exiting: false,
                 zombie: false,
+                start_ns: 0,
+                ended_leader: None,
             },
         );
         if ppid != pid {
@@ -1972,6 +2005,8 @@ impl ProcessTable {
                     job_event: None,
                     exiting: false,
                     zombie: false,
+                    start_ns: 0,
+                    ended_leader: None,
                 },
             );
             if let Some(parent_tg) = self.thread_groups.get_mut(&parent_tgid) {
@@ -2198,6 +2233,11 @@ impl ProcessTable {
             },
         );
         Ok(WaitResult::Blocked)
+    }
+
+    /// Returns the ID that the newest process or thread got.
+    pub fn last_id(&self) -> u32 {
+        self.pids.next.saturating_sub(1)
     }
 
     /// Syscall-level `wait4(pid, wstatus_ptr, options, rusage_ptr)` wrapper writing `wstatus`
@@ -2434,7 +2474,7 @@ impl ProcessTable {
         }
 
         if let Some(tg) = self.thread_groups.get_mut(&tgid) {
-            tg.threads.remove(&tid);
+            tg.remove_thread(&rec);
         }
         // Release non-leader TID immediately; keep TGID reserved until reaped by `wait4`.
         if tid != tgid {
@@ -2527,7 +2567,7 @@ impl ProcessTable {
             if let Some(rec) = self.tasks.remove(&tid) {
                 terminated_tids.push(tid);
                 if let Some(tg) = self.thread_groups.get_mut(&tgid) {
-                    tg.threads.remove(&tid);
+                    tg.remove_thread(&rec);
                 }
                 if tid != tgid {
                     self.pids.free(tid);
