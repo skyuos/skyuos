@@ -966,6 +966,22 @@ pub trait FsOps {
     /// Commits all pending dataset mutations as a durable TXG (no-op if clean).
     fn sync(&mut self, now_ns: u64) -> Result<TxgCommitResult, FsError>;
 
+    /// Returns how many blocks new data can take before operations fail with
+    /// [`FsError::NoSpace`]. Metadata counts too.
+    fn free_blocks(&self) -> u64 {
+        u64::MAX
+    }
+
+    /// Keeps `blocks` free for data that the caller will write later, instead of the
+    /// number it gave before. Other operations then fail with [`FsError::NoSpace`]
+    /// sooner. Before the caller writes that data, it lowers the number.
+    ///
+    /// Fails with [`FsError::NoSpace`] if there are not that many, and then the old
+    /// number still holds.
+    fn hold_space(&mut self, _blocks: u64) -> Result<(), FsError> {
+        Ok(())
+    }
+
     /// Resolves `path` from the dataset root and returns its attributes.
     fn stat_path(&mut self, path: &[u8]) -> Result<FileAttr, FsError> {
         let entry = self.lookup_path(path)?;
@@ -1116,6 +1132,8 @@ pub struct SnapFs<D: BlockIo> {
     unlinked: BTreeSet<ObjHandle>,
     /// See [`Self::keep_unlinked`].
     keep_unlinked: bool,
+    /// Blocks that only the caller of [`FsOps::hold_space`] may use up.
+    held_blocks: u64,
     dir_parents: DirParents,
     #[cfg(test)]
     inject_post_dir_fault: Option<(PostDirStep, FsError)>,
@@ -1186,6 +1204,7 @@ impl<D: BlockIo> SnapFs<D> {
             pending_revokes: Vec::new(),
             unlinked: BTreeSet::new(),
             keep_unlinked: false,
+            held_blocks: 0,
             dir_parents: DirParents::default(),
             #[cfg(test)]
             inject_post_dir_fault: None,
@@ -1254,6 +1273,7 @@ impl<D: BlockIo> SnapFs<D> {
             pending_revokes: Vec::new(),
             unlinked: BTreeSet::new(),
             keep_unlinked: false,
+            held_blocks: 0,
             dir_parents: DirParents::default(),
             #[cfg(test)]
             inject_post_dir_fault: None,
@@ -1748,9 +1768,14 @@ impl<D: BlockIo> SnapFs<D> {
             let snap = self.pool.txn_snapshot();
             let unlinked = self.unlinked.clone();
             let before = self.pool.headroom();
+            let held = self.held_blocks;
             let result = f(self).and_then(|val| {
                 let unlinks = self.unlinked.len() > unlinked.len();
-                let least = if unlinks { 0 } else { least_headroom };
+                let least = if unlinks || least_headroom == 0 {
+                    0
+                } else {
+                    least_headroom.saturating_add_unsigned(held)
+                };
                 let after = self.pool.headroom();
                 if after < before && after < least {
                     return Err(FsError::NoSpace);
@@ -2722,6 +2747,20 @@ impl<D: BlockIo> SnapFs<D> {
 }
 
 impl<D: BlockIo> FsOps for SnapFs<D> {
+    fn free_blocks(&self) -> u64 {
+        let kept = RESERVED_BLOCKS.saturating_add_unsigned(self.held_blocks);
+        u64::try_from(self.pool.headroom().saturating_sub(kept)).unwrap_or(0)
+    }
+
+    fn hold_space(&mut self, blocks: u64) -> Result<(), FsError> {
+        let more = blocks.saturating_sub(self.held_blocks);
+        if more > self.free_blocks() {
+            return Err(FsError::NoSpace);
+        }
+        self.held_blocks = blocks;
+        Ok(())
+    }
+
     #[inline]
     fn root(&self) -> ObjHandle {
         self.root_handle
@@ -4670,6 +4709,38 @@ mod tests {
             }
         }
         assert_eq!(least, 0);
+    }
+
+    #[test]
+    fn held_space_stays_free_for_the_caller() {
+        let layout = PoolLayout::new(200, 8).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x2D; 32], 32, 1_000, false).unwrap();
+        let root = fs.root();
+        let held = fs.create(root, b"held", file_meta(1)).unwrap();
+        let other = fs.create(root, b"other", file_meta(1)).unwrap();
+        let free = fs.free_blocks();
+        assert_eq!(fs.hold_space(free + 1), Err(FsError::NoSpace));
+        fs.hold_space(50).unwrap();
+        assert_eq!(fs.free_blocks(), free - 50);
+        // What does not fit leaves the old number.
+        assert_eq!(fs.hold_space(free + 1), Err(FsError::NoSpace));
+        assert_eq!(fs.free_blocks(), free - 50);
+
+        let block = [1u8; BLOCK_SIZE];
+        let write = |fs: &mut SnapFs<_>, file, count: u64| {
+            (0..count).find_map(|i| fs.write(file, i * BLOCK_SIZE as u64, &block, 2).err())
+        };
+        assert_eq!(write(&mut fs, other, 200), Some(FsError::NoSpace));
+        assert!(fs.free_blocks() < 10, "{}", fs.free_blocks());
+
+        // The caller can write that much, and then a file can still be removed.
+        fs.hold_space(0).unwrap();
+        assert_eq!(write(&mut fs, held, 45), None);
+        fs.hold_space(3).unwrap();
+        fs.unlink(root, b"other", 3).unwrap();
+        fs.sync(4).unwrap();
+        assert!(fs.free_blocks() > 40);
     }
 
     #[test]

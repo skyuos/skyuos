@@ -20,10 +20,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use frame_api::{FrameError, VmSpaceOps};
 use hv_abi::{HvStatus, MmuOp, ProtFlags, MMU_WORK_BUDGET, PAGE_SIZE, USER_VA_LIMIT};
+use snapfs_core::ObjHandle;
 
 use crate::errno::Errno;
-use crate::file_mmap::FileMmapBacking;
+use crate::file_mmap::{FileCacheKey, FileMmapBacking};
 use crate::frame_alloc::{FrameAllocator, PageFrame};
+use crate::futex_rseq::FutexKey;
 use crate::task::is_valid_user_asid;
 
 /// Minimum allowed user mapping virtual address (64 KiB, preventing NULL-page mappings).
@@ -41,7 +43,7 @@ pub const MAX_VMAS_PER_AS: usize = 4096;
 pub struct MmapFlags(u32);
 
 impl MmapFlags {
-    /// Share changes with other mappings (`MAP_SHARED`, not supported in `LX03`).
+    /// Share changes with other mappings (`MAP_SHARED`).
     pub const SHARED: Self = Self(0x01);
     /// Create a private copy-on-write mapping (`MAP_PRIVATE`).
     pub const PRIVATE: Self = Self(0x02);
@@ -411,8 +413,7 @@ pub struct VmMapping {
     pub prot: ProtFlags,
     /// Normalized mapping flags stored on the VMA (e.g., `MAP_PRIVATE | MAP_ANONYMOUS`).
     pub flags: MmapFlags,
-    /// Optional SnapFS file-backing snapshot for `MAP_PRIVATE` file mappings (`None` for
-    /// anonymous mappings). Offset always corresponds to `self.start`.
+    /// The mapped file (`None` for anonymous mappings). Offset always corresponds to `self.start`.
     pub file_backing: Option<FileMmapBacking>,
     /// Optional lazy shared backing object for `MAP_SHARED | MAP_ANONYMOUS` mappings.
     pub(crate) shared_anon: Option<SharedAnonBacking>,
@@ -429,6 +430,11 @@ impl VmMapping {
     /// Returns `true` if this mapping spans zero bytes.
     pub const fn is_empty(&self) -> bool {
         self.start == self.end
+    }
+
+    /// Returns `true` for a `MAP_SHARED` mapping of a file.
+    pub fn is_shared_file(&self) -> bool {
+        self.file_backing.is_some() && self.flags.contains(MmapFlags::SHARED)
     }
 
     /// Returns `true` if this is a sparse anonymous reservation whose `pages` vector is empty,
@@ -542,6 +548,9 @@ pub struct VmMapSet {
     rwx_modes: BTreeMap<u64, RwxPageMode>,
     /// Most recent `(rip, page_va)` W^X toggle fault in this address space.
     last_rwx_fault: Option<(u64, u64)>,
+    /// Pages of shared file mappings that the kernel has made writable without access to
+    /// [`crate::shared_files::SharedFilePages`], which has to know.
+    changed_file_pages: Vec<FileCacheKey>,
 }
 
 impl Default for VmMapSet {
@@ -754,6 +763,7 @@ impl VmMapSet {
             brk_cur: 0,
             rwx_modes: BTreeMap::new(),
             last_rwx_fault: None,
+            changed_file_pages: Vec::new(),
         }
     }
 
@@ -767,6 +777,21 @@ impl VmMapSet {
             .checked_mul(PAGE_SIZE)?
             .checked_add(va - vma.start)?;
         Some((backing.backing_id(), obj_offset))
+    }
+
+    /// Returns the key of the futex at `va` for calls without `FUTEX_PRIVATE_FLAG`, or `None` if
+    /// other processes can't share that memory.
+    pub fn shared_futex_key(&self, va: u64) -> Option<FutexKey> {
+        if let Some((backing_id, offset)) = self.shared_anon_futex_key(va) {
+            return Some(FutexKey::shared_anon(backing_id, offset));
+        }
+        let vma = self.find(va)?;
+        let backing = vma.file_backing.filter(|_| vma.is_shared_file())?;
+        // Only a mapped file has waiters, and its ID is not used again while it is mapped.
+        Some(FutexKey::shared(
+            backing.handle.id.0,
+            backing.offset.checked_add(va - vma.start)?,
+        ))
     }
 
     /// Returns the tracked hardware W^X mode for logical `RWX` page `page_va`, if any.
@@ -1548,7 +1573,7 @@ impl VmMapSet {
                 if vma.start >= end {
                     break;
                 }
-                if vma.file_backing.is_some() && vma.flags.contains(MmapFlags::SHARED) {
+                if vma.is_shared_file() && !vma.file_backing.is_some_and(|b| b.may_write) {
                     return Err(Errno::EACCES);
                 }
             }
@@ -1876,6 +1901,95 @@ impl VmMapSet {
         }
     }
 
+    /// Notes that a page of a shared file mapping is writable now. See `changed_file_pages`.
+    pub(crate) fn note_changed_file_page(&mut self, va: u64) {
+        let key = self
+            .find(va)
+            .and_then(|vma| vma.file_backing?.page_key(va - vma.start));
+        self.changed_file_pages.extend(key);
+    }
+
+    /// Returns the pages noted since the last call.
+    pub(crate) fn take_changed_file_pages(&mut self) -> Vec<FileCacheKey> {
+        core::mem::take(&mut self.changed_file_pages)
+    }
+
+    /// Moves the notes on changed pages here from mappings that go away.
+    pub(crate) fn take_notes_of(&mut self, old: &mut Self) {
+        self.changed_file_pages.append(&mut old.changed_file_pages);
+    }
+
+    /// Takes the write access to the pages of `file` away in all shared mappings of it, so that
+    /// the next write to one of them is a page fault.
+    pub(crate) fn protect_shared_file<S: VmSpaceOps>(
+        &mut self,
+        space: &mut S,
+        asid: u16,
+        file: ObjHandle,
+    ) -> Result<(), Errno> {
+        for vma in self.shared_mappings_of(file) {
+            let prot = effective_pte_prot(vma.prot, true);
+            let is_mapped = vma.is_mapped();
+            for (i, slots) in vma.pages.chunks_mut(MMU_WORK_BUDGET as usize).enumerate() {
+                let chunk_va = vma.start + (i as u64) * u64::from(MMU_WORK_BUDGET) * PAGE_SIZE;
+                let mut ops = [MmuOp::unmap(0); MMU_WORK_BUDGET as usize];
+                let mut count = 0;
+                for (slot, va) in slots.iter().zip((chunk_va..).step_by(PAGE_SIZE as usize)) {
+                    if let PageSlot::Present { frame, cow: false } = slot {
+                        ops[count] = MmuOp::protect(va, frame.gpa(), prot);
+                        count += 1;
+                    }
+                }
+                if is_mapped {
+                    let (_, res) = run_map_batch_resumable(space, asid, &ops[..count]);
+                    res.map_err(Errno::from)?;
+                }
+                for slot in slots {
+                    if let PageSlot::Present { cow, .. } = slot {
+                        *cow = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Unmaps the pages of `file` from page `first` on in all shared mappings of it. The next
+    /// access to one of them is a page fault.
+    pub(crate) fn unmap_shared_file<S: VmSpaceOps>(
+        &mut self,
+        space: &mut S,
+        alloc: &mut FrameAllocator,
+        asid: u16,
+        file: ObjHandle,
+        first: u64,
+    ) -> Result<(), Errno> {
+        for vma in self.shared_mappings_of(file) {
+            let map_first = vma.file_backing.map_or(0, |b| b.offset / PAGE_SIZE);
+            let skip = usize::try_from(first.saturating_sub(map_first)).unwrap_or(usize::MAX);
+            let Some(slots) = vma.pages.get_mut(skip..).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if !slots.iter().any(|slot| slot.is_present()) {
+                continue;
+            }
+            if vma.prot != ProtFlags::NONE {
+                let start = vma.start + skip as u64 * PAGE_SIZE;
+                let (_, res) = run_unmap_resumable(space, asid, start, vma.end - start);
+                res.map_err(Errno::from)?;
+            }
+            release_and_scrub_slots(space, alloc, slots)?;
+            slots.fill(PageSlot::DemandZero);
+        }
+        Ok(())
+    }
+
+    fn shared_mappings_of(&mut self, file: ObjHandle) -> impl Iterator<Item = &mut VmMapping> {
+        self.mappings.values_mut().filter(move |vma| {
+            vma.is_shared_file() && vma.file_backing.is_some_and(|b| b.handle == file)
+        })
+    }
+
     /// Shares all VMAs from `self` (`src_asid`) into an empty `dst` (`dst_asid`) with
     /// copy-on-write semantics (design §3.2: one resumable `MmuBatch` stream per ASID).
     ///
@@ -1948,7 +2062,6 @@ impl VmMapSet {
                 return Err(Errno::ENOMEM);
             }
 
-            let shared_eff = effective_pte_prot(vma.prot, !is_shared);
             for (i, &slot) in vma.pages.iter().enumerate() {
                 match slot {
                     PageSlot::DemandZero => child_pages.push(PageSlot::DemandZero),
@@ -1979,6 +2092,7 @@ impl VmMapSet {
                         if vma.is_mapped() {
                             let va = vma.start + (i as u64) * PAGE_SIZE;
                             let old_eff = effective_pte_prot(vma.prot, cow);
+                            let shared_eff = effective_pte_prot(vma.prot, cow || !is_shared);
                             if !is_shared && old_eff != shared_eff {
                                 if src_ops.try_reserve(1).is_err()
                                     || src_rollback.try_reserve(1).is_err()
@@ -1998,7 +2112,7 @@ impl VmMapSet {
 
                         child_pages.push(PageSlot::Present {
                             frame,
-                            cow: !is_shared,
+                            cow: cow || !is_shared,
                         });
                     }
                 }

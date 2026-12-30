@@ -46,6 +46,7 @@ use crate::errno::Errno;
 use crate::fd_table::{FDTable, OfdKind};
 use crate::frame_alloc::{FrameAllocator, PageFrame};
 use crate::page_fault::{resolve_page_fault, PageFaultErrorCode, PageFaultOutcome};
+use crate::shared_files::{resolve_shared_page_fault, SharedFilePages};
 use crate::task::is_valid_user_asid;
 use crate::vm_mappings::{
     align_down_page, align_up_page, effective_pte_prot, unmap_applied_ops, MmapFlags, PageSlot,
@@ -76,6 +77,9 @@ pub struct FileMmapBacking {
     pub offset: u64,
     /// Snapshot of normalized mapping flags at `mmap` time (e.g., [`MmapFlags::PRIVATE`]).
     pub flags: MmapFlags,
+    /// `true` if `mprotect` may give a `MAP_SHARED` mapping write access: the file was open for
+    /// writing at `mmap` time.
+    pub may_write: bool,
 }
 
 impl FileMmapBacking {
@@ -92,6 +96,7 @@ impl FileMmapBacking {
                 handle: self.handle,
                 offset,
                 flags: self.flags,
+                may_write: self.may_write,
             }),
             None => None,
         }
@@ -102,6 +107,7 @@ impl FileMmapBacking {
         if self.handle.id.0 != other.handle.id.0
             || self.handle.generation != other.handle.generation
             || self.flags.bits() != other.flags.bits()
+            || self.may_write != other.may_write
         {
             return false;
         }
@@ -188,6 +194,8 @@ pub struct FilePageCache {
     entries: BTreeMap<FileCacheKey, CacheEntry>,
     stats: FilePageCacheStats,
     evict_skip_remaining: u32,
+    /// Pages of files with `MAP_SHARED` mappings. They don't count towards `capacity`.
+    pub(crate) shared: SharedFilePages,
 }
 
 impl Default for FilePageCache {
@@ -207,6 +215,7 @@ impl FilePageCache {
             entries: BTreeMap::new(),
             stats: FilePageCacheStats::default(),
             evict_skip_remaining: 0,
+            shared: SharedFilePages::default(),
         }
     }
 
@@ -416,7 +425,24 @@ impl FilePageCache {
         self.clock
     }
 
-    fn alloc_frame_with_reclaim<S: VmSpaceOps>(
+    /// Reads a page of a file as processes see it, zero-filled behind the end of the file.
+    ///
+    /// Returns how many bytes of the file the page has.
+    fn read_page<S: VmSpaceOps, F: FsOps>(
+        &self,
+        space: &S,
+        fs: &mut F,
+        key: FileCacheKey,
+        dst: &mut [u8],
+    ) -> Result<usize, Errno> {
+        let read = read_file_page_zero_filled(fs, key.handle, key.page_index * PAGE_SIZE, dst)?;
+        if let Some(frame) = self.shared.frame(key).filter(|_| read > 0) {
+            space.read_untyped(frame.gpa(), dst).map_err(Errno::from)?;
+        }
+        Ok(read)
+    }
+
+    pub(crate) fn alloc_frame_with_reclaim<S: VmSpaceOps>(
         &mut self,
         space: &mut S,
         alloc: &mut FrameAllocator,
@@ -486,8 +512,13 @@ impl FilePageCache {
         stamp: FileStamp,
         scratch: &mut [u8],
     ) -> Result<Option<LoadedPage>, Errno> {
+        let is_shared = self.shared.frame(key).is_some();
         let mut stale_referenced = false;
-        if let Some((frame, is_stale_ref)) = self.lookup_matching(key, stamp, space, alloc)? {
+        if is_shared {
+            // The shared page can be newer than what SnapFS and the cache have.
+        } else if let Some((frame, is_stale_ref)) =
+            self.lookup_matching(key, stamp, space, alloc)?
+        {
             if !is_stale_ref {
                 return Ok(Some(LoadedPage {
                     frame,
@@ -499,12 +530,11 @@ impl FilePageCache {
             stale_referenced = true;
         }
 
-        let offset = match key.page_index.checked_mul(PAGE_SIZE) {
-            Some(off) => off,
-            None => return Ok(None),
-        };
+        if key.page_index.checked_mul(PAGE_SIZE).is_none() {
+            return Ok(None);
+        }
 
-        let bytes_read = read_file_page_zero_filled(fs, key.handle, offset, scratch)?;
+        let bytes_read = self.read_page(space, fs, key, scratch)?;
         if bytes_read == 0 {
             return Ok(None);
         }
@@ -512,7 +542,7 @@ impl FilePageCache {
         self.stats.misses = self.stats.misses.saturating_add(1);
         self.stats.bytes_read = self.stats.bytes_read.saturating_add(bytes_read as u64);
 
-        let mut bypass_cache = self.capacity == 0 || stale_referenced;
+        let mut bypass_cache = self.capacity == 0 || stale_referenced || is_shared;
         if !bypass_cache && self.entries.len() >= self.capacity {
             if self.evict_skip_remaining > 0 {
                 self.evict_skip_remaining -= 1;
@@ -628,6 +658,13 @@ pub enum FileFaultOutcome {
         frame: PageFrame,
         /// `true` if initial bytes were copied from [`FilePageCache`].
         from_cache: bool,
+    },
+    /// A page of a `MAP_SHARED` mapping got write access, or lost it to be executed.
+    SharedAccess {
+        /// Page-aligned faulting virtual address.
+        page_va: u64,
+        /// Frame that all shared mappings of the page use.
+        frame: PageFrame,
     },
     /// Fault targeted a whole page completely beyond EOF (POSIX `SIGBUS`).
     Sigbus {
@@ -746,17 +783,19 @@ pub const fn compute_fault_around_window(page_va: u64, vma_start: u64, vma_end: 
     (win_start, win_end)
 }
 
-/// Creates a lazy `MAP_PRIVATE` file mapping in user `asid` backed by a SnapFS regular file.
+/// Creates a lazy file mapping in user `asid` backed by a SnapFS regular file.
 ///
 /// Validates:
 /// - `asid` is a valid user ASID (`EINVAL`).
 /// - `args.len > 0` (`EINVAL`) and page-rounded length fits below `USER_VA_LIMIT` (`ENOMEM`).
 /// - `args.prot` contains only known [`ProtFlags`] bits (`EINVAL`).
-/// - `args.flags` specifies `MAP_PRIVATE`, omits `MAP_SHARED`, and omits `MAP_ANONYMOUS` (`EINVAL`).
+/// - `args.flags` specifies either `MAP_PRIVATE` or `MAP_SHARED`, and omits `MAP_ANONYMOUS`
+///   (`EINVAL`).
 /// - `args.offset` is [`PAGE_SIZE`]-aligned (`EINVAL`) and `offset + aligned_len` does not
 ///   overflow `u64` (`EOVERFLOW`).
 /// - `args.fd` is open (`EBADF`), refers to a regular file (`OfdKind::File`, else `ENODEV`), and
-///   is readable (`O_RDONLY` or `O_RDWR`, else `EACCES`).
+///   is readable (`O_RDONLY` or `O_RDWR`, else `EACCES`). For a writable `MAP_SHARED` mapping it
+///   is also writable (`EACCES`).
 ///
 /// No physical frames or page-table frames are allocated until the mapping faults. Closing
 /// `args.fd` afterward does **not** invalidate the mapping.
@@ -780,14 +819,10 @@ pub fn mmap_file<S: VmSpaceOps>(
     }
     let prot = ProtFlags::from_bits(args.prot.bits()).ok_or(Errno::EINVAL)?;
 
-    // Scope: MAP_PRIVATE file mappings, plus read-only MAP_SHARED (used by ld.so / gconv caches).
     let is_shared = args.flags.contains(MmapFlags::SHARED);
     let is_private = args.flags.contains(MmapFlags::PRIVATE);
     if is_shared == is_private || args.flags.contains(MmapFlags::ANONYMOUS) {
         return Err(Errno::EINVAL);
-    }
-    if is_shared && prot.contains(ProtFlags::WRITE) {
-        return Err(Errno::ENOSYS);
     }
 
     if !args.offset.is_multiple_of(PAGE_SIZE) || args.offset > i64::MAX as u64 {
@@ -810,6 +845,10 @@ pub fn mmap_file<S: VmSpaceOps>(
     if !ofd.flags().is_readable() {
         return Err(Errno::EACCES);
     }
+    let may_write = ofd.flags().is_writable();
+    if is_shared && prot.contains(ProtFlags::WRITE) && !may_write {
+        return Err(Errno::EACCES);
+    }
 
     let backing = FileMmapBacking {
         handle,
@@ -819,6 +858,7 @@ pub fn mmap_file<S: VmSpaceOps>(
         } else {
             MmapFlags::PRIVATE
         },
+        may_write,
     };
 
     vmas.mmap_file_reserved(
@@ -901,6 +941,16 @@ pub fn resolve_file_page_fault<S: VmSpaceOps, F: FsOps>(
     }
     if !ec.is_write() && !ec.is_instr_fetch() && !vma_prot.contains(ProtFlags::READ) {
         return Err(Errno::EACCES);
+    }
+
+    if vma.is_shared_file() {
+        if ec.is_present() != slot.is_present() {
+            return Err(Errno::EFAULT);
+        }
+        let is_write = ec.is_write();
+        return resolve_shared_page_fault(
+            space, alloc, vmas, cache, fs, asid, fault_addr, page_va, is_write,
+        );
     }
 
     if ec.is_write() {
@@ -1192,8 +1242,9 @@ fn handle_file_write_fault<S: VmSpaceOps, F: FsOps>(
             };
 
             let priv_frame = cache.alloc_frame_with_reclaim(space, alloc)?;
+            let is_shared = cache.shared.frame(key).is_some();
             let cached_fresh = match cache.lookup_matching(key, stamp, space, alloc) {
-                Ok(Some((frame, false))) => Some(frame),
+                Ok(Some((frame, false))) if !is_shared => Some(frame),
                 Ok(_) => None,
                 Err(err) => {
                     let _ = alloc.dec_ref(priv_frame.gpa());
@@ -1214,12 +1265,7 @@ fn handle_file_write_fault<S: VmSpaceOps, F: FsOps>(
                         return Err(err);
                     }
                 };
-                let bytes_read = match read_file_page_zero_filled(
-                    fs,
-                    backing.handle,
-                    page_file_offset,
-                    &mut scratch,
-                ) {
+                let bytes_read = match cache.read_page(space, fs, key, &mut scratch) {
                     Ok(n) => n,
                     Err(err) => {
                         let _ = alloc.dec_ref(priv_frame.gpa());
@@ -2360,7 +2406,7 @@ mod tests {
         .unwrap();
         vmas.munmap(&mut env.vm, &mut env.alloc, ASID_A, shared_ro_va, PAGE_SIZE)
             .unwrap();
-        // Writable file-backed MAP_SHARED -> ENOSYS.
+        // A writable MAP_SHARED mapping needs a descriptor that is open for writing.
         assert_eq!(
             mmap_file(
                 &mut env.vm,
@@ -2378,7 +2424,7 @@ mod tests {
                     offset: 0,
                 },
             ),
-            Err(Errno::ENOSYS)
+            Err(Errno::EACCES)
         );
         // Overflowing positive offset + len past i64::MAX -> EOVERFLOW.
         assert_eq!(

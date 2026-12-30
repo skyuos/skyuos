@@ -156,6 +156,7 @@ pub fn resolve_page_fault_with_rip<S: VmSpaceOps>(
     let vma = vmas.find(page_va).ok_or(Errno::EFAULT)?;
     let vma_prot = vma.prot;
     let is_file_backed = vma.file_backing.is_some();
+    let is_shared_file = vma.is_shared_file();
     let shared_anon_obj = vma.shared_anon.as_ref().map(|b| {
         (
             b.clone_handle(),
@@ -305,7 +306,7 @@ pub fn resolve_page_fault_with_rip<S: VmSpaceOps>(
             }
 
             let full_prot = effective_pte_prot(vma_prot, false);
-            if rc == 1 {
+            if rc == 1 || is_shared_file {
                 // Sole-owner fast-path: upgrade PTE in place with zero copy or frame allocation.
                 check_single_mmu_progress(space.protect(asid, page_va, old_frame.gpa(), full_prot))
                     .map_err(Errno::from)?;
@@ -316,6 +317,9 @@ pub fn resolve_page_fault_with_rip<S: VmSpaceOps>(
                         cow: false,
                     },
                 )?;
+                if is_shared_file {
+                    vmas.note_changed_file_page(page_va);
+                }
                 return Ok(PageFaultOutcome::CowUpgraded {
                     page_va,
                     frame: old_frame,

@@ -26,6 +26,7 @@ pub mod process_timers;
 pub mod run_loop;
 pub mod runtime_syscalls;
 pub mod scheduler;
+pub mod shared_files;
 pub mod signals;
 pub mod socket_syscalls;
 pub mod syscall;

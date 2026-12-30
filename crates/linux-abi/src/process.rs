@@ -23,6 +23,7 @@ use snapfs_core::ObjHandle;
 use crate::console::{mask_exit_status, ConsoleRingWriter};
 use crate::errno::Errno;
 use crate::fd_table::{FDTable, OfdKind, OpenFileDesc};
+use crate::file_mmap::FileCacheKey;
 use crate::frame_alloc::FrameAllocator;
 use crate::page_fault::{
     resolve_page_fault, PageFaultOutcome, PF_ERR_PRESENT, PF_ERR_USER, PF_ERR_WRITE,
@@ -1042,6 +1043,8 @@ pub struct ProcessTable {
     pids: PidAllocator,
     addr_spaces: Vec<Option<AddrSpaceEntry>>,
     free_addr_spaces: Vec<usize>,
+    /// What address spaces that are gone had noted. See [`Self::take_changed_file_pages`].
+    changed_file_pages: Vec<FileCacheKey>,
     fd_tables: Vec<Option<FdTableEntry>>,
     free_fd_tables: Vec<usize>,
     sighands: Vec<Option<SighandEntry>>,
@@ -1178,6 +1181,22 @@ impl ProcessTable {
             .get_mut(id.0)
             .and_then(Option::as_mut)
             .map(|e| (e.asid, &mut e.vmas, e.refcount))
+    }
+
+    /// Returns the ASID and the mappings of every address space that a process still uses.
+    pub(crate) fn addr_spaces_mut(&mut self) -> impl Iterator<Item = (u16, &mut VmMapSet)> {
+        let entries = self.addr_spaces.iter_mut().flatten();
+        entries.map(|e| (e.asid, &mut e.vmas))
+    }
+
+    /// Returns the pages of files that the kernel has changed since the last call by writing to
+    /// the memory of a process.
+    pub(crate) fn take_changed_file_pages(&mut self) -> Vec<FileCacheKey> {
+        let mut pages = core::mem::take(&mut self.changed_file_pages);
+        for (_, vmas) in self.addr_spaces_mut() {
+            pages.append(&mut vmas.take_changed_file_pages());
+        }
+        pages
     }
 
     /// If `tid` shares its address space (`refcount > 1`, e.g., `CLONE_VM | CLONE_VFORK`),
@@ -2580,6 +2599,8 @@ impl ProcessTable {
             return (false, None);
         };
         self.free_addr_spaces.push(id.0);
+        self.changed_file_pages
+            .append(&mut entry.vmas.take_changed_file_pages());
 
         if deferred {
             if entry.vmas.is_empty() {
