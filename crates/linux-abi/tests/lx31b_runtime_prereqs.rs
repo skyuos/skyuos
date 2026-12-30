@@ -543,6 +543,7 @@ fn small_calls_through_the_dispatcher() {
             cwd_is(b"/a\0"),
             call(SYS_FCHDIR, &[Num(3)], Ok(0)),
             call(SYS_GETCWD, &[Num(OUT_VA), Num(64)], Err(Errno::ENOENT)),
+            // Linux would go to the old parent. SnapFS doesn't keep it.
             call(SYS_CHDIR, &[Str("..")], Err(Errno::ENOENT)),
             call(SYS_CLOSE, &[Num(3)], Ok(0)),
             call(SYS_OPEN, &[Str("/proc/self/fd"), Num(dir)], Ok(3)),

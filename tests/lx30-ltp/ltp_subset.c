@@ -42,6 +42,10 @@ typedef i64 ssize_t;
 #define SYS_PIPE           22
 #define SYS_DUP            32
 #define SYS_DUP2           33
+#define SYS_PAUSE          34
+#define SYS_GETITIMER      36
+#define SYS_ALARM          37
+#define SYS_SETITIMER      38
 #define SYS_GETPID         39
 #define SYS_FORK           57
 #define SYS_EXECVE         59
@@ -75,6 +79,9 @@ typedef i64 ssize_t;
 #define SYS_GETRESUID      118
 #define SYS_SETRESGID      119
 #define SYS_GETPGID        121
+#define SYS_RT_SIGPENDING  127
+#define SYS_RT_SIGTIMEDWAIT 128
+#define SYS_RT_SIGSUSPEND  130
 #define SYS_GETTID         186
 #define SYS_GETXATTR       191
 #define SYS_LISTXATTR      194
@@ -83,6 +90,11 @@ typedef i64 ssize_t;
 #define SYS_FUTEX          202
 #define SYS_EPOLL_CREATE   213
 #define SYS_GETDENTS64     217
+#define SYS_TIMER_CREATE   222
+#define SYS_TIMER_SETTIME  223
+#define SYS_TIMER_GETTIME  224
+#define SYS_TIMER_GETOVERRUN 225
+#define SYS_TIMER_DELETE   226
 #define SYS_CLOCK_GETTIME  228
 #define SYS_EXIT_GROUP     231
 #define SYS_EPOLL_WAIT     232
@@ -109,6 +121,7 @@ typedef i64 ssize_t;
 #define EPERM   1
 #define ENOENT  2
 #define ESRCH   3
+#define EINTR   4
 #define EBADF   9
 #define ECHILD  10
 #define EAGAIN  11
@@ -191,9 +204,15 @@ typedef i64 ssize_t;
 #define SIGUSR1    10
 #define SIGSEGV    11
 #define SIGUSR2    12
+#define SIGALRM    14
 #define SIGTERM    15
+#define SIGCHLD    17
 #define SIG_BLOCK  0
 #define SIG_UNBLOCK 1
+#define SIG_SETMASK 2
+#define SI_TIMER    (-2)
+#define SIGEV_THREAD_ID 4
+#define ITIMER_REAL 0
 #define SA_SIGINFO  0x00000004UL
 #define SA_RESTORER 0x04000000UL
 
@@ -306,6 +325,29 @@ struct timespec {
     i64 tv_nsec;
 };
 
+struct itimerspec {
+    struct timespec it_interval;
+    struct timespec it_value;
+};
+
+struct timeval {
+    i64 tv_sec;
+    i64 tv_usec;
+};
+
+struct itimerval {
+    struct timeval it_interval;
+    struct timeval it_value;
+};
+
+struct sigevent {
+    u64 sigev_value;
+    i32 sigev_signo;
+    i32 sigev_notify;
+    i32 sigev_notify_thread_id;
+    i32 pad[11];
+};
+
 struct utsname {
     char sysname[65];
     char nodename[65];
@@ -344,6 +386,7 @@ _Static_assert(sizeof(struct linux_statx) == 256, "statx size");
 _Static_assert(sizeof(struct epoll_event) == 12, "epoll_event size");
 _Static_assert(sizeof(struct kernel_clone_args) == 88, "clone_args size");
 _Static_assert(sizeof(struct kernel_sigaction) == 32, "kernel_sigaction size");
+_Static_assert(sizeof(struct sigevent) == 64, "sigevent size");
 _Static_assert(sizeof(struct utsname) == 390, "utsname size");
 _Static_assert(sizeof(struct rlimit64) == 16, "rlimit64 size");
 _Static_assert(sizeof(struct linux_sysinfo) == 112, "sysinfo size");
@@ -1907,6 +1950,144 @@ static int case_proc_signals(void) {
     return 0;
 }
 
+static volatile int g_alarm_count = 0;
+static volatile int g_child_count = 0;
+
+static void timer_handler(int sig, void *info, void *ucontext) {
+    (void)info;
+    (void)ucontext;
+    if (sig == SIGALRM) g_alarm_count++;
+    if (sig == SIGCHLD) g_child_count++;
+}
+
+/* Runs a child for at most `ms`, the way `timeout` of coreutils does. SIGALRM and SIGCHLD are
+ * blocked except in `rt_sigsuspend`. A child that takes too long gets SIGTERM. */
+static long run_with_limit(int child_ends, long ms, int *status) {
+    const u64 none = 0;
+    struct itimerspec limit = { { 0, 0 }, { ms / 1000, ms % 1000 * 1000000 } };
+    i32 timer = -1;
+    g_alarm_count = 0;
+    g_child_count = 0;
+    long r = sc3(SYS_TIMER_CREATE, CLOCK_REALTIME, 0, (long)&timer);
+    if (r != 0) return r;
+    long pid = sc0(SYS_FORK);
+    if (pid < 0) return pid;
+    if (pid == 0) {
+        if (child_ends) sc1(SYS_EXIT_GROUP, 3);
+        for (;;) sc2(SYS_RT_SIGSUSPEND, (long)&none, 8);
+    }
+    r = sc4(SYS_TIMER_SETTIME, timer, 0, (long)&limit, 0);
+    if (r != 0) return r;
+    while (g_child_count == 0) {
+        r = sc2(SYS_RT_SIGSUSPEND, (long)&none, 8);
+        if (r != -EINTR) return r;
+        if (g_alarm_count == 1 && g_child_count == 0) {
+            r = sc2(SYS_KILL, pid, SIGTERM);
+            if (r != 0) return r;
+        }
+    }
+    r = sc4(SYS_WAIT4, pid, (long)status, 0, 0);
+    if (r != pid) return r;
+    return sc1(SYS_TIMER_DELETE, timer);
+}
+
+static int case_proc_timers(void) {
+    struct kernel_sigaction act;
+    memset(&act, 0, sizeof(act));
+    act.sa_handler = (u64)timer_handler;
+    act.sa_flags = SA_RESTORER | SA_SIGINFO;
+    act.sa_restorer = (u64)sig_restorer;
+    long r = sc4(SYS_RT_SIGACTION, SIGALRM, (long)&act, 0, 8);
+    if (r != 0) return fail_val("rt_sigaction SIGALRM", r);
+    r = sc4(SYS_RT_SIGACTION, SIGCHLD, (long)&act, 0, 8);
+    if (r != 0) return fail_val("rt_sigaction SIGCHLD", r);
+
+    /* The timer interrupts a program between two system calls. The hypervisor of this test has no
+     * timer interrupt, so a loop without calls would go on forever. */
+    struct itimerval every = { { 0, 5000 }, { 0, 20000 } }, off, left;
+    memset(&off, 0, sizeof(off));
+    memset(&left, 0, sizeof(left));
+    g_alarm_count = 0;
+    r = sc3(SYS_SETITIMER, ITIMER_REAL, (long)&every, 0);
+    if (r != 0) return fail_val("setitimer", r);
+    for (int i = 0; g_alarm_count < 2 && i < 10000000; i++) sc0(SYS_GETPID);
+    if (g_alarm_count < 2) return fail_val("SIGALRM in a loop", g_alarm_count);
+    r = sc0(SYS_PAUSE);
+    if (r != -EINTR) return fail_val("pause", r);
+    r = sc2(SYS_GETITIMER, ITIMER_REAL, (long)&left);
+    if (r != 0 || left.it_interval.tv_usec != 5000) return fail_val("getitimer", r);
+    r = sc3(SYS_SETITIMER, ITIMER_REAL, (long)&off, 0);
+    if (r != 0) return fail_val("setitimer to 0", r);
+    r = sc1(SYS_ALARM, 100);
+    if (r != 0) return fail_val("alarm", r);
+    r = sc1(SYS_ALARM, 0);
+    if (r != 100) return fail_val("alarm seconds left", r);
+
+    /* A libc timer with SIGEV_THREAD sends a signal that a helper thread waits for. */
+    const int sig = 34;
+    u64 blocked = (1ULL << (sig - 1)) | (1ULL << (SIGALRM - 1)) | (1ULL << (SIGCHLD - 1));
+    u64 old_mask = 0, set = 1ULL << (sig - 1), pending = 0;
+    r = sc4(SYS_RT_SIGPROCMASK, SIG_BLOCK, (long)&blocked, (long)&old_mask, 8);
+    if (r != 0) return fail_val("rt_sigprocmask", r);
+    struct sigevent event;
+    memset(&event, 0, sizeof(event));
+    event.sigev_value = 0x1122334455667788UL;
+    event.sigev_signo = sig;
+    event.sigev_notify = SIGEV_THREAD_ID;
+    event.sigev_notify_thread_id = (i32)sc0(SYS_GETTID);
+    i32 timer = -1;
+    r = sc3(SYS_TIMER_CREATE, CLOCK_MONOTONIC, (long)&event, (long)&timer);
+    if (r != 0) return fail_val("timer_create", r);
+    struct itimerspec tick = { { 0, 10000000 }, { 0, 10000000 } }, rest;
+    r = sc4(SYS_TIMER_SETTIME, timer, 0, (long)&tick, 0);
+    if (r != 0) return fail_val("timer_settime", r);
+    r = sc2(SYS_TIMER_GETTIME, timer, (long)&rest);
+    if (r != 0 || rest.it_value.tv_nsec <= 0 || rest.it_value.tv_nsec > 10000000)
+        return fail_val("timer_gettime", r);
+    for (int i = 0; i < 2; i++) {
+        i32 info[32];
+        memset(info, 0, sizeof(info));
+        r = sc4(SYS_RT_SIGTIMEDWAIT, (long)&set, (long)info, 0, 8);
+        if (r != sig) return fail_val("rt_sigtimedwait", r);
+        if (info[0] != sig || info[2] != SI_TIMER || info[4] != timer)
+            return fail_val("siginfo code", info[2]);
+        if (c_memcmp(&info[6], &event.sigev_value, 8) != 0) return fail("siginfo value");
+        r = sc1(SYS_TIMER_GETOVERRUN, timer);
+        if (r != info[5]) return fail_val("timer_getoverrun", r);
+    }
+    /* Signals that nobody takes are pending once, and count the expirations that they missed. */
+    struct timespec nap = { 0, 45000000 }, no_time = { 0, 0 };
+    r = sc4(SYS_RT_SIGTIMEDWAIT, (long)&(u64){ 1UL << (SIGALRM - 1) }, 0, (long)&nap, 8);
+    if (r != -EAGAIN) return fail_val("rt_sigtimedwait timeout", r);
+    r = sc2(SYS_RT_SIGPENDING, (long)&pending, 8);
+    if (r != 0 || pending != set) return fail_val("rt_sigpending", (long)pending);
+    r = sc4(SYS_RT_SIGTIMEDWAIT, (long)&set, 0, (long)&no_time, 8);
+    if (r != sig) return fail_val("rt_sigtimedwait of a pending signal", r);
+    r = sc1(SYS_TIMER_GETOVERRUN, timer);
+    if (r < 2) return fail_val("overruns", r);
+    r = sc1(SYS_TIMER_DELETE, timer);
+    if (r != 0) return fail_val("timer_delete", r);
+    (void)sc4(SYS_RT_SIGTIMEDWAIT, (long)&set, 0, (long)&no_time, 8);
+    r = sc1(SYS_TIMER_DELETE, timer);
+    if (r != -EINVAL) return fail_val("timer_delete twice", r);
+
+    /* `timeout` lets a quick child end by itself, and stops a slow one. */
+    int status = 0;
+    r = run_with_limit(1, 60000, &status);
+    if (r != 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 3 || g_alarm_count != 0)
+        return fail_val("quick child", r);
+    r = run_with_limit(0, 30, &status);
+    if (r != 0 || !WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM || g_alarm_count != 1)
+        return fail_val("slow child", r);
+
+    act.sa_handler = 0;
+    sc4(SYS_RT_SIGACTION, SIGALRM, (long)&act, 0, 8);
+    sc4(SYS_RT_SIGACTION, SIGCHLD, (long)&act, 0, 8);
+    r = sc4(SYS_RT_SIGPROCMASK, SIG_SETMASK, (long)&old_mask, 0, 8);
+    if (r != 0) return fail_val("rt_sigprocmask SIG_SETMASK", r);
+    return 0;
+}
+
 /* ============================================================================
  * 5. Misc & pseudo-fs tests
  * ============================================================================ */
@@ -2095,6 +2276,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("proc_job_control", case_proc_job_control);
     run_case("proc_ids_and_umask", case_proc_ids_and_umask);
     run_case("proc_signals", case_proc_signals);
+    run_case("proc_timers", case_proc_timers);
 
     /* 5. Misc & pseudo-fs */
     run_case("misc_ids_session_umask", case_misc_ids_session_umask);

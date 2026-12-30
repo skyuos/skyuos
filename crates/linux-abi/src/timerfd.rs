@@ -131,40 +131,34 @@ impl TimerFdFlags {
     }
 }
 
-/// Single Linux `timerfd` object backed by a [`WaitQueue`].
+/// One Linux timer: a deadline, an interval, and the expirations that nobody has taken yet.
+///
+/// `timerfd`, `setitimer` and `timer_create` timers all work this way and differ only in what
+/// an expiration does.
 ///
 /// All deadlines are stored in the guest monotonic clock domain (`u64` nanoseconds). For
 /// `CLOCK_REALTIME` timers armed with [`TFD_TIMER_ABSTIME`], the target realtime timestamp is
 /// converted using the caller's `wall_offset_ns`.
-#[derive(Clone, Debug)]
-pub struct TimerFd {
+#[derive(Clone, Copy, Debug)]
+pub struct IntervalTimer {
     clock_id: i32,
     expirations: u64,
     deadline_ns: Option<u64>,
     interval_ns: u64,
-    refs: usize,
-    wait_queue: WaitQueue,
 }
 
-impl TimerFd {
-    /// Creates a new disarmed [`TimerFd`] with `refs == 1`.
-    pub const fn new(clock_id: i32, wait_queue_id: WaitQueueId) -> Self {
+impl IntervalTimer {
+    /// Creates a new disarmed timer.
+    pub const fn new(clock_id: i32) -> Self {
         Self {
             clock_id,
             expirations: 0,
             deadline_ns: None,
             interval_ns: 0,
-            refs: 1,
-            wait_queue: WaitQueue::new(wait_queue_id),
         }
     }
 
-    /// Returns the clock ID passed to `timerfd_create`.
-    pub const fn clock_id(&self) -> i32 {
-        self.clock_id
-    }
-
-    /// Returns the currently accumulated unread expiration count.
+    /// Returns the number of expirations since the last [`Self::take_expirations`].
     pub const fn expirations(&self) -> u64 {
         self.expirations
     }
@@ -174,48 +168,9 @@ impl TimerFd {
         self.deadline_ns
     }
 
-    /// Returns the periodic reload interval in nanoseconds (`0` for one-shot).
-    pub const fn interval_ns(&self) -> u64 {
-        self.interval_ns
-    }
-
-    /// Returns the number of live open-file-description references to this `timerfd`.
-    pub const fn refs(&self) -> usize {
-        self.refs
-    }
-
-    /// Increments the reference count (for `fork` or explicit OFD cloning).
-    pub fn retain(&mut self) -> Result<(), Errno> {
-        self.refs = self.refs.checked_add(1).ok_or(Errno::EMFILE)?;
-        Ok(())
-    }
-
-    /// Decrements the reference count, returning `true` when it reaches `0`.
-    pub fn release(&mut self) -> bool {
-        if self.refs == 0 {
-            return false;
-        }
-        self.refs -= 1;
-        self.refs == 0
-    }
-
-    /// Computes current Linux `poll`/`epoll` readiness for this `timerfd`.
-    pub const fn readiness(&self) -> PollEvents {
-        if self.expirations > 0 {
-            PollEvents::READABLE
-        } else {
-            PollEvents::EMPTY
-        }
-    }
-
-    /// Borrows the [`WaitQueue`].
-    pub const fn wait_queue(&self) -> &WaitQueue {
-        &self.wait_queue
-    }
-
-    /// Mutably borrows the [`WaitQueue`].
-    pub fn wait_queue_mut(&mut self) -> &mut WaitQueue {
-        &mut self.wait_queue
+    /// Returns the number of expirations since the last call, and starts again from `0`.
+    pub fn take_expirations(&mut self) -> u64 {
+        core::mem::take(&mut self.expirations)
     }
 
     /// Advances timer state to `now_ns`, accumulating any missed expirations.
@@ -272,6 +227,166 @@ impl TimerFd {
 
     /// Arms, re-arms, or disarms the timer according to `new_value` and `flags`, returning the
     /// previous [`ITimerSpec`] (computed before resetting state).
+    ///
+    /// A deadline that has already passed counts as expirations at once.
+    pub fn settime(
+        &mut self,
+        flags: u32,
+        new_value: ITimerSpec,
+        now_ns: u64,
+        wall_offset_ns: i64,
+    ) -> Result<ITimerSpec, Errno> {
+        if (flags & !TFD_SETTIME_VALID_FLAGS) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        new_value.validate()?;
+        let old = self.gettime(now_ns);
+
+        if new_value.it_value.is_zero() {
+            *self = Self::new(self.clock_id);
+            return Ok(old);
+        }
+
+        let interval_ns = new_value.it_interval.to_ns()?;
+        let val_ns = new_value.it_value.to_ns_u128()?;
+        let is_abstime = (flags & TFD_TIMER_ABSTIME) != 0;
+
+        // Every settime call resets the unread expiration count (Linux semantics).
+        self.expirations = 0;
+        self.interval_ns = interval_ns;
+
+        if is_abstime && self.clock_id == CLOCK_REALTIME {
+            // Compute missed periods and next deadline strictly in realtime (i128) BEFORE
+            // converting to monotonic time so past deadlines never lose expirations or shift phase.
+            let now_rt = i128::from(now_ns) + i128::from(wall_offset_ns);
+            let target_rt = i128::try_from(val_ns).map_err(|_| Errno::EINVAL)?;
+            let to_mono = |rt: i128| -> u64 {
+                let mono = (rt - i128::from(wall_offset_ns)).max(0);
+                u64::try_from(mono).unwrap_or(u64::MAX)
+            };
+            if target_rt > now_rt {
+                self.deadline_ns = Some(to_mono(target_rt));
+                self.advance(now_ns);
+            } else if interval_ns == 0 {
+                self.expirations = 1;
+                self.deadline_ns = None;
+            } else {
+                let elapsed_rt = (now_rt - target_rt) as u128;
+                let interval_u128 = u128::from(interval_ns);
+                let missed = (elapsed_rt / interval_u128).saturating_add(1);
+                self.expirations = missed.min(u64::MAX as u128) as u64;
+                let next_rt = target_rt.saturating_add(
+                    i128::try_from(missed.saturating_mul(interval_u128)).unwrap_or(i128::MAX),
+                );
+                self.deadline_ns = Some(to_mono(next_rt));
+            }
+            return Ok(old);
+        }
+
+        let target_mono: u128 = if is_abstime {
+            val_ns
+        } else {
+            (now_ns as u128).saturating_add(val_ns)
+        };
+        // A deadline beyond `u64::MAX` ns is ~584 years away.
+        let far = target_mono > u64::MAX as u128;
+        self.deadline_ns = Some(target_mono.min(u64::MAX as u128) as u64);
+        if !far {
+            self.advance(now_ns);
+        }
+        Ok(old)
+    }
+}
+
+/// Single Linux `timerfd` object backed by a [`WaitQueue`].
+#[derive(Clone, Debug)]
+pub struct TimerFd {
+    timer: IntervalTimer,
+    refs: usize,
+    wait_queue: WaitQueue,
+}
+
+impl TimerFd {
+    /// Creates a new disarmed [`TimerFd`] with `refs == 1`.
+    pub const fn new(clock_id: i32, wait_queue_id: WaitQueueId) -> Self {
+        Self {
+            timer: IntervalTimer::new(clock_id),
+            refs: 1,
+            wait_queue: WaitQueue::new(wait_queue_id),
+        }
+    }
+
+    /// Returns the clock ID passed to `timerfd_create`.
+    pub const fn clock_id(&self) -> i32 {
+        self.timer.clock_id
+    }
+
+    /// Returns the currently accumulated unread expiration count.
+    pub const fn expirations(&self) -> u64 {
+        self.timer.expirations
+    }
+
+    /// Returns the next armed monotonic deadline in nanoseconds, if armed.
+    pub const fn deadline_ns(&self) -> Option<u64> {
+        self.timer.deadline_ns
+    }
+
+    /// Returns the periodic reload interval in nanoseconds (`0` for one-shot).
+    pub const fn interval_ns(&self) -> u64 {
+        self.timer.interval_ns
+    }
+
+    /// Returns the number of live open-file-description references to this `timerfd`.
+    pub const fn refs(&self) -> usize {
+        self.refs
+    }
+
+    /// Increments the reference count (for `fork` or explicit OFD cloning).
+    pub fn retain(&mut self) -> Result<(), Errno> {
+        self.refs = self.refs.checked_add(1).ok_or(Errno::EMFILE)?;
+        Ok(())
+    }
+
+    /// Decrements the reference count, returning `true` when it reaches `0`.
+    pub fn release(&mut self) -> bool {
+        if self.refs == 0 {
+            return false;
+        }
+        self.refs -= 1;
+        self.refs == 0
+    }
+
+    /// Computes current Linux `poll`/`epoll` readiness for this `timerfd`.
+    pub const fn readiness(&self) -> PollEvents {
+        if self.timer.expirations > 0 {
+            PollEvents::READABLE
+        } else {
+            PollEvents::EMPTY
+        }
+    }
+
+    /// Borrows the [`WaitQueue`].
+    pub const fn wait_queue(&self) -> &WaitQueue {
+        &self.wait_queue
+    }
+
+    /// Mutably borrows the [`WaitQueue`].
+    pub fn wait_queue_mut(&mut self) -> &mut WaitQueue {
+        &mut self.wait_queue
+    }
+
+    /// Advances timer state to `now_ns`; see [`IntervalTimer::advance`].
+    pub fn advance(&mut self, now_ns: u64) -> bool {
+        self.timer.advance(now_ns)
+    }
+
+    /// Returns the remaining time and interval; see [`IntervalTimer::gettime`].
+    pub fn gettime(&self, now_ns: u64) -> ITimerSpec {
+        self.timer.gettime(now_ns)
+    }
+
+    /// Arms, re-arms, or disarms the timer as [`IntervalTimer::settime`] does, and wakes readers
+    /// if it has already expired.
     pub fn settime<H: ReadinessHook + ?Sized>(
         &mut self,
         flags: u32,
@@ -281,89 +396,10 @@ impl TimerFd {
         scheduler: &mut Scheduler,
         hook: &mut H,
     ) -> Result<(ITimerSpec, WakeSummary), Errno> {
-        if (flags & !TFD_SETTIME_VALID_FLAGS) != 0 {
-            return Err(Errno::EINVAL);
-        }
-        new_value.validate()?;
-        let old = self.gettime(now_ns);
-
-        // Reset unread expiration count on every timerfd_settime call (Linux semantics).
-        self.expirations = 0;
-
-        if new_value.it_value.is_zero() {
-            self.deadline_ns = None;
-            self.interval_ns = 0;
-            return Ok((old, WakeSummary::empty()));
-        }
-
-        let interval_ns = new_value.it_interval.to_ns()?;
-        let val_ns = new_value.it_value.to_ns_u128()?;
-        let is_abstime = (flags & TFD_TIMER_ABSTIME) != 0;
-
-        if is_abstime && self.clock_id == CLOCK_REALTIME {
-            // Compute missed periods and next deadline strictly in realtime (i128) BEFORE
-            // converting to monotonic time so past deadlines never lose expirations or shift phase.
-            let now_rt = i128::from(now_ns) + i128::from(wall_offset_ns);
-            let target_rt = i128::try_from(val_ns).map_err(|_| Errno::EINVAL)?;
-            self.interval_ns = interval_ns;
-            if target_rt <= now_rt {
-                let summary = if interval_ns == 0 {
-                    self.expirations = 1;
-                    self.deadline_ns = None;
-                    self.wait_queue
-                        .notify_with_hook(scheduler, PollEvents::READABLE, hook)
-                } else {
-                    let elapsed_rt = (now_rt - target_rt) as u128;
-                    let interval_u128 = u128::from(interval_ns);
-                    let missed = (elapsed_rt / interval_u128).saturating_add(1);
-                    self.expirations = missed.min(u64::MAX as u128) as u64;
-                    let next_rt = target_rt.saturating_add(
-                        i128::try_from(missed.saturating_mul(interval_u128)).unwrap_or(i128::MAX),
-                    );
-                    let next_mono_i = next_rt - i128::from(wall_offset_ns);
-                    let next_mono = if next_mono_i <= 0 {
-                        0u128
-                    } else {
-                        next_mono_i as u128
-                    };
-                    self.deadline_ns = Some(next_mono.min(u64::MAX as u128) as u64);
-                    self.wait_queue
-                        .notify_with_hook(scheduler, PollEvents::READABLE, hook)
-                };
-                return Ok((old, summary));
-            }
-            let target_mono_i = target_rt - i128::from(wall_offset_ns);
-            let target_mono = if target_mono_i <= 0 {
-                0u128
-            } else {
-                target_mono_i as u128
-            };
-            self.deadline_ns = Some(target_mono.min(u64::MAX as u128) as u64);
-            let summary = if self.advance(now_ns) {
-                self.wait_queue
-                    .notify_with_hook(scheduler, PollEvents::READABLE, hook)
-            } else {
-                WakeSummary::empty()
-            };
-            return Ok((old, summary));
-        }
-
-        let target_mono: u128 = if is_abstime {
-            val_ns
-        } else {
-            (now_ns as u128).saturating_add(val_ns)
-        };
-
-        self.interval_ns = interval_ns;
-        if target_mono > u64::MAX as u128 {
-            // Far-future deadline beyond u64::MAX ns (~584 years).
-            self.deadline_ns = Some(u64::MAX);
-            return Ok((old, WakeSummary::empty()));
-        }
-
-        let dl = target_mono as u64;
-        self.deadline_ns = Some(dl);
-        let summary = if self.advance(now_ns) {
+        let old = self
+            .timer
+            .settime(flags, new_value, now_ns, wall_offset_ns)?;
+        let summary = if self.timer.expirations > 0 {
             self.wait_queue
                 .notify_with_hook(scheduler, PollEvents::READABLE, hook)
         } else {
@@ -378,11 +414,10 @@ impl TimerFd {
             return Err(Errno::EINVAL);
         }
         let _ = self.advance(now_ns);
-        if self.expirations == 0 {
+        let val = self.timer.take_expirations();
+        if val == 0 {
             return Err(Errno::EAGAIN);
         }
-        let val = self.expirations;
-        self.expirations = 0;
         dst[..TIMERFD_VALUE_SIZE].copy_from_slice(&val.to_le_bytes());
         Ok(TIMERFD_VALUE_SIZE)
     }
