@@ -29,10 +29,11 @@
 //!   `VmSpaceOps::map_batch` call (resuming cleanly on partial `MmuProgress`, and retrying the
 //!   faulting page alone if a speculative neighbor hits PT-quota `ENOMEM`).
 //! - **EOF / `SIGBUS` / unlink:** Partial final pages are zero-filled to `PAGE_SIZE`; faulting on
-//!   a whole page starting at or past EOF returns [`FileFaultOutcome::Sigbus`]. SnapFS frees an
-//!   unlinked file object once `nlink == 0`, so unfaulted pages after `unlink` return
-//!   `Err(Errno::ENOENT)` (callers in `LX18` should deliver `SIGBUS` for both
-//!   [`FileFaultOutcome::Sigbus`] and fault-time `ENOENT`/`EIO`).
+//!   a whole page starting at or past EOF returns [`FileFaultOutcome::Sigbus`]. The agent kernel
+//!   keeps an unlinked file until nothing maps it (`ProcessTable::files_in_use`). Without that,
+//!   SnapFS frees it once `nlink == 0`, and unfaulted pages then return `Err(Errno::ENOENT)`.
+//!   Callers should deliver `SIGBUS` for both [`FileFaultOutcome::Sigbus`] and fault-time
+//!   `ENOENT`/`EIO`.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;

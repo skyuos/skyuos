@@ -13,9 +13,9 @@
 >
 > On 100% pass, `/init` prints `LX30_SUITE_OK` alongside `IT02_FIRST_BOOT_MARKER` (retained solely so `cvm-hv`'s existing `It02SerialConsoleSink` detects completion without changing `it02_runner.rs`) and exits via `exit_group(42)`. Any failure exits `1`.
 
-## Included Cases (27 Cases, 5 Categories)
+## Included Cases (28 Cases, 5 Categories)
 
-### 1. Filesystem & SnapFS (10)
+### 1. Filesystem & SnapFS (11)
 
 | Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
 |---|---|---|
@@ -26,6 +26,7 @@
 | `fs_dir_rename_unlink_rmdir` | `mkdirat01`, `renameat201`, `unlinkat01`, `rmdir01` | `mkdirat`, file creation (`write == 2`), `renameat2`, old-path `-ENOENT`, `unlinkat`, `rmdir` |
 | `fs_parent_dir_paths` | `openat01`, `chdir01`, `truncate01`, `renameat201`, `unlinkat01`, `statx01`, `execve01` | `..` that goes above the working directory or a directory fd, in each call that takes a path; past `/`; from a directory fd into `/dev` and `/proc`; after the working directory moved |
 | `fs_links_and_xattr` | `symlink01`, `symlinkat01`, `readlinkat01`, `link02`, `linkat01`, `listxattr02`, `llistxattr02`, `flistxattr02`, `getxattr01`, `getcwd01` | Symbolic and hard links: made, followed, counted and removed; `O_CREAT` through a broken link; `getcwd` after `chdir` through a link; empty lists of extended attributes, and `-EOPNOTSUPP` for the rest |
+| `fs_open_deleted_file` | `unlink05`, `unlinkat01`, `renameat201`, `fstat02`, `mmap02` | A file that `unlinkat` or `renameat2` takes the last name from stays usable through descriptors, a child's descriptor and a mapping, until the last of them is gone |
 | `fs_fsync_fdatasync` | `fsync01`, `fdatasync01` | `fsync` and `fdatasync` on regular SnapFS file |
 | `fs_truncate_unlink_large` | `ftruncate01`, `unlinkat01` | `ftruncate` to half its size and `unlinkat` of a file that has more blocks (128 MiB) than the kernel heap can list at once. Debug builds use 256 KiB |
 | `fs_negative_errnos` | `openat01`, `read01` | Negative errno contract: `ENOENT`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EBADF`, `EFAULT` |
