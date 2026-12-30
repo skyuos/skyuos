@@ -19,7 +19,8 @@
 //!   embedded NUL bytes, enforces trailing `/` to mean "must be a directory",
 //!   and checks [`MAX_PATH_LEN`] (`4096`) and [`MAX_DIR_NAME_LEN`] (`255`).
 //! - Canonical SnapFS directories do not store `"."` or `".."` entries on disk;
-//!   [`FsOps::readdir`] returns sorted child entries via [`dir::ReaddirPage`].
+//!   [`FsOps::readdir`] returns sorted child entries via [`dir::ReaddirPage`],
+//!   and [`FsOps::parent_dir`] finds the directory that `..` means.
 //! - Any I/O error during a mutating operation, intent-log append, ring zero,
 //!   key rotation, or [`FsOps::fsync`] / [`FsOps::sync`] permanently transitions
 //!   the underlying [`Pool`] to [`VolumeState::Failed`]. Subsequent mutations
@@ -50,6 +51,7 @@ use crate::cow::CowError;
 use crate::dir::{
     self, DirEntry, DirEntryKind, DirError, DirFailure, ReaddirPage, MAX_DIR_NAME_LEN,
 };
+use crate::dir_parents::DirParents;
 use crate::dnode::{max_blocks_for_nlevels, Dnode, MAX_NLEVELS};
 use crate::fsync::{
     coalesce_intent_ops, decode_intent_op, effective_coalesce_max_bytes, encode_intent_op,
@@ -88,6 +90,9 @@ pub const MAX_UNCOMMITTED_TXG_BYTES: usize = 512 * 1024;
 
 /// Maximum symbolic link expansion depth during path traversal (Linux `SYMLOOP_MAX`).
 pub const MAX_SYMLINK_DEPTH: usize = 40;
+
+/// Directory entries read at a time when searching the tree for a parent.
+const PARENT_SEARCH_PAGE: usize = 256;
 
 /// Maximum addressable logical file size in bytes (`64 GiB`).
 pub const MAX_FILE_SIZE: u64 = (1u64 << (6 * (MAX_NLEVELS - 1) as u32)) * BLOCK_SIZE as u64;
@@ -575,7 +580,10 @@ fn lookup_path_at_mode<F: FsOps + ?Sized>(
             if stack.len() > 1 {
                 stack.pop();
             } else if !start_is_root {
-                return Err(FsError::InvalidArgument);
+                // Above the directory the walk started from.
+                let parent = fs.parent_dir(stack[0].handle)?;
+                start_is_root = parent.id == root.id;
+                stack[0].handle = parent;
             }
             continue;
         }
@@ -643,9 +651,8 @@ pub trait FsOps {
     /// Resolves `path` starting at `base` (or the dataset root if `path` starts
     /// with `/`), following symbolic links up to [`MAX_SYMLINK_DEPTH`].
     ///
-    /// Components are resolved strictly left-to-right. `..` clamps at `/` when
-    /// traversal begins at root; escaping above a non-root `base` returns
-    /// [`FsError::InvalidArgument`]. Exceeding [`MAX_SYMLINK_DEPTH`] returns
+    /// Components are resolved strictly left-to-right. `..` may go above `base`
+    /// and stays at `/` once there. Exceeding [`MAX_SYMLINK_DEPTH`] returns
     /// [`FsError::TooManySymlinks`].
     fn lookup_path_at(&mut self, base: ObjHandle, path: &[u8]) -> Result<DirEntry, FsError> {
         lookup_path_at_mode(self, base, path, true)
@@ -661,6 +668,10 @@ pub trait FsOps {
     ) -> Result<DirEntry, FsError> {
         lookup_path_at_mode(self, base, path, false)
     }
+
+    /// Returns the directory that directory `dir` is in, which is what `..`
+    /// means there. The parent of the root directory is the root itself.
+    fn parent_dir(&mut self, dir: ObjHandle) -> Result<ObjHandle, FsError>;
 
     /// Reads the raw target bytes of symbolic link `handle`.
     fn readlink(&mut self, handle: ObjHandle) -> Result<Vec<u8>, FsError> {
@@ -893,6 +904,7 @@ pub struct SnapFs<D: BlockIo> {
     /// Has no effect while a step is attached, as that is then the only one.
     external_holds: bool,
     pending_revokes: Vec<hv_abi::snap_ctrl::SnapRevoke>,
+    dir_parents: DirParents,
     #[cfg(test)]
     inject_post_dir_fault: Option<(PostDirStep, FsError)>,
 }
@@ -960,6 +972,7 @@ impl<D: BlockIo> SnapFs<D> {
             checkpoint_step: None,
             external_holds: false,
             pending_revokes: Vec::new(),
+            dir_parents: DirParents::default(),
             #[cfg(test)]
             inject_post_dir_fault: None,
         })
@@ -1025,6 +1038,7 @@ impl<D: BlockIo> SnapFs<D> {
             checkpoint_step: None,
             external_holds: false,
             pending_revokes: Vec::new(),
+            dir_parents: DirParents::default(),
             #[cfg(test)]
             inject_post_dir_fault: None,
         };
@@ -1897,6 +1911,7 @@ impl<D: BlockIo> SnapFs<D> {
             .map_err(|e| self.latch_if_io(FsError::from(e)))
     }
 
+    /// Returns the entry that moved, or `None` if the rename changed nothing.
     fn rename_inner(
         &mut self,
         src_dir: ObjHandle,
@@ -1904,7 +1919,7 @@ impl<D: BlockIo> SnapFs<D> {
         dst_dir: ObjHandle,
         dst_name: &[u8],
         now_ns: u64,
-    ) -> Result<bool, FsError> {
+    ) -> Result<Option<DirEntry>, FsError> {
         validate_component(src_name)?;
         validate_component(dst_name)?;
 
@@ -1930,7 +1945,7 @@ impl<D: BlockIo> SnapFs<D> {
                 && commit.allocated.is_empty()
                 && commit.freed.is_empty());
         if is_noop {
-            return Ok(false);
+            return Ok(None);
         }
 
         self.commit_dir_deltas(commit.allocated, commit.freed)?;
@@ -1960,7 +1975,42 @@ impl<D: BlockIo> SnapFs<D> {
         if let Some(old) = commit.replaced {
             self.decrement_or_free_object(old.handle, now_ns)?;
         }
-        Ok(true)
+        Ok(Some(src_entry))
+    }
+
+    /// Searches the tree for the directory that `dir` is in, and remembers the
+    /// parent of `dir` and of each directory above it.
+    fn find_parent_dir(&mut self, dir: ObjHandle) -> Result<ObjHandle, FsError> {
+        // Depth-first, so `todo` only holds siblings of the directories in `path`.
+        let mut path: Vec<ObjHandle> = Vec::new();
+        let mut todo = vec![(0usize, self.root_handle)];
+        while let Some((depth, current)) = todo.pop() {
+            path.truncate(depth);
+            path.push(current);
+            let mut cursor: Option<Vec<u8>> = None;
+            loop {
+                let page = self.readdir(current, cursor.as_deref(), PARENT_SEARCH_PAGE)?;
+                for entry in page.entries {
+                    if entry.kind != DirEntryKind::Directory {
+                        continue;
+                    }
+                    if entry.handle == dir {
+                        let mut child = dir;
+                        for &parent in path.iter().rev() {
+                            self.dir_parents.record(child, parent);
+                            child = parent;
+                        }
+                        return Ok(current);
+                    }
+                    todo.push((depth + 1, entry.handle));
+                }
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
+        Err(FsError::NotFound)
     }
 
     fn apply_replayed_op(&mut self, op: IntentOp) -> Result<(), FsError> {
@@ -2216,7 +2266,24 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
             dir::lookup(objset, parent, name, &mut self.io, cache, layout)
         }
         .map_err(FsError::from)?;
-        found.ok_or(FsError::NotFound)
+        let entry = found.ok_or(FsError::NotFound)?;
+        if entry.kind == DirEntryKind::Directory {
+            self.dir_parents.record(entry.handle, parent);
+        }
+        Ok(entry)
+    }
+
+    fn parent_dir(&mut self, dir: ObjHandle) -> Result<ObjHandle, FsError> {
+        if self.read_checked(dir)?.obj_type != ObjectType::Directory {
+            return Err(FsError::NotDirectory);
+        }
+        if dir == self.root_handle {
+            return Ok(dir);
+        }
+        match self.dir_parents.get(dir) {
+            Some(parent) => Ok(parent),
+            None => self.find_parent_dir(dir),
+        }
     }
 
     fn readlink(&mut self, handle: ObjHandle) -> Result<Vec<u8>, FsError> {
@@ -2343,7 +2410,9 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         name: &[u8],
         meta: CreateAttrs,
     ) -> Result<ObjHandle, FsError> {
-        self.create_entry_object(parent, name, DirEntryKind::Directory, meta)
+        let dir = self.create_entry_object(parent, name, DirEntryKind::Directory, meta)?;
+        self.dir_parents.record(dir, parent);
+        Ok(dir)
     }
 
     fn unlink(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
@@ -2376,10 +2445,13 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         dst_name: &[u8],
         now_ns: u64,
     ) -> Result<(), FsError> {
-        let did_mutate = self.run_atomic(now_ns, |this| {
+        let moved = self.run_atomic(now_ns, |this| {
             this.rename_inner(src_dir, src_name, dst_dir, dst_name, now_ns)
         })?;
-        if did_mutate {
+        if let Some(moved) = moved {
+            if moved.kind == DirEntryKind::Directory {
+                self.dir_parents.record(moved.handle, dst_dir);
+            }
             self.record_intent_op(0, || IntentOp::Rename {
                 src_dir,
                 src_name: src_name.to_vec(),
@@ -2576,11 +2648,68 @@ mod tests {
     }
 
     #[test]
+    fn the_parent_of_a_directory_follows_renames() {
+        let mut fs = mount_fresh(false);
+        let root = fs.root();
+        let a = fs.mkdir_path(b"/a", dir_meta(1)).unwrap();
+        let b = fs.mkdir_path(b"/b", dir_meta(2)).unwrap();
+        let sub = fs.mkdir_path(b"/a/sub", dir_meta(3)).unwrap();
+        let file = fs.create_path(b"/a/f", file_meta(4)).unwrap();
+        assert_eq!(fs.parent_dir(root), Ok(root));
+        assert_eq!(fs.parent_dir(sub), Ok(a));
+        assert_eq!(fs.parent_dir(file), Err(FsError::NotDirectory));
+
+        fs.rename_path(b"/a/sub", b"/a/sub2", 5).unwrap();
+        assert_eq!(fs.parent_dir(sub), Ok(a));
+        fs.rename_path(b"/a/sub2", b"/b/sub", 6).unwrap();
+        assert_eq!(fs.parent_dir(sub), Ok(b));
+        assert_eq!(fs.lookup_path_at(sub, b"../../a").unwrap().handle, a);
+
+        // A rename that fails moves nothing.
+        assert!(fs.rename_path(b"/b", b"/b/sub/b", 7).is_err());
+        assert_eq!(fs.parent_dir(b), Ok(root));
+
+        fs.rmdir_path(b"/b/sub", 8).unwrap();
+        assert_eq!(fs.parent_dir(sub), Err(FsError::NotFound));
+        assert_eq!(fs.lookup_path_at(sub, b".."), Err(FsError::NotFound));
+    }
+
+    #[test]
+    fn a_forgotten_parent_is_found_by_searching_the_tree() {
+        let layout = PoolLayout::new(8192, 64).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x42; 32], 32, 1_000, false).unwrap();
+        // More directories than one page of the search holds, on both sides.
+        for i in 0..PARENT_SEARCH_PAGE + 40 {
+            fs.mkdir_path(format!("/d{i:03}").as_bytes(), dir_meta(1))
+                .unwrap();
+        }
+        let top = fs.lookup_path(b"/d270").unwrap().handle;
+        let mid = fs.mkdir_path(b"/d270/mid", dir_meta(2)).unwrap();
+        let low = fs.mkdir_path(b"/d270/mid/low", dir_meta(3)).unwrap();
+        fs.mkdir_path(b"/d005/other", dir_meta(4)).unwrap();
+        fs.create_path(b"/d270/f", file_meta(5)).unwrap();
+
+        fs.dir_parents = DirParents::default();
+        assert_eq!(fs.parent_dir(low), Ok(mid));
+        // The search remembers every directory on the way down.
+        assert_eq!(fs.dir_parents.get(low), Some(mid));
+        assert_eq!(fs.dir_parents.get(mid), Some(top));
+        assert_eq!(fs.dir_parents.get(top), Some(fs.root()));
+
+        fs.dir_parents = DirParents::default();
+        let found = fs.lookup_path_at(low, b"../../f").unwrap();
+        assert_eq!(found.kind, DirEntryKind::FileData);
+    }
+
+    #[test]
     fn path_traversal_dots_slashes_and_errors() {
         let mut fs = mount_fresh(false);
         let d_a = fs.mkdir_path(b"/a/", dir_meta(10)).unwrap();
         let d_b = fs.mkdir_path(b"/a//b///", dir_meta(11)).unwrap();
         let f_c = fs.create_path(b"/a/b/c.txt", file_meta(12)).unwrap();
+
+        let root = fs.root();
 
         // Root, repeated slashes, `.`, `..`, clamping at root.
         assert_eq!(fs.lookup_path(b"/").unwrap().handle, fs.root());
@@ -2594,8 +2723,15 @@ mod tests {
         assert_eq!(fs.lookup_path_at(d_a, b"b/../b/c.txt").unwrap().handle, f_c);
         assert_eq!(fs.lookup_path_at(d_b, b"/a").unwrap().handle, d_a);
 
-        // Escaping above a non-root base is rejected cleanly (no parent pointers on disk).
-        assert_eq!(fs.lookup_path_at(d_b, b".."), Err(FsError::InvalidArgument));
+        // Going above the starting directory, and past the root.
+        assert_eq!(fs.lookup_path_at(d_b, b"..").unwrap().handle, d_a);
+        assert_eq!(fs.lookup_path_at(d_b, b"../b/c.txt").unwrap().handle, f_c);
+        assert_eq!(fs.lookup_path_at(d_b, b"../../..").unwrap().handle, root);
+        assert_eq!(fs.lookup_path_at(d_b, b"../../../a").unwrap().handle, d_a);
+        assert_eq!(
+            fs.lookup_path_at(d_b, b"../missing"),
+            Err(FsError::NotFound)
+        );
         assert_eq!(fs.lookup_path_at(f_c, b"."), Err(FsError::NotDirectory));
 
         // Trailing slashes on non-directories -> ENOTDIR; missing -> ENOENT.

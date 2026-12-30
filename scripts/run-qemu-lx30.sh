@@ -12,6 +12,7 @@ EXPECTED_CASES=(
   fs_readv_writev
   fs_fstat_statx_getdents64
   fs_dir_rename_unlink_rmdir
+  fs_parent_dir_paths
   fs_fsync_fdatasync
   fs_negative_errnos
   mm_mmap_anon_demand

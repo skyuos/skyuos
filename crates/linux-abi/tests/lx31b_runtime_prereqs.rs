@@ -1815,6 +1815,9 @@ fn lx31b_fable_dgram_caps_tcp_dup_bind_nofollow_dotdot_root_fault_ptrs_and_share
             fn setattr(&mut self, _h: ObjHandle, _a: SetAttr) -> Result<FileAttr, FsError> {
                 Err(FsError::NotFound)
             }
+            fn parent_dir(&mut self, _dir: ObjHandle) -> Result<ObjHandle, FsError> {
+                Ok(self.0)
+            }
             fn readlink(&mut self, _h: ObjHandle) -> Result<Vec<u8>, FsError> {
                 Ok(b"/target".to_vec())
             }

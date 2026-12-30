@@ -5,7 +5,6 @@
 > **Honest scope note:** These tests are **not** compiled from upstream `linux-test-project/ltp`'s `lib/tst_test.c`. Upstream `lib/tst_test.c` unconditionally requires syscalls and semantics that SkyuOS's pruned Linux ABI (§5) intentionally omits:
 > - `MAP_SHARED` file mappings (rejected with `-EINVAL` in `crates/linux-abi/src/file_mmap.rs:771`)
 > - SysV IPC (`shmget` / `shmat`)
-> - `chdir` / `getcwd` / `mkdtemp`
 > - `statfs`
 > - `alarm` / `setitimer`
 > - `sigaltstack`
@@ -14,9 +13,9 @@
 >
 > On 100% pass, `/init` prints `LX30_SUITE_OK` alongside `IT02_FIRST_BOOT_MARKER` (retained solely so `cvm-hv`'s existing `It02SerialConsoleSink` detects completion without changing `it02_runner.rs`) and exits via `exit_group(42)`. Any failure exits `1`.
 
-## Included Cases (24 Cases, 5 Categories)
+## Included Cases (25 Cases, 5 Categories)
 
-### 1. Filesystem & SnapFS (7)
+### 1. Filesystem & SnapFS (8)
 
 | Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
 |---|---|---|
@@ -25,6 +24,7 @@
 | `fs_readv_writev` | `readv01`, `writev01` | 3-iovec scatter/gather `writev` + `readv` across split buffers |
 | `fs_fstat_statx_getdents64` | `fstat02`, `statx01`, `getdents02` | `fstat` and `statx` size/mode checks, `getdents64("/")` finding `init`, `bin`, and its own scratch file |
 | `fs_dir_rename_unlink_rmdir` | `mkdirat01`, `renameat201`, `unlinkat01`, `rmdir01` | `mkdirat`, file creation (`write == 2`), `renameat2`, old-path `-ENOENT`, `unlinkat`, `rmdir` |
+| `fs_parent_dir_paths` | `openat01`, `chdir01`, `truncate01`, `renameat201`, `unlinkat01`, `statx01`, `execve01` | `..` that goes above the working directory or a directory fd, in each call that takes a path; past `/`; after the working directory moved |
 | `fs_fsync_fdatasync` | `fsync01`, `fdatasync01` | `fsync` and `fdatasync` on regular SnapFS file |
 | `fs_negative_errnos` | `openat01`, `read01` | Negative errno contract: `ENOENT`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EBADF`, `EFAULT` |
 
@@ -70,5 +70,5 @@
 | Category | Status / Owner | Reason |
 |---|---|---|
 | Networking / sockets (`socket`, `bind`, `listen`, `accept`, `connect`, `sendto`, `recvfrom`, `setsockopt`, `getsockopt`, etc.) | Deferred to `LX15` / `IT04` | Socket syscall wiring into `AgentKernel` over `net-core` (`NET01`–`NET03`) lands in `LX15` / `IT04` |
-| `MAP_SHARED`, SysV IPC (`shmget`/`shmat`/`msgget`/`semget`), mounts/pivot_root/namespaces, POSIX timers (`alarm`/`setitimer`), `sigaltstack`, `ptrace`, `chdir`/`getcwd`/`mkdtemp`, `statfs` | Intentionally pruned (§5) | Excluded from SkyuOS's minimal confidential-agent Linux ABI by design (`docs/skyuos-design.md` §5) |
+| `MAP_SHARED`, SysV IPC (`shmget`/`shmat`/`msgget`/`semget`), mounts/pivot_root/namespaces, POSIX timers (`alarm`/`setitimer`), `sigaltstack`, `ptrace`, `statfs` | Intentionally pruned (§5) | Excluded from SkyuOS's minimal confidential-agent Linux ABI by design (`docs/skyuos-design.md` §5) |
 | Unmodified `glibc` / `musl` dynamically & statically linked binaries (and upstream `lib/tst_test.c` harness binaries) | Deferred to `LX31` | Full runtime compatibility (`FP/XSAVE` signal state, dynamic loader/libc bring-up) is tracked in `LX31` |

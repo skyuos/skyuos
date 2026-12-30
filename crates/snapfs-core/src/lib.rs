@@ -14,6 +14,7 @@ pub mod checkpoint;
 pub mod codec;
 pub mod cow;
 pub mod dir;
+mod dir_parents;
 pub mod dnode;
 pub mod fs;
 pub mod fsync;

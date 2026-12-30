@@ -1284,7 +1284,7 @@ mod tests {
 
     use super::*;
     use crate::fd_table::{OpenFlags, O_DIRECTORY, O_RDONLY, O_RDWR, O_WRONLY};
-    use crate::file_syscalls::{sys_close_file, sys_openat, FsContext, AT_FDCWD};
+    use crate::file_syscalls::{sys_openat, FsContext, AT_FDCWD};
     use crate::page_fault::{PF_ERR_INSTR_FETCH, PF_ERR_PRESENT, PF_ERR_USER, PF_ERR_WRITE};
     use crate::task::{Task, TaskId};
 
@@ -2159,7 +2159,7 @@ mod tests {
         .unwrap();
 
         // Close fd BEFORE faulting any page!
-        sys_close_file(&mut env.fds, &mut env.fs_ctx, fd).unwrap();
+        env.fds.close(fd).unwrap();
         assert!(env.fds.get(fd).is_err());
 
         let out = resolve_file_page_fault(

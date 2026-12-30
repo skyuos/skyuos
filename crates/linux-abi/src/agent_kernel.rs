@@ -50,9 +50,9 @@ use crate::file_mmap::{
     DEFAULT_FILE_PAGE_CACHE_CAPACITY,
 };
 use crate::file_syscalls::{
-    sys_close_file, sys_fdatasync, sys_fstat, sys_fsync, sys_ftruncate, sys_getdents64, sys_lseek,
-    sys_mkdirat, sys_openat, sys_pread64, sys_pwrite64, sys_read_file, sys_readv_file, sys_statx,
-    sys_truncate, sys_unlinkat, sys_write_file, sys_writev_file, FsContext, AT_FDCWD, AT_REMOVEDIR,
+    sys_fdatasync, sys_fstat, sys_fsync, sys_ftruncate, sys_getdents64, sys_lseek, sys_mkdirat,
+    sys_openat, sys_pread64, sys_pwrite64, sys_read_file, sys_readv_file, sys_statx, sys_truncate,
+    sys_unlinkat, sys_write_file, sys_writev_file, FsContext, AT_FDCWD, AT_REMOVEDIR,
 };
 use crate::frame_alloc::FrameAllocator;
 use crate::futex_rseq::{
@@ -3286,7 +3286,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
         let ctid_keys = snapshot_clear_child_tid_keys(&self.procs, tid, is_group);
         let mut hook = KernelOfdHook {
-            fs_ctx: &mut self.fs_ctx,
             pseudo_fs: &mut self.pseudo_fs,
             pipes: &mut self.pipes,
             eventfds: &mut self.eventfds,
@@ -3451,7 +3450,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         );
         let ctid_keys = snapshot_clear_child_tid_keys(&self.procs, tid, true);
         let mut hook = KernelOfdHook {
-            fs_ctx: &mut self.fs_ctx,
             pseudo_fs: &mut self.pseudo_fs,
             pipes: &mut self.pipes,
             eventfds: &mut self.eventfds,
@@ -3824,7 +3822,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 true,
             );
             let mut hook = KernelOfdHook {
-                fs_ctx: &mut self.fs_ctx,
                 pseudo_fs: &mut self.pseudo_fs,
                 pipes: &mut self.pipes,
                 eventfds: &mut self.eventfds,
@@ -3851,7 +3848,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         }
         let futexes_ref = &mut self.futexes;
         let mut hook = KernelOfdHook {
-            fs_ctx: &mut self.fs_ctx,
             pseudo_fs: &mut self.pseudo_fs,
             pipes: &mut self.pipes,
             eventfds: &mut self.eventfds,
@@ -4206,29 +4202,6 @@ fn resolve_abs_path<S: FsOps>(
     Ok(cur)
 }
 
-/// Resolves a path relative to `cwd` or `root` for `truncate` cache invalidation.
-fn resolve_path_from<S: FsOps>(
-    fs: &mut S,
-    root: ObjHandle,
-    cwd: ObjHandle,
-    path: &[u8],
-) -> Result<ObjHandle, Errno> {
-    if path.is_empty() {
-        return Err(Errno::ENOENT);
-    }
-    let mut cur = if path[0] == b'/' { root } else { cwd };
-    for comp in path.split(|&b| b == b'/') {
-        if comp.is_empty() || comp == b"." {
-            continue;
-        }
-        if comp == b".." {
-            return Err(Errno::EINVAL);
-        }
-        cur = fs.lookup_at(cur, comp).map_err(Errno::from)?.handle;
-    }
-    Ok(cur)
-}
-
 /// Parses Linux `PROT_*` bits into `hv_abi::ProtFlags`.
 fn parse_prot_flags(prot: u32) -> Result<ProtFlags, Errno> {
     if (prot & !PROT_VALID_MASK) != 0 {
@@ -4537,7 +4510,6 @@ fn detach_poll_waiters(
 }
 
 struct KernelOfdHook<'a> {
-    fs_ctx: &'a mut FsContext,
     pseudo_fs: &'a mut PseudoFs,
     pipes: &'a mut PipeTable,
     eventfds: &'a mut EventFdTable,
@@ -4602,11 +4574,8 @@ impl OfdRefHook for KernelOfdHook<'_> {
                 for wtid in self.file_locks.release_ofd(handle, ofd.lock_id) {
                     let _ = self.sched.enqueue(wtid);
                 }
-                let _ = self.fs_ctx.tracked_dir_count();
             }
-            OfdKind::Stdin | OfdKind::Stdout | OfdKind::Stderr => {
-                let _ = self.fs_ctx.tracked_dir_count();
-            }
+            OfdKind::Stdin | OfdKind::Stdout | OfdKind::Stderr => {}
         }
     }
 }
@@ -5345,7 +5314,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
 
     fn release_ofd(&mut self, ofd: &OpenFileDesc) {
         let mut hook = KernelOfdHook {
-            fs_ctx: self.fs_ctx,
             pseudo_fs: self.pseudo_fs,
             pipes: self.pipes,
             eventfds: self.eventfds,
@@ -5520,7 +5488,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 }
             }
             OfdKind::Dir(handle) => {
-                let closed = sys_close_file(fds, self.fs_ctx, fd)?;
+                let closed = fds.close(fd)?;
                 if let Some(ofd) = closed {
                     for wtid in self.file_locks.release_ofd(handle, ofd.lock_id) {
                         let _ = self.sched.enqueue(wtid);
@@ -7196,7 +7164,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             self.ensure_writable(frame, as_id, asid, buf_va, buf_len)?;
                         }
                         let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                        sys_getdents64(frame, task, fds, self.fs, self.fs_ctx, fd, buf_va, buf_len)?
+                        sys_getdents64(frame, task, fds, self.fs, fd, buf_va, buf_len)?
                     }
                 };
                 Ok(SyscallOutcome::Return(n))
@@ -7243,8 +7211,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 }
                 let path =
                     copy_cstr_from_user(frame.user_space(), asid, args.args[0], MAX_EXEC_PATH_LEN)?;
-                let maybe_handle =
-                    resolve_path_from(self.fs, self.fs_ctx.root(), self.fs_ctx.cwd(), &path).ok();
+                let maybe_handle = self
+                    .fs
+                    .lookup_path_at(self.fs_ctx.cwd(), &path)
+                    .ok()
+                    .map(|entry| entry.handle);
                 let n = sys_truncate(
                     frame,
                     task,
@@ -8595,7 +8566,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     CloneArgs::fork()
                 };
                 let mut hook = KernelOfdHook {
-                    fs_ctx: self.fs_ctx,
                     pseudo_fs: self.pseudo_fs,
                     pipes: self.pipes,
                     eventfds: self.eventfds,
@@ -8680,7 +8650,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     cgroup: 0,
                 };
                 let mut hook = KernelOfdHook {
-                    fs_ctx: self.fs_ctx,
                     pseudo_fs: self.pseudo_fs,
                     pipes: self.pipes,
                     eventfds: self.eventfds,
@@ -8759,7 +8728,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         Ok(())
                     })?;
                 let mut hook = KernelOfdHook {
-                    fs_ctx: self.fs_ctx,
                     pseudo_fs: self.pseudo_fs,
                     pipes: self.pipes,
                     eventfds: self.eventfds,
@@ -8926,7 +8894,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 // a surviving non-leader's TID to `tgid` so `gettid() == getpid()`).
                 let de_thread = {
                     let mut hook = KernelOfdHook {
-                        fs_ctx: self.fs_ctx,
                         pseudo_fs: self.pseudo_fs,
                         pipes: self.pipes,
                         eventfds: self.eventfds,
@@ -9193,7 +9160,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             true,
                         );
                         let mut hook = KernelOfdHook {
-                            fs_ctx: self.fs_ctx,
                             pseudo_fs: self.pseudo_fs,
                             pipes: self.pipes,
                             eventfds: self.eventfds,
@@ -17236,7 +17202,6 @@ mod tests {
 
             let child_tid_val = {
                 let mut hook = KernelOfdHook {
-                    fs_ctx: &mut kernel.fs_ctx,
                     pseudo_fs: &mut kernel.pseudo_fs,
                     pipes: &mut kernel.pipes,
                     eventfds: &mut kernel.eventfds,
@@ -17678,7 +17643,6 @@ mod tests {
         // Fork child group leader.
         let child_leader = {
             let mut hook = KernelOfdHook {
-                fs_ctx: &mut kernel.fs_ctx,
                 pseudo_fs: &mut kernel.pseudo_fs,
                 pipes: &mut kernel.pipes,
                 eventfds: &mut kernel.eventfds,
@@ -17708,7 +17672,6 @@ mod tests {
         let thread_args = CloneArgs::thread(0, 0, 0);
         let child_worker = {
             let mut hook = KernelOfdHook {
-                fs_ctx: &mut kernel.fs_ctx,
                 pseudo_fs: &mut kernel.pseudo_fs,
                 pipes: &mut kernel.pipes,
                 eventfds: &mut kernel.eventfds,
@@ -17882,7 +17845,6 @@ mod tests {
         // Fork child group leader and clone non-leader worker thread.
         let child_leader = {
             let mut hook = KernelOfdHook {
-                fs_ctx: &mut kernel.fs_ctx,
                 pseudo_fs: &mut kernel.pseudo_fs,
                 pipes: &mut kernel.pipes,
                 eventfds: &mut kernel.eventfds,
@@ -17910,7 +17872,6 @@ mod tests {
 
         let child_worker = {
             let mut hook = KernelOfdHook {
-                fs_ctx: &mut kernel.fs_ctx,
                 pseudo_fs: &mut kernel.pseudo_fs,
                 pipes: &mut kernel.pipes,
                 eventfds: &mut kernel.eventfds,
