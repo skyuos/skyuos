@@ -80,7 +80,7 @@ pub use dnode::{
 };
 pub use fs::{
     CreateAttrs, FileAttr, FsError, FsOps, SetAttr, SnapFs, DEFAULT_ROOT_MODE, MAX_FILE_SIZE,
-    MAX_PATH_LEN,
+    MAX_PATH_LEN, MAX_PENDING_LOG_BYTES, MAX_UNCOMMITTED_TXG_BYTES,
 };
 pub use fsync::{
     coalesce_intent_ops, decode_intent_op, effective_coalesce_max_bytes, encode_intent_op,
