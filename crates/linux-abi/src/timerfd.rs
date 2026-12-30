@@ -723,7 +723,7 @@ impl TimerFdTable {
     fn lookup_fd(&self, fds: &FDTable, fd: i32) -> Result<(ObjectId, OpenFlags), Errno> {
         let ofd = fds.get(fd)?;
         match ofd.kind {
-            OfdKind::TimerFd(id) => Ok((id, ofd.flags)),
+            OfdKind::TimerFd(id) => Ok((id, ofd.flags())),
             _ => Err(Errno::EINVAL),
         }
     }

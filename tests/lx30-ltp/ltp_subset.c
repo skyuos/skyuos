@@ -1333,6 +1333,72 @@ static int case_proc_execve_helper(void) {
     return 0;
 }
 
+static int case_proc_fork_shared_offset(void) {
+    const char *path = "/ltp_fork_offset.txt";
+    static const char want[] = "ECHO_EXIT_OK\nECHO_EXIT_OK\nECHO_EXIT_OK\n";
+    const long len = sizeof(want) - 1;
+    char buf[64];
+    int status, rc = -1;
+
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    if (fd < 0) return fail_val("openat", fd);
+
+    /* Like the shell loop `for i in 1 2 3; do /bin/echo_exit skyuos; done > file`. */
+    for (int i = 0; i < 3; i++) {
+        long pid = sc0(SYS_FORK);
+        if (pid < 0) { fail_val("fork writer", pid); goto out; }
+        if (pid == 0) {
+            const char *argv[] = { "/bin/echo_exit", "skyuos", NULL };
+            const char *envp[] = { "LX30_ENV=ok", NULL };
+            if (sc2(SYS_DUP2, fd, 1) == 1) {
+                (void)sc3(SYS_EXECVE, (long)"/bin/echo_exit", (long)argv, (long)envp);
+            }
+            sc1(SYS_EXIT_GROUP, 99);
+            __builtin_unreachable();
+        }
+        status = 0;
+        if (sc4(SYS_WAIT4, pid, (long)&status, 0, 0) != pid
+            || !WIFEXITED(status) || WEXITSTATUS(status) != 73) {
+            fail_val("writer exit status", status);
+            goto out;
+        }
+    }
+    memset(buf, 0, sizeof(buf));
+    long pos = sc3(SYS_LSEEK, fd, 0, SEEK_CUR);
+    if (pos != len) { fail_val("offset after writers", pos); goto out; }
+    long n = sc4(SYS_PREAD64, fd, (long)buf, sizeof(buf), 0);
+    if (n != len || c_memcmp(buf, want, (size_t)len) != 0) {
+        fail_val("writers overwrote each other", n);
+        goto out;
+    }
+
+    /* A child moves the offset by reading, sets a status flag and closes its copy. */
+    if (sc3(SYS_LSEEK, fd, 0, SEEK_SET) != 0) { fail("lseek SEEK_SET"); goto out; }
+    long pid = sc0(SYS_FORK);
+    if (pid < 0) { fail_val("fork reader", pid); goto out; }
+    if (pid == 0) {
+        int ok = sc3(SYS_READ, fd, (long)buf, 5) == 5
+            && sc3(SYS_FCNTL, fd, F_SETFL, O_APPEND) == 0
+            && sc1(SYS_CLOSE, fd) == 0;
+        sc1(SYS_EXIT_GROUP, ok ? 0 : 1);
+        __builtin_unreachable();
+    }
+    status = 0;
+    if (sc4(SYS_WAIT4, pid, (long)&status, 0, 0) != pid || status != 0) {
+        fail_val("reader exit status", status);
+        goto out;
+    }
+    pos = sc3(SYS_LSEEK, fd, 0, SEEK_CUR);
+    if (pos != 5) { fail_val("offset after reader", pos); goto out; }
+    long fl = sc3(SYS_FCNTL, fd, F_GETFL, 0);
+    if (fl < 0 || (fl & O_APPEND) == 0) { fail_val("O_APPEND not shared", fl); goto out; }
+    rc = 0;
+out:
+    sc1(SYS_CLOSE, fd);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+    return rc;
+}
+
 static volatile int g_sigusr1_count = 0;
 static volatile int g_sigusr2_count = 0;
 
@@ -1569,6 +1635,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("proc_fork_cow_wait4", case_proc_fork_cow_wait4);
     run_case("proc_clone3_futex", case_proc_clone3_futex);
     run_case("proc_execve_helper", case_proc_execve_helper);
+    run_case("proc_fork_shared_offset", case_proc_fork_shared_offset);
     run_case("proc_signals", case_proc_signals);
 
     /* 5. Misc & pseudo-fs */

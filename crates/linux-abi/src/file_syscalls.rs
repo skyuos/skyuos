@@ -590,7 +590,7 @@ fn validate_file_readable(fds: &FDTable, fd: i32) -> Result<ObjHandle, Errno> {
     let ofd = fds.get(fd)?;
     match ofd.kind {
         OfdKind::File(handle) => {
-            if !ofd.flags.is_readable() {
+            if !ofd.flags().is_readable() {
                 return Err(Errno::EBADF);
             }
             Ok(handle)
@@ -604,10 +604,10 @@ fn validate_file_writable(fds: &FDTable, fd: i32) -> Result<(ObjHandle, bool), E
     let ofd = fds.get(fd)?;
     match ofd.kind {
         OfdKind::File(handle) => {
-            if !ofd.flags.is_writable() {
+            if !ofd.flags().is_writable() {
                 return Err(Errno::EBADF);
             }
-            Ok((handle, ofd.flags.contains(OpenFlags::APPEND)))
+            Ok((handle, ofd.flags().contains(OpenFlags::APPEND)))
         }
         OfdKind::Dir(_) => Err(Errno::EISDIR),
         _ => Err(Errno::EBADF),
@@ -998,7 +998,7 @@ where
     P: FnMut(&mut F, EventMask) -> Result<(), Errno>,
 {
     let handle = validate_file_readable(fds, fd)?;
-    let start_off = fds.get(fd)?.offset;
+    let start_off = fds.get(fd)?.offset();
     let n = read_range_into_user(
         frame,
         task,
@@ -1011,7 +1011,7 @@ where
     )?;
     if n > 0 {
         if let Ok(ofd) = fds.get_mut(fd) {
-            ofd.offset = start_off.saturating_add(n);
+            ofd.set_offset(start_off.saturating_add(n));
         }
     }
     Ok(n)
@@ -1117,7 +1117,7 @@ fn commit_atomic_append<S: FsOps>(
         .map_err(Errno::from)?;
     if written > 0 {
         if let Ok(ofd) = fds.get_mut(fd) {
-            ofd.offset = start_off.saturating_add(written as u64);
+            ofd.set_offset(start_off.saturating_add(written as u64));
         }
     }
     Ok(written as u64)
@@ -1163,7 +1163,7 @@ where
         )?;
         return commit_atomic_append(fs, fds, fd, handle, &staged, frame.wall_clock_ns());
     }
-    let start_off = fds.get(fd)?.offset;
+    let start_off = fds.get(fd)?.offset();
     let now_ns = frame.wall_clock_ns();
     let written = write_range_from_user(
         frame,
@@ -1178,7 +1178,7 @@ where
     )?;
     if written > 0 {
         if let Ok(ofd) = fds.get_mut(fd) {
-            ofd.offset = start_off.saturating_add(written);
+            ofd.set_offset(start_off.saturating_add(written));
         }
     }
     Ok(written)
@@ -1371,7 +1371,7 @@ where
         return Ok(0);
     }
 
-    let start_off = fds.get(fd)?.offset;
+    let start_off = fds.get(fd)?.offset();
     let mut total_read = 0u64;
     for iov in iovs {
         if iov.iov_len == 0 {
@@ -1421,7 +1421,7 @@ where
 
     if total_read > 0 {
         if let Ok(ofd) = fds.get_mut(fd) {
-            ofd.offset = start_off.saturating_add(total_read);
+            ofd.set_offset(start_off.saturating_add(total_read));
         }
     }
     Ok(total_read)
@@ -1506,7 +1506,7 @@ where
         return commit_atomic_append(fs, fds, fd, handle, &staged, frame.wall_clock_ns());
     }
 
-    let start_off = fds.get(fd)?.offset;
+    let start_off = fds.get(fd)?.offset();
     let now_ns = frame.wall_clock_ns();
     let mut total_written = 0u64;
     for iov in iovs {
@@ -1558,7 +1558,7 @@ where
 
     if total_written > 0 {
         if let Ok(ofd) = fds.get_mut(fd) {
-            ofd.offset = start_off.saturating_add(total_written);
+            ofd.set_offset(start_off.saturating_add(total_written));
         }
     }
     Ok(total_written)
@@ -1580,7 +1580,7 @@ pub fn sys_lseek<S: FsOps>(
         OfdKind::Dir(h) => (h, true),
         _ => return Err(Errno::ESPIPE),
     };
-    let cur = ofd.offset;
+    let cur = ofd.offset();
 
     let new_off: i128 = match whence {
         SEEK_SET => i128::from(offset),
@@ -1600,7 +1600,7 @@ pub fn sys_lseek<S: FsOps>(
     }
 
     let next = new_off as u64;
-    fds.get_mut(fd)?.offset = next;
+    fds.get_mut(fd)?.set_offset(next);
     Ok(next)
 }
 
@@ -1697,7 +1697,7 @@ pub fn sys_getdents64<F: VerifiedFrame, S: FsOps>(
         _ => return Err(Errno::ENOTDIR),
     };
     let ofd_id = fds.ofd_id(fd)?;
-    let start_off = ofd.offset;
+    let start_off = ofd.offset();
     validate_user_range(buf_va, count)?;
 
     let mut out = Vec::new();
@@ -1795,7 +1795,7 @@ pub fn sys_getdents64<F: VerifiedFrame, S: FsOps>(
 
     copy_to_user_chunked(frame, task.asid(), buf_va, &out, |_, _| Ok(()))?;
     if let Ok(ofd) = fds.get_mut(fd) {
-        ofd.offset = next_off;
+        ofd.set_offset(next_off);
     }
     Ok(out.len() as u64)
 }
@@ -2063,7 +2063,7 @@ pub fn sys_ftruncate<F: VerifiedFrame, S: FsOps>(
     let ofd = fds.get(fd)?;
     let handle = match ofd.kind {
         OfdKind::File(h) => {
-            if !ofd.flags.is_writable() {
+            if !ofd.flags().is_writable() {
                 return Err(Errno::EINVAL);
             }
             h
@@ -2422,7 +2422,7 @@ mod tests {
         .unwrap() as i32;
         assert_eq!(fd, 3);
         assert!(h.fds.get_fd_flags(fd).unwrap().is_cloexec());
-        assert_eq!(h.fds.get(fd).unwrap().flags, OpenFlags::RDWR);
+        assert_eq!(h.fds.get(fd).unwrap().flags(), OpenFlags::RDWR);
 
         // Check umask (default 0o022 -> 0o644).
         let OfdKind::File(handle) = h.fds.get(fd).unwrap().kind else {
@@ -2657,7 +2657,7 @@ mod tests {
             .unwrap(),
             10
         );
-        assert_eq!(h.fds.get(fd).unwrap().offset, 10);
+        assert_eq!(h.fds.get(fd).unwrap().offset(), 10);
 
         // pwrite64 at offset 2 does NOT advance cursor.
         h.put_bytes(data_va, b"ABCD");
@@ -2665,7 +2665,7 @@ mod tests {
             sys_pwrite64(&mut h.frame, &h.task, &h.fds, &mut h.fs, fd, data_va, 4, 2).unwrap(),
             4
         );
-        assert_eq!(h.fds.get(fd).unwrap().offset, 10);
+        assert_eq!(h.fds.get(fd).unwrap().offset(), 10);
 
         // pread64 at offset 0 does NOT advance cursor.
         assert_eq!(
@@ -2673,7 +2673,7 @@ mod tests {
             10
         );
         assert_eq!(h.get_bytes(out_va, 10), b"01ABCD6789");
-        assert_eq!(h.fds.get(fd).unwrap().offset, 10);
+        assert_eq!(h.fds.get(fd).unwrap().offset(), 10);
 
         // Negative offsets -> EINVAL.
         assert_eq!(
@@ -2716,7 +2716,7 @@ mod tests {
             .unwrap(),
             3
         );
-        assert_eq!(h.fds.get(fd_app).unwrap().offset, 13);
+        assert_eq!(h.fds.get(fd_app).unwrap().offset(), 13);
         assert_eq!(
             sys_pread64(
                 &mut h.frame,
@@ -2896,7 +2896,7 @@ mod tests {
             sys_writev_file(&mut h.frame, &h.task, &mut h.fds, &mut h.fs, fd, iov_va, 2).unwrap(),
             4
         );
-        assert_eq!(h.fds.get(fd).unwrap().offset, 14);
+        assert_eq!(h.fds.get(fd).unwrap().offset(), 14);
 
         // readv round-trip + partial fault after first iovec.
         assert_eq!(
@@ -2946,7 +2946,7 @@ mod tests {
             sys_readv_file(&mut h.frame, &h.task, &mut h.fds, &mut h.fs, fd, iov_va, 2).unwrap(),
             5
         );
-        assert_eq!(h.fds.get(fd).unwrap().offset, 5);
+        assert_eq!(h.fds.get(fd).unwrap().offset(), 5);
     }
 
     #[test]
@@ -3144,7 +3144,7 @@ mod tests {
             ),
             Err(Errno::EFAULT)
         );
-        assert_eq!(h.fds.get(dirfd).unwrap().offset, 0);
+        assert_eq!(h.fds.get(dirfd).unwrap().offset(), 0);
 
         // Paginate with tiny 48-byte buffer (at most 1-2 entries per call).
         let mut all = Vec::new();
@@ -3726,7 +3726,7 @@ mod tests {
         );
         assert_eq!(&actual[..payload2.len()], payload2);
         assert_eq!(&actual[payload2.len()..], &payload1[..]);
-        assert_eq!(h.fds.get(fd1).unwrap().offset, actual.len() as u64);
+        assert_eq!(h.fds.get(fd1).unwrap().offset(), actual.len() as u64);
 
         // 2. O_APPEND writev: another O_APPEND writer runs at the preemption point between iovecs.
         let put = |frame: &mut MockFrame, va: u64, bytes: &[u8]| {

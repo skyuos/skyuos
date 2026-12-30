@@ -2048,3 +2048,94 @@ fn agent_kernel_closed_posix_f_setlkw_waiter_returns_ebadf_with_surviving_dup() 
     assert_eq!(code, 0);
     assert!(worker_got_ebadf.load(Ordering::SeqCst));
 }
+
+#[test]
+fn agent_kernel_fork_shares_file_position_and_status_flags() {
+    use linux_abi::fd_table::{F_GETFL, F_SETFL, O_NONBLOCK};
+    use linux_abi::syscall::SYS_FORK;
+    const BUF: u64 = SCRATCH_VA + 64;
+    const OUT: u64 = SCRATCH_VA + 128;
+    const SEEK_SET: u64 = 0;
+    const SEEK_CUR: u64 = 1;
+    let (mut parent_step, mut child_step) = (0, 0);
+    let mut fd = 0;
+    let nonblock = u64::from(O_NONBLOCK);
+
+    let code = run_kernel(
+        &[("/f", b"")],
+        1_700_000_000_000_000_000,
+        Box::new(move |asid, regs, mem| {
+            let step = if asid == 1 {
+                &mut parent_step
+            } else {
+                &mut child_step
+            };
+            *step += 1;
+            let rax = regs.rax;
+            let mut out = [0u8; 12];
+            match (asid, *step) {
+                (1, 1) => syscall_exit(
+                    SYS_MMAP,
+                    SCRATCH_VA,
+                    PAGE_SIZE,
+                    3,
+                    MAP_PRIV_ANON_FIXED,
+                    regs,
+                ),
+                (1, 2) => {
+                    mem.copy_to_user(asid, SCRATCH_VA, b"/f\0").unwrap();
+                    mem.copy_to_user(asid, BUF, b"aaaabbbbcccc").unwrap();
+                    syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA, O_RDWR, 0, regs)
+                }
+                (1, 3) => {
+                    fd = rax;
+                    syscall_exit(SYS_WRITE, fd, BUF, 4, 0, regs)
+                }
+                (1, 4) => syscall_exit(SYS_FORK, 0, 0, 0, 0, regs),
+                (1, 5) => syscall_exit(SYS_WAIT4, rax, 0, 0, 0, regs),
+
+                // The child writes after the parent's data, moves the position back,
+                // reads, sets a status flag and closes its descriptor.
+                (2, 1) => syscall_exit(SYS_WRITE, fd, BUF + 4, 4, 0, regs),
+                (2, 2) => syscall_exit(SYS_LSEEK, fd, 2, SEEK_SET, 0, regs),
+                (2, 3) => syscall_exit(SYS_READ, fd, OUT, 3, 0, regs),
+                (2, 4) => {
+                    assert_eq!(rax, 3);
+                    mem.copy_from_user(asid, OUT, &mut out[..3]).unwrap();
+                    assert_eq!(&out[..3], b"aab");
+                    syscall_exit(SYS_FCNTL, fd, F_SETFL as u64, nonblock, 0, regs)
+                }
+                (2, 5) => syscall_exit(SYS_CLOSE, fd, 0, 0, 0, regs),
+                (2, 6) => {
+                    assert_eq!(rax, 0);
+                    syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, regs)
+                }
+
+                // The parent continues from where the child stopped.
+                (1, 6) => syscall_exit(SYS_LSEEK, fd, 0, SEEK_CUR, 0, regs),
+                (1, 7) => {
+                    assert_eq!(rax, 5);
+                    syscall_exit(SYS_FCNTL, fd, F_GETFL as u64, 0, 0, regs)
+                }
+                (1, 8) => {
+                    assert_eq!(rax, O_RDWR | nonblock);
+                    syscall_exit(SYS_READ, fd, OUT, 12, 0, regs)
+                }
+                (1, 9) => {
+                    assert_eq!(rax, 3);
+                    syscall_exit(SYS_WRITE, fd, BUF + 8, 4, 0, regs)
+                }
+                (1, 10) => syscall_exit(SYS_LSEEK, fd, 0, SEEK_SET, 0, regs),
+                (1, 11) => syscall_exit(SYS_READ, fd, OUT, 12, 0, regs),
+                (1, 12) => {
+                    assert_eq!(rax, 12);
+                    mem.copy_from_user(asid, OUT, &mut out).unwrap();
+                    assert_eq!(&out, b"aaaabbbbcccc");
+                    syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, regs)
+                }
+                _ => syscall_exit(SYS_EXIT_GROUP, 99, 0, 0, 0, regs),
+            }
+        }),
+    );
+    assert_eq!(code, 0);
+}

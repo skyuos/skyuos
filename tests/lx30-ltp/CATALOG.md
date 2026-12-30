@@ -14,7 +14,7 @@
 >
 > On 100% pass, `/init` prints `LX30_SUITE_OK` alongside `IT02_FIRST_BOOT_MARKER` (retained solely so `cvm-hv`'s existing `It02SerialConsoleSink` detects completion without changing `it02_runner.rs`) and exits via `exit_group(42)`. Any failure exits `1`.
 
-## Included Cases (23 Cases, 5 Categories)
+## Included Cases (24 Cases, 5 Categories)
 
 ### 1. Filesystem & SnapFS (7)
 
@@ -46,13 +46,14 @@
 | `ipc_eventfd2` | `eventfd2_01` | `EFD_NONBLOCK` empty `-EAGAIN`, counter write/drain, `EFD_SEMAPHORE` step-by-step decrement |
 | `ipc_epoll` | `epoll_create1_01`, `epoll_ctl01`, `epoll_wait01`, `epoll_pwait01` | Pipe + eventfd registration (`ADD`/`DEL`), `EPOLLOUT`, `EPOLLIN` via `epoll_pwait`, `EPOLLHUP` on closed pipe write end |
 
-### 4. Processes, Threads, Futex & Signals (4)
+### 4. Processes, Threads, Futex & Signals (5)
 
 | Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
 |---|---|---|
 | `proc_fork_cow_wait4` | `fork01`, `wait401` | `wait4(WNOHANG)` returns `-ECHILD`, `fork` CoW isolation, exit status `55` |
 | `proc_clone3_futex` | `clone301`, `futex_wait01` | `FUTEX_WAIT` mismatch `-EAGAIN`, `clone3` (`CLONE_VM\|CLONE_THREAD\|CLONE_FILES\|CLONE_SIGHAND\|CLONE_SETTLS\|CLONE_CHILD_SETTID\|CLONE_CHILD_CLEARTID`), `FUTEX_WAKE`, assert `CLONE_CHILD_SETTID` populated and `CLONE_CHILD_CLEARTID` cleared to `0` |
 | `proc_execve_helper` | `execve01` | `fork` + `execve("/bin/echo_exit", ["/bin/echo_exit", "skyuos", NULL], ["LX30_ENV=ok", NULL])` verifying `ECHO_EXIT_OK` and exit status `73` (child exits `99` if `execve` returns) |
+| `proc_fork_shared_offset` | `fork10` | Three children in turn `dup2` one open file to stdout and `execve("/bin/echo_exit")`, like a shell loop with redirected output, and no output is lost. A child's `read` and `F_SETFL` are then visible to the parent through its own descriptor, also after the child closes its copy |
 | `proc_signals` | `rt_sigaction01`, `rt_sigprocmask01`, `kill01`, `tgkill01` | `SA_RESTORER\|SA_SIGINFO` with pure-asm `sig_restorer`, block/defer/unblock delivery via `rt_sigreturn`, `kill`, `tgkill` |
 
 ### 5. Misc & Pseudo-FS (4)

@@ -2435,7 +2435,7 @@ impl PseudoFs {
             let Some(node) = self.node_for_ofd(desc) else {
                 return Ok(None);
             };
-            (node, desc.flags, desc.offset)
+            (node, desc.flags(), desc.offset())
         };
         if !flags.is_readable() {
             return Err(Errno::EBADF);
@@ -2488,7 +2488,7 @@ impl PseudoFs {
                 copy_to_user_chunked(frame, asid, user_buf, slice, on_preempt_point)?;
                 let n = slice.len() as u64;
                 let desc = fds.get_mut(fd)?;
-                desc.offset = desc.offset.saturating_add(n);
+                desc.set_offset(desc.offset().saturating_add(n));
                 EntropyIoOutcome::Copied(n)
             }
         };
@@ -2511,7 +2511,7 @@ impl PseudoFs {
             let Some(node) = self.node_for_ofd(desc) else {
                 return Ok(None);
             };
-            (node, desc.flags)
+            (node, desc.flags())
         };
         if !flags.is_writable() {
             return Err(Errno::EBADF);
@@ -2553,7 +2553,7 @@ impl PseudoFs {
             let Some(node) = self.node_for_ofd(desc) else {
                 return Ok(None);
             };
-            (node, desc.flags)
+            (node, desc.flags())
         };
         if offset < 0 {
             return Err(Errno::EINVAL);
@@ -2610,7 +2610,7 @@ impl PseudoFs {
             let Some(node) = self.node_for_ofd(desc) else {
                 return Ok(None);
             };
-            (node, desc.offset)
+            (node, desc.offset())
         };
         if node.is_chr() {
             return match whence {
@@ -2646,7 +2646,7 @@ impl PseudoFs {
             }
             _ => return Err(Errno::EINVAL),
         };
-        fds.get_mut(fd)?.offset = new_off;
+        fds.get_mut(fd)?.set_offset(new_off);
         Ok(Some(new_off))
     }
 
@@ -2771,7 +2771,7 @@ impl PseudoFs {
             let Some(node) = self.node_for_ofd(desc) else {
                 return Ok(None);
             };
-            (node, desc.offset as usize)
+            (node, desc.offset() as usize)
         };
         if !node.is_dir() {
             return Err(Errno::ENOTDIR);
@@ -2811,7 +2811,7 @@ impl PseudoFs {
         if written > 0 {
             copy_to_user_chunked(frame, asid, buf_va, &out[..written], |_, _| Ok(()))?;
         }
-        fds.get_mut(fd)?.offset = next_idx as u64;
+        fds.get_mut(fd)?.set_offset(next_idx as u64);
         Ok(Some(written as u64))
     }
 }

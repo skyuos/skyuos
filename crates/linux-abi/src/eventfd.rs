@@ -706,7 +706,7 @@ impl EventFdTable {
         if !self.eventfds.contains_key(&id) {
             return Err(Errno::EINVAL);
         }
-        Ok((id, ofd.flags))
+        Ok((id, ofd.flags()))
     }
 }
 

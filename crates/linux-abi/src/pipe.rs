@@ -802,12 +802,12 @@ impl PipeTable {
             return Err(Errno::EINVAL);
         };
         let pipe = self.pipes.get_mut(&id).ok_or(Errno::EBADF)?;
-        if ofd.flags.is_readable() {
+        if ofd.flags().is_readable() {
             pipe.retain_read_end()?;
         }
-        if ofd.flags.is_writable() {
+        if ofd.flags().is_writable() {
             if let Err(err) = pipe.retain_write_end() {
-                if ofd.flags.is_readable() {
+                if ofd.flags().is_readable() {
                     let _ = pipe.close_read_end();
                 }
                 return Err(err);
@@ -844,13 +844,13 @@ impl PipeTable {
         let mut woke_any = false;
         let remove = {
             let pipe = self.pipes.get_mut(&id)?;
-            if ofd.flags.is_readable() {
+            if ofd.flags().is_readable() {
                 if let Some(s) = pipe.close_read_and_wake_with_hook(scheduler, hook) {
                     summary.extend(s);
                     woke_any = true;
                 }
             }
-            if ofd.flags.is_writable() {
+            if ofd.flags().is_writable() {
                 if let Some(s) = pipe.close_write_and_wake_with_hook(scheduler, hook) {
                     summary.extend(s);
                     woke_any = true;
@@ -1155,7 +1155,7 @@ impl PipeTable {
         if !self.pipes.contains_key(&id) {
             return Err(Errno::EINVAL);
         }
-        Ok((id, ofd.flags))
+        Ok((id, ofd.flags()))
     }
 }
 

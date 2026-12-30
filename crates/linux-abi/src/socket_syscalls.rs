@@ -646,7 +646,7 @@ impl<S: SocketOps> SocketTable<S> {
         if !self.entries.contains_key(&id) {
             return Err(Errno::EBADF);
         }
-        Ok((id, ofd.flags))
+        Ok((id, ofd.flags()))
     }
 
     /// Returns the underlying [`SocketHandleId`] for `fd`.

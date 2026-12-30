@@ -25,6 +25,7 @@ EXPECTED_CASES=(
   proc_fork_cow_wait4
   proc_clone3_futex
   proc_execve_helper
+  proc_fork_shared_offset
   proc_signals
   misc_ids_session_umask
   misc_uname_prlimit_sysinfo

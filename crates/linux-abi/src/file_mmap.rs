@@ -806,7 +806,7 @@ pub fn mmap_file<S: VmSpaceOps>(
         OfdKind::File(handle) => handle,
         _ => return Err(Errno::ENODEV),
     };
-    if !ofd.flags.is_readable() {
+    if !ofd.flags().is_readable() {
         return Err(Errno::EACCES);
     }
 
