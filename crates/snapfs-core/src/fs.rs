@@ -62,7 +62,7 @@ use crate::intent_log::{
 };
 use crate::intent_log_replay::{replay_intent_log, ReplayStopReason};
 use crate::objset::{ObjHandle, ObjSetError};
-use crate::tree::{read_object_block, TreeError};
+use crate::tree::{find_tail, read_object_block, TreeError};
 use crate::txg::{Pool, TxgCommitResult, TxgError, VolumeState};
 use crate::types::{BlockIoError, ObjectId, Txg, BLOCK_SIZE};
 use crate::uberblock::{ObjectType, PoolLayout, Uberblock, UberblockError};
@@ -87,7 +87,7 @@ pub const MAX_PENDING_LOG_BYTES: usize = 1024 * 1024;
 /// programs that never call `fsync` or `sync`.
 pub const MAX_UNCOMMITTED_TXG_BYTES: usize = 512 * 1024;
 
-/// Blocks of file span (8 MiB) that one step of a large delete or truncate frees.
+/// Most allocated blocks (8 MiB) that one step of a large delete or truncate frees.
 ///
 /// Each step is a mutation of its own, so [`MAX_UNCOMMITTED_TXG_BYTES`] also
 /// bounds the memory needed to free a file of any size.
@@ -472,16 +472,6 @@ fn map_checkpoint_to_fs_error(err: CheckpointError) -> FsError {
         | CheckpointError::Hold(_)
         | CheckpointError::Release(_) => FsError::InvalidArgument,
     }
-}
-
-/// Returns the size to cut `dnode` to in the next step towards `new_size`, so
-/// that no step frees more than about [`RECLAIM_STEP_BLOCKS`].
-fn shrink_step(dnode: &Dnode, new_size: u64) -> u64 {
-    if dnode.used_blocks <= RECLAIM_STEP_BLOCKS {
-        return new_size;
-    }
-    let blocks = dnode.size.div_ceil(BLOCK_SIZE as u64);
-    new_size.max(blocks.saturating_sub(RECLAIM_STEP_BLOCKS) * BLOCK_SIZE as u64)
 }
 
 struct SplitPath<'a> {
@@ -1076,7 +1066,7 @@ impl<D: BlockIo> SnapFs<D> {
         let Some(mut fs) = Self::open(io, layout, min_txg, cache_capacity, try_lz4)? else {
             return Ok(None);
         };
-        fs.reap_unlinked(now_ns)?;
+        fs.recover_unlinked(now_ns)?;
         fs.rotate_log_key(session_log_key, now_ns)?;
         Ok(Some(fs))
     }
@@ -1468,6 +1458,18 @@ impl<D: BlockIo> SnapFs<D> {
             self.commit_oversized_txg(now_ns, MAX_UNCOMMITTED_TXG_BYTES / 2)?;
         }
         Ok(())
+    }
+
+    /// Returns the size to cut `dnode` to in the next step towards `new_size`, so
+    /// that no step frees more than about [`RECLAIM_STEP_BLOCKS`].
+    fn shrink_step(&mut self, dnode: &Dnode, new_size: u64) -> Result<u64, FsError> {
+        if dnode.used_blocks <= RECLAIM_STEP_BLOCKS || new_size >= dnode.size {
+            return Ok(new_size);
+        }
+        let (_objset, cache, layout) = self.pool.split_dir_read();
+        let tail = find_tail(&mut self.io, cache, layout, dnode, RECLAIM_STEP_BLOCKS)
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        Ok(new_size.max(tail * BLOCK_SIZE as u64))
     }
 
     /// Executes a mutating filesystem operation transactionally against a
@@ -2100,31 +2102,58 @@ impl<D: BlockIo> SnapFs<D> {
     /// TXG is committed between steps as for any other mutation. After a crash the
     /// next mount finds what is left through the object set's `unlinked_count`.
     ///
-    /// Only I/O errors are returned. An object that cannot be freed for another
-    /// reason, such as a lack of space for the commit, is tried again by the next
-    /// call, which every `unlink` and replacing `rename` makes.
-    pub fn reap_unlinked(&mut self, now_ns: u64) -> Result<(), FsError> {
+    /// An object that cannot be freed for lack of space is tried again by the next
+    /// call, which every `unlink` and replacing `rename` makes. Any other error is
+    /// returned, and the object is then left alone until the next mount, so that
+    /// one damaged object does not fail every later `unlink`.
+    fn reap_unlinked(&mut self, now_ns: u64) -> Result<(), FsError> {
         for handle in self.unlinked.clone() {
-            loop {
-                let step = self
-                    .prepare_shrink(handle, now_ns)
-                    .and_then(|()| self.run_atomic(now_ns, |this| this.reap_step(handle)));
-                match step {
-                    Ok(true) => break,
-                    Ok(false) => {}
-                    Err(err) if err.is_io_error() => return Err(err),
-                    Err(_) => break,
+            match self.reap_object(handle, now_ns) {
+                Err(err) if !err.is_no_space() => {
+                    self.unlinked.remove(&handle);
+                    return Err(err);
                 }
+                _ => {}
             }
         }
         Ok(())
+    }
+
+    /// Frees the unlinked objects that a crash left behind, and commits so that
+    /// their blocks can be used again.
+    ///
+    /// Every writable mount needs this once. [`Self::open_with_session_key`] does
+    /// it, and after [`Self::open`] it is up to the caller. A damaged object or a
+    /// lack of space does not fail it, because the rest of the volume is intact.
+    pub fn recover_unlinked(&mut self, now_ns: u64) -> Result<(), FsError> {
+        if self.unlinked.is_empty() {
+            return Ok(());
+        }
+        while let Err(err) = self.reap_unlinked(now_ns) {
+            if err.is_io_error() {
+                return Err(err);
+            }
+        }
+        match self.sync(now_ns) {
+            Err(err) if !err.is_no_space() => Err(err),
+            _ => Ok(()),
+        }
+    }
+
+    fn reap_object(&mut self, handle: ObjHandle, now_ns: u64) -> Result<(), FsError> {
+        loop {
+            self.prepare_shrink(handle, now_ns)?;
+            if self.run_atomic(now_ns, |this| this.reap_step(handle))? {
+                return Ok(());
+            }
+        }
     }
 
     /// Frees up to [`RECLAIM_STEP_BLOCKS`] of an unlinked object, from its end.
     /// Returns `true` once the object itself is free.
     fn reap_step(&mut self, handle: ObjHandle) -> Result<bool, FsError> {
         let dnode = self.read_checked_mut(handle)?;
-        let next_size = shrink_step(&dnode, 0);
+        let next_size = self.shrink_step(&dnode, 0)?;
         if next_size == 0 {
             self.free_unlinked(handle)?;
             return Ok(true);
@@ -2423,7 +2452,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
             self.prepare_shrink(handle, now_ns)?;
             let size = self.run_atomic(now_ns, |this| {
                 let dnode = this.read_checked_mut(handle)?;
-                let size = shrink_step(&dnode, new_size);
+                let size = this.shrink_step(&dnode, new_size)?;
                 this.truncate_inner(handle, size, now_ns)?;
                 Ok(size)
             })?;
@@ -3769,10 +3798,11 @@ mod tests {
         }
         assert_eq!(fs.lookup_path(b"/a"), Err(FsError::NotFound));
 
-        // Nothing has been freed for `/b` yet, which is what `reap_unlinked` is for.
+        // Nothing has been freed for `/b` yet, which is what `recover_unlinked` is for.
         assert_eq!(fs.pool().objset().unlinked_count(), 1);
         assert_eq!(fs.getattr(files[1]).unwrap().nlink, 0);
-        fs.reap_unlinked(18).unwrap();
+        fs.recover_unlinked(18).unwrap();
+        assert!(!fs.pool().is_dirty());
         assert_eq!(fs.getattr(files[1]), Err(FsError::NotFound));
         assert_eq!(fs.pool().objset().unlinked_count(), 0);
         assert_eq!(fs.pool().objset().object_count(), objects);
@@ -3815,6 +3845,102 @@ mod tests {
         assert_eq!(fs.getattr(big), Err(FsError::NotFound));
         fs.sync(15).unwrap();
         assert!(fs.pool().used_blocks() < used - blocks);
+    }
+
+    #[test]
+    fn a_damaged_unlinked_file_fails_neither_a_mount_nor_later_unlinks() {
+        let layout = PoolLayout::new(1600, 8).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x5A; 32], 32, 1_000, false).unwrap();
+        let bad = fs.create_path(b"/bad", file_meta(10)).unwrap();
+        fs.write(bad, 0, &[1u8; 3 * BLOCK_SIZE], 11).unwrap();
+        for path in [&b"/a"[..], b"/b"] {
+            fs.create_path(path, file_meta(10)).unwrap();
+        }
+        fs.sync(12).unwrap();
+        let indirect = fs.read_checked(bad).unwrap().root_bp.offset_blocks;
+        let (_pool, mut io) = fs.into_parts();
+        io.durable[indirect.get() as usize].fill(0xEE);
+
+        let mut fs = SnapFs::open(io, layout, None, 32, false).unwrap().unwrap();
+        assert!(matches!(
+            fs.unlink_path(b"/bad", 13),
+            Err(FsError::ObjSet(_) | FsError::Cow(_) | FsError::Tree(_))
+        ));
+        assert_eq!(fs.lookup_path(b"/bad"), Err(FsError::NotFound));
+        fs.unlink_path(b"/a", 14).unwrap();
+        fs.sync(15).unwrap();
+        assert_eq!(fs.pool().objset().unlinked_count(), 1);
+
+        let (_pool, io) = fs.into_parts();
+        let mut fs = SnapFs::open_with_session_key(io, layout, None, [7; 32], 32, false, 16)
+            .unwrap()
+            .unwrap();
+        fs.unlink_path(b"/b", 17).unwrap();
+        assert_eq!(fs.volume_state(), VolumeState::Clean);
+    }
+
+    /// Makes `/sparse`, 64 GiB long, with a run of blocks at the start, then
+    /// single blocks 16 MiB apart, and one block at the very end.
+    fn mount_with_sparse_file() -> (SnapFs<FaultMemIo>, ObjHandle) {
+        let layout = PoolLayout::new(16_384, 8).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x66; 32], 64, 1_000, false).unwrap();
+        let f = fs.create_path(b"/sparse", file_meta(10)).unwrap();
+        let run = vec![1u8; (RECLAIM_STEP_BLOCKS as usize + 300) * BLOCK_SIZE];
+        fs.write(f, 0, &run, 11).unwrap();
+        for i in 1..=1_000u64 {
+            fs.write(f, i * (16 << 20), b"x", 12).unwrap();
+        }
+        fs.truncate(f, MAX_FILE_SIZE, 13).unwrap();
+        fs.write(f, MAX_FILE_SIZE - 1, b"x", 14).unwrap();
+        fs.sync(15).unwrap();
+        (fs, f)
+    }
+
+    #[test]
+    fn sparse_files_shrink_in_as_few_steps_as_their_blocks_need() {
+        let (mut fs, f) = mount_with_sparse_file();
+        let used = fs.getattr(f).unwrap().used_blocks;
+        assert!(used > 2 * RECLAIM_STEP_BLOCKS, "{used}");
+
+        // A cut also rewrites the indirect blocks above it.
+        let slack = u64::from(MAX_NLEVELS);
+        let mut steps = 0;
+        loop {
+            let dnode = fs.read_checked(f).unwrap();
+            let size = fs.shrink_step(&dnode, 0).unwrap();
+            fs.truncate_inner(f, size, 20).unwrap();
+            let left = fs.getattr(f).unwrap().used_blocks;
+            let freed = dnode.used_blocks - left;
+            assert!(freed <= RECLAIM_STEP_BLOCKS, "{freed}");
+            steps += 1;
+            if size == 0 {
+                break;
+            }
+            assert!(freed >= RECLAIM_STEP_BLOCKS - slack, "{freed}");
+        }
+        assert!(steps <= used / (RECLAIM_STEP_BLOCKS - slack) + 1, "{steps}");
+        assert_eq!(fs.getattr(f).unwrap().used_blocks, 0);
+    }
+
+    #[test]
+    fn sparse_files_are_truncated_and_unlinked_completely() {
+        let (mut fs, f) = mount_with_sparse_file();
+        let keep = 32 << 20;
+        fs.truncate(f, keep + 1, 20).unwrap();
+        let attr = fs.getattr(f).unwrap();
+        assert_eq!(attr.size, keep + 1);
+        let mut byte = [0u8; 2];
+        assert_eq!(fs.read(f, keep, &mut byte).unwrap(), 1);
+        assert_eq!(byte[0], b'x');
+        // The run at the start, two single blocks, and the blocks above them.
+        assert!(attr.used_blocks < RECLAIM_STEP_BLOCKS + 300 + 60);
+
+        fs.unlink_path(b"/sparse", 21).unwrap();
+        fs.sync(22).unwrap();
+        assert_eq!(fs.getattr(f), Err(FsError::NotFound));
+        assert!(fs.pool().used_blocks() < 60, "{}", fs.pool().used_blocks());
     }
 
     #[test]
