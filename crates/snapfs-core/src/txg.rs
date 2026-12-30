@@ -45,7 +45,7 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::alloc_tree::{AllocError, Extent, PoolAllocator};
+use crate::alloc_tree::{total_tree_blocks, AllocError, Extent, PoolAllocator};
 use crate::blkptr::BlkPtr;
 use crate::block_io::BlockIo;
 use crate::cache::{BlockCache, CacheError};
@@ -346,13 +346,53 @@ pub struct Pool {
     /// Newly allocated non-hole `BlkPtr`s accumulated during `curr_txg`.
     pending_allocated: Vec<BlkPtr>,
     /// Freed non-hole `BlkPtr`s accumulated during `curr_txg` awaiting commit.
-    pending_freed: Vec<BlkPtr>,
+    pending_freed: FreedList,
     log_key: [u8; 32],
     log_replay_from: u64,
     log_head_block: u64,
     snapshot_count: u32,
     snapshots: [SnapshotSlot; MAX_SNAPSHOTS],
     metadata_dirty: bool,
+}
+
+/// [`Pool::headroom`] may return less than there is only from this many blocks on.
+const EXACT_HEADROOM_BELOW: i64 = 256;
+
+/// Freed `BlkPtr`s in the order they were freed, each block at most once.
+#[derive(Clone, Default)]
+struct FreedList {
+    list: Vec<BlkPtr>,
+    blocks: BTreeSet<BlockId>,
+}
+
+impl FreedList {
+    /// Appends `bp`, or returns `false` if its block is in the list already.
+    fn push(&mut self, bp: BlkPtr) -> bool {
+        let is_new = self.blocks.insert(bp.offset_blocks);
+        if is_new {
+            self.list.push(bp);
+        }
+        is_new
+    }
+
+    /// Drops all but the first `len` entries.
+    fn truncate(&mut self, len: usize) {
+        for bp in self.list.drain(len.min(self.list.len())..) {
+            self.blocks.remove(&bp.offset_blocks);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.list.clear();
+        self.blocks.clear();
+    }
+
+    /// Returns how many runs of adjacent blocks the list consists of.
+    fn runs(&self) -> usize {
+        let mut next = None;
+        let is_new = |block: &&BlockId| next.replace(block.get() + 1) != Some(block.get());
+        self.blocks.iter().filter(is_new).count()
+    }
 }
 
 pub(crate) struct PoolTxnSnapshot {
@@ -377,7 +417,7 @@ impl fmt::Debug for Pool {
             .field("last_uberblock", &self.last_uberblock)
             .field("alloc_tree_bps_len", &self.alloc_tree_bps.len())
             .field("pending_allocated_len", &self.pending_allocated.len())
-            .field("pending_freed_len", &self.pending_freed.len())
+            .field("pending_freed_len", &self.pending_freed.list.len())
             .field("log_replay_from", &self.log_replay_from)
             .field("log_head_block", &self.log_head_block)
             .field("snapshot_count", &self.snapshot_count)
@@ -409,7 +449,7 @@ impl Pool {
             last_uberblock: None,
             alloc_tree_bps: Vec::new(),
             pending_allocated: Vec::new(),
-            pending_freed: Vec::new(),
+            pending_freed: FreedList::default(),
             log_key,
             log_replay_from: 0,
             log_head_block: 0,
@@ -454,7 +494,7 @@ impl Pool {
             last_uberblock: Some(ub),
             alloc_tree_bps,
             pending_allocated: Vec::new(),
-            pending_freed: Vec::new(),
+            pending_freed: FreedList::default(),
             metadata_dirty: false,
         }))
     }
@@ -529,7 +569,7 @@ impl Pool {
     /// Returns freed `BlkPtr`s accumulated in the current open TXG.
     #[inline]
     pub fn pending_freed(&self) -> &[BlkPtr] {
-        &self.pending_freed
+        &self.pending_freed.list
     }
 
     /// Returns `true` if any uncommitted change awaits [`Self::commit_txg`].
@@ -538,7 +578,7 @@ impl Pool {
         self.last_uberblock.is_none()
             || self.objset.has_dirty()
             || !self.pending_allocated.is_empty()
-            || !self.pending_freed.is_empty()
+            || !self.pending_freed.list.is_empty()
             || self.metadata_dirty
     }
 
@@ -546,8 +586,32 @@ impl Pool {
     /// holds until [`Self::commit_txg`] releases it.
     #[inline]
     pub fn uncommitted_bytes(&self) -> usize {
-        (self.pending_allocated.len() + self.pending_freed.len()) * size_of::<BlkPtr>()
+        (self.pending_allocated.len() + self.pending_freed.list.len()) * size_of::<BlkPtr>()
             + self.objset.dirty_count() * size_of::<Dnode>()
+    }
+
+    /// Returns how many blocks can be allocated on top of what the next commit
+    /// needs for itself. Negative if that commit may run out of space.
+    ///
+    /// The need is an upper bound, except that the list of blocks which a user
+    /// snapshot still holds is not counted.
+    pub fn headroom(&self) -> i64 {
+        let free = i64::try_from(self.allocator.allocatable_blocks()).unwrap_or(i64::MAX);
+        let flushed = self.objset.flush_blocks();
+        let after = free.saturating_sub_unsigned(flushed);
+        // The commit also frees the old copies of the blocks it writes for the object set
+        // and for the allocation tree. Allocating those of the tree can split one extent.
+        let extents = self.allocator.on_disk_free_extents().len()
+            + flushed as usize
+            + self.alloc_tree_bps.len()
+            + 1;
+        let tree_blocks = |freed| total_tree_blocks(extents + freed).unwrap_or(usize::MAX) as u64;
+        // Counting the runs takes longer, and matters only if there is little space.
+        let freed = self.pending_freed.list.len();
+        if after >= EXACT_HEADROOM_BELOW.saturating_add_unsigned(tree_blocks(freed)) {
+            return after.saturating_sub_unsigned(tree_blocks(freed));
+        }
+        after.saturating_sub_unsigned(tree_blocks(self.pending_freed.runs()))
     }
 
     /// Returns the number of live (non-free) 4 KiB blocks in the CoW data region.
@@ -837,17 +901,12 @@ impl Pool {
         if !self.layout.is_data_block(bp.offset_blocks) {
             return Err(TxgError::OutOfDataRegion(bp.offset_blocks));
         }
-        if self
-            .pending_freed
-            .iter()
-            .any(|existing| existing.offset_blocks == bp.offset_blocks)
-        {
+        if !self.pending_freed.push(bp) {
             return Err(TxgError::Alloc(AllocError::DoubleFree(Extent {
                 start_block: bp.offset_blocks,
                 len_blocks: 1,
             })));
         }
-        self.pending_freed.push(bp);
         Ok(())
     }
 
@@ -1208,7 +1267,7 @@ impl Pool {
     pub(crate) fn has_uncommitted_dataset_changes(&self) -> bool {
         self.objset.has_dirty()
             || !self.pending_allocated.is_empty()
-            || !self.pending_freed.is_empty()
+            || !self.pending_freed.list.is_empty()
     }
 
     #[inline]
@@ -1601,7 +1660,10 @@ impl Pool {
         let latest_snap_idx = latest_snapshot_index(&self.snapshots[..active_snaps]);
         let latest_snap_txg = latest_snap_idx.map(|idx| self.snapshots[idx].txg);
 
-        let mut prior_freed = Vec::new();
+        // Sized up front, because growing a list this long would need two copies of it.
+        let mut prior_freed = Vec::with_capacity(
+            self.pending_freed.list.len() + objset_commit.freed.len() + self.alloc_tree_bps.len(),
+        );
         let mut prior_dataset_freed = Vec::new();
         let mut deadlist_freed = Vec::new();
         let mut same_txg_freed: BTreeSet<BlockId> = BTreeSet::new();
@@ -1609,6 +1671,7 @@ impl Pool {
 
         let all_freed = self
             .pending_freed
+            .list
             .iter()
             .chain(objset_commit.freed.iter())
             .map(|&bp| (bp, true))
@@ -2271,6 +2334,16 @@ impl Pool {
         Ok(())
     }
 
+    /// Returns the live objects that no directory names any more.
+    pub(crate) fn find_unlinked(
+        &mut self,
+        io: &mut impl BlockIo,
+    ) -> Result<Vec<ObjHandle>, TxgError> {
+        Ok(self
+            .objset
+            .find_unlinked(io, &mut self.cache, &self.layout)?)
+    }
+
     pub(crate) fn split_dir_read(&mut self) -> (&ObjSet, &mut BlockCache, &PoolLayout) {
         (&self.objset, &mut self.cache, &self.layout)
     }
@@ -2308,7 +2381,7 @@ impl Pool {
             objset: self.objset.clone(),
             allocator: self.allocator.clone(),
             pending_allocated_len: self.pending_allocated.len(),
-            pending_freed_len: self.pending_freed.len(),
+            pending_freed_len: self.pending_freed.list.len(),
             metadata_dirty: self.metadata_dirty,
         }
     }
@@ -2356,6 +2429,16 @@ impl Pool {
         }
     }
 
+    /// Takes all allocatable blocks but `leave` out of the free lists, past any
+    /// reserve, and returns them.
+    #[cfg(test)]
+    pub(crate) fn take_space(&mut self, leave: u64) -> Vec<Extent> {
+        let take = self.allocator.allocatable_blocks().saturating_sub(leave);
+        (0..take)
+            .map(|_| self.allocator.allocate(1).unwrap())
+            .collect()
+    }
+
     pub(crate) fn with_allocator_mut<R>(
         &mut self,
         f: impl FnOnce(&mut PoolAllocator) -> R,
@@ -2377,7 +2460,7 @@ pub(crate) struct PoolTxSnapshot {
     objset: ObjSet,
     allocator: PoolAllocator,
     pending_allocated: Vec<BlkPtr>,
-    pending_freed: Vec<BlkPtr>,
+    pending_freed: FreedList,
     metadata_dirty: bool,
 }
 

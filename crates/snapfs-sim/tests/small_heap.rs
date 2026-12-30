@@ -10,14 +10,15 @@ use std::os::unix::fs::FileExt;
 
 use ostd_hv::allocator::{BumpFreeListAllocator, DEFAULT_AGENT_HEAP_SIZE};
 use snapfs_core::{
-    record_len_blocks, BlockId, BlockIo, BlockIoError, CreateAttrs, FsOps, PoolLayout, SnapFs,
-    BLOCK_SIZE, DEFAULT_LOG_BLOCKS, LOG_KEY_LEN, MAX_PENDING_LOG_BYTES, WRITE_OP_HEADER_LEN,
+    record_len_blocks, BlockId, BlockIo, BlockIoError, CreateAttrs, FsOps, ObjHandle, PoolLayout,
+    SnapFs, BLOCK_SIZE, DEFAULT_LOG_BLOCKS, LOG_KEY_LEN, MAX_PENDING_LOG_BYTES,
+    WRITE_OP_HEADER_LEN,
 };
 
 #[global_allocator]
 static HEAP: BumpFreeListAllocator<DEFAULT_AGENT_HEAP_SIZE> = BumpFreeListAllocator::new();
 
-const TOTAL_BLOCKS: u64 = 16 * 1024;
+const TOTAL_BLOCKS: u64 = 40 * 1024;
 const CACHE_BLOCKS: usize = 64;
 
 struct FileIo(File);
@@ -89,6 +90,70 @@ fn write_then_fsync(fs: &mut SnapFs<FileIo>, count: usize, size: usize, stride: 
     fs.fsync(f, 4).unwrap().wrote_uberblock
 }
 
+/// Writes 128 MiB, whose block pointers alone need almost half of the heap, then
+/// removes them again by `shrink`. Checks that all of the space is free afterwards.
+fn write_then_shrink(name: &str, shrink: impl FnOnce(&mut SnapFs<FileIo>, ObjHandle)) {
+    println!("write 128 MiB, then {name}");
+    let mut fs = mount("shrink", true);
+    let f = fs
+        .create_path(b"/f", CreateAttrs::new(0o100_644, 0, 0, 2))
+        .unwrap();
+    fs.sync(3).unwrap();
+    let before = fs.pool().used_blocks();
+    let data = vec![7u8; 64 * 1024];
+    for i in 0..2048 {
+        fs.write(f, i * data.len() as u64, &data, 3).unwrap();
+    }
+    fs.sync(4).unwrap();
+    assert!(fs.pool().used_blocks() > before + 32 * 1024);
+    shrink(&mut fs, f);
+    fs.sync(6).unwrap();
+    assert!(fs.pool().used_blocks() <= before);
+}
+
+/// Fills a volume until fewer blocks are free than `SnapFs` itself ever leaves,
+/// then deletes a 23 MiB file, which is freed at once for lack of space.
+fn delete_on_a_full_volume() {
+    println!("delete 23 MiB on a full volume");
+    let mut fs = mount("full", true);
+    let new_file = CreateAttrs::new(0o100_644, 0, 0, 2);
+    let big = fs.create_path(b"/big", new_file).unwrap();
+    let fill = fs.create_path(b"/fill", new_file).unwrap();
+    let data = vec![7u8; 64 * 1024];
+    for i in 0..368 {
+        fs.write(big, i * data.len() as u64, &data, 3).unwrap();
+    }
+    for i in 0.. {
+        if fs.write(fill, i * data.len() as u64, &data, 3).is_err() {
+            break;
+        }
+    }
+    fs.sync(4).unwrap();
+
+    let (mut pool, mut io) = fs.into_parts();
+    let layout = *pool.layout();
+    let mut end = pool.get_dnode_checked(&mut io, fill).unwrap().size / BLOCK_SIZE as u64;
+    while pool.allocator().allocatable_blocks() > 12 {
+        // Leaves enough for the commit, which gives the replaced blocks back.
+        while pool.allocator().allocatable_blocks() > 12 {
+            let new_size = Some((end + 1) * BLOCK_SIZE as u64);
+            pool.write_object_block(&mut io, fill, end, &[7; BLOCK_SIZE], new_size, false)
+                .unwrap();
+            end += 1;
+        }
+        let commit = pool.commit_txg(&mut io, 5, false, false).unwrap();
+        pool.drain_deferred_frees(&commit.freed).unwrap();
+    }
+
+    let mut fs = SnapFs::open(io, layout, None, CACHE_BLOCKS, false)
+        .unwrap()
+        .unwrap();
+    let before = fs.pool().used_blocks();
+    fs.unlink_path(b"/big", 6).unwrap();
+    fs.sync(7).unwrap();
+    assert!(fs.pool().used_blocks() < before - 368 * 16);
+}
+
 fn main() {
     // Without a session key nothing is queued. 24 MiB is six times the heap.
     let mut fs = mount("no-key", false);
@@ -108,6 +173,10 @@ fn main() {
             }
         }
     }
+    write_then_shrink("delete it", |fs, _| fs.unlink_path(b"/f", 5).unwrap());
+    write_then_shrink("truncate it", |fs, f| fs.truncate(f, 0, 5).unwrap());
+    delete_on_a_full_volume();
+
     let used = HEAP.bump_cursor().unwrap();
     println!("ok, using at most {used} of {DEFAULT_AGENT_HEAP_SIZE} heap bytes");
 }

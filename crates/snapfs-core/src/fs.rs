@@ -38,6 +38,7 @@
 //!   (`birth_txg <= latest_snap_txg`) remain excluded by `FS11`.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -61,7 +62,7 @@ use crate::intent_log::{
 };
 use crate::intent_log_replay::{replay_intent_log, ReplayStopReason};
 use crate::objset::{ObjHandle, ObjSetError};
-use crate::tree::{read_object_block, TreeError};
+use crate::tree::{find_tail, read_object_block, TreeError};
 use crate::txg::{Pool, TxgCommitResult, TxgError, VolumeState};
 use crate::types::{BlockIoError, ObjectId, Txg, BLOCK_SIZE};
 use crate::uberblock::{ObjectType, PoolLayout, Uberblock, UberblockError};
@@ -85,6 +86,33 @@ pub const MAX_PENDING_LOG_BYTES: usize = 1024 * 1024;
 /// object a [`Dnode`], and only a commit releases them. This bounds both for
 /// programs that never call `fsync` or `sync`.
 pub const MAX_UNCOMMITTED_TXG_BYTES: usize = 512 * 1024;
+
+/// Most allocated blocks (8 MiB) that one step of a large delete or truncate frees.
+///
+/// Each step is a mutation of its own, so [`MAX_UNCOMMITTED_TXG_BYTES`] also
+/// bounds the memory needed to free a file of any size.
+pub const RECLAIM_STEP_BLOCKS: u64 = 2048;
+
+/// Most blocks (24 MiB) in the list of freed blocks when a file is freed at once,
+/// because there is no space for the blocks that a step has to write. A longer
+/// list may not fit in the agent kernel's heap.
+const MAX_RECLAIM_AT_ONCE_BLOCKS: u64 = 6 * 1024;
+
+/// Blocks (128 KiB) that only deleting and truncating may use, on top of what the
+/// next commit needs. Without them a full volume could not be emptied again.
+const RESERVED_BLOCKS: i64 = 32;
+
+/// Below this many blocks of headroom, the open TXG is committed as soon as that
+/// gives [`MIN_BLOCKS_FOR_COMMIT`] blocks back.
+const LOW_SPACE_BLOCKS: i64 = 2 * RESERVED_BLOCKS;
+
+/// Least number of blocks, freed or replaced by the commit, that make a commit
+/// worthwhile. Each one replaces about 4 on the way to the changed objects.
+const MIN_BLOCKS_FOR_COMMIT: u64 = 12;
+
+/// Least headroom for a step of a large delete or truncate: the indirect blocks
+/// above the cut, and what the blocks it frees add to the next commit.
+const RECLAIM_STEP_HEADROOM: i64 = 16;
 
 /// Maximum symbolic link expansion depth during path traversal (Linux `SYMLOOP_MAX`).
 pub const MAX_SYMLINK_DEPTH: usize = 40;
@@ -689,6 +717,9 @@ pub trait FsOps {
     ) -> Result<usize, FsError>;
 
     /// Truncates or extends regular file `handle` to `new_size` bytes.
+    ///
+    /// Cutting off a large part takes several steps. If one fails, or the machine
+    /// stops in between, the file is left with a size between the old and the new.
     fn truncate(&mut self, handle: ObjHandle, new_size: u64, now_ns: u64) -> Result<(), FsError>;
 
     /// Creates a new regular file named `name` inside directory `parent`.
@@ -893,6 +924,8 @@ pub struct SnapFs<D: BlockIo> {
     /// Has no effect while a step is attached, as that is then the only one.
     external_holds: bool,
     pending_revokes: Vec<hv_abi::snap_ctrl::SnapRevoke>,
+    /// Live objects with `nlink == 0`, which [`Self::reap_unlinked`] frees.
+    unlinked: BTreeSet<ObjHandle>,
     #[cfg(test)]
     inject_post_dir_fault: Option<(PostDirStep, FsError)>,
 }
@@ -960,6 +993,7 @@ impl<D: BlockIo> SnapFs<D> {
             checkpoint_step: None,
             external_holds: false,
             pending_revokes: Vec::new(),
+            unlinked: BTreeSet::new(),
             #[cfg(test)]
             inject_post_dir_fault: None,
         })
@@ -1025,9 +1059,11 @@ impl<D: BlockIo> SnapFs<D> {
             checkpoint_step: None,
             external_holds: false,
             pending_revokes: Vec::new(),
+            unlinked: BTreeSet::new(),
             #[cfg(test)]
             inject_post_dir_fault: None,
         };
+        fs.unlinked.extend(fs.pool.find_unlinked(&mut fs.io)?);
         for rec in &replay.records {
             let op = decode_intent_op(rec.kind, &rec.payload)?;
             fs.apply_replayed_op(op)?;
@@ -1051,6 +1087,7 @@ impl<D: BlockIo> SnapFs<D> {
         let Some(mut fs) = Self::open(io, layout, min_txg, cache_capacity, try_lz4)? else {
             return Ok(None);
         };
+        fs.recover_unlinked(now_ns)?;
         fs.rotate_log_key(session_log_key, now_ns)?;
         Ok(Some(fs))
     }
@@ -1414,24 +1451,73 @@ impl<D: BlockIo> SnapFs<D> {
         self.needs_txg_commit = false;
     }
 
-    /// Commits the open TXG if it holds [`MAX_UNCOMMITTED_TXG_BYTES`] or more.
+    /// Returns `true` if the caller routes [`TxgCommitResult::freed`] itself or has
+    /// holds in its own [`CheckpointStep`]. Mutations then make no commit of their
+    /// own, because they have no result to hand the freed blocks back in.
+    fn caller_routes_frees(&self) -> bool {
+        self.checkpoint_step.is_none() && (self.external_holds || !self.auto_drain_deferred_frees)
+    }
+
+    /// Commits the open TXG if it holds `limit` bytes of uncommitted state or more,
+    /// or if free space is low and the commit gives some back. Does nothing if
+    /// [`Self::caller_routes_frees`].
     ///
     /// Having no space for the commit is not an error here: the TXG stays open,
     /// and `fsync` or `sync` reports it. Every other error is returned.
-    ///
-    /// Does nothing when the caller routes [`TxgCommitResult::freed`] itself or
-    /// has holds in its own [`CheckpointStep`], because this commit has no result
-    /// to hand the freed blocks back in.
-    fn commit_oversized_txg(&mut self, now_ns: u64) -> Result<(), FsError> {
-        let caller_routes_frees = self.checkpoint_step.is_none()
-            && (self.external_holds || !self.auto_drain_deferred_frees);
-        if caller_routes_frees || self.pool.uncommitted_bytes() < MAX_UNCOMMITTED_TXG_BYTES {
+    fn commit_oversized_txg(&mut self, now_ns: u64, limit: usize) -> Result<(), FsError> {
+        if self.caller_routes_frees() {
+            return Ok(());
+        }
+        let given_back = self.pool.pending_freed().len() as u64 + self.pool.objset().flush_blocks();
+        let is_low = given_back >= MIN_BLOCKS_FOR_COMMIT && self.pool.headroom() < LOW_SPACE_BLOCKS;
+        if !is_low && self.pool.uncommitted_bytes() < limit {
             return Ok(());
         }
         match self.checkpoint_and_sync(now_ns, false) {
             Err(err) if !err.is_no_space() => Err(err),
             _ => Ok(()),
         }
+    }
+
+    /// Returns how many blocks the next step of freeing `handle` may free, after
+    /// committing the open TXG early if the object needs more than one step. All
+    /// that a step frees goes into one list, which must not grow as far as the
+    /// lists for other mutations do together.
+    ///
+    /// A step also writes a few blocks. Where there may be no space for them, a
+    /// file that is not too large is freed at once, which takes none.
+    fn prepare_shrink(&mut self, handle: ObjHandle, now_ns: u64) -> Result<u64, FsError> {
+        let used_blocks = self.read_checked_mut(handle)?.used_blocks;
+        if used_blocks <= RECLAIM_STEP_BLOCKS || self.caller_routes_frees() {
+            return Ok(RECLAIM_STEP_BLOCKS);
+        }
+        let limit = MAX_UNCOMMITTED_TXG_BYTES / 2;
+        self.commit_oversized_txg(now_ns, limit)?;
+        if self.pool.uncommitted_bytes() >= limit {
+            return Err(FsError::NoSpace);
+        }
+        let freed = used_blocks + self.pool.pending_freed().len() as u64;
+        if freed <= MAX_RECLAIM_AT_ONCE_BLOCKS && self.pool.headroom() < RECLAIM_STEP_HEADROOM {
+            return Ok(used_blocks);
+        }
+        Ok(RECLAIM_STEP_BLOCKS)
+    }
+
+    /// Returns the size to cut `dnode` to in the next step towards `new_size`, so
+    /// that the step frees no more than about `max_blocks`.
+    fn shrink_step(
+        &mut self,
+        dnode: &Dnode,
+        new_size: u64,
+        max_blocks: u64,
+    ) -> Result<u64, FsError> {
+        if dnode.used_blocks <= max_blocks || new_size >= dnode.size {
+            return Ok(new_size);
+        }
+        let (_objset, cache, layout) = self.pool.split_dir_read();
+        let tail = find_tail(&mut self.io, cache, layout, dnode, max_blocks)
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        Ok(new_size.max(tail * BLOCK_SIZE as u64))
     }
 
     /// Executes a mutating filesystem operation transactionally against a
@@ -1450,16 +1536,33 @@ impl<D: BlockIo> SnapFs<D> {
     ///
     /// An oversized open TXG is committed first, so memory use stays bounded
     /// without an `fsync`.
+    ///
+    /// An operation that uses space fails with [`FsError::NoSpace`] rather than
+    /// leave less than `least_headroom` for others, or 0 if it unlinks an object
+    /// whose blocks will be freed. It must not be negative: if there was no space
+    /// for the next commit, which gives freed blocks back, the volume would be stuck.
     fn run_atomic<T>(
         &mut self,
         now_ns: u64,
+        least_headroom: i64,
         mut f: impl FnMut(&mut Self) -> Result<T, FsError>,
     ) -> Result<T, FsError> {
         self.ensure_mut_clean()?;
-        self.commit_oversized_txg(now_ns)?;
+        self.commit_oversized_txg(now_ns, MAX_UNCOMMITTED_TXG_BYTES)?;
         loop {
             let snap = self.pool.txn_snapshot();
-            match f(self) {
+            let unlinked = self.unlinked.clone();
+            let before = self.pool.headroom();
+            let result = f(self).and_then(|val| {
+                let unlinks = self.unlinked.len() > unlinked.len();
+                let least = if unlinks { 0 } else { least_headroom };
+                let after = self.pool.headroom();
+                if after < before && after < least {
+                    return Err(FsError::NoSpace);
+                }
+                Ok(val)
+            });
+            match result {
                 Ok(val) => return Ok(val),
                 Err(err) => {
                     if err.is_io_error() {
@@ -1467,6 +1570,7 @@ impl<D: BlockIo> SnapFs<D> {
                         return Err(err);
                     }
                     self.pool.restore_txn_snapshot(snap);
+                    self.unlinked = unlinked;
                     if err == FsError::NoSpace
                         && self
                             .checkpoint_step
@@ -1613,25 +1717,32 @@ impl<D: BlockIo> SnapFs<D> {
                     meta.now_ns,
                 )
                 .map_err(|e| self.latch_if_io(FsError::from(e)))?,
-            Some(expected) => self
-                .pool
-                .alloc_object_at(
-                    &mut self.io,
-                    expected,
-                    kind.to_object_type(),
-                    meta.mode,
-                    meta.uid,
-                    meta.gid,
-                    meta.now_ns,
-                )
-                .map_err(|e| {
-                    let fs_err = FsError::from(e);
-                    if fs_err.is_io_error() {
-                        self.latch_if_io(fs_err)
-                    } else {
-                        FsError::InvalidArgument
-                    }
-                })?,
+            Some(expected) => {
+                // The slot was free when this was logged, so an unlinked object
+                // still in it had been freed by then.
+                let reused = self.unlinked.iter().find(|h| h.id == expected.id);
+                if let Some(&old) = reused {
+                    self.free_unlinked(old)?;
+                }
+                self.pool
+                    .alloc_object_at(
+                        &mut self.io,
+                        expected,
+                        kind.to_object_type(),
+                        meta.mode,
+                        meta.uid,
+                        meta.gid,
+                        meta.now_ns,
+                    )
+                    .map_err(|e| {
+                        let fs_err = FsError::from(e);
+                        if fs_err.is_io_error() {
+                            self.latch_if_io(fs_err)
+                        } else {
+                            FsError::InvalidArgument
+                        }
+                    })?
+            }
         };
 
         if kind == DirEntryKind::Directory {
@@ -1670,7 +1781,7 @@ impl<D: BlockIo> SnapFs<D> {
         kind: DirEntryKind,
         meta: CreateAttrs,
     ) -> Result<ObjHandle, FsError> {
-        let target = self.run_atomic(meta.now_ns, |this| {
+        let target = self.run_atomic(meta.now_ns, RESERVED_BLOCKS, |this| {
             this.create_entry_inner(parent, name, kind, meta, None)
         })?;
         self.record_intent_op(0, || IntentOp::Create {
@@ -1874,7 +1985,7 @@ impl<D: BlockIo> SnapFs<D> {
         self.commit_dir_deltas(commit.allocated, commit.freed)?;
         self.check_post_dir_fault(PostDirStep::TouchParent)?;
         self.touch_dir_timestamps(parent, 0, now_ns)?;
-        self.decrement_or_free_object(commit.removed.handle, now_ns)
+        self.drop_link(commit.removed.handle, now_ns)
     }
 
     fn rmdir_inner(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
@@ -1958,7 +2069,7 @@ impl<D: BlockIo> SnapFs<D> {
         }
 
         if let Some(old) = commit.replaced {
-            self.decrement_or_free_object(old.handle, now_ns)?;
+            self.drop_link(old.handle, now_ns)?;
         }
         Ok(true)
     }
@@ -2026,20 +2137,102 @@ impl<D: BlockIo> SnapFs<D> {
         Ok(())
     }
 
-    fn decrement_or_free_object(&mut self, handle: ObjHandle, now_ns: u64) -> Result<(), FsError> {
+    /// Removes one name of `handle`. An object whose last name is gone is only
+    /// recorded in `unlinked`, because freeing it may take several commits.
+    fn drop_link(&mut self, handle: ObjHandle, now_ns: u64) -> Result<(), FsError> {
         self.check_post_dir_fault(PostDirStep::FreeRemoved)?;
         let mut dnode = self.read_checked_mut(handle)?;
-        if dnode.obj_type == ObjectType::Directory || dnode.nlink <= 1 {
-            self.pool
+        if dnode.obj_type == ObjectType::Directory {
+            // An empty directory has no blocks.
+            return self
+                .pool
                 .free_object(&mut self.io, handle)
-                .map_err(|e| self.latch_if_io(FsError::from(e)))?;
-        } else {
-            dnode.nlink -= 1;
-            dnode.ctime_ns = now_ns;
-            self.pool
-                .update_dnode(&mut self.io, handle, dnode)
-                .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+                .map_err(|e| self.latch_if_io(FsError::from(e)));
         }
+        dnode.nlink = dnode.nlink.saturating_sub(1);
+        dnode.ctime_ns = now_ns;
+        self.pool
+            .update_dnode(&mut self.io, handle, dnode)
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        if dnode.nlink == 0 {
+            self.unlinked.insert(handle);
+        }
+        Ok(())
+    }
+
+    /// Frees every object that no directory names any more.
+    ///
+    /// Large objects are freed in steps of [`RECLAIM_STEP_BLOCKS`], and the open
+    /// TXG is committed between steps as for any other mutation. After a crash the
+    /// next mount finds what is left through the object set's `unlinked_count`.
+    ///
+    /// An object that cannot be freed for lack of space is tried again by the next
+    /// call, which every `unlink` and replacing `rename` makes. Any other error is
+    /// returned, and the object is then left alone until the next mount, so that
+    /// one damaged object does not fail every later `unlink`.
+    fn reap_unlinked(&mut self, now_ns: u64) -> Result<(), FsError> {
+        for handle in self.unlinked.clone() {
+            match self.reap_object(handle, now_ns) {
+                Err(err) if !err.is_no_space() => {
+                    self.unlinked.remove(&handle);
+                    return Err(err);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Frees the unlinked objects that a crash left behind, and commits so that
+    /// their blocks can be used again.
+    ///
+    /// Every writable mount needs this once. [`Self::open_with_session_key`] does
+    /// it, and after [`Self::open`] it is up to the caller. A damaged object or a
+    /// lack of space does not fail it, because the rest of the volume is intact.
+    pub fn recover_unlinked(&mut self, now_ns: u64) -> Result<(), FsError> {
+        if self.unlinked.is_empty() {
+            return Ok(());
+        }
+        while let Err(err) = self.reap_unlinked(now_ns) {
+            if err.is_io_error() {
+                return Err(err);
+            }
+        }
+        match self.sync(now_ns) {
+            Err(err) if !err.is_no_space() => Err(err),
+            _ => Ok(()),
+        }
+    }
+
+    fn reap_object(&mut self, handle: ObjHandle, now_ns: u64) -> Result<(), FsError> {
+        loop {
+            let max_blocks = self.prepare_shrink(handle, now_ns)?;
+            if self.run_atomic(now_ns, 0, |this| this.reap_step(handle, max_blocks))? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Frees up to `max_blocks` of an unlinked object, from its end. Returns `true`
+    /// once the object itself is free.
+    fn reap_step(&mut self, handle: ObjHandle, max_blocks: u64) -> Result<bool, FsError> {
+        let dnode = self.read_checked_mut(handle)?;
+        let next_size = self.shrink_step(&dnode, 0, max_blocks)?;
+        if next_size == 0 {
+            self.free_unlinked(handle)?;
+            return Ok(true);
+        }
+        self.pool
+            .truncate_object(&mut self.io, handle, next_size, self.try_lz4)
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        Ok(false)
+    }
+
+    fn free_unlinked(&mut self, handle: ObjHandle) -> Result<(), FsError> {
+        self.pool
+            .free_object(&mut self.io, handle)
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        self.unlinked.remove(&handle);
         Ok(())
     }
 
@@ -2258,7 +2451,9 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
             .ctime_ns
             .or_else(|| self.pool.last_uberblock().map(|ub| ub.timestamp_ns))
             .unwrap_or(0);
-        let out = self.run_atomic(now_ns, |this| this.setattr_inner(handle, attr))?;
+        let out = self.run_atomic(now_ns, RESERVED_BLOCKS, |this| {
+            this.setattr_inner(handle, attr)
+        })?;
         self.record_intent_op(0, || IntentOp::SetAttr { handle, attr });
         Ok(out)
     }
@@ -2304,7 +2499,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         data: &[u8],
         now_ns: u64,
     ) -> Result<usize, FsError> {
-        let written = self.run_atomic(now_ns, |this| {
+        let written = self.run_atomic(now_ns, RESERVED_BLOCKS, |this| {
             this.write_inner(handle, offset, data, now_ns)
         })?;
         if written > 0 {
@@ -2319,13 +2514,25 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
     }
 
     fn truncate(&mut self, handle: ObjHandle, new_size: u64, now_ns: u64) -> Result<(), FsError> {
-        self.run_atomic(now_ns, |this| this.truncate_inner(handle, new_size, now_ns))?;
-        self.record_intent_op(0, || IntentOp::Truncate {
-            handle,
-            new_size,
-            now_ns,
-        });
-        Ok(())
+        loop {
+            let max_blocks = self.prepare_shrink(handle, now_ns)?;
+            let shrinks = new_size < self.read_checked_mut(handle)?.size;
+            let least_headroom = if shrinks { 0 } else { RESERVED_BLOCKS };
+            let size = self.run_atomic(now_ns, least_headroom, |this| {
+                let dnode = this.read_checked_mut(handle)?;
+                let size = this.shrink_step(&dnode, new_size, max_blocks)?;
+                this.truncate_inner(handle, size, now_ns)?;
+                Ok(size)
+            })?;
+            self.record_intent_op(0, || IntentOp::Truncate {
+                handle,
+                new_size: size,
+                now_ns,
+            });
+            if size == new_size {
+                return Ok(());
+            }
+        }
     }
 
     fn create(
@@ -2347,18 +2554,18 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
     }
 
     fn unlink(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
-        self.run_atomic(now_ns, |this| this.unlink_inner(parent, name, now_ns))?;
+        self.run_atomic(now_ns, 0, |this| this.unlink_inner(parent, name, now_ns))?;
         self.record_intent_op(0, || IntentOp::Unlink {
             parent,
             name: name.to_vec(),
             is_rmdir: false,
             now_ns,
         });
-        Ok(())
+        self.reap_unlinked(now_ns)
     }
 
     fn rmdir(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
-        self.run_atomic(now_ns, |this| this.rmdir_inner(parent, name, now_ns))?;
+        self.run_atomic(now_ns, 0, |this| this.rmdir_inner(parent, name, now_ns))?;
         self.record_intent_op(0, || IntentOp::Unlink {
             parent,
             name: name.to_vec(),
@@ -2376,7 +2583,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         dst_name: &[u8],
         now_ns: u64,
     ) -> Result<(), FsError> {
-        let did_mutate = self.run_atomic(now_ns, |this| {
+        let did_mutate = self.run_atomic(now_ns, RESERVED_BLOCKS, |this| {
             this.rename_inner(src_dir, src_name, dst_dir, dst_name, now_ns)
         })?;
         if did_mutate {
@@ -2388,7 +2595,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
                 now_ns,
             });
         }
-        Ok(())
+        self.reap_unlinked(now_ns)
     }
 
     fn readdir(
@@ -3271,8 +3478,8 @@ mod tests {
 
     #[test]
     fn fsync_coalesces_64k_to_256k_group_commit_with_no_sequence_gaps() {
-        // 32 primary + 256 log (1 MiB, half = 512 KiB) + 256 data + 32 mirror = 576 blocks.
-        let layout = PoolLayout::new(576, 256).unwrap();
+        // 32 primary + 256 log (1 MiB, half = 512 KiB) + 480 data + 32 mirror = 800 blocks.
+        let layout = PoolLayout::new(800, 256).unwrap();
         let io = FaultMemIo::new(layout.total_blocks());
         let mut fs = SnapFs::format(io, layout, [0x51; 32], 64, 1_000, false).unwrap();
 
@@ -3614,6 +3821,7 @@ mod tests {
 
         // With no space for the commit, an operation that needs none still works,
         // and `sync` is what reports the error.
+        fs.pool_mut().take_space(0);
         fs.set_auto_drain_deferred_frees(true);
         let mode = SetAttr {
             mode: Some(0o100_600),
@@ -3623,6 +3831,455 @@ mod tests {
         assert_eq!(fs.pool().committed_txg(), start);
         assert_eq!(fs.sync(9_001), Err(FsError::NoSpace));
         assert_eq!(fs.volume_state(), VolumeState::Clean);
+    }
+
+    #[test]
+    fn replayed_unlinks_are_reaped_or_make_way_for_a_reused_object() {
+        let layout = PoolLayout::new(1600, 512).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x3C; 32], 64, 1_000, false).unwrap();
+        let mut files = Vec::new();
+        for path in [&b"/a"[..], b"/b", b"/c"] {
+            let f = fs.create_path(path, file_meta(10)).unwrap();
+            fs.write(f, 0, path, 11).unwrap();
+            files.push(f);
+        }
+        fs.sync(12).unwrap();
+
+        // `/d` reuses the slot of `/a`; the slot of `/b` stays free.
+        fs.unlink_path(b"/a", 13).unwrap();
+        let d = fs.create_path(b"/d", file_meta(14)).unwrap();
+        assert_eq!(d.id, files[0].id);
+        fs.write(d, 0, b"new", 15).unwrap();
+        fs.rename_path(b"/c", b"/b", 16).unwrap();
+        assert_eq!(fs.pool().objset().unlinked_count(), 0);
+        let objects = fs.pool().objset().object_count();
+        assert!(!fs.fsync(d, 17).unwrap().wrote_uberblock);
+
+        let (_pool, mut io) = fs.into_parts();
+        io.simulate_power_loss();
+        let mut fs = SnapFs::open(io, layout, None, 64, false).unwrap().unwrap();
+        for (path, want) in [(&b"/d"[..], &b"new"[..]), (b"/b", b"/c")] {
+            let f = fs.lookup_path(path).unwrap().handle;
+            let mut buf = [0u8; 8];
+            let n = fs.read(f, 0, &mut buf).unwrap();
+            assert_eq!(&buf[..n], want);
+        }
+        assert_eq!(fs.lookup_path(b"/a"), Err(FsError::NotFound));
+
+        // Nothing has been freed for `/b` yet, which is what `recover_unlinked` is for.
+        assert_eq!(fs.pool().objset().unlinked_count(), 1);
+        assert_eq!(fs.getattr(files[1]).unwrap().nlink, 0);
+        fs.recover_unlinked(18).unwrap();
+        assert!(!fs.pool().is_dirty());
+        assert_eq!(fs.getattr(files[1]), Err(FsError::NotFound));
+        assert_eq!(fs.pool().objset().unlinked_count(), 0);
+        assert_eq!(fs.pool().objset().object_count(), objects);
+    }
+
+    /// Makes a synced volume with an empty `/small` and with `/big`, `blocks` long.
+    fn mount_with_big_file(total_blocks: u64, blocks: u64) -> (SnapFs<FaultMemIo>, PoolLayout) {
+        let layout = PoolLayout::new(total_blocks, 8).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x2D; 32], 32, 1_000, false).unwrap();
+        let big = fs.create_path(b"/big", file_meta(10)).unwrap();
+        fs.create_path(b"/small", file_meta(10)).unwrap();
+        let chunk = vec![1u8; 128 * BLOCK_SIZE];
+        for first in (0..blocks).step_by(128) {
+            let len = (blocks - first).min(128) as usize * BLOCK_SIZE;
+            fs.write(big, first * BLOCK_SIZE as u64, &chunk[..len], 11)
+                .unwrap();
+        }
+        fs.sync(12).unwrap();
+        (fs, layout)
+    }
+
+    #[test]
+    fn a_large_file_is_freed_with_little_space_left() {
+        type Shrink = fn(&mut SnapFs<FaultMemIo>, ObjHandle) -> Result<(), FsError>;
+        // The fewest free blocks that are enough for a file which is freed at once
+        // and for a larger one. `Pool::commit_txg` needs 3, a changed directory 1,
+        // and a cut up to 3 for the indirect blocks above it.
+        let cases: [(Shrink, u64, [u64; 2]); 6] = [
+            (|fs, _| fs.unlink_path(b"/big", 13), 0, [4, 7]),
+            (|fs, _| fs.rename_path(b"/small", b"/big", 13), 0, [4, 7]),
+            (|fs, big| fs.truncate(big, 0, 13), 0, [3, 6]),
+            (|fs, big| fs.truncate(big, 8 << 20, 13), 2048, [5, 6]),
+            (
+                |fs, big| fs.truncate(big, (8 << 20) + 4096, 13),
+                2049,
+                [6, 7],
+            ),
+            (|fs, big| fs.truncate(big, (8 << 20) + 1, 13), 2049, [7, 8]),
+        ];
+        for (size, blocks) in [(0, 5_888), (1, 12_288)] {
+            let (fs, layout) = mount_with_big_file(14_000, blocks);
+            let (_pool, io) = fs.into_parts();
+            for (i, (shrink, keep, least)) in cases.into_iter().enumerate() {
+                for free in (4..=24).chain([32, 48, 64, 80]) {
+                    let what = alloc::format!("{blocks} blocks, case {i}, {free} free");
+                    let mut copy = FaultMemIo::new(0);
+                    copy.durable.clone_from(&io.durable);
+                    let mut fs = SnapFs::open(copy, layout, None, 32, false)
+                        .unwrap()
+                        .unwrap();
+                    let big = fs.lookup_path(b"/big").unwrap().handle;
+                    fs.pool_mut().take_space(free);
+                    let used = fs.pool().used_blocks();
+                    let done = shrink(&mut fs, big);
+                    // Even where there is too little space, commits still work.
+                    fs.sync(14).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    if free >= least[size] {
+                        done.unwrap_or_else(|e| panic!("{what}: {e}"));
+                        let freed = used - fs.pool().used_blocks();
+                        assert!(freed >= blocks - keep, "{what}: {freed} freed");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_volume_that_was_filled_up_can_be_emptied_again() {
+        // Appends of `len` bytes to one file, with a `sync` after every `sync_every`.
+        for (len, sync_every) in [
+            (64 << 10, 1),
+            (64 << 10, 7),
+            (64 << 10, usize::MAX),
+            (20_000, 3),
+            (4096, 50),
+            (1 << 20, 2),
+        ] {
+            for total_blocks in [3_000, 3_001, 3_002, 3_003, 18_000] {
+                if total_blocks == 18_000 && len < 64 << 10 {
+                    continue;
+                }
+                let layout = PoolLayout::new(total_blocks, 8).unwrap();
+                let io = FaultMemIo::new(layout.total_blocks());
+                let mut fs = SnapFs::format(io, layout, [0x2D; 32], 32, 1_000, false).unwrap();
+                let log = fs.create_path(b"/log", file_meta(10)).unwrap();
+                fs.sync(11).unwrap();
+                let used = fs.pool().used_blocks();
+                let data = vec![1u8; len];
+                for i in 0.. {
+                    match fs.write(log, (i * len) as u64, &data, 12) {
+                        Ok(_) => {}
+                        Err(FsError::NoSpace) => break,
+                        Err(err) => panic!("{err}"),
+                    }
+                    if i % sync_every == sync_every - 1 {
+                        fs.sync(13).unwrap();
+                    }
+                }
+                // Little is left unused, and what was written can be committed.
+                assert!(fs.pool().headroom() < 300, "{}", fs.pool().headroom());
+                fs.sync(14).unwrap();
+                fs.unlink_path(b"/log", 15).unwrap();
+                fs.sync(16).unwrap();
+                assert!(fs.pool().used_blocks() <= used);
+            }
+        }
+    }
+
+    #[test]
+    fn a_volume_full_of_small_files_can_be_emptied_again() {
+        let layout = PoolLayout::new(3_000, 8).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x2D; 32], 32, 1_000, false).unwrap();
+        let root = fs.root();
+        let used = fs.pool().used_blocks();
+        let mut count = 0u32;
+        loop {
+            let name = alloc::format!("{count}");
+            let made = fs.create(root, name.as_bytes(), file_meta(10));
+            match made.and_then(|f| fs.write(f, 0, &[1; 100], 11)) {
+                Ok(_) => count += 1,
+                Err(FsError::NoSpace) => break,
+                Err(err) => panic!("{err}"),
+            }
+        }
+        assert!(count > 2_500, "{count}");
+        for i in 0..count {
+            let name = alloc::format!("{i}");
+            fs.unlink(root, name.as_bytes(), 12).unwrap();
+        }
+        fs.sync(13).unwrap();
+        assert!(fs.pool().used_blocks() < used + 100);
+    }
+
+    #[test]
+    fn empty_files_can_be_changed_and_deleted_on_a_full_volume() {
+        let layout = PoolLayout::new(1_500, 8).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x2D; 32], 32, 1_000, false).unwrap();
+        let root = fs.root();
+        let dir = fs.mkdir(root, b"dir", file_meta(10)).unwrap();
+        // The object of each file in `dir` is in a block of its own, so changes to them write
+        // many blocks and free none before the commit.
+        let name = |i: usize| alloc::format!("{i}").into_bytes();
+        let mut files = Vec::new();
+        for i in 0..80 * crate::dnode::DNODES_PER_BLOCK {
+            let parent = if i % crate::dnode::DNODES_PER_BLOCK == 0 {
+                dir
+            } else {
+                root
+            };
+            let file = fs.create(parent, &name(i), file_meta(10)).unwrap();
+            if parent == dir {
+                files.push((i, file));
+            }
+        }
+        let log = fs.create_path(b"/log", file_meta(10)).unwrap();
+        let mut end = 0;
+        while fs.write(log, end, &[1; BLOCK_SIZE], 11).is_ok() {
+            end += BLOCK_SIZE as u64;
+        }
+
+        for &(i, file) in &files {
+            match fs.truncate(file, 1 << 30, 12) {
+                Ok(()) | Err(FsError::NoSpace) => {}
+                Err(err) => panic!("{err}"),
+            }
+            assert!(fs.pool().headroom() >= RESERVED_BLOCKS, "file {i}");
+        }
+        // Commits in between make a little space enough for all of them.
+        fs.truncate(log, end - 16 * BLOCK_SIZE as u64, 13).unwrap();
+        fs.sync(13).unwrap();
+        for &(_, file) in &files {
+            fs.truncate(file, 1 << 29, 13).unwrap();
+        }
+        for &(i, _) in &files {
+            fs.unlink(dir, &name(i), 14).unwrap();
+            assert!(fs.pool().headroom() >= 0, "file {i}");
+        }
+        fs.sync(15).unwrap();
+        fs.unlink_path(b"/log", 16).unwrap();
+        fs.sync(17).unwrap();
+        assert!(fs.pool().used_blocks() < 150, "{}", fs.pool().used_blocks());
+    }
+
+    #[test]
+    fn deleting_a_fragmented_file_leaves_space_for_the_commit() {
+        let layout = PoolLayout::new(4_000, 8).unwrap();
+        let (mut freed, mut kept) = (0, 0);
+        // Each freed block is an extent of its own. An allocation tree block holds 254.
+        for blocks in 240..=256 {
+            let io = FaultMemIo::new(layout.total_blocks());
+            let mut fs = SnapFs::format(io, layout, [0x2D; 32], 32, 1_000, false).unwrap();
+            // Their objects are in another block than the one of the root directory.
+            for i in 0..crate::dnode::DNODES_PER_BLOCK {
+                let path = alloc::format!("/{i}").into_bytes();
+                fs.create_path(&path, file_meta(10)).unwrap();
+            }
+            let files = [&b"/a"[..], b"/b"].map(|p| fs.create_path(p, file_meta(10)).unwrap());
+            for i in 0..blocks {
+                for file in files {
+                    fs.write_inner(file, i * BLOCK_SIZE as u64, &[1; BLOCK_SIZE], 11)
+                        .unwrap();
+                }
+            }
+            fs.sync(12).unwrap();
+            let (_pool, io) = fs.into_parts();
+            for free in 0..=12 {
+                let mut copy = FaultMemIo::new(0);
+                copy.durable.clone_from(&io.durable);
+                let mut fs = SnapFs::open(copy, layout, None, 32, false)
+                    .unwrap()
+                    .unwrap();
+                fs.pool_mut().take_space(free);
+                let _ = fs.unlink_path(b"/a", 13);
+                match fs.unlinked.len() {
+                    0 => freed += 1,
+                    _ => kept += 1,
+                }
+                fs.sync(14)
+                    .unwrap_or_else(|e| panic!("{blocks} blocks, {free} free: {e}"));
+            }
+        }
+        assert!(freed > 0 && kept > 0, "{freed} {kept}");
+    }
+
+    #[test]
+    fn a_commit_works_if_there_is_headroom() {
+        let layout = PoolLayout::new(1_500, 8).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x2D; 32], 32, 1_000, false).unwrap();
+        let path = |i: usize| alloc::format!("/{i}").into_bytes();
+        for i in 0..128 {
+            fs.create_path(&path(i), file_meta(10)).unwrap();
+        }
+        fs.sync(11).unwrap();
+        // Spread the blocks that the commit below replaces.
+        for i in (0..128).step_by(16) {
+            let file = fs.lookup_path(&path(i)).unwrap().handle;
+            fs.truncate(file, 1 << 20, 11).unwrap();
+            fs.sync(11).unwrap();
+        }
+        let (_pool, io) = fs.into_parts();
+        let mut least = i64::MAX;
+        // An allocation tree block holds 254 extents. Around that many, each block that the
+        // commit replaces can make the tree larger.
+        for extents in 235..=256 {
+            for free in 8..=20 {
+                let mut copy = FaultMemIo::new(0);
+                copy.durable.clone_from(&io.durable);
+                let mut fs = SnapFs::open(copy, layout, None, 32, false)
+                    .unwrap()
+                    .unwrap();
+                let taken = fs.pool_mut().take_space(0);
+                // At the end of the volume, none of them is next to a replaced block.
+                let (rest, run) = taken.split_at(taken.len() - free);
+                fs.pool_mut()
+                    .with_allocator_mut(|allocator| {
+                        for &block in run {
+                            allocator.free_immediate(block).unwrap();
+                        }
+                        for &block in rest.iter().rev().skip(1).step_by(2).take(extents) {
+                            allocator.mark_on_disk_free(block).unwrap();
+                        }
+                    })
+                    .unwrap();
+                for i in (0..128).step_by(16) {
+                    let file = fs.lookup_path(&path(i)).unwrap().handle;
+                    fs.truncate_inner(file, 1 << 21, 12).unwrap();
+                }
+                let headroom = fs.pool().headroom();
+                if headroom >= 0 {
+                    least = least.min(headroom);
+                    fs.sync(13)
+                        .unwrap_or_else(|e| panic!("{extents} extents, {free} free: {e}"));
+                }
+            }
+        }
+        assert_eq!(least, 0);
+    }
+
+    #[test]
+    fn unlinked_file_that_cannot_be_freed_is_kept_for_the_next_unlink() {
+        // Too large to be freed at once.
+        let blocks = MAX_RECLAIM_AT_ONCE_BLOCKS + 160;
+        let (mut fs, _) = mount_with_big_file(8_000, blocks);
+        let big = fs.lookup_path(b"/big").unwrap().handle;
+        let used = fs.pool().used_blocks();
+
+        // Leave no space for both the new indirect blocks of a step and the commit
+        // after it. Nothing is cut off then, and commits still work.
+        let held = fs.pool_mut().take_space(4);
+        assert_eq!(fs.truncate(big, 0, 13), Err(FsError::NoSpace));
+        assert_eq!(fs.getattr(big).unwrap().size, blocks * BLOCK_SIZE as u64);
+        fs.unlink_path(b"/big", 13).unwrap();
+        assert_eq!(fs.lookup_path(b"/big"), Err(FsError::NotFound));
+        assert_eq!(fs.getattr(big).unwrap().nlink, 0);
+        fs.sync(14).unwrap();
+
+        // With space again, removing any other file also frees this one.
+        fs.pool_mut()
+            .with_allocator_mut(|alloc| {
+                for extent in held {
+                    alloc.free_immediate(extent).unwrap();
+                }
+            })
+            .unwrap();
+        fs.unlink_path(b"/small", 15).unwrap();
+        assert_eq!(fs.getattr(big), Err(FsError::NotFound));
+        fs.sync(16).unwrap();
+        assert!(fs.pool().used_blocks() < used - blocks);
+    }
+
+    #[test]
+    fn a_damaged_unlinked_file_fails_neither_a_mount_nor_later_unlinks() {
+        let layout = PoolLayout::new(1600, 8).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x5A; 32], 32, 1_000, false).unwrap();
+        let bad = fs.create_path(b"/bad", file_meta(10)).unwrap();
+        fs.write(bad, 0, &[1u8; 3 * BLOCK_SIZE], 11).unwrap();
+        for path in [&b"/a"[..], b"/b"] {
+            fs.create_path(path, file_meta(10)).unwrap();
+        }
+        fs.sync(12).unwrap();
+        let indirect = fs.read_checked(bad).unwrap().root_bp.offset_blocks;
+        let (_pool, mut io) = fs.into_parts();
+        io.durable[indirect.get() as usize].fill(0xEE);
+
+        let mut fs = SnapFs::open(io, layout, None, 32, false).unwrap().unwrap();
+        assert!(matches!(
+            fs.unlink_path(b"/bad", 13),
+            Err(FsError::ObjSet(_) | FsError::Cow(_) | FsError::Tree(_))
+        ));
+        assert_eq!(fs.lookup_path(b"/bad"), Err(FsError::NotFound));
+        fs.unlink_path(b"/a", 14).unwrap();
+        fs.sync(15).unwrap();
+        assert_eq!(fs.pool().objset().unlinked_count(), 1);
+
+        let (_pool, io) = fs.into_parts();
+        let mut fs = SnapFs::open_with_session_key(io, layout, None, [7; 32], 32, false, 16)
+            .unwrap()
+            .unwrap();
+        fs.unlink_path(b"/b", 17).unwrap();
+        assert_eq!(fs.volume_state(), VolumeState::Clean);
+    }
+
+    /// Makes `/sparse`, 64 GiB long, with a run of blocks at the start, then
+    /// single blocks 16 MiB apart, and one block at the very end.
+    fn mount_with_sparse_file() -> (SnapFs<FaultMemIo>, ObjHandle) {
+        let layout = PoolLayout::new(16_384, 8).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x66; 32], 64, 1_000, false).unwrap();
+        let f = fs.create_path(b"/sparse", file_meta(10)).unwrap();
+        let run = vec![1u8; (RECLAIM_STEP_BLOCKS as usize + 300) * BLOCK_SIZE];
+        fs.write(f, 0, &run, 11).unwrap();
+        for i in 1..=1_000u64 {
+            fs.write(f, i * (16 << 20), b"x", 12).unwrap();
+        }
+        fs.truncate(f, MAX_FILE_SIZE, 13).unwrap();
+        fs.write(f, MAX_FILE_SIZE - 1, b"x", 14).unwrap();
+        fs.sync(15).unwrap();
+        (fs, f)
+    }
+
+    #[test]
+    fn sparse_files_shrink_in_as_few_steps_as_their_blocks_need() {
+        let (mut fs, f) = mount_with_sparse_file();
+        let used = fs.getattr(f).unwrap().used_blocks;
+        assert!(used > 2 * RECLAIM_STEP_BLOCKS, "{used}");
+
+        // A cut also rewrites the indirect blocks above it.
+        let slack = u64::from(MAX_NLEVELS);
+        let mut steps = 0;
+        loop {
+            let dnode = fs.read_checked(f).unwrap();
+            let size = fs.shrink_step(&dnode, 0, RECLAIM_STEP_BLOCKS).unwrap();
+            fs.truncate_inner(f, size, 20).unwrap();
+            let left = fs.getattr(f).unwrap().used_blocks;
+            let freed = dnode.used_blocks - left;
+            assert!(freed <= RECLAIM_STEP_BLOCKS, "{freed}");
+            steps += 1;
+            if size == 0 {
+                break;
+            }
+            assert!(freed >= RECLAIM_STEP_BLOCKS - slack, "{freed}");
+        }
+        assert!(steps <= used / (RECLAIM_STEP_BLOCKS - slack) + 1, "{steps}");
+        assert_eq!(fs.getattr(f).unwrap().used_blocks, 0);
+    }
+
+    #[test]
+    fn sparse_files_are_truncated_and_unlinked_completely() {
+        let (mut fs, f) = mount_with_sparse_file();
+        let keep = 32 << 20;
+        fs.truncate(f, keep + 1, 20).unwrap();
+        let attr = fs.getattr(f).unwrap();
+        assert_eq!(attr.size, keep + 1);
+        let mut byte = [0u8; 2];
+        assert_eq!(fs.read(f, keep, &mut byte).unwrap(), 1);
+        assert_eq!(byte[0], b'x');
+        // The run at the start, two single blocks, and the blocks above them.
+        assert!(attr.used_blocks < RECLAIM_STEP_BLOCKS + 300 + 60);
+
+        fs.unlink_path(b"/sparse", 21).unwrap();
+        fs.sync(22).unwrap();
+        assert_eq!(fs.getattr(f), Err(FsError::NotFound));
+        assert!(fs.pool().used_blocks() < 60, "{}", fs.pool().used_blocks());
     }
 
     #[test]

@@ -1826,6 +1826,7 @@ mod tests {
             next_object_id: 17,
             next_generation: 2,
             object_count: 1,
+            unlinked_count: 0,
             meta_dnode: Dnode {
                 obj_type: ObjectType::MetaDnode,
                 nlevels: 2,
@@ -2056,6 +2057,7 @@ mod tests {
                     next_object_id: 2,
                     next_generation: 2,
                     object_count: 1,
+                    unlinked_count: 0,
                     meta_dnode: Dnode {
                         obj_type: ObjectType::MetaDnode,
                         nlevels: 1,

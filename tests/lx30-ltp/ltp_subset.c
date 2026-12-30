@@ -808,6 +808,31 @@ static int case_fs_fsync_fdatasync(void) {
     return 0;
 }
 
+/* `/large.bin` is a file of 'x' from the image: 128 MiB, or 256 KiB in debug builds. */
+static int case_fs_truncate_unlink_large(void) {
+    const char *path = "/large.bin";
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_RDWR, 0);
+    if (fd < 0) return fail_val("open large file", fd);
+    long end = sc3(SYS_LSEEK, fd, 0, SEEK_END);
+    if (end < 256L << 10) return fail_val("size before", end);
+    const long half = end / 2;
+
+    long r = sc2(SYS_FTRUNCATE, fd, half + 1);
+    if (r != 0) return fail_val("ftruncate", r);
+    end = sc3(SYS_LSEEK, fd, 0, SEEK_END);
+    if (end != half + 1) return fail_val("size after ftruncate", end);
+    char tail[4] = { 0 };
+    r = sc4(SYS_PREAD64, fd, (long)tail, sizeof(tail), half - 1);
+    if (r != 2 || tail[0] != 'x' || tail[1] != 'x') return fail_val("read at new end", r);
+    sc1(SYS_CLOSE, fd);
+
+    r = sc3(SYS_UNLINKAT, AT_FDCWD, (long)path, 0);
+    if (r != 0) return fail_val("unlinkat", r);
+    r = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_RDONLY, 0);
+    if (r != -ENOENT) return fail_val("open after unlinkat", r);
+    return 0;
+}
+
 static int case_fs_negative_errnos(void) {
     long r;
     r = sc4(SYS_OPENAT, AT_FDCWD, (long)"/does_not_exist_lx30", O_RDONLY, 0);
@@ -1617,6 +1642,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("fs_fstat_statx_getdents64", case_fs_fstat_statx_getdents64);
     run_case("fs_dir_rename_unlink_rmdir", case_fs_dir_rename_unlink_rmdir);
     run_case("fs_fsync_fdatasync", case_fs_fsync_fdatasync);
+    run_case("fs_truncate_unlink_large", case_fs_truncate_unlink_large);
     run_case("fs_negative_errnos", case_fs_negative_errnos);
 
     /* 2. Memory */
