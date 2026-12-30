@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use snapfs_core::{
     cow_write_block, dir, encode_deadlist_leaf, encode_indirect_block, write_uberblock_slot,
     BlkPtr, BlockCache, BlockId, BlockIo, Compression, CowCtx, CreateAttrs, Extent, FsOps, ObjSet,
-    ObjectType, PoolAllocator, PoolLayout, SnapshotSlot, Txg, Uberblock, BLKPTRS_PER_INDIRECT,
-    BLOCK_SIZE, UBERBLOCK_RING_SLOTS,
+    ObjectType, PoolAllocator, PoolLayout, SnapFs, SnapshotSlot, Txg, Uberblock,
+    BLKPTRS_PER_INDIRECT, BLOCK_SIZE, UBERBLOCK_RING_SLOTS,
 };
 use snapfs_tools::{
     build_image_from_dir, compare_image_to_dir, mkfs_image, verify_image, BuildImageOptions,
@@ -483,28 +483,7 @@ fn verify_rejects_every_structural_defect_variant() {
                 .unwrap();
         },
     );
-    {
-        let mut dev = FileBlockDev::open_read_write(&orphan_img).unwrap();
-        let mut ub_buf = [0u8; BLOCK_SIZE];
-        dev.read_blocks(BlockId::new(1), &mut ub_buf).unwrap();
-        let mut ub = Uberblock::decode(&ub_buf).unwrap();
-        let mut raw_root = [0u8; BLOCK_SIZE];
-        dev.read_blocks(ub.root_bp.offset_blocks, &mut raw_root)
-            .unwrap();
-        let mut os_root = snapfs_core::ObjSetRoot::decode(&raw_root).unwrap();
-        os_root.object_count = 2;
-        let new_raw = os_root.to_bytes().unwrap();
-        let enc = snapfs_core::encode_data_block(&new_raw, false);
-        let snapfs_core::EncodedBlock::Stored { phys_blake3, .. } = enc else {
-            panic!("expected Stored ObjSetRoot");
-        };
-        dev.write_blocks(ub.root_bp.offset_blocks, enc.io_block().unwrap())
-            .unwrap();
-        ub.root_bp.phys_blake3 = phys_blake3;
-        ub.root_bp.logical_blake3 = os_root.logical_blake3().unwrap();
-        write_uberblock_slot(&mut dev, orphan_layout, &ub).unwrap();
-        dev.sync_and_close().unwrap();
-    }
+    tamper_objset_root(&orphan_img, orphan_layout, |root| root.object_count = 2);
     assert!(matches!(
         verify_image(&orphan_img, &VerifyOptions::default()),
         Err(ToolsError::UnreachableObjects { count: 1, .. })
@@ -568,29 +547,7 @@ fn verify_rejects_every_structural_defect_variant() {
     // 9. ObjectCountMismatch (tamper ObjSetRoot::object_count while keeping checksum valid).
     let cnt_img = tmp.path().join("obj_count.img");
     let cnt_layout = build_one_file_image(&cnt_img, 128, b"abc", |_, _, _, _, _, _, _| {});
-    {
-        let mut dev = FileBlockDev::open_read_write(&cnt_img).unwrap();
-        let mut ub_buf = [0u8; BLOCK_SIZE];
-        dev.read_blocks(BlockId::new(1), &mut ub_buf).unwrap();
-        let mut ub = Uberblock::decode(&ub_buf).unwrap();
-        let mut raw_root = [0u8; BLOCK_SIZE];
-        dev.read_blocks(ub.root_bp.offset_blocks, &mut raw_root)
-            .unwrap();
-        let mut os_root =
-            snapfs_core::ObjSetRoot::decode(&raw_root).expect("decode uncompressed ObjSetRoot");
-        os_root.object_count = 99;
-        let new_raw = os_root.to_bytes().unwrap();
-        let enc = snapfs_core::encode_data_block(&new_raw, false);
-        let snapfs_core::EncodedBlock::Stored { phys_blake3, .. } = enc else {
-            panic!("expected Stored ObjSetRoot block");
-        };
-        dev.write_blocks(ub.root_bp.offset_blocks, enc.io_block().unwrap())
-            .unwrap();
-        ub.root_bp.phys_blake3 = phys_blake3;
-        ub.root_bp.logical_blake3 = os_root.logical_blake3().unwrap();
-        write_uberblock_slot(&mut dev, cnt_layout, &ub).unwrap();
-        dev.sync_and_close().unwrap();
-    }
+    tamper_objset_root(&cnt_img, cnt_layout, |root| root.object_count = 99);
     assert!(matches!(
         verify_image(&cnt_img, &VerifyOptions::default()),
         Err(ToolsError::ObjectCountMismatch {
@@ -598,6 +555,83 @@ fn verify_rejects_every_structural_defect_variant() {
             reachable: 2,
         })
     ));
+}
+
+/// Rewrites the committed object-set root in place with `change` applied.
+fn tamper_objset_root(
+    img: &Path,
+    layout: PoolLayout,
+    change: impl FnOnce(&mut snapfs_core::ObjSetRoot),
+) {
+    let mut dev = FileBlockDev::open_read_write(img).unwrap();
+    let mut raw = [0u8; BLOCK_SIZE];
+    dev.read_blocks(BlockId::new(1), &mut raw).unwrap();
+    let mut ub = Uberblock::decode(&raw).unwrap();
+    dev.read_blocks(ub.root_bp.offset_blocks, &mut raw).unwrap();
+    let mut root = snapfs_core::ObjSetRoot::decode(&raw).unwrap();
+    change(&mut root);
+    let enc = snapfs_core::encode_data_block(&root.to_bytes().unwrap(), false);
+    let snapfs_core::EncodedBlock::Stored { phys_blake3, .. } = enc else {
+        panic!("expected Stored ObjSetRoot");
+    };
+    dev.write_blocks(ub.root_bp.offset_blocks, enc.io_block().unwrap())
+        .unwrap();
+    ub.root_bp.phys_blake3 = phys_blake3;
+    ub.root_bp.logical_blake3 = root.logical_blake3().unwrap();
+    write_uberblock_slot(&mut dev, layout, &ub).unwrap();
+    dev.sync_and_close().unwrap();
+}
+
+#[test]
+fn verify_accepts_unlinked_objects_that_are_still_to_be_freed() {
+    let tmp = TempDir::new("unlinked");
+    let img = tmp.path().join("unlinked.img");
+    let layout = build_one_file_image(
+        &img,
+        128,
+        b"abc",
+        |objset, allocator, cache, dev, layout, _, _| {
+            let ty = ObjectType::FileData;
+            let orphan = objset
+                .alloc_object(ty, 0o100_644, 0, 0, 0, dev, cache, layout)
+                .unwrap();
+            let dnode = objset
+                .get_dnode_checked(orphan, dev, cache, layout)
+                .unwrap();
+            let mut ctx = CowCtx::new(layout, Txg::new(1), false, dev, cache, allocator);
+            let mut dnode = cow_write_block(&dnode, 0, &[7; BLOCK_SIZE], Some(9), &mut ctx)
+                .unwrap()
+                .dnode;
+            dnode.nlink = 0;
+            objset
+                .update_dnode(orphan, dnode, dev, cache, layout)
+                .unwrap();
+        },
+    );
+    let report = verify_image(&img, &VerifyOptions::default()).unwrap();
+    assert_eq!((report.files, report.unlinked), (1, 1));
+
+    // A mount that trusted a count that is too low would never free the object.
+    tamper_objset_root(&img, layout, |root| root.unlinked_count = 0);
+    assert!(matches!(
+        verify_image(&img, &VerifyOptions::default()),
+        Err(ToolsError::UnlinkedCountMismatch {
+            header: 0,
+            found: 1
+        })
+    ));
+    tamper_objset_root(&img, layout, |root| root.unlinked_count = 1);
+
+    // A writable mount frees it.
+    let dev = FileBlockDev::open_read_write(&img).unwrap();
+    let mut fs = SnapFs::open_with_session_key(dev, layout, None, [9; 32], 32, false, 5)
+        .unwrap()
+        .unwrap();
+    fs.sync(6).unwrap();
+    fs.into_parts().1.sync_and_close().unwrap();
+    let after = verify_image(&img, &VerifyOptions::default()).unwrap();
+    assert_eq!((after.files, after.unlinked), (1, 0));
+    assert!(after.used_blocks < report.used_blocks);
 }
 
 #[test]

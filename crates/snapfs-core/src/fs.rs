@@ -38,6 +38,7 @@
 //!   (`birth_txg <= latest_snap_txg`) remain excluded by `FS11`.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -85,6 +86,12 @@ pub const MAX_PENDING_LOG_BYTES: usize = 1024 * 1024;
 /// object a [`Dnode`], and only a commit releases them. This bounds both for
 /// programs that never call `fsync` or `sync`.
 pub const MAX_UNCOMMITTED_TXG_BYTES: usize = 512 * 1024;
+
+/// Blocks of file span (8 MiB) that one step of a large delete or truncate frees.
+///
+/// Each step is a mutation of its own, so [`MAX_UNCOMMITTED_TXG_BYTES`] also
+/// bounds the memory needed to free a file of any size.
+pub const RECLAIM_STEP_BLOCKS: u64 = 2048;
 
 /// Maximum symbolic link expansion depth during path traversal (Linux `SYMLOOP_MAX`).
 pub const MAX_SYMLINK_DEPTH: usize = 40;
@@ -467,6 +474,16 @@ fn map_checkpoint_to_fs_error(err: CheckpointError) -> FsError {
     }
 }
 
+/// Returns the size to cut `dnode` to in the next step towards `new_size`, so
+/// that no step frees more than about [`RECLAIM_STEP_BLOCKS`].
+fn shrink_step(dnode: &Dnode, new_size: u64) -> u64 {
+    if dnode.used_blocks <= RECLAIM_STEP_BLOCKS {
+        return new_size;
+    }
+    let blocks = dnode.size.div_ceil(BLOCK_SIZE as u64);
+    new_size.max(blocks.saturating_sub(RECLAIM_STEP_BLOCKS) * BLOCK_SIZE as u64)
+}
+
 struct SplitPath<'a> {
     parent_path: &'a [u8],
     leaf: Option<&'a [u8]>,
@@ -689,6 +706,9 @@ pub trait FsOps {
     ) -> Result<usize, FsError>;
 
     /// Truncates or extends regular file `handle` to `new_size` bytes.
+    ///
+    /// Cutting off a large part takes several steps. If one fails, or the machine
+    /// stops in between, the file is left with a size between the old and the new.
     fn truncate(&mut self, handle: ObjHandle, new_size: u64, now_ns: u64) -> Result<(), FsError>;
 
     /// Creates a new regular file named `name` inside directory `parent`.
@@ -893,6 +913,8 @@ pub struct SnapFs<D: BlockIo> {
     /// Has no effect while a step is attached, as that is then the only one.
     external_holds: bool,
     pending_revokes: Vec<hv_abi::snap_ctrl::SnapRevoke>,
+    /// Live objects with `nlink == 0`, which [`Self::reap_unlinked`] frees.
+    unlinked: BTreeSet<ObjHandle>,
     #[cfg(test)]
     inject_post_dir_fault: Option<(PostDirStep, FsError)>,
 }
@@ -960,6 +982,7 @@ impl<D: BlockIo> SnapFs<D> {
             checkpoint_step: None,
             external_holds: false,
             pending_revokes: Vec::new(),
+            unlinked: BTreeSet::new(),
             #[cfg(test)]
             inject_post_dir_fault: None,
         })
@@ -1025,9 +1048,11 @@ impl<D: BlockIo> SnapFs<D> {
             checkpoint_step: None,
             external_holds: false,
             pending_revokes: Vec::new(),
+            unlinked: BTreeSet::new(),
             #[cfg(test)]
             inject_post_dir_fault: None,
         };
+        fs.unlinked.extend(fs.pool.find_unlinked(&mut fs.io)?);
         for rec in &replay.records {
             let op = decode_intent_op(rec.kind, &rec.payload)?;
             fs.apply_replayed_op(op)?;
@@ -1051,6 +1076,7 @@ impl<D: BlockIo> SnapFs<D> {
         let Some(mut fs) = Self::open(io, layout, min_txg, cache_capacity, try_lz4)? else {
             return Ok(None);
         };
+        fs.reap_unlinked(now_ns)?;
         fs.rotate_log_key(session_log_key, now_ns)?;
         Ok(Some(fs))
     }
@@ -1414,7 +1440,7 @@ impl<D: BlockIo> SnapFs<D> {
         self.needs_txg_commit = false;
     }
 
-    /// Commits the open TXG if it holds [`MAX_UNCOMMITTED_TXG_BYTES`] or more.
+    /// Commits the open TXG if it holds `limit` bytes of uncommitted state or more.
     ///
     /// Having no space for the commit is not an error here: the TXG stays open,
     /// and `fsync` or `sync` reports it. Every other error is returned.
@@ -1422,16 +1448,26 @@ impl<D: BlockIo> SnapFs<D> {
     /// Does nothing when the caller routes [`TxgCommitResult::freed`] itself or
     /// has holds in its own [`CheckpointStep`], because this commit has no result
     /// to hand the freed blocks back in.
-    fn commit_oversized_txg(&mut self, now_ns: u64) -> Result<(), FsError> {
+    fn commit_oversized_txg(&mut self, now_ns: u64, limit: usize) -> Result<(), FsError> {
         let caller_routes_frees = self.checkpoint_step.is_none()
             && (self.external_holds || !self.auto_drain_deferred_frees);
-        if caller_routes_frees || self.pool.uncommitted_bytes() < MAX_UNCOMMITTED_TXG_BYTES {
+        if caller_routes_frees || self.pool.uncommitted_bytes() < limit {
             return Ok(());
         }
         match self.checkpoint_and_sync(now_ns, false) {
             Err(err) if !err.is_no_space() => Err(err),
             _ => Ok(()),
         }
+    }
+
+    /// Commits the open TXG early if `handle` is too large to free in one step.
+    /// All that a step frees goes into one list, which must not grow as far as
+    /// the lists for other mutations do together.
+    fn prepare_shrink(&mut self, handle: ObjHandle, now_ns: u64) -> Result<(), FsError> {
+        if self.read_checked_mut(handle)?.used_blocks > RECLAIM_STEP_BLOCKS {
+            self.commit_oversized_txg(now_ns, MAX_UNCOMMITTED_TXG_BYTES / 2)?;
+        }
+        Ok(())
     }
 
     /// Executes a mutating filesystem operation transactionally against a
@@ -1456,9 +1492,10 @@ impl<D: BlockIo> SnapFs<D> {
         mut f: impl FnMut(&mut Self) -> Result<T, FsError>,
     ) -> Result<T, FsError> {
         self.ensure_mut_clean()?;
-        self.commit_oversized_txg(now_ns)?;
+        self.commit_oversized_txg(now_ns, MAX_UNCOMMITTED_TXG_BYTES)?;
         loop {
             let snap = self.pool.txn_snapshot();
+            let unlinked = self.unlinked.clone();
             match f(self) {
                 Ok(val) => return Ok(val),
                 Err(err) => {
@@ -1467,6 +1504,7 @@ impl<D: BlockIo> SnapFs<D> {
                         return Err(err);
                     }
                     self.pool.restore_txn_snapshot(snap);
+                    self.unlinked = unlinked;
                     if err == FsError::NoSpace
                         && self
                             .checkpoint_step
@@ -1613,25 +1651,32 @@ impl<D: BlockIo> SnapFs<D> {
                     meta.now_ns,
                 )
                 .map_err(|e| self.latch_if_io(FsError::from(e)))?,
-            Some(expected) => self
-                .pool
-                .alloc_object_at(
-                    &mut self.io,
-                    expected,
-                    kind.to_object_type(),
-                    meta.mode,
-                    meta.uid,
-                    meta.gid,
-                    meta.now_ns,
-                )
-                .map_err(|e| {
-                    let fs_err = FsError::from(e);
-                    if fs_err.is_io_error() {
-                        self.latch_if_io(fs_err)
-                    } else {
-                        FsError::InvalidArgument
-                    }
-                })?,
+            Some(expected) => {
+                // The slot was free when this was logged, so an unlinked object
+                // still in it had been freed by then.
+                let reused = self.unlinked.iter().find(|h| h.id == expected.id);
+                if let Some(&old) = reused {
+                    self.free_unlinked(old)?;
+                }
+                self.pool
+                    .alloc_object_at(
+                        &mut self.io,
+                        expected,
+                        kind.to_object_type(),
+                        meta.mode,
+                        meta.uid,
+                        meta.gid,
+                        meta.now_ns,
+                    )
+                    .map_err(|e| {
+                        let fs_err = FsError::from(e);
+                        if fs_err.is_io_error() {
+                            self.latch_if_io(fs_err)
+                        } else {
+                            FsError::InvalidArgument
+                        }
+                    })?
+            }
         };
 
         if kind == DirEntryKind::Directory {
@@ -1874,7 +1919,7 @@ impl<D: BlockIo> SnapFs<D> {
         self.commit_dir_deltas(commit.allocated, commit.freed)?;
         self.check_post_dir_fault(PostDirStep::TouchParent)?;
         self.touch_dir_timestamps(parent, 0, now_ns)?;
-        self.decrement_or_free_object(commit.removed.handle, now_ns)
+        self.drop_link(commit.removed.handle, now_ns)
     }
 
     fn rmdir_inner(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
@@ -1958,7 +2003,7 @@ impl<D: BlockIo> SnapFs<D> {
         }
 
         if let Some(old) = commit.replaced {
-            self.decrement_or_free_object(old.handle, now_ns)?;
+            self.drop_link(old.handle, now_ns)?;
         }
         Ok(true)
     }
@@ -2026,20 +2071,75 @@ impl<D: BlockIo> SnapFs<D> {
         Ok(())
     }
 
-    fn decrement_or_free_object(&mut self, handle: ObjHandle, now_ns: u64) -> Result<(), FsError> {
+    /// Removes one name of `handle`. An object whose last name is gone is only
+    /// recorded in `unlinked`, because freeing it may take several commits.
+    fn drop_link(&mut self, handle: ObjHandle, now_ns: u64) -> Result<(), FsError> {
         self.check_post_dir_fault(PostDirStep::FreeRemoved)?;
         let mut dnode = self.read_checked_mut(handle)?;
-        if dnode.obj_type == ObjectType::Directory || dnode.nlink <= 1 {
-            self.pool
+        if dnode.obj_type == ObjectType::Directory {
+            // An empty directory has no blocks.
+            return self
+                .pool
                 .free_object(&mut self.io, handle)
-                .map_err(|e| self.latch_if_io(FsError::from(e)))?;
-        } else {
-            dnode.nlink -= 1;
-            dnode.ctime_ns = now_ns;
-            self.pool
-                .update_dnode(&mut self.io, handle, dnode)
-                .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+                .map_err(|e| self.latch_if_io(FsError::from(e)));
         }
+        dnode.nlink = dnode.nlink.saturating_sub(1);
+        dnode.ctime_ns = now_ns;
+        self.pool
+            .update_dnode(&mut self.io, handle, dnode)
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        if dnode.nlink == 0 {
+            self.unlinked.insert(handle);
+        }
+        Ok(())
+    }
+
+    /// Frees every object that no directory names any more.
+    ///
+    /// Large objects are freed in steps of [`RECLAIM_STEP_BLOCKS`], and the open
+    /// TXG is committed between steps as for any other mutation. After a crash the
+    /// next mount finds what is left through the object set's `unlinked_count`.
+    ///
+    /// Only I/O errors are returned. An object that cannot be freed for another
+    /// reason, such as a lack of space for the commit, is tried again by the next
+    /// call, which every `unlink` and replacing `rename` makes.
+    pub fn reap_unlinked(&mut self, now_ns: u64) -> Result<(), FsError> {
+        for handle in self.unlinked.clone() {
+            loop {
+                let step = self
+                    .prepare_shrink(handle, now_ns)
+                    .and_then(|()| self.run_atomic(now_ns, |this| this.reap_step(handle)));
+                match step {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(err) if err.is_io_error() => return Err(err),
+                    Err(_) => break,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Frees up to [`RECLAIM_STEP_BLOCKS`] of an unlinked object, from its end.
+    /// Returns `true` once the object itself is free.
+    fn reap_step(&mut self, handle: ObjHandle) -> Result<bool, FsError> {
+        let dnode = self.read_checked_mut(handle)?;
+        let next_size = shrink_step(&dnode, 0);
+        if next_size == 0 {
+            self.free_unlinked(handle)?;
+            return Ok(true);
+        }
+        self.pool
+            .truncate_object(&mut self.io, handle, next_size, self.try_lz4)
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        Ok(false)
+    }
+
+    fn free_unlinked(&mut self, handle: ObjHandle) -> Result<(), FsError> {
+        self.pool
+            .free_object(&mut self.io, handle)
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        self.unlinked.remove(&handle);
         Ok(())
     }
 
@@ -2319,13 +2419,23 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
     }
 
     fn truncate(&mut self, handle: ObjHandle, new_size: u64, now_ns: u64) -> Result<(), FsError> {
-        self.run_atomic(now_ns, |this| this.truncate_inner(handle, new_size, now_ns))?;
-        self.record_intent_op(0, || IntentOp::Truncate {
-            handle,
-            new_size,
-            now_ns,
-        });
-        Ok(())
+        loop {
+            self.prepare_shrink(handle, now_ns)?;
+            let size = self.run_atomic(now_ns, |this| {
+                let dnode = this.read_checked_mut(handle)?;
+                let size = shrink_step(&dnode, new_size);
+                this.truncate_inner(handle, size, now_ns)?;
+                Ok(size)
+            })?;
+            self.record_intent_op(0, || IntentOp::Truncate {
+                handle,
+                new_size: size,
+                now_ns,
+            });
+            if size == new_size {
+                return Ok(());
+            }
+        }
     }
 
     fn create(
@@ -2354,7 +2464,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
             is_rmdir: false,
             now_ns,
         });
-        Ok(())
+        self.reap_unlinked(now_ns)
     }
 
     fn rmdir(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
@@ -2388,7 +2498,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
                 now_ns,
             });
         }
-        Ok(())
+        self.reap_unlinked(now_ns)
     }
 
     fn readdir(
@@ -3623,6 +3733,88 @@ mod tests {
         assert_eq!(fs.pool().committed_txg(), start);
         assert_eq!(fs.sync(9_001), Err(FsError::NoSpace));
         assert_eq!(fs.volume_state(), VolumeState::Clean);
+    }
+
+    #[test]
+    fn replayed_unlinks_are_reaped_or_make_way_for_a_reused_object() {
+        let layout = PoolLayout::new(1600, 512).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x3C; 32], 64, 1_000, false).unwrap();
+        let mut files = Vec::new();
+        for path in [&b"/a"[..], b"/b", b"/c"] {
+            let f = fs.create_path(path, file_meta(10)).unwrap();
+            fs.write(f, 0, path, 11).unwrap();
+            files.push(f);
+        }
+        fs.sync(12).unwrap();
+
+        // `/d` reuses the slot of `/a`; the slot of `/b` stays free.
+        fs.unlink_path(b"/a", 13).unwrap();
+        let d = fs.create_path(b"/d", file_meta(14)).unwrap();
+        assert_eq!(d.id, files[0].id);
+        fs.write(d, 0, b"new", 15).unwrap();
+        fs.rename_path(b"/c", b"/b", 16).unwrap();
+        assert_eq!(fs.pool().objset().unlinked_count(), 0);
+        let objects = fs.pool().objset().object_count();
+        assert!(!fs.fsync(d, 17).unwrap().wrote_uberblock);
+
+        let (_pool, mut io) = fs.into_parts();
+        io.simulate_power_loss();
+        let mut fs = SnapFs::open(io, layout, None, 64, false).unwrap().unwrap();
+        for (path, want) in [(&b"/d"[..], &b"new"[..]), (b"/b", b"/c")] {
+            let f = fs.lookup_path(path).unwrap().handle;
+            let mut buf = [0u8; 8];
+            let n = fs.read(f, 0, &mut buf).unwrap();
+            assert_eq!(&buf[..n], want);
+        }
+        assert_eq!(fs.lookup_path(b"/a"), Err(FsError::NotFound));
+
+        // Nothing has been freed for `/b` yet, which is what `reap_unlinked` is for.
+        assert_eq!(fs.pool().objset().unlinked_count(), 1);
+        assert_eq!(fs.getattr(files[1]).unwrap().nlink, 0);
+        fs.reap_unlinked(18).unwrap();
+        assert_eq!(fs.getattr(files[1]), Err(FsError::NotFound));
+        assert_eq!(fs.pool().objset().unlinked_count(), 0);
+        assert_eq!(fs.pool().objset().object_count(), objects);
+    }
+
+    #[test]
+    fn unlinked_file_that_cannot_be_freed_is_kept_for_the_next_unlink() {
+        let layout = PoolLayout::new(4500, 8).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x2D; 32], 32, 1_000, false).unwrap();
+        let big = fs.create_path(b"/big", file_meta(10)).unwrap();
+        fs.create_path(b"/small", file_meta(10)).unwrap();
+        // The first step cuts an indirect block in half, so it has to write a new one.
+        let blocks = RECLAIM_STEP_BLOCKS + 160;
+        fs.write(big, 0, &vec![1u8; blocks as usize * BLOCK_SIZE], 11)
+            .unwrap();
+        fs.sync(12).unwrap();
+        let used = fs.pool().used_blocks();
+
+        // Leave no space for the new indirect blocks of the first step.
+        let hold = fs.pool().allocator().allocatable_blocks() - 1;
+        let held: Vec<_> = fs
+            .pool_mut()
+            .with_allocator_mut(|alloc| (0..hold).map(|_| alloc.allocate(1).unwrap()).collect())
+            .unwrap();
+        fs.unlink_path(b"/big", 13).unwrap();
+        assert_eq!(fs.lookup_path(b"/big"), Err(FsError::NotFound));
+        assert_eq!(fs.getattr(big).unwrap().nlink, 0);
+        assert_eq!(fs.volume_state(), VolumeState::Clean);
+
+        // With space again, removing any other file also frees this one.
+        fs.pool_mut()
+            .with_allocator_mut(|alloc| {
+                for extent in held {
+                    alloc.free_immediate(extent).unwrap();
+                }
+            })
+            .unwrap();
+        fs.unlink_path(b"/small", 14).unwrap();
+        assert_eq!(fs.getattr(big), Err(FsError::NotFound));
+        fs.sync(15).unwrap();
+        assert!(fs.pool().used_blocks() < used - blocks);
     }
 
     #[test]

@@ -325,11 +325,12 @@ fn run(cmd: Command) -> Result<(), ToolsError> {
             };
             writeln!(
                 stdout,
-                "verify ok image={} files={} dirs={} symlinks={} total_bytes={} txg={} used_blocks={} free_blocks={} alloc_tree_blocks={} snapshots={} pending_log_records={} intent_log_clean={} logical_digest={} objset_digest={} primary_ub={} mirror_ub={}",
+                "verify ok image={} files={} dirs={} symlinks={} unlinked={} total_bytes={} txg={} used_blocks={} free_blocks={} alloc_tree_blocks={} snapshots={} pending_log_records={} intent_log_clean={} logical_digest={} objset_digest={} primary_ub={} mirror_ub={}",
                 report.image_path.display(),
                 report.files,
                 report.dirs,
                 report.symlinks,
+                report.unlinked,
                 report.total_bytes,
                 report.committed_txg.get(),
                 report.used_blocks,

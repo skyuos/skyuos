@@ -43,8 +43,9 @@ use snapfs_core::{
     BlockIoError, CreateAttrs, FileAttr, FsError, FsOps, IntentLogError, IntentLogWriter, IntentOp,
     LogAppendEntry, LogRecordKind, ObjHandle, ObjectType, Pool, PoolLayout, ReplayStopReason,
     SetAttr, SnapFs, Txg, UberblockError, VolumeState, BLOCK_SIZE, LOG_KEY_LEN,
-    LOG_RECORD_HEADER_LEN, LOG_RECORD_MAGIC, MAX_PENDING_LOG_BYTES, MIN_LOG_BLOCKS, SECTOR_SIZE,
-    UBERBLOCK_CHECKSUM_OFFSET, UBERBLOCK_RING_SLOTS, WRITE_OP_HEADER_LEN,
+    LOG_RECORD_HEADER_LEN, LOG_RECORD_MAGIC, MAX_PENDING_LOG_BYTES, MIN_LOG_BLOCKS,
+    RECLAIM_STEP_BLOCKS, SECTOR_SIZE, UBERBLOCK_CHECKSUM_OFFSET, UBERBLOCK_RING_SLOTS,
+    WRITE_OP_HEADER_LEN,
 };
 use snapfs_sim::{FaultPlan, FaultTarget, OpKind, SeededRng, SimBlockDev, SubsetPolicy};
 
@@ -1769,6 +1770,100 @@ fn seq2_fsync_after_oversized_unsynced_writes_is_all_or_nothing() {
         allowed_mid_trees: Vec::new(),
     };
     verify_barrier_spans(&dev, layout, &[span], false, 0x3333_9999, true);
+}
+
+/// Loses power at every write and flush while a file is removed that takes several
+/// commits to free, by `unlink`, a replacing `rename` or `truncate`.
+#[test]
+fn seq2_large_delete_and_truncate_leak_nothing_at_any_crash_point() {
+    const BLOCKS: u64 = 4 * RECLAIM_STEP_BLOCKS + 300;
+    const SIZE: u64 = BLOCKS * BLOCK_SIZE as u64;
+    const CHUNK: usize = 1 << 20;
+    let layout = PoolLayout::new(32 + 8 + BLOCKS + 400 + 32, 8).unwrap();
+    let meta = |now| CreateAttrs::new(0o100_644, 0, 0, now);
+    let open = |image: Vec<u8>| {
+        let dev = SimBlockDev::open_from_image(image).unwrap();
+        let key = make_key(8, 0x88);
+        SnapFs::open_with_session_key(dev, layout, None, key, 32, false, 5_000)
+            .unwrap()
+            .unwrap()
+    };
+
+    // The same volume without the file shows how many blocks must be left.
+    let dev = SimBlockDev::new(layout.total_blocks()).with_recording(false);
+    let mut fs = SnapFs::format(dev, layout, make_key(7, 0x77), 32, 1_000, false).unwrap();
+    let big = fs.create_path(b"/big", meta(1_001)).unwrap();
+    let other = fs.create_path(b"/other", meta(1_002)).unwrap();
+    fs.write(other, 0, b"other", 1_003).unwrap();
+    fs.sync(1_004).unwrap();
+    let used_without_big = fs.pool().used_blocks();
+    let mut chunk = vec![0u8; CHUNK];
+    for off in (0..SIZE).step_by(CHUNK) {
+        chunk.fill((off / CHUNK as u64) as u8 + 1);
+        let len = CHUNK.min((SIZE - off) as usize);
+        fs.write(big, off, &chunk[..len], 1_005).unwrap();
+    }
+    fs.sync(1_006).unwrap();
+    let full = fs.into_parts().1.durable_bytes().to_vec();
+
+    type Remove = fn(&mut SnapFs<SimBlockDev>, ObjHandle);
+    let cases: [(&str, Remove); 3] = [
+        ("unlink", |fs, _| fs.unlink_path(b"/big", 2_000).unwrap()),
+        ("rename", |fs, _| {
+            fs.rename_path(b"/other", b"/big", 2_000).unwrap()
+        }),
+        ("truncate", |fs, f| fs.truncate(f, 5_000, 2_000).unwrap()),
+    ];
+    for (name, remove) in cases {
+        let mut fs = open(full.clone());
+        let start_txg = fs.pool().committed_txg();
+        fs.io_mut().clear_recorder();
+        fs.io_mut().set_recording(true);
+        remove(&mut fs, big);
+        assert!(fs.pool().committed_txg() > start_txg, "{name}: one commit");
+        fs.sync(2_001).unwrap();
+        let dev = fs.into_parts().1;
+
+        let total = dev.recorder().len();
+        let mut partial = 0;
+        for idx in 0..total {
+            // Dropping and keeping all pending writes differ only before a flush.
+            let policy = match idx % 2 {
+                0 => SubsetPolicy::DropAll,
+                _ => SubsetPolicy::RandomSubset { seed: idx as u64 },
+            };
+            let ctx = format!("{name} idx={idx} {policy:?}");
+            let mut fs = open(dev.image_at_crash_point(idx, policy).unwrap());
+            assert_eq!(fs.pool().objset().unlinked_count(), 0, "{ctx}");
+            match fs.getattr(big) {
+                Ok(attr) => {
+                    // Still there, with intact data up to its size.
+                    if name != "truncate" {
+                        assert_eq!(attr.size, SIZE, "{ctx}");
+                    }
+                    partial += u32::from(attr.size != SIZE);
+                    for off in (0..attr.size).step_by(CHUNK) {
+                        let mut first = [0u8; 1];
+                        fs.read(big, off, &mut first).unwrap();
+                        assert_eq!(first[0], (off / CHUNK as u64) as u8 + 1, "{ctx}");
+                    }
+                    fs.unlink_path(b"/big", 6_000).unwrap();
+                }
+                Err(err) => {
+                    assert_eq!(err, FsError::NotFound, "{ctx}");
+                    assert!(name != "truncate", "{ctx}: file lost");
+                }
+            }
+            fs.sync(6_001).unwrap();
+            assert!(fs.pool().used_blocks() <= used_without_big, "{ctx}: leak");
+            let entry = [&b"/other"[..], b"/big"]
+                .into_iter()
+                .find_map(|path| fs.lookup_path(path).ok());
+            assert_eq!(entry.expect("the other file").handle, other, "{ctx}");
+        }
+        assert!(total > 10, "{name}: {total} crash points");
+        assert_eq!(partial > 0, name == "truncate", "{name}");
+    }
 }
 
 #[test]

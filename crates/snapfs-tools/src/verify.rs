@@ -98,6 +98,9 @@ pub struct VerifyReport {
     pub dirs: u64,
     /// Number of reachable symbolic links.
     pub symlinks: u64,
+    /// Number of removed objects that still have to be freed, which the next
+    /// writable mount does.
+    pub unlinked: u64,
     /// Sum of logical byte lengths across all reachable regular files.
     pub total_bytes: u64,
     /// Deterministic logical tree `BLAKE3-128` digest computed during walk.
@@ -1054,6 +1057,50 @@ fn collect_live_object_ids(
     Ok(live_ids)
 }
 
+/// Verifies the live objects outside `visited` whose link count is 0, and returns
+/// their number. SnapFS removes the last name of an object before it frees it.
+#[allow(clippy::too_many_arguments)]
+fn verify_unlinked_objects(
+    dev: &mut FileBlockDev,
+    cache: &mut BlockCache,
+    layout: &PoolLayout,
+    objset: &ObjSet,
+    live_ids: &BTreeSet<ObjectId>,
+    visited: &mut BTreeSet<ObjectId>,
+    max_birth_txg: Txg,
+    accountant: &mut BlockAccountant,
+) -> Result<u64, ToolsError> {
+    let mut unlinked = 0;
+    for &id in live_ids {
+        if visited.contains(&id) {
+            continue;
+        }
+        let dnode = objset.get_dnode(id, dev, cache, layout)?;
+        if dnode.nlink != 0 {
+            continue;
+        }
+        let kind = match dnode.obj_type {
+            ObjectType::Directory => BlockOwnerKind::Directory,
+            ObjectType::Symlink => BlockOwnerKind::Symlink,
+            _ => BlockOwnerKind::FileData,
+        };
+        verify_object_tree(
+            dev,
+            cache,
+            layout,
+            id,
+            &dnode,
+            max_birth_txg,
+            kind,
+            None,
+            &mut |blk, owner| accountant.record_dataset(blk, owner),
+        )?;
+        visited.insert(id);
+        unlinked += 1;
+    }
+    Ok(unlinked)
+}
+
 /// Reads an object's logical byte stream verifying tail padding is zeroed and
 /// computing its streaming [`ContentDigest`].
 fn read_and_digest_object(
@@ -1584,7 +1631,7 @@ fn verify_open_dev(
     }
     let root_handle = ObjHandle::new(root_id, root_dnode.generation);
 
-    let walk = walk_namespace_iterative(
+    let mut walk = walk_namespace_iterative(
         dev,
         &mut cache,
         &layout,
@@ -1593,6 +1640,23 @@ fn verify_open_dev(
         ub.txg,
         &mut accountant,
     )?;
+
+    let unlinked = verify_unlinked_objects(
+        dev,
+        &mut cache,
+        &layout,
+        &objset,
+        &live_ids,
+        &mut walk.visited,
+        ub.txg,
+        &mut accountant,
+    )?;
+    if objset.unlinked_count() != unlinked {
+        return Err(ToolsError::UnlinkedCountMismatch {
+            header: objset.unlinked_count(),
+            found: unlinked,
+        });
+    }
 
     let reachable_count = walk.visited.len() as u64;
     if objset.object_count() != reachable_count {
@@ -1667,6 +1731,7 @@ fn verify_open_dev(
         files: walk.files,
         dirs: walk.dirs,
         symlinks: walk.symlinks,
+        unlinked,
         total_bytes: walk.total_bytes,
         logical_digest: walk.logical_digest,
         objset_logical_digest,

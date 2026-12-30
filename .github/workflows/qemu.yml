@@ -39,6 +39,10 @@ jobs:
       - name: LX30 LTP syscall conformance subset under QEMU (PVH / KVM-or-TCG, encrypted FS28 SnapFS root)
         run: ./scripts/run-qemu-lx30.sh
 
+      # Release kernels are fast enough for a file that does not fit in the heap.
+      - name: LX30 with large files under QEMU (release)
+        run: ./scripts/run-qemu-lx30.sh --release
+
       - name: LX31 runtime smoke suite under QEMU (PVH / KVM-or-TCG, encrypted FS28 SnapFS root)
         run: ./scripts/run-qemu-lx31.sh
 

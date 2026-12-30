@@ -10,14 +10,15 @@ use std::os::unix::fs::FileExt;
 
 use ostd_hv::allocator::{BumpFreeListAllocator, DEFAULT_AGENT_HEAP_SIZE};
 use snapfs_core::{
-    record_len_blocks, BlockId, BlockIo, BlockIoError, CreateAttrs, FsOps, PoolLayout, SnapFs,
-    BLOCK_SIZE, DEFAULT_LOG_BLOCKS, LOG_KEY_LEN, MAX_PENDING_LOG_BYTES, WRITE_OP_HEADER_LEN,
+    record_len_blocks, BlockId, BlockIo, BlockIoError, CreateAttrs, FsOps, ObjHandle, PoolLayout,
+    SnapFs, BLOCK_SIZE, DEFAULT_LOG_BLOCKS, LOG_KEY_LEN, MAX_PENDING_LOG_BYTES,
+    WRITE_OP_HEADER_LEN,
 };
 
 #[global_allocator]
 static HEAP: BumpFreeListAllocator<DEFAULT_AGENT_HEAP_SIZE> = BumpFreeListAllocator::new();
 
-const TOTAL_BLOCKS: u64 = 16 * 1024;
+const TOTAL_BLOCKS: u64 = 40 * 1024;
 const CACHE_BLOCKS: usize = 64;
 
 struct FileIo(File);
@@ -89,6 +90,27 @@ fn write_then_fsync(fs: &mut SnapFs<FileIo>, count: usize, size: usize, stride: 
     fs.fsync(f, 4).unwrap().wrote_uberblock
 }
 
+/// Writes 128 MiB, whose block pointers alone need almost half of the heap, then
+/// removes them again by `shrink`. Checks that all of the space is free afterwards.
+fn write_then_shrink(name: &str, shrink: impl FnOnce(&mut SnapFs<FileIo>, ObjHandle)) {
+    println!("write 128 MiB, then {name}");
+    let mut fs = mount("shrink", true);
+    let f = fs
+        .create_path(b"/f", CreateAttrs::new(0o100_644, 0, 0, 2))
+        .unwrap();
+    fs.sync(3).unwrap();
+    let before = fs.pool().used_blocks();
+    let data = vec![7u8; 64 * 1024];
+    for i in 0..2048 {
+        fs.write(f, i * data.len() as u64, &data, 3).unwrap();
+    }
+    fs.sync(4).unwrap();
+    assert!(fs.pool().used_blocks() > before + 32 * 1024);
+    shrink(&mut fs, f);
+    fs.sync(6).unwrap();
+    assert!(fs.pool().used_blocks() <= before);
+}
+
 fn main() {
     // Without a session key nothing is queued. 24 MiB is six times the heap.
     let mut fs = mount("no-key", false);
@@ -108,6 +130,9 @@ fn main() {
             }
         }
     }
+    write_then_shrink("delete it", |fs, _| fs.unlink_path(b"/f", 5).unwrap());
+    write_then_shrink("truncate it", |fs, f| fs.truncate(f, 0, 5).unwrap());
+
     let used = HEAP.bump_cursor().unwrap();
     println!("ok, using at most {used} of {DEFAULT_AGENT_HEAP_SIZE} heap bytes");
 }
