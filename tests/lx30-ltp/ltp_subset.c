@@ -819,10 +819,15 @@ static int parent_dir_checks(void) {
     /* A device and a `/proc` file, not new files with their names. */
     long zero = sc4(SYS_OPENAT, dfd, (long)"../../dev/zero", O_CREAT | O_RDWR, 0644);
     long stat = sc4(SYS_OPENAT, dfd, (long)"../../proc/self/stat", O_RDONLY, 0);
+    /* A `..` leaves a directory that must be there. */
+    long gone = sc4(SYS_OPENAT, dfd, (long)"missing/../../../dev/zero", O_RDONLY, 0);
+    long file = sc4(SYS_OPENAT, dfd, (long)"../../init/../dev/zero", O_RDONLY, 0);
     sc1(SYS_CLOSE, dfd);
     if (r != 0) return fail_val("statx .. of a directory fd", r);
     if (zero < 0) return fail_val("open ../../dev/zero", zero);
     if (stat < 0) return fail_val("open ../../proc/self/stat", stat);
+    if (gone != -ENOENT) return fail_val("open missing/../../../dev/zero", gone);
+    if (file != -ENOTDIR) return fail_val("open ../../init/../dev/zero", file);
     char buf[8];
     long zeros = sc3(SYS_READ, zero, (long)buf, 8);
     r = sc3(SYS_READ, stat, (long)buf, 8);

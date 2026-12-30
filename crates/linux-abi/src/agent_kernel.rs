@@ -4243,7 +4243,8 @@ fn guard_pseudo_mut_path<S: FsOps>(
     missing_err: Errno,
     allow_mkdir_missing_dev: bool,
 ) -> Result<(), Errno> {
-    match classify_at_path(fs, fds, pseudo, dirfd, cwd_path, pseudo_cwd, raw)? {
+    let cwd = fs_ctx.cwd();
+    match classify_at_path(fs, fds, pseudo, dirfd, cwd, cwd_path, pseudo_cwd, raw)? {
         ResolvedPathKind::Pseudo(node, _) => {
             if allow_mkdir_missing_dev
                 && node == crate::misc_syscalls::PseudoNode::DevDir
@@ -5223,7 +5224,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     ) -> Result<ResolvedPathKind, Errno> {
         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
         let pseudo = &*self.pseudo_fs;
-        classify_at_path(self.fs, fds, pseudo, dirfd, cwd_path, pseudo_cwd, path)
+        let cwd = self.fs_ctx.cwd();
+        classify_at_path(self.fs, fds, pseudo, dirfd, cwd, cwd_path, pseudo_cwd, path)
     }
 
     fn copy_cstr_faulting<F: VerifiedFrame>(
@@ -7473,6 +7475,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             fds,
                             self.pseudo_fs,
                             dfd,
+                            cwd_h,
                             &cwd_path,
                             pseudo_cwd,
                             &raw,

@@ -3946,7 +3946,22 @@ fn paths_relative_to_a_directory_descriptor_reach_dev_and_proc() {
         create(low, "../dev", Opens(FILE)),
         open(None, "/a/dev", Opens(FILE)),
         open(low, "../../a", Opens(DIR)),
-        open(low, "../missing/../../dev", Opens(DIR)),
+        // A `..` leaves a directory that must be there.
+        open(low, "../missing/../../dev", Fails(Errno::ENOENT)),
+        open(root, "missing/../dev/null", Fails(Errno::ENOENT)),
+        open(root, "a/dev/../../dev/null", Fails(Errno::ENOTDIR)),
+        open(root, "dev/null/../zero", Fails(Errno::ENOTDIR)),
+        open(root, "dev/missing/../null", Fails(Errno::ENOENT)),
+        create(root, "missing/../dev/new", Fails(Errno::ENOENT)),
+        mkdir(root, "missing/../dev/null", Fails(Errno::ENOENT)),
+        open(proc, "../missing/../dev/null", Fails(Errno::ENOTDIR)),
+        open(proc, "self/missing/../stat", Fails(Errno::ENOENT)),
+        open(None, "/missing/../dev/null", Fails(Errno::ENOENT)),
+        open(None, "missing/../dev/null", Fails(Errno::ENOENT)),
+        open(None, "/a/dev/../../dev/null", Fails(Errno::ENOTDIR)),
+        open(None, "/a/b/../../dev/null", Opens(DEVICE)),
+        open(None, "a/b/../../dev/shm/../null", Opens(DEVICE)),
+        open(None, "/proc/self/fd/../stat", Opens(FILE)),
         // Leaving `/proc` through its descriptor is not supported.
         open(proc, "../a", Fails(Errno::ENOTDIR)),
     ]);
