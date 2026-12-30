@@ -696,13 +696,6 @@ fn real_cred(procs: &ProcessTable, tid: TaskId) -> Result<UnixCred, Errno> {
     })
 }
 
-/// What a call knows about the process that makes it.
-pub(super) struct Caller<'a> {
-    pub fd_table: FdTableId,
-    pub cwd_path: &'a [u8],
-    pub pseudo_cwd: Option<PseudoNode>,
-}
-
 impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     fn unix_kernel(&mut self) -> UnixKernel<'_, B> {
         UnixKernel {
@@ -1052,10 +1045,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             UnixAddress::Abstract(name) => return Ok(UnixTarget::Abstract(name)),
             UnixAddress::Path(path) => path,
         };
-        let (fd_table, cwd_path) = (caller.fd_table, caller.cwd_path);
-        let class = self.classify_path(fd_table, AT_FDCWD, cwd_path, caller.pseudo_cwd, &path)?;
-        let path = match class {
-            ResolvedPathKind::Pseudo(..) => return Err(Errno::ECONNREFUSED),
+        let path = match self.classify_path(caller, AT_FDCWD, &path, true)? {
+            ResolvedPathKind::Pseudo(..) | ResolvedPathKind::Descriptor(_) => {
+                return Err(Errno::ECONNREFUSED)
+            }
             ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
             ResolvedPathKind::SnapFs(path) => path,
         };

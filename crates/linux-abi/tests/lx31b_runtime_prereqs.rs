@@ -27,7 +27,7 @@ use linux_abi::execve::{
     ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_X86_64, ET_EXEC,
     EV_CURRENT, PF_R, PF_X, PT_LOAD,
 };
-use linux_abi::fd_table::O_DIRECTORY;
+use linux_abi::fd_table::{O_CREAT, O_DIRECTORY, O_EXCL, O_RDWR};
 use linux_abi::file_syscalls::AT_NO_AUTOMOUNT;
 use linux_abi::scheduler::{CLOCK_MONOTONIC, CLOCK_REALTIME};
 use linux_abi::socket_syscalls::{
@@ -668,6 +668,54 @@ fn the_working_directory_follows_renames() {
     ]);
     let files = ["/x/f", "/a/x/f", "/y/proc/mine", "/dev/shm/f"];
     run_calls(&files.map(|path| (path, b"".as_slice())), calls);
+}
+
+/// A new file never gets the name of a device or of a file in `/proc`, whichever links lead there.
+#[test]
+fn creating_through_links_opens_devices() {
+    use Arg::{Num, Str};
+    let args = [SCRATCH_VA, PAGE_SIZE, PROT_RW, MAP_PRIV_ANON_FIXED].map(Num);
+    let mut calls = vec![call(SYS_MMAP, &args, Ok(SCRATCH_VA))];
+    for (target, path) in [
+        ("/dev/null", "/abs"),
+        ("dev/null", "/rel"),
+        ("../dev/null", "/d/up"),
+        ("/dev", "/devl"),
+        ("/devl/null", "/two"),
+        ("proc/uptime", "/uptime"),
+    ] {
+        calls.push(call(SYS_SYMLINK, &[Str(target), Str(path)], Ok(0)));
+    }
+    let open = |path, flags: u32, want| {
+        let args = [Str(path), Num(u64::from(flags)), Num(0o644)];
+        call(SYS_OPEN, &args, want)
+    };
+    for path in ["/abs", "/rel", "/d/up", "/devl/null", "/two"] {
+        calls.push(open(path, O_CREAT | O_EXCL, Err(Errno::EEXIST)));
+        calls.push(open(path, O_CREAT | O_RDWR, Ok(3)));
+        // The mode of a character device, at offset 24.
+        calls.push(Call {
+            out: &[0xB6, 0x21, 0, 0],
+            ..call(SYS_FSTAT, &[Num(3), Num(OUT_VA - 24)], Ok(0))
+        });
+        calls.push(call(SYS_CLOSE, &[Num(3)], Ok(0)));
+    }
+    calls.push(open("/uptime", O_CREAT | O_RDWR, Err(Errno::EROFS)));
+    for path in ["/dev/null", "/devl/null"] {
+        calls.extend([
+            call(SYS_LINK, &[Str("/d/f"), Str(path)], Err(Errno::EEXIST)),
+            call(SYS_SYMLINK, &[Str("x"), Str(path)], Err(Errno::EEXIST)),
+            call(SYS_MKDIR, &[Str(path), Num(0o755)], Err(Errno::EEXIST)),
+            call(SYS_RENAME, &[Str("/d/f"), Str(path)], Err(Errno::EROFS)),
+        ]);
+    }
+    // Other names in `/dev` are in SnapFS.
+    calls.push(open("/devl/mine", O_CREAT | O_RDWR, Ok(3)));
+    calls.push(call(SYS_UNLINK, &[Str("/dev/mine")], Ok(0)));
+    run_calls(
+        &[("/dev/shm/f", b""), ("/proc/f", b""), ("/d/f", b"")],
+        calls,
+    );
 }
 
 #[test]
@@ -4217,7 +4265,7 @@ fn paths_relative_to_a_directory_descriptor_reach_dev_and_proc() {
         open(root, "dev/missing/../null", Fails(Errno::ENOENT)),
         create(root, "missing/../dev/new", Fails(Errno::ENOENT)),
         mkdir(root, "missing/../dev/null", Fails(Errno::ENOENT)),
-        open(proc, "../missing/../dev/null", Fails(Errno::ENOTDIR)),
+        open(proc, "../missing/../dev/null", Fails(Errno::ENOENT)),
         open(proc, "self/missing/../stat", Fails(Errno::ENOENT)),
         open(None, "/missing/../dev/null", Fails(Errno::ENOENT)),
         open(None, "missing/../dev/null", Fails(Errno::ENOENT)),
@@ -4225,7 +4273,6 @@ fn paths_relative_to_a_directory_descriptor_reach_dev_and_proc() {
         open(None, "/a/b/../../dev/null", Opens(DEVICE)),
         open(None, "a/b/../../dev/shm/../null", Opens(DEVICE)),
         open(None, "/proc/self/fd/../stat", Opens(FILE)),
-        // Leaving `/proc` through its descriptor is not supported.
-        open(proc, "../a", Fails(Errno::ENOTDIR)),
+        open(proc, "../a", Opens(DIR)),
     ]);
 }

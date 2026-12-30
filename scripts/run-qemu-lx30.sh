@@ -15,6 +15,7 @@ EXPECTED_CASES=(
   fs_parent_dir_paths
   fs_fchdir
   fs_links_and_xattr
+  fs_dev_links
   fs_open_deleted_file
   fs_inotify
   fs_fsync_fdatasync

@@ -1382,6 +1382,10 @@ pub enum PseudoNode {
     DevPtsDir,
     /// `/dev/pts/<n>` (`136:<n>`)
     DevPts(u32),
+    /// `/dev/fd`, a symlink to `/proc/self/fd`
+    DevFd,
+    /// `/dev/stdin`, `/dev/stdout` or `/dev/stderr`, a symlink to `/proc/self/fd/<n>`
+    DevStd(i32),
     /// `/proc`
     ProcDir,
     /// `/proc/self`
@@ -1459,7 +1463,10 @@ impl PseudoNode {
 
     /// Returns `true` if this node is a virtual symlink.
     pub const fn is_symlink(self) -> bool {
-        matches!(self, Self::ProcSelfExe | Self::ProcSelfFdLink(_))
+        matches!(
+            self,
+            Self::DevFd | Self::DevStd(_) | Self::ProcSelfExe | Self::ProcSelfFdLink(_)
+        )
     }
 
     /// Returns `true` if this node is a character device under `/dev`.
@@ -1548,6 +1555,8 @@ impl PseudoNode {
             Self::DevTty => BASE + 6,
             Self::DevPtmx => BASE + 7,
             Self::DevPtsDir => BASE + 8,
+            Self::DevFd => BASE + 9,
+            Self::DevStd(fd) => BASE + 10 + (fd as u64),
             Self::ProcDir => BASE + 100,
             Self::ProcSelfDir => BASE + 101,
             Self::ProcSelfCmdline => BASE + 102,
@@ -1580,6 +1589,9 @@ pub enum PseudoPathMatch {
     NotPseudo,
     /// Path matched a valid virtual node.
     Node(PseudoNode),
+    /// The path goes on behind `/proc/self/fd/<n>`, so it is one in the directory that the
+    /// descriptor refers to.
+    BehindDescriptor(i32),
     /// Path falls under `/dev` or `/proc`, but no such entry exists (`ENOENT`).
     MissingInPseudo,
 }
@@ -1656,6 +1668,14 @@ pub fn resolve_pseudo_path(path: &[u8]) -> Result<PseudoPathMatch, Errno> {
     if path.contains(&0) {
         return Err(Errno::EINVAL);
     }
+    if let [b"proc", b"self", b"fd", fd, _, ..] | [b"dev", b"fd", fd, _, ..] =
+        &parts[..depth.min(PSEUDO_MAX_COMPONENTS)]
+    {
+        return Ok(match parse_canonical_fd(fd) {
+            Some(fd) => PseudoPathMatch::BehindDescriptor(fd),
+            None => PseudoPathMatch::MissingInPseudo,
+        });
+    }
     if depth > PSEUDO_MAX_COMPONENTS {
         return Err(Errno::ENAMETOOLONG);
     }
@@ -1673,12 +1693,15 @@ pub fn resolve_pseudo_path(path: &[u8]) -> Result<PseudoPathMatch, Errno> {
         [b"dev", b"tty"] => PseudoPathMatch::Node(PseudoNode::DevTty),
         [b"dev", b"ptmx"] | [b"dev", b"pts", b"ptmx"] => PseudoPathMatch::Node(PseudoNode::DevPtmx),
         [b"dev", b"pts"] => PseudoPathMatch::Node(PseudoNode::DevPtsDir),
+        [b"dev", b"fd"] if trailing_slash => PseudoPathMatch::Node(PseudoNode::ProcSelfFdDir),
+        [b"dev", b"fd"] => PseudoPathMatch::Node(PseudoNode::DevFd),
+        [b"dev", b"stdin"] => PseudoPathMatch::Node(PseudoNode::DevStd(0)),
+        [b"dev", b"stdout"] => PseudoPathMatch::Node(PseudoNode::DevStd(1)),
+        [b"dev", b"stderr"] => PseudoPathMatch::Node(PseudoNode::DevStd(2)),
         [b"dev", b"pts", index] => match parse_canonical_fd(index) {
             Some(index) => PseudoPathMatch::Node(PseudoNode::DevPts(index as u32)),
             None => PseudoPathMatch::MissingInPseudo,
         },
-        [b"dev", ..] => PseudoPathMatch::MissingInPseudo,
-
         [b"proc"] => PseudoPathMatch::Node(PseudoNode::ProcDir),
         [b"proc", b"self"] => PseudoPathMatch::Node(PseudoNode::ProcSelfDir),
         [b"proc", b"self", b"cmdline"] => PseudoPathMatch::Node(PseudoNode::ProcSelfCmdline),
@@ -1688,7 +1711,8 @@ pub fn resolve_pseudo_path(path: &[u8]) -> Result<PseudoPathMatch, Errno> {
         [b"proc", b"self", b"stat"] => PseudoPathMatch::Node(PseudoNode::ProcSelfStat),
         [b"proc", b"self", b"status"] => PseudoPathMatch::Node(PseudoNode::ProcSelfStatus),
         [b"proc", b"self", b"fd"] => PseudoPathMatch::Node(PseudoNode::ProcSelfFdDir),
-        [b"proc", b"self", b"fd", fd_bytes] => match parse_canonical_fd(fd_bytes) {
+        [b"proc", b"self", b"fd", fd] | [b"dev", b"fd", fd] => match parse_canonical_fd(fd) {
+            Some(fd) if trailing_slash => PseudoPathMatch::BehindDescriptor(fd),
             Some(fd) => PseudoPathMatch::Node(PseudoNode::ProcSelfFdLink(fd)),
             None => PseudoPathMatch::MissingInPseudo,
         },
@@ -1708,7 +1732,7 @@ pub fn resolve_pseudo_path(path: &[u8]) -> Result<PseudoPathMatch, Errno> {
         [b"proc", b"sys", b"vm", b"overcommit_memory"] => {
             PseudoPathMatch::Node(PseudoNode::ProcSysVmOvercommitMemory)
         }
-        [b"proc", ..] => PseudoPathMatch::MissingInPseudo,
+        [b"dev" | b"proc", ..] => PseudoPathMatch::MissingInPseudo,
 
         _ => PseudoPathMatch::NotPseudo,
     };
@@ -1814,7 +1838,7 @@ impl<'a> ProcSnapshot<'a> {
 }
 
 /// Formats a default target string for `/proc/self/fd/<fd>` when no explicit path is recorded.
-fn default_fd_target(desc: &OpenFileDesc<OfdKind>) -> Vec<u8> {
+pub(crate) fn default_fd_target(desc: &OpenFileDesc<OfdKind>) -> Vec<u8> {
     let mut buf = BoundedBuf::new(PSEUDO_MAX_PATH_LEN);
     match desc.kind {
         OfdKind::Stdin => buf.push_bytes_trunc(b"/dev/stdin"),
@@ -2014,7 +2038,18 @@ pub fn render_proc_node(node: PseudoNode, snap: &ProcSnapshot<'_>) -> Result<Vec
     Ok(out.into_vec())
 }
 
-/// Returns the symlink target for `/proc/self/exe` and `/proc/self/fd/<n>`.
+/// Returns the target of a symlink in `/dev`, or `None` if `node` is something else.
+pub(crate) const fn fixed_link_target(node: PseudoNode) -> Option<&'static [u8]> {
+    match node {
+        PseudoNode::DevFd => Some(b"/proc/self/fd"),
+        PseudoNode::DevStd(0) => Some(b"/proc/self/fd/0"),
+        PseudoNode::DevStd(1) => Some(b"/proc/self/fd/1"),
+        PseudoNode::DevStd(_) => Some(b"/proc/self/fd/2"),
+        _ => None,
+    }
+}
+
+/// Returns the target of a symlink in `/dev` or `/proc`.
 pub fn readlink_pseudo_node(node: PseudoNode, snap: &ProcSnapshot<'_>) -> Result<Vec<u8>, Errno> {
     match node {
         PseudoNode::ProcSelfExe => {
@@ -2032,7 +2067,9 @@ pub fn readlink_pseudo_node(node: PseudoNode, snap: &ProcSnapshot<'_>) -> Result
             }
             Ok(default_fd_target(desc))
         }
-        _ => Err(Errno::EINVAL),
+        _ => fixed_link_target(node)
+            .map(<[u8]>::to_vec)
+            .ok_or(Errno::EINVAL),
     }
 }
 
@@ -2045,7 +2082,9 @@ pub fn statx_for_pseudo_node(node: PseudoNode, snap: Option<&ProcSnapshot<'_>>) 
         tv_nsec: 0,
         reserved: 0,
     };
-    let size = if node.is_symlink() {
+    let size = if let Some(target) = fixed_link_target(node) {
+        target.len() as u64
+    } else if node.is_symlink() {
         snap.and_then(|s| readlink_pseudo_node(node, s).ok())
             .map_or(0, |v| v.len() as u64)
     } else {
@@ -2077,28 +2116,7 @@ pub fn statx_for_pseudo_node(node: PseudoNode, snap: Option<&ProcSnapshot<'_>>) 
 
 /// Builds a [`LinuxStat`] record for a [`PseudoNode`].
 pub fn fstat_for_pseudo_node(node: PseudoNode, snap: Option<&ProcSnapshot<'_>>) -> LinuxStat {
-    stat_from_statx(&statx_for_pseudo_node(node, snap))
-}
-
-fn stat_from_statx(stx: &Statx) -> LinuxStat {
-    LinuxStat {
-        st_dev: makedev(stx.stx_dev_major, stx.stx_dev_minor),
-        st_ino: stx.stx_ino,
-        st_nlink: u64::from(stx.stx_nlink),
-        st_mode: u32::from(stx.stx_mode),
-        st_uid: stx.stx_uid,
-        st_gid: stx.stx_gid,
-        st_rdev: makedev(stx.stx_rdev_major, stx.stx_rdev_minor),
-        st_size: stx.stx_size as i64,
-        st_blksize: i64::from(stx.stx_blksize),
-        st_blocks: stx.stx_blocks as i64,
-        st_atim_sec: 0,
-        st_atim_nsec: 0,
-        st_mtim_sec: 0,
-        st_mtim_nsec: 0,
-        st_ctim_sec: 0,
-        st_ctim_nsec: 0,
-    }
+    LinuxStat::from_statx(&statx_for_pseudo_node(node, snap))
 }
 
 /// Returns a slice of `data` starting at byte `offset`, clamped to `dst_len` (EOF = `&[]`).
@@ -2134,6 +2152,10 @@ fn pseudo_dir_entries(
                 (&b"tty"[..], PseudoNode::DevTty),
                 (&b"ptmx"[..], PseudoNode::DevPtmx),
                 (&b"pts"[..], PseudoNode::DevPtsDir),
+                (&b"fd"[..], PseudoNode::DevFd),
+                (&b"stdin"[..], PseudoNode::DevStd(0)),
+                (&b"stdout"[..], PseudoNode::DevStd(1)),
+                (&b"stderr"[..], PseudoNode::DevStd(2)),
             ] {
                 entries.push((name.to_vec(), child.ino(), child.d_type()));
             }
@@ -2324,7 +2346,7 @@ impl PseudoFs {
 
     /// Returns what `stat` reports for `node`.
     pub fn stat(&self, node: PseudoNode, snap: Option<&ProcSnapshot<'_>>) -> LinuxStat {
-        stat_from_statx(&self.statx(node, snap))
+        LinuxStat::from_statx(&self.statx(node, snap))
     }
 
     /// Returns the number of live open pseudo-file descriptions.
@@ -2403,12 +2425,22 @@ impl PseudoFs {
         raw_flags: u32,
         _snap: &ProcSnapshot<'_>,
     ) -> Result<Option<i32>, Errno> {
-        let node = match resolve_pseudo_path(path)? {
-            PseudoPathMatch::NotPseudo => return Ok(None),
-            PseudoPathMatch::MissingInPseudo => return Err(Errno::ENOENT),
-            PseudoPathMatch::Node(node) => node,
-        };
+        match resolve_pseudo_path(path)? {
+            PseudoPathMatch::NotPseudo => Ok(None),
+            PseudoPathMatch::MissingInPseudo | PseudoPathMatch::BehindDescriptor(_) => {
+                Err(Errno::ENOENT)
+            }
+            PseudoPathMatch::Node(node) => self.open_node(fds, node, raw_flags).map(Some),
+        }
+    }
 
+    /// Opens `node`. That fails for a terminal, which `PtyTable` opens, and for a symbolic link.
+    pub fn open_node(
+        &mut self,
+        fds: &mut FDTable<OfdKind>,
+        node: PseudoNode,
+        raw_flags: u32,
+    ) -> Result<i32, Errno> {
         let open_flags = OpenFlags::from_bits_truncate(raw_flags);
         if !open_flags.is_valid_access_mode() {
             return Err(Errno::EINVAL);
@@ -2423,6 +2455,13 @@ impl PseudoFs {
                 return Err(Errno::ENOENT);
             }
         }
+        if node.is_symlink() {
+            return Err(if raw_flags & O_DIRECTORY != 0 {
+                Errno::ENOTDIR
+            } else {
+                Errno::ELOOP
+            });
+        }
 
         // Reject write-mode opens and truncations on read-only `/proc/*`.
         if node.is_proc() && (open_flags.is_writable() || (raw_flags & O_TRUNC) != 0) {
@@ -2435,15 +2474,6 @@ impl PseudoFs {
             return Err(Errno::ENOTDIR);
         }
         if node.is_terminal() {
-            // `PtyTable` opens these.
-            return Err(Errno::ENXIO);
-        }
-        if node.is_symlink() {
-            if (raw_flags & O_NOFOLLOW) != 0 {
-                return Err(Errno::ELOOP);
-            }
-            // Until LX30 follows pseudo symlinks via `readlink_pseudo_node`, reject direct opens
-            // rather than returning a descriptor to the link node that fails on `read` with EINVAL.
             return Err(Errno::ENXIO);
         }
 
@@ -2458,7 +2488,7 @@ impl PseudoFs {
         let desc = OpenFileDesc::new(OfdKind::Custom(id), open_flags);
         let fd = fds.alloc(desc, fd_flags)?;
         self.open_files.insert(id, (node, 1));
-        Ok(Some(fd))
+        Ok(fd)
     }
 
     /// Reads directly from a [`PseudoNode`] at `offset` into `dst`.
@@ -2788,32 +2818,6 @@ impl PseudoFs {
         Ok(Some(new_off))
     }
 
-    /// `fstat` for an open pseudo-file descriptor.
-    pub fn try_fstat_fd<F: VerifiedFrame>(
-        &self,
-        frame: &mut F,
-        asid: u16,
-        fds: &FDTable<OfdKind>,
-        fd: i32,
-        stat_va: u64,
-        snap: &ProcSnapshot<'_>,
-    ) -> Result<Option<u64>, Errno> {
-        let desc = match fds.get(fd) {
-            Ok(d) => d,
-            Err(_) => return Ok(None),
-        };
-        let Some(node) = self.node_for_ofd(desc) else {
-            return Ok(None);
-        };
-        let bytes = self.stat(node, Some(snap)).to_le_bytes();
-        validate_user_range(stat_va, bytes.len())?;
-        frame
-            .user_space_mut()
-            .copy_to_user(asid, stat_va, &bytes)
-            .map_err(Errno::from)?;
-        Ok(Some(0))
-    }
-
     /// `statx` for a pseudo path (or open pseudo FD when `AT_EMPTY_PATH` is set).
     #[allow(clippy::too_many_arguments)]
     pub fn try_statx<F: VerifiedFrame>(
@@ -2839,7 +2843,9 @@ impl PseudoFs {
         } else {
             match resolve_pseudo_path(path)? {
                 PseudoPathMatch::NotPseudo => return Ok(None),
-                PseudoPathMatch::MissingInPseudo => return Err(Errno::ENOENT),
+                PseudoPathMatch::MissingInPseudo | PseudoPathMatch::BehindDescriptor(_) => {
+                    return Err(Errno::ENOENT)
+                }
                 PseudoPathMatch::Node(n) => n,
             }
         };
@@ -2871,7 +2877,9 @@ impl PseudoFs {
     ) -> Result<Option<u64>, Errno> {
         let node = match resolve_pseudo_path(path)? {
             PseudoPathMatch::NotPseudo => return Ok(None),
-            PseudoPathMatch::MissingInPseudo => return Err(Errno::ENOENT),
+            PseudoPathMatch::MissingInPseudo | PseudoPathMatch::BehindDescriptor(_) => {
+                return Err(Errno::ENOENT)
+            }
             PseudoPathMatch::Node(n) => n,
         };
         if buf_len == 0 {
@@ -2971,7 +2979,7 @@ mod tests {
     use hv_abi::{UserRegs, PAGE_SIZE};
 
     use super::*;
-    use crate::file_syscalls::{STATX_SIZE_BYTES, STAT_SIZE_BYTES, S_IFMT};
+    use crate::file_syscalls::{STATX_SIZE_BYTES, S_IFMT};
     use crate::frame_alloc::FrameAllocator;
     use crate::process::{init_pid, CloneArgs};
 
@@ -3876,15 +3884,8 @@ mod tests {
             .copy_from_user(asid, va, &mut out)
             .unwrap();
         assert_ne!(out, [0u8; 32]);
-        assert_eq!(
-            pseudo.try_fstat_fd(&mut frame, asid, &fds, urand_fd, va, &snap),
-            Ok(Some(0))
-        );
-        let mut st_raw = [0u8; STAT_SIZE_BYTES];
-        frame
-            .user_space()
-            .copy_from_user(asid, va, &mut st_raw)
-            .unwrap();
+        let node = pseudo.node_for_ofd(fds.get(urand_fd).unwrap()).unwrap();
+        let st_raw = pseudo.stat(node, None).to_le_bytes();
         assert_eq!(
             u64::from_le_bytes(st_raw[40..48].try_into().unwrap()),
             makedev(1, 9)
@@ -4104,8 +4105,7 @@ mod tests {
             Err(Errno::EROFS)
         );
 
-        // O_NOFOLLOW on pseudo symlinks returns ELOOP; without O_NOFOLLOW returns ENXIO until
-        // LX30 follows pseudo symlinks via `readlink_pseudo_node`.
+        // The kernel follows links before it opens a node, so a node that is a link is an error.
         assert_eq!(
             pseudo.try_open_path(
                 &mut fds,
@@ -4122,7 +4122,7 @@ mod tests {
                 crate::fd_table::O_RDONLY,
                 &snap
             ),
-            Err(Errno::ENXIO)
+            Err(Errno::ELOOP)
         );
         let fd_link_path = alloc::format!("/proc/self/fd/{rfd}");
         assert_eq!(
@@ -4141,7 +4141,7 @@ mod tests {
                 crate::fd_table::O_RDONLY,
                 &snap
             ),
-            Err(Errno::ENXIO)
+            Err(Errno::ELOOP)
         );
 
         // try_statx on /proc/self/fd/<n> uses `fds` parameter even when `snap.fds` is None.
