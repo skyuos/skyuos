@@ -307,7 +307,7 @@ Shared implementation notes for Milestone M4 (*Agent workloads*). Each task owns
   - **Net poll delay floor (`P2-1`) & zero-length I/O (`P2-2`):** `next_poll_delay_ns` is floored to `>= 1 ms` (`1_000_000 ns`), `Scheduler::pick_next` ignores expired external deadlines, `Scheduler::idle_step` drains `take_pending_events()` before returning expired timer wakeups, and zero-length socket `read`/`readv`/`writev` return `0` immediately without consuming or emitting datagrams.
   - **Blocking TCP partial writes (`P2-8`):** `send`/`sendto`/`write` return a partial byte count (`> 0`) if the transmit ring fills after accepting a prefix (matching `pipe` writes); callers loop on short writes.
   - **Deferred `NET03` items:** (1) listener refill can still evict in-flight closes under default budgets; (2) `close()` on `EPOLLERR` before the next poll may skip emitting RST. Both live in `net-core` and are tracked as follow-ups outside `LX15`.
-  - **Deferred nits:** `connect(AF_UNSPEC)` (dissolving UDP association), diagnostic log on `socket()` without a NIC, and `SIGPIPE` generation on `EPIPE`.
+  - **Deferred nits:** `connect(AF_UNSPEC)` (dissolving UDP association) and a diagnostic log on `socket()` without a NIC.
 
 ## LX16
 

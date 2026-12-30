@@ -22,6 +22,7 @@ use hv_abi::snap_ctrl::{SnapAck, SnapAckStatus, SNAP_LINEAGE_ID_LEN};
 use hv_abi::{
     ArenaRegion, BootInfo, BootInfoError, ProtFlags, UserRegs, INIT_CMDLINE_MAX, PAGE_SIZE,
 };
+use net_core::SOCK_STREAM;
 use snapfs_core::{
     boot_hold_id_seed_with_nonce, encode_g2p_revoke_slot, read_p2g_slot, BlockId, BlockIo,
     BlockIoError, CheckpointAck, CheckpointError, CheckpointStep, CreateAttrs, DirEntry,
@@ -112,14 +113,15 @@ use crate::scheduler::{
 use crate::signals::{
     deliver_pending_signal_with_xsave_and_hook, discard_ignored_signals, discard_timer_signals,
     has_signal_to_take, kill_with_outcome, rewind_to_syscall, send_signal_group,
-    send_signal_process_group, sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn_with_xsave,
-    take_waited_signal, tgkill_with_outcome, tkill_with_outcome, SigInfo, SigSet, SignalDelivery,
-    SignalSendOutcome, SignalTable, SigreturnError, SIGBUS, SIGCONT, SIGHUP, SIGSET_SIZE,
+    send_signal_process_group, send_signal_task, sys_rt_sigaction, sys_rt_sigprocmask,
+    sys_rt_sigreturn_with_xsave, take_waited_signal, tgkill_with_outcome, tkill_with_outcome,
+    SigInfo, SigSet, SignalDelivery, SignalSendOutcome, SignalTable, SigreturnError, SIGBUS,
+    SIGCONT, SIGHUP, SIGPIPE, SIGSET_SIZE,
 };
 use crate::socket_syscalls::{
     BoxedSocketStack, MsgHdr, SockAddrIn, SocketOpOutcome, SocketPollOps, SocketTable, MAX_MSG_IOV,
-    MAX_SOCKET_IO_BYTES, MSGHDR_SIZE, MSG_TRUNC, MSG_VALID_RECV_MASK, MSG_VALID_SEND_MASK,
-    SOCKADDR_IN_SIZE,
+    MAX_SOCKET_IO_BYTES, MSGHDR_SIZE, MSG_NOSIGNAL, MSG_TRUNC, MSG_VALID_RECV_MASK,
+    MSG_VALID_SEND_MASK, SOCKADDR_IN_SIZE,
 };
 use crate::syscall::{
     SyscallArgs, SyscallHandler, SyscallOutcome, SYS_ACCEPT, SYS_ACCEPT4, SYS_ACCESS, SYS_ALARM,
@@ -1832,6 +1834,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         }
                         if errno == Errno::EINTR {
                             interrupted = wait.map(|wait| (wait, sigmask));
+                        }
+                        if errno == Errno::EPIPE {
+                            let runtime = self.task_runtime.get(&tid);
+                            if let Some(nr) = runtime.and_then(|rt| rt.blocked_syscall) {
+                                self.signal_broken_pipe(&task, nr);
+                            }
                         }
                         // N1: If `resume_pending_syscall` re-parked `tid` inside `sched`
                         // before returning `EINTR`, re-enqueue it and let the next iteration
@@ -3669,6 +3677,40 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         );
     }
 
+    /// Sends `SIGPIPE` to `task`, whose call `nr` has failed with `EPIPE`, if it wrote to a pipe
+    /// or to a stream socket and did not ask for no signal.
+    fn signal_broken_pipe(&mut self, task: &Task, nr: u64) {
+        let flags = match nr {
+            SYS_WRITE | SYS_WRITEV => 0,
+            SYS_SENDTO => task.regs.r10 as u32,
+            SYS_SENDMSG => task.regs.rdx as u32,
+            _ => return,
+        };
+        let Some(rec) = self.procs.process(task.tid) else {
+            return;
+        };
+        let info = SigInfo::for_kill(SIGPIPE, task.tgid, rec.creds.uid);
+        let Some((fds, _)) = self.procs.fd_table(rec.fd_table) else {
+            return;
+        };
+        let fd = task.regs.rdi as i32;
+        let is_stream = match fds.get(fd).map(|ofd| ofd.kind) {
+            Ok(OfdKind::Pipe(_)) => true,
+            Ok(OfdKind::Socket(_)) => self
+                .sockets
+                .as_ref()
+                .is_some_and(|sockets| sockets.sock_type_for_fd(fds, fd) == Ok(SOCK_STREAM)),
+            _ => false,
+        };
+        if !is_stream || flags & MSG_NOSIGNAL != 0 {
+            return;
+        }
+        let (procs, signals) = (&mut self.procs, &mut self.signals);
+        if let Ok(sent) = send_signal_task(procs, signals, task.tid, SIGPIPE, info) {
+            self.wake_signaled(sent);
+        }
+    }
+
     /// Sends the signals and wakes the tasks that the last calls on terminals have caused.
     fn settle_terminals(&mut self) {
         if self.events.ptys.is_empty() {
@@ -4530,7 +4572,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             (raw_outcome, None)
         };
 
-        if let StepOutcome::Syscall { nr, .. } = result.0 {
+        if let StepOutcome::Syscall { nr, ret } = result.0 {
+            if ret == Errno::EPIPE.to_linux_ret() {
+                self.signal_broken_pipe(task, nr);
+            }
             if may_drop_a_file(nr) {
                 self.release_unused_files();
             } else {
@@ -22217,6 +22262,83 @@ mod tests {
             assert_eq!(self.call(job, SYS_SETPGID, [0; 4]), Ok(0));
             job
         }
+    }
+
+    #[test]
+    fn writing_to_a_closed_pipe_sends_a_signal() {
+        let mut c = Crowd::boot();
+        let pair = |c: &mut Crowd, pid, nr, args| {
+            assert_eq!(c.call(pid, nr, args), Ok(0));
+            let ends = c.load::<8>(pid);
+            [ends[0], ends[4]].map(u64::from)
+        };
+        let pipe = (SYS_PIPE, [TEST_SCRATCH_VA, 0, 0, 0]);
+        let sockets = |kind| (SYS_SOCKETPAIR, [1, kind as u64, 0, TEST_SCRATCH_VA]);
+        let sigpipe = u64::from(SIGPIPE);
+        let epipe = Err(Errno::EPIPE as i64);
+        let pid = c.fork(1);
+        c.handle(pid, &[SIGPIPE]);
+        for (nr, args) in [pipe, sockets(SOCK_STREAM)] {
+            let [reader, writer] = pair(&mut c, pid, nr, args);
+            assert_eq!(c.write(pid, writer, b"x"), Ok(1));
+            assert_eq!(c.call(pid, SYS_CLOSE, [reader, 0, 0, 0]), Ok(0));
+            assert!(c.handled(pid).is_empty());
+            assert_eq!(c.write(pid, writer, b"x"), epipe);
+            assert_eq!(c.handled(pid), [sigpipe]);
+            // Its message has a base and a length of 1.
+            let iov = [TEST_SCRATCH_VA, 1].map(u64::to_le_bytes).concat();
+            let iov = c.store(pid, &iov);
+            assert_eq!(c.call(pid, SYS_WRITEV, [writer, iov, 1, 0]), epipe);
+            assert_eq!(c.handled(pid), [sigpipe]);
+            if nr == SYS_SOCKETPAIR {
+                let mut args = [writer, TEST_SCRATCH_VA, 1, 0];
+                assert_eq!(c.call(pid, SYS_SENDTO, args), epipe);
+                assert_eq!(c.handled(pid), [sigpipe]);
+                args[3] = MSG_NOSIGNAL.into();
+                assert_eq!(c.call(pid, SYS_SENDTO, args), epipe);
+                let mut message = [0; MSGHDR_SIZE];
+                message[16..24].copy_from_slice(&TEST_SCRATCH_VA.to_le_bytes());
+                let message = c.store(pid, &message);
+                let args = [writer, message, MSG_NOSIGNAL.into(), 0];
+                assert_eq!(c.call(pid, SYS_SENDMSG, args), epipe);
+                assert!(c.handled(pid).is_empty());
+                let args = [writer, message, 0, 0];
+                assert_eq!(c.call(pid, SYS_SENDMSG, args), epipe);
+                assert_eq!(c.handled(pid), [sigpipe]);
+            }
+            assert_eq!(c.call(pid, SYS_CLOSE, [writer, 0, 0, 0]), Ok(0));
+        }
+
+        // Datagrams don't have it.
+        let (nr, args) = sockets(net_core::SOCK_DGRAM);
+        let [_, writer] = pair(&mut c, pid, nr, args);
+        assert_eq!(c.call(pid, SYS_SHUTDOWN, [writer, 1, 0, 0]), Ok(0));
+        assert_eq!(c.write(pid, writer, b"x"), epipe);
+        assert!(c.handled(pid).is_empty());
+
+        // The reader can also go while the writer waits for room.
+        let [reader, writer] = pair(&mut c, pid, pipe.0, pipe.1);
+        let child = c.fork(pid);
+        assert_eq!(c.call(child, SYS_CLOSE, [reader, 0, 0, 0]), Ok(0));
+        let args = [writer, TEST_SCRATCH_VA, 4096, 0];
+        let is_full = (0..64).any(|_| {
+            c.start(child, SYS_WRITE, args);
+            c.finish(child).is_none()
+        });
+        assert!(is_full);
+        assert_eq!(c.call(pid, SYS_CLOSE, [reader, 0, 0, 0]), Ok(0));
+        assert_eq!(c.finish(child), Some(epipe));
+        assert_eq!(c.handled(child), [sigpipe]);
+
+        // It ends a program that isn't prepared for it, but not init.
+        let pid = c.fork(1);
+        for (pid, result) in [(1, Some(epipe)), (pid, None)] {
+            let [reader, writer] = pair(&mut c, pid, pipe.0, pipe.1);
+            assert_eq!(c.call(pid, SYS_CLOSE, [reader, 0, 0, 0]), Ok(0));
+            c.start(pid, SYS_WRITE, [writer, TEST_SCRATCH_VA, 1, 0]);
+            assert_eq!(c.finish(pid), result);
+        }
+        assert_eq!(c.wait(1), Some((pid, SIGPIPE)));
     }
 
     #[test]
