@@ -71,10 +71,10 @@ pub use execve::{
     PT_INTERP, PT_LOAD, PT_NULL, PT_PHDR, PT_TLS, USER_STACK_TOP,
 };
 pub use fd_table::{
-    FDTable, FdFlags, ObjectId, OfdId, OfdKind, OpenFileDesc, OpenFlags, DEFAULT_MAX_FDS,
-    FD_CLOEXEC, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, O_ACCMODE, O_APPEND,
-    O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC,
-    O_WRONLY,
+    FDTable, FdFlags, ObjectId, OfdId, OfdKind, OffsetGuard, OpenFileDesc, OpenFlags,
+    DEFAULT_MAX_FDS, FD_CLOEXEC, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL,
+    O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_RDONLY,
+    O_RDWR, O_TRUNC, O_WRONLY,
 };
 pub use file_mmap::{
     compute_fault_around_window, mmap_file, munmap_file, resolve_file_page_fault, FileCacheKey,

@@ -425,7 +425,7 @@ fn tcp_nonblocking_connect_epoll_data_and_shutdown_end_to_end() {
     assert!(s_fds
         .get(acc_fd)
         .unwrap()
-        .flags
+        .flags()
         .contains(OpenFlags::NONBLOCK));
 
     // Verify getsockname / getpeername.
@@ -827,7 +827,7 @@ fn blocking_accept_and_recv_wakeup_and_dup_fork_cloexec_refcounting() {
     assert!(s_fds
         .get(acc_fd)
         .unwrap()
-        .flags
+        .flags()
         .contains(OpenFlags::NONBLOCK));
     assert_eq!(server.refcount(obj_id), Some(1));
 

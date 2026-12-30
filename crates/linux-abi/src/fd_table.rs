@@ -1,6 +1,8 @@
 //! Per-process file descriptor table, refcounted open file descriptions, `dup*`, `fcntl`, and `close`.
 
+use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::fmt;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
@@ -385,43 +387,111 @@ pub enum OfdKind {
     Custom(ObjectId),
 }
 
+/// The part of an open file description that can change after `open`.
+#[derive(Debug, PartialEq, Eq)]
+struct OfdState {
+    flags: Cell<OpenFlags>,
+    offset: Cell<u64>,
+    /// Set while an [`OffsetGuard`] exists.
+    offset_held: Cell<bool>,
+}
+
+/// Exclusive use of an open file description's offset, like `f_pos_lock` in Linux.
+///
+/// A call that moves the offset holds this from reading the offset until storing the new one, also
+/// across preemption points, so two calls never transfer the same range. Dropping it gives the
+/// offset back.
+#[derive(Debug)]
+pub struct OffsetGuard {
+    state: Rc<OfdState>,
+}
+
+impl OffsetGuard {
+    /// Returns the byte offset.
+    pub fn get(&self) -> u64 {
+        self.state.offset.get()
+    }
+
+    /// Sets the byte offset.
+    pub fn set(&mut self, offset: u64) {
+        self.state.offset.set(offset);
+    }
+}
+
+impl Drop for OffsetGuard {
+    fn drop(&mut self) {
+        self.state.offset_held.set(false);
+    }
+}
+
 /// Open file description shared across duplicated file descriptors.
 ///
 /// File status flags (`O_APPEND`, `O_NONBLOCK`) and the seek offset live here so changes made
 /// through one descriptor are immediately visible through any descriptor sharing the description.
 /// Per-descriptor flags (`FD_CLOEXEC`) are stored separately on each slot in [`FDTable`].
+///
+/// A clone is the same description, not a new one: both see each other's changes to the offset
+/// and flags. This is how the [`FDTable`] copies of a parent and child process share it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenFileDesc<H = OfdKind> {
     /// Backing object handle.
     pub kind: H,
-    /// Access mode and file status flags (`O_CLOEXEC` and creation flags are stripped by [`Self::new`]).
-    pub flags: OpenFlags,
-    /// Shared byte offset for seekable files.
-    pub offset: u64,
-    /// Lazily assigned unique owner ID for OFD-scoped advisory locks (`flock` / `F_OFD_*`).
+    state: Rc<OfdState>,
+    /// Unique owner ID for OFD-scoped advisory locks (`flock` / `F_OFD_*`), or `0` if not yet
+    /// assigned. Must be assigned before a `fork`, because clones do not share later changes.
     pub lock_id: u64,
 }
 
 impl<H> OpenFileDesc<H> {
     /// Creates a new [`OpenFileDesc`] at offset `0`, retaining access mode and status flags
     /// ([`OpenFlags::for_ofd`]).
-    pub const fn new(kind: H, flags: OpenFlags) -> Self {
+    pub fn new(kind: H, flags: OpenFlags) -> Self {
+        Self::with_offset(kind, flags, 0)
+    }
+
+    /// Creates a new [`OpenFileDesc`] with an explicit initial byte offset.
+    pub fn with_offset(kind: H, flags: OpenFlags, offset: u64) -> Self {
         Self {
             kind,
-            flags: flags.for_ofd(),
-            offset: 0,
+            state: Rc::new(OfdState {
+                flags: Cell::new(flags.for_ofd()),
+                offset: Cell::new(offset),
+                offset_held: Cell::new(false),
+            }),
             lock_id: 0,
         }
     }
 
-    /// Creates a new [`OpenFileDesc`] with an explicit initial byte offset.
-    pub const fn with_offset(kind: H, flags: OpenFlags, offset: u64) -> Self {
-        Self {
-            kind,
-            flags: flags.for_ofd(),
-            offset,
-            lock_id: 0,
+    /// Returns the access mode and file status flags (`O_CLOEXEC` and creation flags are stripped
+    /// by [`Self::new`]).
+    pub fn flags(&self) -> OpenFlags {
+        self.state.flags.get()
+    }
+
+    /// Replaces the file status flags, keeping the access mode ([`OpenFlags::with_status_flags`]).
+    pub fn set_status_flags(&mut self, flags: OpenFlags) {
+        self.state.flags.set(self.flags().with_status_flags(flags));
+    }
+
+    /// Returns the byte offset for seekable files. Use [`Self::hold_offset`] to change it.
+    pub fn offset(&self) -> u64 {
+        self.state.offset.get()
+    }
+
+    /// Takes the offset for a call that moves it.
+    ///
+    /// Returns [`Errno::EAGAIN`] while another call holds it. That call is then waiting at one of
+    /// its preemption points, further down the same stack, so waiting here would never end. The
+    /// code that runs at the preemption point must repeat its call after that one has returned, and
+    /// must not pass this error on to user space. The agent kernel runs no other call at its
+    /// preemption points, so it never gets this error.
+    pub fn hold_offset(&self) -> Result<OffsetGuard, Errno> {
+        if self.state.offset_held.replace(true) {
+            return Err(Errno::EAGAIN);
         }
+        Ok(OffsetGuard {
+            state: Rc::clone(&self.state),
+        })
     }
 }
 
@@ -440,8 +510,12 @@ struct OfdEntry<H> {
 /// Per-process file descriptor table mapping non-negative descriptor numbers (`0..max_fds`)
 /// to refcounted [`OpenFileDesc`] entries.
 ///
-/// Uses an internal slot vector and OFD slab with explicit reference counts (no `Rc`/`RefCell`)
-/// so all operations run sequentially under `&self` / `&mut self` per design §4.2.
+/// Uses an internal slot vector and OFD slab with explicit reference counts so all operations run
+/// sequentially under `&self` / `&mut self` per design §4.2.
+///
+/// `fork` clones the table. The copy has its own descriptors, `FD_CLOEXEC` flags and reference
+/// counts, but its entries are the same open file descriptions, so the offset and status flags of
+/// a file opened before the `fork` stay shared by both processes (see [`OpenFileDesc`]).
 #[derive(Clone, Debug)]
 pub struct FDTable<H = OfdKind> {
     max_fds: usize,
@@ -696,12 +770,11 @@ impl<H> FDTable<H> {
             }
             F_GETFL => {
                 let ofd = self.get(fd)?;
-                Ok(u64::from(ofd.flags.bits()))
+                Ok(u64::from(ofd.flags().bits()))
             }
             F_SETFL => {
                 let new_status = OpenFlags::from_bits_truncate(arg as u32);
-                let ofd = self.get_mut(fd)?;
-                ofd.flags = ofd.flags.with_status_flags(new_status);
+                self.get_mut(fd)?.set_status_flags(new_status);
                 Ok(0)
             }
             _ => Err(Errno::EINVAL),
@@ -1031,7 +1104,7 @@ mod tests {
             .unwrap();
         assert_eq!((f0, f1, f2, f3), (0, 1, 2, 3));
         assert_eq!(table.len(), 4);
-        assert_eq!(table.get(f3).unwrap().flags, OpenFlags::RDWR);
+        assert_eq!(table.get(f3).unwrap().flags(), OpenFlags::RDWR);
         assert_eq!(table.get_fd_flags(f3).unwrap(), FdFlags::CLOEXEC);
 
         // Table full -> EMFILE and existing entries untouched.
@@ -1132,8 +1205,8 @@ mod tests {
         assert_eq!(table.get_fd_flags(fd1).unwrap(), FdFlags::EMPTY);
 
         // Offset and status flags live on the shared OFD.
-        table.get_mut(fd0).unwrap().offset = 4096;
-        assert_eq!(table.get(fd1).unwrap().offset, 4096);
+        table.get(fd0).unwrap().hold_offset().unwrap().set(4096);
+        assert_eq!(table.get(fd1).unwrap().offset(), 4096);
         table
             .fcntl(fd1, F_SETFL, u64::from(O_APPEND | O_NONBLOCK))
             .unwrap();
@@ -1141,6 +1214,64 @@ mod tests {
             table.fcntl(fd0, F_GETFL, 0).unwrap(),
             u64::from(O_RDWR | O_APPEND | O_NONBLOCK)
         );
+    }
+
+    #[test]
+    fn cloned_table_shares_offset_and_status_flags_but_not_descriptors() {
+        let ofd = |id, flags| OpenFileDesc::new(OfdKind::Custom(ObjectId::new(id)), flags);
+        let mut parent: FDTable = FDTable::new(8);
+        let fd = parent
+            .alloc(ofd(1, OpenFlags::RDWR), FdFlags::EMPTY)
+            .unwrap();
+        let set_offset = |table: &FDTable, fd, offset| {
+            table.get(fd).unwrap().hold_offset().unwrap().set(offset);
+        };
+        set_offset(&parent, fd, 10);
+        let mut child = parent.clone();
+
+        // Both directions, including through a duplicate made after the fork.
+        set_offset(&child, fd, 20);
+        assert_eq!(parent.get(fd).unwrap().offset(), 20);
+        let dup = parent.dup(fd).unwrap();
+        set_offset(&parent, dup, 30);
+        assert_eq!(child.get(fd).unwrap().offset(), 30);
+        child.fcntl(fd, F_SETFL, u64::from(O_APPEND)).unwrap();
+        assert_eq!(
+            parent.fcntl(fd, F_GETFL, 0).unwrap(),
+            u64::from(O_RDWR | O_APPEND)
+        );
+
+        // Only one call at a time can use the offset, whichever table it comes from.
+        let held = parent.get(fd).unwrap().hold_offset().unwrap();
+        assert_eq!(
+            child.get(fd).unwrap().hold_offset().unwrap_err(),
+            Errno::EAGAIN
+        );
+        drop(held);
+        assert_eq!(child.get(fd).unwrap().hold_offset().unwrap().get(), 30);
+
+        // Descriptors, `FD_CLOEXEC`, reference counts and later opens stay separate.
+        assert!(!child.is_open(dup));
+        assert_eq!(parent.ofd_refcount(fd).unwrap(), 2);
+        assert_eq!(child.ofd_refcount(fd).unwrap(), 1);
+        child.set_fd_flags(fd, FdFlags::CLOEXEC).unwrap();
+        assert_eq!(parent.get_fd_flags(fd).unwrap(), FdFlags::EMPTY);
+        let new = child
+            .alloc(ofd(2, OpenFlags::RDWR), FdFlags::EMPTY)
+            .unwrap();
+        assert_eq!(new, dup);
+        set_offset(&child, new, 99);
+        assert_eq!(parent.get(dup).unwrap().offset(), 30);
+
+        // Each table reports its own last close, and the state lives until the final one.
+        let closed = child.close(fd).unwrap().unwrap();
+        let state = Rc::downgrade(&closed.state);
+        drop(closed);
+        assert_eq!(parent.get(fd).unwrap().offset(), 30);
+        assert_eq!(parent.close(fd).unwrap(), None);
+        assert_eq!(state.strong_count(), 1);
+        drop(parent.close(dup).unwrap().unwrap());
+        assert_eq!(state.strong_count(), 0);
     }
 
     #[test]
@@ -1407,7 +1538,7 @@ mod tests {
                 FdFlags::CLOEXEC,
             )
             .unwrap();
-        assert_eq!(table.get(f).unwrap().offset, 512);
+        assert_eq!(table.get(f).unwrap().offset(), 512);
         assert_eq!(table.get(f).unwrap().kind, CustomHandle::File { inode: 7 });
         assert_eq!(
             table.get(p).unwrap().kind,
@@ -1417,7 +1548,7 @@ mod tests {
             }
         );
         assert_eq!(
-            table.close(p).unwrap().unwrap().flags,
+            table.close(p).unwrap().unwrap().flags(),
             OpenFlags::WRONLY | OpenFlags::NONBLOCK
         );
     }

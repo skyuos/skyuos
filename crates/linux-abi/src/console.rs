@@ -282,10 +282,10 @@ pub fn init_stdio_fds(fd_table: &mut FDTable) -> Result<(), Errno> {
 /// `O_NONBLOCK` is set on its open file description.
 fn validate_stdio_writable(fd_table: &FDTable, fd: i32) -> Result<bool, Errno> {
     let ofd = fd_table.get(fd)?;
-    if !matches!(ofd.kind, OfdKind::Stdout | OfdKind::Stderr) || !ofd.flags.is_writable() {
+    if !matches!(ofd.kind, OfdKind::Stdout | OfdKind::Stderr) || !ofd.flags().is_writable() {
         return Err(Errno::EBADF);
     }
-    Ok(ofd.flags.contains(OpenFlags::NONBLOCK))
+    Ok(ofd.flags().contains(OpenFlags::NONBLOCK))
 }
 
 /// Handles `read(fd, buf_va, len)` for the console stdin stream (always EOF).
@@ -295,7 +295,7 @@ fn validate_stdio_writable(fd_table: &FDTable, fd: i32) -> Result<bool, Errno> {
 /// Otherwise returns `Ok(0)` (EOF).
 pub fn sys_read_stdin(fd_table: &FDTable, fd: i32, buf_va: u64, len: usize) -> Result<u64, Errno> {
     let ofd = fd_table.get(fd)?;
-    if !matches!(ofd.kind, OfdKind::Stdin) || !ofd.flags.is_readable() {
+    if !matches!(ofd.kind, OfdKind::Stdin) || !ofd.flags().is_readable() {
         return Err(Errno::EBADF);
     }
     validate_user_range(buf_va, len)?;
@@ -819,21 +819,21 @@ mod tests {
 
         let f0 = fds.get(STDIN_FD).unwrap();
         assert_eq!(f0.kind, OfdKind::Stdin);
-        assert_eq!(f0.flags, OpenFlags::RDONLY);
-        assert!(f0.flags.is_readable());
-        assert!(!f0.flags.is_writable());
+        assert_eq!(f0.flags(), OpenFlags::RDONLY);
+        assert!(f0.flags().is_readable());
+        assert!(!f0.flags().is_writable());
 
         let f1 = fds.get(STDOUT_FD).unwrap();
         assert_eq!(f1.kind, OfdKind::Stdout);
-        assert_eq!(f1.flags, OpenFlags::WRONLY);
-        assert!(!f1.flags.is_readable());
-        assert!(f1.flags.is_writable());
+        assert_eq!(f1.flags(), OpenFlags::WRONLY);
+        assert!(!f1.flags().is_readable());
+        assert!(f1.flags().is_writable());
 
         let f2 = fds.get(STDERR_FD).unwrap();
         assert_eq!(f2.kind, OfdKind::Stderr);
-        assert_eq!(f2.flags, OpenFlags::WRONLY);
-        assert!(!f2.flags.is_readable());
-        assert!(f2.flags.is_writable());
+        assert_eq!(f2.flags(), OpenFlags::WRONLY);
+        assert!(!f2.flags().is_readable());
+        assert!(f2.flags().is_writable());
 
         assert_eq!(fds.get_fd_flags(STDIN_FD).unwrap(), FdFlags::EMPTY);
         assert_eq!(fds.get_fd_flags(STDOUT_FD).unwrap(), FdFlags::EMPTY);

@@ -2427,7 +2427,7 @@ impl PseudoFs {
         E: EntropySource,
         P: FnMut(&mut F, EventMask) -> Result<(), Errno>,
     {
-        let (node, flags, offset) = {
+        let (node, flags) = {
             let desc = match fds.get(fd) {
                 Ok(d) => d,
                 Err(_) => return Ok(None),
@@ -2435,7 +2435,7 @@ impl PseudoFs {
             let Some(node) = self.node_for_ofd(desc) else {
                 return Ok(None);
             };
-            (node, desc.flags, desc.offset)
+            (node, desc.flags())
         };
         if !flags.is_readable() {
             return Err(Errno::EBADF);
@@ -2483,12 +2483,12 @@ impl PseudoFs {
             }
             _ => {
                 validate_user_range(user_buf, len)?;
+                let mut offset = fds.get(fd)?.hold_offset()?;
                 let rendered = render_proc_node(node, snap)?;
-                let slice = slice_at_offset(&rendered, offset, len);
+                let slice = slice_at_offset(&rendered, offset.get(), len);
                 copy_to_user_chunked(frame, asid, user_buf, slice, on_preempt_point)?;
                 let n = slice.len() as u64;
-                let desc = fds.get_mut(fd)?;
-                desc.offset = desc.offset.saturating_add(n);
+                offset.set(offset.get().saturating_add(n));
                 EntropyIoOutcome::Copied(n)
             }
         };
@@ -2511,7 +2511,7 @@ impl PseudoFs {
             let Some(node) = self.node_for_ofd(desc) else {
                 return Ok(None);
             };
-            (node, desc.flags)
+            (node, desc.flags())
         };
         if !flags.is_writable() {
             return Err(Errno::EBADF);
@@ -2553,7 +2553,7 @@ impl PseudoFs {
             let Some(node) = self.node_for_ofd(desc) else {
                 return Ok(None);
             };
-            (node, desc.flags)
+            (node, desc.flags())
         };
         if offset < 0 {
             return Err(Errno::EINVAL);
@@ -2602,7 +2602,7 @@ impl PseudoFs {
         whence: i32,
         snap: &ProcSnapshot<'_>,
     ) -> Result<Option<u64>, Errno> {
-        let (node, cur) = {
+        let (node, position) = {
             let desc = match fds.get(fd) {
                 Ok(d) => d,
                 Err(_) => return Ok(None),
@@ -2610,7 +2610,7 @@ impl PseudoFs {
             let Some(node) = self.node_for_ofd(desc) else {
                 return Ok(None);
             };
-            (node, desc.offset)
+            (node, desc.hold_offset())
         };
         if node.is_chr() {
             return match whence {
@@ -2618,6 +2618,7 @@ impl PseudoFs {
                 _ => Err(Errno::EINVAL),
             };
         }
+        let mut position = position?;
         let new_off = match whence {
             SEEK_SET => {
                 if offset < 0 {
@@ -2626,7 +2627,7 @@ impl PseudoFs {
                 offset as u64
             }
             SEEK_CUR => {
-                let next = (cur as i128) + (offset as i128);
+                let next = i128::from(position.get()) + i128::from(offset);
                 if next < 0 {
                     return Err(Errno::EINVAL);
                 }
@@ -2646,7 +2647,7 @@ impl PseudoFs {
             }
             _ => return Err(Errno::EINVAL),
         };
-        fds.get_mut(fd)?.offset = new_off;
+        position.set(new_off);
         Ok(Some(new_off))
     }
 
@@ -2763,7 +2764,7 @@ impl PseudoFs {
         buf_len: usize,
         _snap: &ProcSnapshot<'_>,
     ) -> Result<Option<u64>, Errno> {
-        let (node, start_idx) = {
+        let (node, position) = {
             let desc = match fds.get(fd) {
                 Ok(d) => d,
                 Err(_) => return Ok(None),
@@ -2771,12 +2772,14 @@ impl PseudoFs {
             let Some(node) = self.node_for_ofd(desc) else {
                 return Ok(None);
             };
-            (node, desc.offset as usize)
+            (node, desc.hold_offset())
         };
         if !node.is_dir() {
             return Err(Errno::ENOTDIR);
         }
         validate_user_range(buf_va, buf_len)?;
+        let mut position = position?;
+        let start_idx = position.get() as usize;
         let entries = pseudo_dir_entries(node, Some(fds))?;
         if start_idx >= entries.len() {
             return Ok(Some(0));
@@ -2811,7 +2814,7 @@ impl PseudoFs {
         if written > 0 {
             copy_to_user_chunked(frame, asid, buf_va, &out[..written], |_, _| Ok(()))?;
         }
-        fds.get_mut(fd)?.offset = next_idx as u64;
+        position.set(next_idx as u64);
         Ok(Some(written as u64))
     }
 }
@@ -4053,6 +4056,29 @@ mod tests {
             .copy_from_user(asid, va, &mut part)
             .unwrap();
         assert_eq!(&part, b"/bin/");
+
+        // While a call through a cloned table (`fork`) holds the offset, others are refused.
+        let dir_fd = pseudo
+            .try_open_path(&mut fds, b"/proc", crate::fd_table::O_RDONLY, &snap)
+            .unwrap()
+            .unwrap();
+        let forked = fds.clone();
+        let held = [cmd_fd, dir_fd].map(|fd| forked.get(fd).unwrap().hold_offset().unwrap());
+        assert_eq!(
+            pseudo.try_read_fd(&mut frame, asid, &mut fds, cmd_fd, va, 64, &snap, &mut rng),
+            Err(Errno::EAGAIN)
+        );
+        assert_eq!(
+            pseudo.try_lseek_fd(&mut fds, cmd_fd, 0, SEEK_SET, &snap),
+            Err(Errno::EAGAIN)
+        );
+        assert_eq!(
+            pseudo.try_getdents64_fd(&mut frame, asid, &mut fds, dir_fd, va, 512, &snap),
+            Err(Errno::EAGAIN)
+        );
+        drop(held);
+        assert_eq!(forked.get(cmd_fd).unwrap().offset(), 5);
+        assert_eq!(pseudo.try_close_fd(&mut fds, dir_fd), Ok(Some(0)));
 
         assert_eq!(
             pseudo.try_read_fd(&mut frame, asid, &mut fds, cmd_fd, va, 64, &snap, &mut rng),

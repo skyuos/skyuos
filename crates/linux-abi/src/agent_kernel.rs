@@ -5754,7 +5754,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             .ok_or(Errno::EBADF)?
                             .0
                             .get(fd)?
-                            .flags
+                            .flags()
                             .is_readable();
                         if !readable {
                             return Err(Errno::EBADF);
@@ -5773,7 +5773,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                                     .ok_or(Errno::EBADF)?
                                     .0
                                     .get(fd)?
-                                    .offset;
+                                    .offset();
                                 let avail = usize::try_from(file_size.saturating_sub(off))
                                     .unwrap_or(usize::MAX);
                                 if avail == 0 {
@@ -6046,8 +6046,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         let (is_append, can_write) = {
                             let ofd = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
                             (
-                                ofd.flags.contains(crate::fd_table::OpenFlags::APPEND),
-                                ofd.flags.is_writable(),
+                                ofd.flags().contains(crate::fd_table::OpenFlags::APPEND),
+                                ofd.flags().is_writable(),
                             )
                         };
                         if !can_write {
@@ -6667,7 +6667,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     let OfdKind::File(h) = ofd.kind else {
                         return Err(Errno::ESPIPE);
                     };
-                    (h, ofd.flags.is_readable())
+                    (h, ofd.flags().is_readable())
                 };
                 if !readable {
                     return Err(Errno::EBADF);
@@ -6739,7 +6739,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     if !matches!(ofd.kind, OfdKind::File(_)) {
                         return Err(Errno::ESPIPE);
                     }
-                    ofd.flags.is_writable()
+                    ofd.flags().is_writable()
                 };
                 if !can_write {
                     return Err(Errno::EBADF);
@@ -7595,9 +7595,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             }
                             (
                                 h,
-                                ofd.offset,
-                                ofd.flags.is_readable(),
-                                ofd.flags.is_writable(),
+                                ofd.offset(),
+                                ofd.flags().is_readable(),
+                                ofd.flags().is_writable(),
                                 ofd.lock_id,
                             )
                         };

@@ -590,7 +590,7 @@ fn validate_file_readable(fds: &FDTable, fd: i32) -> Result<ObjHandle, Errno> {
     let ofd = fds.get(fd)?;
     match ofd.kind {
         OfdKind::File(handle) => {
-            if !ofd.flags.is_readable() {
+            if !ofd.flags().is_readable() {
                 return Err(Errno::EBADF);
             }
             Ok(handle)
@@ -604,10 +604,10 @@ fn validate_file_writable(fds: &FDTable, fd: i32) -> Result<(ObjHandle, bool), E
     let ofd = fds.get(fd)?;
     match ofd.kind {
         OfdKind::File(handle) => {
-            if !ofd.flags.is_writable() {
+            if !ofd.flags().is_writable() {
                 return Err(Errno::EBADF);
             }
-            Ok((handle, ofd.flags.contains(OpenFlags::APPEND)))
+            Ok((handle, ofd.flags().contains(OpenFlags::APPEND)))
         }
         OfdKind::Dir(_) => Err(Errno::EISDIR),
         _ => Err(Errno::EBADF),
@@ -998,7 +998,8 @@ where
     P: FnMut(&mut F, EventMask) -> Result<(), Errno>,
 {
     let handle = validate_file_readable(fds, fd)?;
-    let start_off = fds.get(fd)?.offset;
+    let mut offset = fds.get(fd)?.hold_offset()?;
+    let start_off = offset.get();
     let n = read_range_into_user(
         frame,
         task,
@@ -1009,11 +1010,7 @@ where
         len,
         &mut on_preempt_point,
     )?;
-    if n > 0 {
-        if let Ok(ofd) = fds.get_mut(fd) {
-            ofd.offset = start_off.saturating_add(n);
-        }
-    }
+    offset.set(start_off.saturating_add(n));
     Ok(n)
 }
 
@@ -1102,7 +1099,7 @@ where
 /// Atomically samples EOF and appends `staged` in a single non-preemptible step.
 fn commit_atomic_append<S: FsOps>(
     fs: &mut S,
-    fds: &mut FDTable,
+    fds: &FDTable,
     fd: i32,
     handle: ObjHandle,
     staged: &[u8],
@@ -1111,14 +1108,13 @@ fn commit_atomic_append<S: FsOps>(
     if staged.is_empty() {
         return Ok(0);
     }
+    let mut offset = fds.get(fd)?.hold_offset()?;
     let start_off = fs.getattr(handle).map_err(Errno::from)?.size;
     let written = fs
         .write(handle, start_off, staged, now_ns)
         .map_err(Errno::from)?;
     if written > 0 {
-        if let Ok(ofd) = fds.get_mut(fd) {
-            ofd.offset = start_off.saturating_add(written as u64);
-        }
+        offset.set(start_off.saturating_add(written as u64));
     }
     Ok(written as u64)
 }
@@ -1163,7 +1159,8 @@ where
         )?;
         return commit_atomic_append(fs, fds, fd, handle, &staged, frame.wall_clock_ns());
     }
-    let start_off = fds.get(fd)?.offset;
+    let mut offset = fds.get(fd)?.hold_offset()?;
+    let start_off = offset.get();
     let now_ns = frame.wall_clock_ns();
     let written = write_range_from_user(
         frame,
@@ -1176,11 +1173,7 @@ where
         now_ns,
         &mut on_preempt_point,
     )?;
-    if written > 0 {
-        if let Ok(ofd) = fds.get_mut(fd) {
-            ofd.offset = start_off.saturating_add(written);
-        }
-    }
+    offset.set(start_off.saturating_add(written));
     Ok(written)
 }
 
@@ -1371,7 +1364,8 @@ where
         return Ok(0);
     }
 
-    let start_off = fds.get(fd)?.offset;
+    let mut offset = fds.get(fd)?.hold_offset()?;
+    let start_off = offset.get();
     let mut total_read = 0u64;
     for iov in iovs {
         if iov.iov_len == 0 {
@@ -1419,11 +1413,7 @@ where
         }
     }
 
-    if total_read > 0 {
-        if let Ok(ofd) = fds.get_mut(fd) {
-            ofd.offset = start_off.saturating_add(total_read);
-        }
-    }
+    offset.set(start_off.saturating_add(total_read));
     Ok(total_read)
 }
 
@@ -1506,7 +1496,8 @@ where
         return commit_atomic_append(fs, fds, fd, handle, &staged, frame.wall_clock_ns());
     }
 
-    let start_off = fds.get(fd)?.offset;
+    let mut offset = fds.get(fd)?.hold_offset()?;
+    let start_off = offset.get();
     let now_ns = frame.wall_clock_ns();
     let mut total_written = 0u64;
     for iov in iovs {
@@ -1556,11 +1547,7 @@ where
         }
     }
 
-    if total_written > 0 {
-        if let Ok(ofd) = fds.get_mut(fd) {
-            ofd.offset = start_off.saturating_add(total_written);
-        }
-    }
+    offset.set(start_off.saturating_add(total_written));
     Ok(total_written)
 }
 
@@ -1580,7 +1567,8 @@ pub fn sys_lseek<S: FsOps>(
         OfdKind::Dir(h) => (h, true),
         _ => return Err(Errno::ESPIPE),
     };
-    let cur = ofd.offset;
+    let mut position = ofd.hold_offset()?;
+    let cur = position.get();
 
     let new_off: i128 = match whence {
         SEEK_SET => i128::from(offset),
@@ -1600,7 +1588,7 @@ pub fn sys_lseek<S: FsOps>(
     }
 
     let next = new_off as u64;
-    fds.get_mut(fd)?.offset = next;
+    position.set(next);
     Ok(next)
 }
 
@@ -1697,7 +1685,8 @@ pub fn sys_getdents64<F: VerifiedFrame, S: FsOps>(
         _ => return Err(Errno::ENOTDIR),
     };
     let ofd_id = fds.ofd_id(fd)?;
-    let start_off = ofd.offset;
+    let mut offset = ofd.hold_offset()?;
+    let start_off = offset.get();
     validate_user_range(buf_va, count)?;
 
     let mut out = Vec::new();
@@ -1794,9 +1783,7 @@ pub fn sys_getdents64<F: VerifiedFrame, S: FsOps>(
     }
 
     copy_to_user_chunked(frame, task.asid(), buf_va, &out, |_, _| Ok(()))?;
-    if let Ok(ofd) = fds.get_mut(fd) {
-        ofd.offset = next_off;
-    }
+    offset.set(next_off);
     Ok(out.len() as u64)
 }
 
@@ -2063,7 +2050,7 @@ pub fn sys_ftruncate<F: VerifiedFrame, S: FsOps>(
     let ofd = fds.get(fd)?;
     let handle = match ofd.kind {
         OfdKind::File(h) => {
-            if !ofd.flags.is_writable() {
+            if !ofd.flags().is_writable() {
                 return Err(Errno::EINVAL);
             }
             h
@@ -2120,6 +2107,7 @@ pub fn sys_close_file(
 mod tests {
     extern crate std;
     use std::cell::Cell;
+    use std::format;
     use std::rc::Rc;
     use std::vec;
     use std::vec::Vec;
@@ -2131,7 +2119,7 @@ mod tests {
 
     use super::*;
     use crate::console::init_stdio_fds;
-    use crate::fd_table::{O_ACCMODE, O_APPEND, O_RDONLY, O_RDWR, O_WRONLY};
+    use crate::fd_table::{F_SETFL, O_ACCMODE, O_APPEND, O_RDONLY, O_RDWR, O_WRONLY};
     use crate::task::TaskId;
 
     const TEST_LOG_KEY: [u8; 32] = [0x5Au8; 32];
@@ -2422,7 +2410,7 @@ mod tests {
         .unwrap() as i32;
         assert_eq!(fd, 3);
         assert!(h.fds.get_fd_flags(fd).unwrap().is_cloexec());
-        assert_eq!(h.fds.get(fd).unwrap().flags, OpenFlags::RDWR);
+        assert_eq!(h.fds.get(fd).unwrap().flags(), OpenFlags::RDWR);
 
         // Check umask (default 0o022 -> 0o644).
         let OfdKind::File(handle) = h.fds.get(fd).unwrap().kind else {
@@ -2657,7 +2645,7 @@ mod tests {
             .unwrap(),
             10
         );
-        assert_eq!(h.fds.get(fd).unwrap().offset, 10);
+        assert_eq!(h.fds.get(fd).unwrap().offset(), 10);
 
         // pwrite64 at offset 2 does NOT advance cursor.
         h.put_bytes(data_va, b"ABCD");
@@ -2665,7 +2653,7 @@ mod tests {
             sys_pwrite64(&mut h.frame, &h.task, &h.fds, &mut h.fs, fd, data_va, 4, 2).unwrap(),
             4
         );
-        assert_eq!(h.fds.get(fd).unwrap().offset, 10);
+        assert_eq!(h.fds.get(fd).unwrap().offset(), 10);
 
         // pread64 at offset 0 does NOT advance cursor.
         assert_eq!(
@@ -2673,7 +2661,7 @@ mod tests {
             10
         );
         assert_eq!(h.get_bytes(out_va, 10), b"01ABCD6789");
-        assert_eq!(h.fds.get(fd).unwrap().offset, 10);
+        assert_eq!(h.fds.get(fd).unwrap().offset(), 10);
 
         // Negative offsets -> EINVAL.
         assert_eq!(
@@ -2716,7 +2704,7 @@ mod tests {
             .unwrap(),
             3
         );
-        assert_eq!(h.fds.get(fd_app).unwrap().offset, 13);
+        assert_eq!(h.fds.get(fd_app).unwrap().offset(), 13);
         assert_eq!(
             sys_pread64(
                 &mut h.frame,
@@ -2896,7 +2884,7 @@ mod tests {
             sys_writev_file(&mut h.frame, &h.task, &mut h.fds, &mut h.fs, fd, iov_va, 2).unwrap(),
             4
         );
-        assert_eq!(h.fds.get(fd).unwrap().offset, 14);
+        assert_eq!(h.fds.get(fd).unwrap().offset(), 14);
 
         // readv round-trip + partial fault after first iovec.
         assert_eq!(
@@ -2946,7 +2934,7 @@ mod tests {
             sys_readv_file(&mut h.frame, &h.task, &mut h.fds, &mut h.fs, fd, iov_va, 2).unwrap(),
             5
         );
-        assert_eq!(h.fds.get(fd).unwrap().offset, 5);
+        assert_eq!(h.fds.get(fd).unwrap().offset(), 5);
     }
 
     #[test]
@@ -3144,7 +3132,7 @@ mod tests {
             ),
             Err(Errno::EFAULT)
         );
-        assert_eq!(h.fds.get(dirfd).unwrap().offset, 0);
+        assert_eq!(h.fds.get(dirfd).unwrap().offset(), 0);
 
         // Paginate with tiny 48-byte buffer (at most 1-2 entries per call).
         let mut all = Vec::new();
@@ -3726,7 +3714,7 @@ mod tests {
         );
         assert_eq!(&actual[..payload2.len()], payload2);
         assert_eq!(&actual[payload2.len()..], &payload1[..]);
-        assert_eq!(h.fds.get(fd1).unwrap().offset, actual.len() as u64);
+        assert_eq!(h.fds.get(fd1).unwrap().offset(), actual.len() as u64);
 
         // 2. O_APPEND writev: another O_APPEND writer runs at the preemption point between iovecs.
         let put = |frame: &mut MockFrame, va: u64, bytes: &[u8]| {
@@ -3853,5 +3841,212 @@ mod tests {
             4
         );
         assert_eq!(&partial_check, b"PART");
+    }
+
+    /// A call that yields between chunks keeps the shared offset, so a call on the same open file
+    /// description from a cloned table (`fork`) is refused and runs again afterwards.
+    #[test]
+    fn preempted_calls_keep_the_offset_shared_with_a_cloned_table() {
+        const LEN_A: usize = MAX_IO_CHUNK + 4096; // Yields once, between its two chunks.
+        const LEN_B: usize = LEN_A + 100;
+        let sum = (LEN_A + LEN_B) as u64;
+        let a_va = USER_BASE + PAGE_SIZE;
+        let b_va = a_va + 18 * PAGE_SIZE;
+        let (iov_a, iov_b) = (USER_BASE + 40 * PAGE_SIZE, USER_BASE + 41 * PAGE_SIZE);
+        let (data_a, data_b) = (vec![b'A'; LEN_A], vec![b'B'; LEN_B]);
+        let both = [&data_a[..], &data_b[..]].concat();
+
+        let mut h = Harness::new();
+        h.put_cstr(USER_BASE, b"/shared.bin");
+        let fd = sys_openat(
+            &mut h.frame,
+            &h.task,
+            &mut h.fds,
+            &mut h.fs,
+            &mut h.ctx,
+            AT_FDCWD,
+            USER_BASE,
+            O_RDWR | O_CREAT,
+            0o644,
+        )
+        .unwrap() as i32;
+        let OfdKind::File(handle) = h.fds.get(fd).unwrap().kind else {
+            panic!("expected OfdKind::File");
+        };
+        // Two-part vectors whose second part is longer than a chunk.
+        for (iov_va, base, len) in [(iov_a, a_va, LEN_A), (iov_b, b_va, LEN_B)] {
+            let split = 100;
+            let mut raw = Vec::new();
+            for (iov_base, iov_len) in [(base, split), (base + split, len as u64 - split)] {
+                raw.extend_from_slice(&IoVec { iov_base, iov_len }.to_le_bytes());
+            }
+            h.put_bytes(iov_va, &raw);
+        }
+        let task = h.task;
+        let mut parent = h.fds;
+        let mut child = parent.clone();
+        let mut frame = h.frame;
+        let shared = Rc::new(core::cell::RefCell::new(h.fs));
+
+        #[derive(Clone, Copy, Debug)]
+        enum Io {
+            Read,
+            Readv,
+            Write,
+            Writev,
+        }
+        // Runs one transfer of a whole buffer, calling `at_yield` whenever it yields.
+        let transfer =
+            |io: Io,
+             frame: &mut MockFrame,
+             fds: &mut FDTable,
+             (va, len, iov_va): (u64, usize, u64),
+             at_yield: &mut dyn FnMut(&mut MockFrame) -> Result<(), Errno>| {
+                let mut fs = SharedFs(Rc::clone(&shared));
+                let hook = |frame: &mut MockFrame, _: EventMask| at_yield(frame);
+                match io {
+                    Io::Read => {
+                        sys_read_file_with_preempt(frame, &task, fds, &mut fs, fd, va, len, hook)
+                    }
+                    Io::Readv => {
+                        sys_readv_file_with_preempt(frame, &task, fds, &mut fs, fd, iov_va, 2, hook)
+                    }
+                    Io::Write => {
+                        sys_write_file_with_preempt(frame, &task, fds, &mut fs, fd, va, len, hook)
+                    }
+                    Io::Writev => sys_writev_file_with_preempt(
+                        frame, &task, fds, &mut fs, fd, iov_va, 2, hook,
+                    ),
+                }
+            };
+        let seek = |fds: &mut FDTable, offset: i64, whence: i32| {
+            sys_lseek(fds, &mut SharedFs(Rc::clone(&shared)), fd, offset, whence)
+        };
+        let user_bytes = |frame: &MockFrame, va: u64, len: usize| {
+            let mut buf = vec![0u8; len];
+            frame
+                .user_space()
+                .copy_from_user(task.asid(), va, &mut buf)
+                .unwrap();
+            buf
+        };
+        let (buf_a, buf_b) = ((a_va, LEN_A, iov_a), (b_va, LEN_B, iov_b));
+
+        for first in [Io::Write, Io::Writev, Io::Read, Io::Readv] {
+            for second in [Io::Write, Io::Writev, Io::Read, Io::Readv] {
+                let is_write = |io| matches!(io, Io::Write | Io::Writev);
+                if is_write(first) != is_write(second) {
+                    continue;
+                }
+                let case = format!("{first:?} then {second:?}");
+                let (user_a, user_b, file) = if is_write(first) {
+                    (&data_a, &data_b, Vec::new())
+                } else {
+                    (&vec![0u8; LEN_A], &vec![0u8; LEN_B], both.clone())
+                };
+                for (va, bytes) in [(a_va, user_a), (b_va, user_b)] {
+                    frame
+                        .user_space_mut()
+                        .copy_to_user(task.asid(), va, bytes)
+                        .unwrap();
+                }
+                shared.borrow_mut().truncate(handle, 0, 1).unwrap();
+                shared.borrow_mut().write(handle, 0, &file, 1).unwrap();
+                assert_eq!(seek(&mut parent, 0, SEEK_SET), Ok(0));
+
+                let mut nested = Vec::new();
+                let done = transfer(first, &mut frame, &mut parent, buf_a, &mut |frame| {
+                    let io = transfer(second, frame, &mut child, buf_b, &mut |_| Ok(()));
+                    nested.push((
+                        io,
+                        seek(&mut child, 0, SEEK_CUR),
+                        seek(&mut child, 5, SEEK_SET),
+                    ));
+                    Ok(())
+                });
+                assert_eq!(done, Ok(LEN_A as u64), "{case}");
+                let refused = Err(Errno::EAGAIN);
+                assert_eq!(nested, [(refused, refused, refused)], "{case}");
+                assert_eq!(seek(&mut child, 0, SEEK_CUR), Ok(LEN_A as u64), "{case}");
+                assert_eq!(
+                    transfer(second, &mut frame, &mut child, buf_b, &mut |_| Ok(())),
+                    Ok(LEN_B as u64),
+                    "{case}"
+                );
+
+                for fds in [&parent, &child] {
+                    assert_eq!(fds.get(fd).unwrap().offset(), sum, "{case}");
+                }
+                let mut stored = vec![0u8; both.len() + 1];
+                let n = shared.borrow_mut().read(handle, 0, &mut stored).unwrap();
+                assert!(stored[..n] == both[..], "{case}: file contents");
+                assert!(user_bytes(&frame, a_va, LEN_A) == data_a, "{case}: first");
+                assert!(user_bytes(&frame, b_va, LEN_B) == data_b, "{case}: second");
+            }
+        }
+
+        // A call that stops early or fails gives the offset back.
+        assert_eq!(seek(&mut parent, 0, SEEK_SET), Ok(0));
+        let stopped = transfer(Io::Write, &mut frame, &mut parent, buf_a, &mut |_| {
+            Err(Errno::EINTR)
+        });
+        assert_eq!(stopped, Ok(MAX_IO_CHUNK as u64));
+        let unmapped = (USER_BASE + USER_PAGES * PAGE_SIZE, 8, 0);
+        assert_eq!(
+            transfer(
+                Io::Write,
+                &mut frame,
+                &mut parent,
+                unmapped,
+                &mut |_| Ok(())
+            ),
+            Err(Errno::EFAULT)
+        );
+        assert_eq!(seek(&mut child, 0, SEEK_CUR), Ok(MAX_IO_CHUNK as u64));
+
+        // Appending picks its offset only when it stores the data, so it needs no retry.
+        shared.borrow_mut().truncate(handle, 0, 1).unwrap();
+        parent.fcntl(fd, F_SETFL, u64::from(O_APPEND)).unwrap();
+        let mut nested = None;
+        let done = transfer(Io::Write, &mut frame, &mut parent, buf_a, &mut |frame| {
+            nested = Some(transfer(Io::Write, frame, &mut child, buf_b, &mut |_| {
+                Ok(())
+            }));
+            Ok(())
+        });
+        assert_eq!((done, nested), (Ok(LEN_A as u64), Some(Ok(LEN_B as u64))));
+        assert_eq!(shared.borrow_mut().getattr(handle).unwrap().size, sum);
+        assert_eq!(child.get(fd).unwrap().offset(), sum);
+
+        // It still waits for a read that holds the offset, and so does reading a directory.
+        let dir = shared.borrow().root();
+        let dir_fd = parent
+            .alloc(
+                OpenFileDesc::new(OfdKind::Dir(dir), OpenFlags::RDONLY),
+                FdFlags::EMPTY,
+            )
+            .unwrap();
+        let held = [fd, dir_fd].map(|fd| parent.get(fd).unwrap().hold_offset().unwrap());
+        assert_eq!(
+            transfer(Io::Write, &mut frame, &mut child, buf_b, &mut |_| Ok(())),
+            Err(Errno::EAGAIN)
+        );
+        assert_eq!(shared.borrow_mut().getattr(handle).unwrap().size, sum);
+        let mut list = || {
+            let mut fs = SharedFs(Rc::clone(&shared));
+            sys_getdents64(
+                &mut frame,
+                &task,
+                &mut parent,
+                &mut fs,
+                &h.ctx,
+                dir_fd,
+                a_va,
+                512,
+            )
+        };
+        assert_eq!(list(), Err(Errno::EAGAIN));
+        drop(held);
+        assert!(list().unwrap() > 0);
     }
 }
