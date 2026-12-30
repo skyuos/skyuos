@@ -56,7 +56,8 @@ use crate::dir_parents::DirParents;
 use crate::dnode::{max_blocks_for_nlevels, Dnode, MAX_NLEVELS};
 use crate::fsync::{
     coalesce_intent_ops, decode_intent_op, effective_coalesce_max_bytes, encode_intent_op,
-    IntentOp, IntentOpCodecError, COALESCE_MAX_EXTENT_BYTES, WRITE_OP_HEADER_LEN,
+    IntentOp, IntentOpCodecError, COALESCE_MAX_EXTENT_BYTES, SYMLINK_OP_HEADER_LEN,
+    WRITE_OP_HEADER_LEN,
 };
 use crate::intent_log::{
     record_len_blocks, AppendOutcome, GroupAppendSummary, IntentLogError, IntentLogWriter,
@@ -246,6 +247,8 @@ pub enum FsError {
     NotDirectory,
     /// Operation is not valid on a directory (`EISDIR`).
     IsDirectory,
+    /// Directories cannot have more than one name (`EPERM`).
+    DirectoryLink,
     /// Directory is not empty (`ENOTEMPTY`).
     DirectoryNotEmpty,
     /// Invalid path syntax, NUL byte, non-file target, overflow, or rename cycle (`EINVAL`).
@@ -338,6 +341,7 @@ impl fmt::Display for FsError {
             Self::AlreadyExists => f.write_str("file exists"),
             Self::NotDirectory => f.write_str("not a directory"),
             Self::IsDirectory => f.write_str("is a directory"),
+            Self::DirectoryLink => f.write_str("hard link not allowed for directory"),
             Self::DirectoryNotEmpty => f.write_str("directory not empty"),
             Self::InvalidArgument => f.write_str("invalid argument"),
             Self::NameTooLong => f.write_str("file name or path too long"),
@@ -516,6 +520,15 @@ fn validate_path_bytes(path: &[u8]) -> Result<bool, FsError> {
     Ok(path[path.len() - 1] == b'/')
 }
 
+/// Checks a symbolic link target as Linux does: not empty, shorter than
+/// [`MAX_PATH_LEN`], and without NUL bytes.
+pub(crate) fn validate_symlink_target(target: &[u8]) -> Result<(), FsError> {
+    if target.len() == MAX_PATH_LEN {
+        return Err(FsError::NameTooLong);
+    }
+    validate_path_bytes(target).map(|_| ())
+}
+
 fn validate_component(name: &[u8]) -> Result<(), FsError> {
     if name.len() > MAX_DIR_NAME_LEN {
         return Err(FsError::NameTooLong);
@@ -563,12 +576,73 @@ fn split_parent_and_leaf(path: &[u8]) -> Result<SplitPath<'_>, FsError> {
     }
 }
 
-fn lookup_path_at_mode<F: FsOps + ?Sized>(
+/// The end of a path walk.
+struct Walk {
+    /// The object the path names. Its name is empty if it is `start`.
+    target: DirEntry,
+    /// Names of the directories between `start` and `target`.
+    parents: Vec<Vec<u8>>,
+    start: WalkStart,
+}
+
+/// What the names of a [`Walk`] are relative to.
+enum WalkStart {
+    Root,
+    /// The directory this many levels above the base of the walk.
+    AboveBase(usize),
+}
+
+/// The most directories that a walk goes down from where it started. Only symbolic
+/// links can lead further: a path of [`MAX_PATH_LEN`] bytes has no more names.
+const MAX_WALK_DEPTH: usize = MAX_PATH_LEN / 2;
+
+/// The names that a walk still has to look up: the unread rest of its path, and of
+/// the target of each symbolic link on the way.
+///
+/// Holds them as text with the position of the next name, because links can lead to
+/// each other with some 80,000 names in all.
+struct PendingNames(Vec<(Vec<u8>, usize)>);
+
+impl PendingNames {
+    /// Puts the names of `path` before the others.
+    fn push(&mut self, path: Vec<u8>) {
+        self.0.push((path, 0));
+        self.skip_slashes();
+    }
+
+    /// Removes the next name and returns it.
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let (path, start) = self.0.last_mut()?;
+        let rest = &path[*start..];
+        let len = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
+        let name = rest[..len].to_vec();
+        *start += len;
+        self.skip_slashes();
+        Some(name)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Goes on to the start of the next name, and drops the texts without one.
+    fn skip_slashes(&mut self) {
+        while let Some((path, start)) = self.0.last_mut() {
+            if let Some(slashes) = path[*start..].iter().position(|&b| b != b'/') {
+                *start += slashes;
+                return;
+            }
+            self.0.pop();
+        }
+    }
+}
+
+fn walk_path<F: FsOps + ?Sized>(
     fs: &mut F,
     base: ObjHandle,
     path: &[u8],
     follow_final: bool,
-) -> Result<DirEntry, FsError> {
+) -> Result<Walk, FsError> {
     let mut trailing_slash = validate_path_bytes(path)?;
     let absolute = path[0] == b'/';
     let root = fs.root();
@@ -584,13 +658,10 @@ fn lookup_path_at_mode<F: FsOps + ?Sized>(
         handle: start,
         kind: start_kind,
     }];
-    let mut pending: Vec<Vec<u8>> = path
-        .split(|&b| b == b'/')
-        .filter(|c| !c.is_empty())
-        .map(|c| c.to_vec())
-        .collect();
-    pending.reverse();
+    let mut pending = PendingNames(Vec::new());
+    pending.push(path.to_vec());
     let mut symlink_depth = 0usize;
+    let mut levels_up = 0usize;
 
     while let Some(comp) = pending.pop() {
         let is_last = pending.is_empty();
@@ -609,6 +680,7 @@ fn lookup_path_at_mode<F: FsOps + ?Sized>(
                 let parent = fs.parent_dir(stack[0].handle)?;
                 start_is_root = parent.id == root.id;
                 stack[0].handle = parent;
+                levels_up += 1;
             }
             continue;
         }
@@ -636,10 +708,11 @@ fn lookup_path_at_mode<F: FsOps + ?Sized>(
             if is_last && target_trailing {
                 trailing_slash = true;
             }
-            for seg in target.split(|&b| b == b'/').filter(|c| !c.is_empty()).rev() {
-                pending.push(seg.to_vec());
-            }
+            pending.push(target);
             continue;
+        }
+        if stack.len() > MAX_WALK_DEPTH {
+            return Err(FsError::NameTooLong);
         }
         stack.push(next);
     }
@@ -648,7 +721,15 @@ fn lookup_path_at_mode<F: FsOps + ?Sized>(
     if trailing_slash && target.kind != DirEntryKind::Directory {
         return Err(FsError::NotDirectory);
     }
-    Ok(target)
+    Ok(Walk {
+        target,
+        parents: stack.into_iter().skip(1).map(|e| e.name).collect(),
+        start: if start_is_root {
+            WalkStart::Root
+        } else {
+            WalkStart::AboveBase(levels_up)
+        },
+    })
 }
 
 /// Value-passing filesystem surface over a single mounted SnapFS dataset.
@@ -680,7 +761,7 @@ pub trait FsOps {
     /// and stays at `/` once there. Exceeding [`MAX_SYMLINK_DEPTH`] returns
     /// [`FsError::TooManySymlinks`].
     fn lookup_path_at(&mut self, base: ObjHandle, path: &[u8]) -> Result<DirEntry, FsError> {
-        lookup_path_at_mode(self, base, path, true)
+        Ok(walk_path(self, base, path, true)?.target)
     }
 
     /// Resolves `path` starting at `base` (or root if leading `/`), following
@@ -691,7 +772,40 @@ pub trait FsOps {
         base: ObjHandle,
         path: &[u8],
     ) -> Result<DirEntry, FsError> {
-        lookup_path_at_mode(self, base, path, false)
+        Ok(walk_path(self, base, path, false)?.target)
+    }
+
+    /// Like [`Self::lookup_path_at`], and also returns the absolute path of the
+    /// result, without `.`, `..` or symbolic links. `base_path` is that path for
+    /// `base`.
+    fn lookup_real_path(
+        &mut self,
+        base: ObjHandle,
+        base_path: &[u8],
+        path: &[u8],
+    ) -> Result<(DirEntry, Vec<u8>), FsError> {
+        let walk = walk_path(self, base, path, true)?;
+        let mut names: Vec<&[u8]> = Vec::new();
+        if let WalkStart::AboveBase(levels) = walk.start {
+            names.extend(base_path.split(|&b| b == b'/').filter(|c| !c.is_empty()));
+            names.truncate(names.len().saturating_sub(levels));
+        }
+        names.extend(walk.parents.iter().map(Vec::as_slice));
+        if !walk.target.name.is_empty() {
+            names.push(&walk.target.name);
+        }
+        let mut real = Vec::new();
+        for name in &names {
+            real.push(b'/');
+            real.extend_from_slice(name);
+        }
+        if real.is_empty() {
+            real.push(b'/');
+        }
+        if real.len() > MAX_PATH_LEN {
+            return Err(FsError::NameTooLong);
+        }
+        Ok((walk.target, real))
     }
 
     /// Returns the directory that directory `dir` is in, which is what `..`
@@ -745,6 +859,26 @@ pub trait FsOps {
         name: &[u8],
         meta: CreateAttrs,
     ) -> Result<ObjHandle, FsError>;
+
+    /// Creates a symbolic link named `name` inside directory `parent` that points
+    /// to the path `target`, which does not have to exist.
+    fn symlink(
+        &mut self,
+        parent: ObjHandle,
+        name: &[u8],
+        target: &[u8],
+        meta: CreateAttrs,
+    ) -> Result<ObjHandle, FsError>;
+
+    /// Gives the file or symbolic link `handle` the additional name `name` inside
+    /// directory `parent`. Fails with [`FsError::NotFound`] if it has no name left.
+    fn link(
+        &mut self,
+        handle: ObjHandle,
+        parent: ObjHandle,
+        name: &[u8],
+        now_ns: u64,
+    ) -> Result<(), FsError>;
 
     /// Removes a non-directory entry named `name` from `parent`, freeing the
     /// target object when its `nlink` drops to zero.
@@ -1426,8 +1560,8 @@ impl<D: BlockIo> SnapFs<D> {
         self.latch_if_io(fs_err)
     }
 
-    /// Queues a completed mutation carrying `data_len` bytes of file data for the
-    /// next `fsync`.
+    /// Queues a completed mutation for the next `fsync`. `data_len` is what it
+    /// needs in the log besides metadata, that is, file data or a link target.
     ///
     /// Without a committed session key, or once the queue would need more than
     /// [`MAX_PENDING_LOG_BYTES`] of log, drops the queue without building `op`
@@ -1437,7 +1571,7 @@ impl<D: BlockIo> SnapFs<D> {
     fn record_intent_op(&mut self, data_len: usize, op: impl FnOnce() -> IntentOp) {
         self.log_covers_dirty = false;
         if !self.needs_txg_commit && self.writer.is_key_committed() {
-            // Metadata operations always fit in one block, names included.
+            // Other metadata always fits in one block, names included.
             let bytes = record_len_blocks(WRITE_OP_HEADER_LEN.saturating_add(data_len))
                 .ok()
                 .and_then(|blocks| (blocks as usize).checked_mul(BLOCK_SIZE))
@@ -1805,6 +1939,70 @@ impl<D: BlockIo> SnapFs<D> {
         Ok(target)
     }
 
+    fn symlink_inner(
+        &mut self,
+        parent: ObjHandle,
+        name: &[u8],
+        target: &[u8],
+        meta: CreateAttrs,
+        expected_handle: Option<ObjHandle>,
+    ) -> Result<ObjHandle, FsError> {
+        validate_symlink_target(target)?;
+        let kind = DirEntryKind::Symlink;
+        let handle = self.create_entry_inner(parent, name, kind, meta, expected_handle)?;
+        let mut block = Box::new([0u8; BLOCK_SIZE]);
+        block[..target.len()].copy_from_slice(target);
+        let size = Some(target.len() as u64);
+        self.pool
+            .write_object_block(&mut self.io, handle, 0, &block, size, self.try_lz4)
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        Ok(handle)
+    }
+
+    fn link_inner(
+        &mut self,
+        handle: ObjHandle,
+        parent: ObjHandle,
+        name: &[u8],
+        now_ns: u64,
+    ) -> Result<(), FsError> {
+        validate_component(name)?;
+        let mut dnode = self.read_checked_mut(handle)?;
+        let kind =
+            DirEntryKind::from_object_type(dnode.obj_type).ok_or(FsError::InvalidArgument)?;
+        let refused = match kind {
+            DirEntryKind::Directory => Some(FsError::DirectoryLink),
+            _ if dnode.nlink == 0 => Some(FsError::NotFound),
+            _ => None,
+        };
+        if let Some(err) = refused {
+            // A name that is taken comes first, as on Linux.
+            return Err(match self.lookup_at(parent, name) {
+                Ok(_) => FsError::AlreadyExists,
+                Err(FsError::NotFound) => err,
+                Err(lookup_err) => lookup_err,
+            });
+        }
+        let dir_res = {
+            let try_lz4 = self.try_lz4;
+            let (objset, mut ctx) = self.pool.split_cow_mut(&mut self.io, try_lz4);
+            dir::create(objset, parent, name, handle, kind, &mut ctx)
+        };
+        let commit = match dir_res {
+            Ok(c) => c,
+            Err(failure) => return Err(self.map_dir_failure(failure)),
+        };
+        self.commit_dir_deltas(commit.allocated, commit.freed)?;
+        self.check_post_dir_fault(PostDirStep::TouchParent)?;
+        self.touch_dir_timestamps(parent, 0, now_ns)?;
+
+        dnode.nlink = dnode.nlink.checked_add(1).ok_or(FsError::InvalidArgument)?;
+        dnode.ctime_ns = now_ns;
+        self.pool
+            .update_dnode(&mut self.io, handle, dnode)
+            .map_err(|e| self.latch_if_io(FsError::from(e)))
+    }
+
     fn setattr_inner(&mut self, handle: ObjHandle, attr: SetAttr) -> Result<FileAttr, FsError> {
         let mut dnode = self.read_checked_mut(handle)?;
         if let Some(mode) = attr.mode {
@@ -2168,6 +2366,23 @@ impl<D: BlockIo> SnapFs<D> {
             }
             IntentOp::SetAttr { handle, attr } => {
                 self.setattr_inner(handle, attr)?;
+            }
+            IntentOp::Symlink {
+                parent,
+                name,
+                target,
+                meta,
+                expected_handle,
+            } => {
+                self.symlink_inner(parent, &name, &target, meta, Some(expected_handle))?;
+            }
+            IntentOp::Link {
+                handle,
+                parent,
+                name,
+                now_ns,
+            } => {
+                self.link_inner(handle, parent, &name, now_ns)?;
             }
         }
         Ok(())
@@ -2606,6 +2821,46 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         let dir = self.create_entry_object(parent, name, DirEntryKind::Directory, meta)?;
         self.dir_parents.record(dir, parent);
         Ok(dir)
+    }
+
+    fn symlink(
+        &mut self,
+        parent: ObjHandle,
+        name: &[u8],
+        target: &[u8],
+        meta: CreateAttrs,
+    ) -> Result<ObjHandle, FsError> {
+        let handle = self.run_atomic(meta.now_ns, RESERVED_BLOCKS, |this| {
+            this.symlink_inner(parent, name, target, meta, None)
+        })?;
+        let payload_len = SYMLINK_OP_HEADER_LEN + name.len() + target.len();
+        self.record_intent_op(payload_len, || IntentOp::Symlink {
+            parent,
+            name: name.to_vec(),
+            target: target.to_vec(),
+            meta,
+            expected_handle: handle,
+        });
+        Ok(handle)
+    }
+
+    fn link(
+        &mut self,
+        handle: ObjHandle,
+        parent: ObjHandle,
+        name: &[u8],
+        now_ns: u64,
+    ) -> Result<(), FsError> {
+        self.run_atomic(now_ns, RESERVED_BLOCKS, |this| {
+            this.link_inner(handle, parent, name, now_ns)
+        })?;
+        self.record_intent_op(0, || IntentOp::Link {
+            handle,
+            parent,
+            name: name.to_vec(),
+            now_ns,
+        });
+        Ok(())
     }
 
     fn unlink(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
@@ -4307,6 +4562,255 @@ mod tests {
         assert_eq!(fs.getattr(big), Err(FsError::NotFound));
         fs.sync(16).unwrap();
         assert!(fs.pool().used_blocks() < used - blocks);
+    }
+
+    fn link_meta(now_ns: u64) -> CreateAttrs {
+        CreateAttrs::new(0o120_777, 1000, 1000, now_ns)
+    }
+
+    #[test]
+    fn hard_links_share_one_object_until_the_last_name_is_gone() {
+        let mut fs = mount_fresh(false);
+        let root = fs.root();
+        let d = fs.mkdir_path(b"/d", dir_meta(10)).unwrap();
+        let f = fs.create_path(b"/f", file_meta(10)).unwrap();
+        fs.write(f, 0, b"shared", 10).unwrap();
+
+        fs.link(f, d, b"g", 11).unwrap();
+        let attr = fs.getattr(f).unwrap();
+        assert_eq!((attr.nlink, attr.ctime_ns, attr.mtime_ns), (2, 11, 10));
+        assert_eq!(fs.getattr(d).unwrap().mtime_ns, 11);
+        assert_eq!(fs.lookup_path(b"/d/g").unwrap().handle, f);
+
+        // Errors change nothing.
+        for (handle, parent, name, err) in [
+            (f, d, &b"g"[..], FsError::AlreadyExists),
+            (f, f, b"x", FsError::NotDirectory),
+            (d, root, b"x", FsError::DirectoryLink),
+            (d, root, b"f", FsError::AlreadyExists),
+            (d, f, b"x", FsError::NotDirectory),
+            (f, d, b"a/b", FsError::InvalidArgument),
+            (f, d, &[b'n'; 256], FsError::NameTooLong),
+        ] {
+            assert_eq!(fs.link(handle, parent, name, 12), Err(err));
+        }
+        assert_eq!(fs.getattr(f).unwrap(), attr);
+        assert_eq!(fs.readdir(root, None, 10).unwrap().entries.len(), 2);
+
+        // Renaming one name of an object to another one does nothing.
+        fs.rename_path(b"/f", b"/d/g", 13).unwrap();
+        assert_eq!(fs.getattr(f).unwrap().nlink, 2);
+        assert_eq!(fs.lookup_path(b"/f").unwrap().handle, f);
+
+        fs.unlink_path(b"/f", 14).unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(fs.read(f, 0, &mut buf).unwrap(), 6);
+        assert_eq!(fs.getattr(f).unwrap().nlink, 1);
+        fs.create_path(b"/h", file_meta(15)).unwrap();
+        fs.rename_path(b"/h", b"/d/g", 16).unwrap();
+        assert_eq!(fs.getattr(f), Err(FsError::NotFound));
+        assert_eq!(fs.link(f, d, b"again", 17), Err(FsError::NotFound));
+    }
+
+    #[test]
+    fn unlinked_objects_cannot_be_linked_again() {
+        let mut fs = mount_fresh(false);
+        let f = fs.create_path(b"/f", file_meta(10)).unwrap();
+        fs.run_atomic(11, 0, |this| this.unlink_inner(this.root(), b"f", 11))
+            .unwrap();
+        assert_eq!(fs.getattr(f).unwrap().nlink, 0);
+        assert_eq!(fs.link(f, fs.root(), b"g", 12), Err(FsError::NotFound));
+    }
+
+    #[test]
+    fn links_leave_the_reserved_space_free() {
+        type Add = fn(&mut SnapFs<FaultMemIo>, ObjHandle, &[u8]) -> Result<(), FsError>;
+        let add_link: Add = |fs, file, name| fs.link(file, fs.root(), name, 12);
+        let add_symlink: Add = |fs, _, name| {
+            fs.symlink(fs.root(), name, b"target", link_meta(12))
+                .map(|_| ())
+        };
+        for add in [add_link, add_symlink] {
+            let layout = PoolLayout::new(1_500, 8).unwrap();
+            let io = FaultMemIo::new(layout.total_blocks());
+            let mut fs = SnapFs::format(io, layout, [0x2D; 32], 32, 1_000, false).unwrap();
+            let file = fs.create_path(b"/f", file_meta(10)).unwrap();
+            while fs.pool().headroom() > RESERVED_BLOCKS + 8 {
+                let end = fs.getattr(file).unwrap().size;
+                fs.write(file, end, &[1; BLOCK_SIZE], 11).unwrap();
+            }
+            // Names this long fill a block of the directory after a few links.
+            let mut names = (0..).map(|i| alloc::format!("{i:0>250}").into_bytes());
+            let err = loop {
+                if let Err(err) = add(&mut fs, file, &names.next().unwrap()) {
+                    break err;
+                }
+            };
+            assert_eq!(err, FsError::NoSpace);
+            assert!(fs.pool().headroom() >= RESERVED_BLOCKS);
+        }
+    }
+
+    #[test]
+    fn a_walk_goes_down_as_far_as_a_path_without_links_can() {
+        let layout = PoolLayout::new(8_000, 8).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x2D; 32], 64, 1_000, false).unwrap();
+        let mut dirs = vec![fs.root()];
+        for _ in 0..=MAX_WALK_DEPTH {
+            let dir = fs.mkdir(dirs[dirs.len() - 1], b"d", dir_meta(1)).unwrap();
+            dirs.push(dir);
+        }
+        // `/far` ends in the link `on`, which goes on by itself.
+        let half = MAX_WALK_DEPTH / 2;
+        let far = [b"d/".repeat(half).as_slice(), b"on"].concat();
+        fs.symlink(dirs[0], b"far", &far, link_meta(1)).unwrap();
+        for (levels, found) in [(half, true), (half + 1, false)] {
+            let target = b"d/".repeat(levels);
+            fs.symlink(dirs[half], b"on", &target, link_meta(1))
+                .unwrap();
+            let got = fs.lookup_path(b"/far").map(|entry| entry.handle);
+            let want = match found {
+                true => Ok(dirs[MAX_WALK_DEPTH]),
+                false => Err(FsError::NameTooLong),
+            };
+            assert_eq!(got, want);
+            fs.unlink(dirs[half], b"on", 2).unwrap();
+        }
+        // From further down, the same names lead further.
+        let deepest = dirs[MAX_WALK_DEPTH + 1];
+        assert_eq!(
+            fs.lookup_path_at(dirs[1], &b"d/".repeat(MAX_WALK_DEPTH))
+                .unwrap()
+                .handle,
+            deepest
+        );
+    }
+
+    #[test]
+    fn symlinks_are_created_followed_linked_and_removed() {
+        let mut fs = mount_fresh(false);
+        let root = fs.root();
+        let f = fs.create_path(b"/f", file_meta(10)).unwrap();
+        let used = fs.pool().used_blocks();
+        let l = fs.symlink(root, b"l", b"f", link_meta(11)).unwrap();
+        let attr = fs.getattr(l).unwrap();
+        assert_eq!(attr.obj_type, ObjectType::Symlink);
+        assert_eq!((attr.mode, attr.size, attr.nlink), (0o120_777, 1, 1));
+        assert_eq!(fs.readlink(l).unwrap(), b"f");
+        assert_eq!(fs.lookup_path(b"/l").unwrap().handle, f);
+        assert_eq!(fs.lookup_path_at_nofollow(root, b"/l").unwrap().handle, l);
+
+        // The target does not have to exist, and only its form is checked.
+        let long = vec![b't'; MAX_PATH_LEN - 1];
+        let dangling = fs.symlink(root, b"dangling", &long, link_meta(12)).unwrap();
+        assert_eq!(fs.readlink(dangling).unwrap(), long);
+        let too_long = vec![b't'; MAX_PATH_LEN];
+        for (name, target, err) in [
+            (&b"l"[..], &b"f"[..], FsError::AlreadyExists),
+            (b"x", b"", FsError::NotFound),
+            (b"x", b"a\0b", FsError::InvalidArgument),
+            (b"x", &too_long, FsError::NameTooLong),
+        ] {
+            let got = fs.symlink(root, name, target, link_meta(13));
+            assert_eq!(got, Err(err));
+        }
+
+        // A hard link to a symbolic link names the link, not the file.
+        fs.link(l, root, b"m", 14).unwrap();
+        assert_eq!(fs.getattr(l).unwrap().nlink, 2);
+        for path in [&b"/l"[..], b"/m", b"/dangling"] {
+            fs.unlink_path(path, 15).unwrap();
+        }
+        assert_eq!(fs.getattr(l), Err(FsError::NotFound));
+        assert_eq!(fs.getattr(f).unwrap().nlink, 1);
+        fs.sync(16).unwrap();
+        assert!(fs.pool().used_blocks() <= used + 1);
+    }
+
+    #[test]
+    fn real_paths_have_no_links_or_dots() {
+        let mut fs = mount_fresh(false);
+        let dir_meta = CreateAttrs::new(0o040_755, 0, 0, 1);
+        let root = fs.root();
+        let a = fs.mkdir_path(b"/a", dir_meta).unwrap();
+        let b = fs.mkdir_path(b"/a/b", dir_meta).unwrap();
+        fs.create_path(b"/a/b/f", CreateAttrs::new(0o100_644, 0, 0, 1))
+            .unwrap();
+        for (name, target) in [
+            (b"abs", b"/a/b".as_slice()),
+            (b"rel", b"a/./b/../b/f"),
+            (b"top", b"/"),
+        ] {
+            fs.symlink(root, name, target, link_meta(1)).unwrap();
+        }
+        fs.symlink(b, b"up", b"../../rel", link_meta(1)).unwrap();
+
+        for (base, base_path, path, real) in [
+            (root, b"/".as_slice(), b"/".as_slice(), b"/".as_slice()),
+            (root, b"/", b".", b"/"),
+            (root, b"/", b"abs//f", b"/a/b/f"),
+            (root, b"/", b"/rel", b"/a/b/f"),
+            (root, b"/", b"abs/top", b""),
+            (b, b"/a/b", b".", b"/a/b"),
+            (b, b"/a/b", b"f", b"/a/b/f"),
+            (b, b"/a/b", b"..", b"/a"),
+            (b, b"/a/b", b"../b/f", b"/a/b/f"),
+            (b, b"/a/b", b"../../../a", b"/a"),
+            (b, b"/a/b", b"up", b"/a/b/f"),
+            (b, b"/a/b", b"/top/a", b"/a"),
+        ] {
+            let found = fs.lookup_real_path(base, base_path, path);
+            if real.is_empty() {
+                assert_eq!(found, Err(FsError::NotFound));
+                continue;
+            }
+            let (entry, found) = found.unwrap();
+            assert_eq!(found, real, "{}", path.escape_ascii());
+            assert_eq!(entry.handle, fs.lookup_path(real).unwrap().handle);
+        }
+
+        // The base path is only used as far as the walk stays below it.
+        let (entry, real) = fs.lookup_real_path(b, b"/known/as", b"..").unwrap();
+        assert_eq!((entry.handle, real.as_slice()), (a, b"/known".as_slice()));
+
+        let deep = [b"/".as_slice(), &[b'd'; MAX_PATH_LEN - 1]].concat();
+        assert_eq!(
+            fs.lookup_real_path(b, &deep, b"f"),
+            Err(FsError::NameTooLong)
+        );
+    }
+
+    #[test]
+    fn links_survive_fsync_through_the_intent_log() {
+        let layout = PoolLayout::new(1600, 512).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x3C; 32], 64, 1_000, false).unwrap();
+        let root = fs.root();
+        let f = fs.create_path(b"/f", file_meta(10)).unwrap();
+        fs.sync(11).unwrap();
+
+        // The longest target and name need a second log block.
+        let target = vec![b't'; MAX_PATH_LEN - 1];
+        let name = [b'n'; MAX_DIR_NAME_LEN];
+        let long = fs.symlink(root, &name, &target, link_meta(12)).unwrap();
+        assert_eq!(fs.pending_log_bytes, 2 * BLOCK_SIZE);
+        let l = fs.symlink(root, b"l", b"g", link_meta(13)).unwrap();
+        fs.link(f, root, b"g", 14).unwrap();
+        fs.link(l, root, b"m", 15).unwrap();
+        fs.unlink_path(b"/f", 16).unwrap();
+        assert!(!fs.fsync(f, 17).unwrap().wrote_uberblock);
+        let want = [f, l, long].map(|h| fs.getattr(h).unwrap());
+
+        let (_pool, mut io) = fs.into_parts();
+        io.simulate_power_loss();
+        let mut fs = SnapFs::open(io, layout, None, 64, false).unwrap().unwrap();
+        assert_eq!([f, l, long].map(|h| fs.getattr(h).unwrap()), want);
+        assert_eq!((want[0].nlink, want[1].nlink), (1, 2));
+        assert_eq!(fs.lookup_path(b"/l").unwrap().handle, f);
+        assert_eq!(fs.lookup_path_at_nofollow(root, b"/m").unwrap().handle, l);
+        assert_eq!(fs.readlink(long).unwrap(), target);
+        assert_eq!(fs.lookup_path(b"/f"), Err(FsError::NotFound));
     }
 
     #[test]

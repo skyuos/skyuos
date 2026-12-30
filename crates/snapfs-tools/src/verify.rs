@@ -1198,6 +1198,50 @@ fn read_object_all_bytes(
     Ok(out)
 }
 
+/// Verifies the blocks of a regular file or symbolic link and digests its content.
+#[allow(clippy::too_many_arguments)]
+fn verify_file_or_symlink(
+    dev: &mut FileBlockDev,
+    cache: &mut BlockCache,
+    layout: &PoolLayout,
+    id: ObjectId,
+    dnode: &Dnode,
+    max_birth_txg: Txg,
+    path: &str,
+    accountant: &mut BlockAccountant,
+) -> Result<[u8; 16], ToolsError> {
+    let is_symlink = dnode.obj_type == ObjectType::Symlink;
+    if is_symlink && dnode.size == 0 {
+        return Err(ToolsError::InvalidObject {
+            id,
+            reason: format!("empty symlink target at {path}"),
+        });
+    }
+    let kind = if is_symlink {
+        BlockOwnerKind::Symlink
+    } else {
+        BlockOwnerKind::FileData
+    };
+    verify_object_tree(
+        dev,
+        cache,
+        layout,
+        id,
+        dnode,
+        max_birth_txg,
+        kind,
+        None,
+        &mut |blk, owner| accountant.record_dataset(blk, owner),
+    )?;
+    if is_symlink {
+        let max = MAX_VERIFY_SYMLINK_BYTES;
+        let target = read_object_all_bytes(dev, cache, layout, id, dnode, max)?;
+        Ok(digest_bytes(&target, BLOCK_SIZE))
+    } else {
+        read_and_digest_object(dev, cache, layout, id, dnode)
+    }
+}
+
 struct NamespaceWalkSummary {
     files: u64,
     dirs: u64,
@@ -1225,14 +1269,19 @@ fn walk_namespace_iterative(
             handle: ObjHandle,
             rel_path: Vec<u8>,
         },
-        File {
+        Link {
             handle: ObjHandle,
+            kind: ObjectType,
             rel_path: Vec<u8>,
         },
-        Symlink {
-            handle: ObjHandle,
-            rel_path: Vec<u8>,
-        },
+    }
+
+    /// File or symbolic link, which may have several names.
+    struct LinkedObject {
+        dnode: Dnode,
+        content_digest: [u8; 16],
+        names: u32,
+        first_path: Vec<u8>,
     }
 
     let mut stack = vec![WalkItem::Dir {
@@ -1240,6 +1289,7 @@ fn walk_namespace_iterative(
         rel_path: b"/".to_vec(),
     }];
     let mut visited = BTreeSet::new();
+    let mut links: BTreeMap<ObjectId, LinkedObject> = BTreeMap::new();
     let mut files: u64 = 0;
     let mut dirs: u64 = 0;
     let mut symlinks: u64 = 0;
@@ -1337,111 +1387,68 @@ fn walk_namespace_iterative(
                             handle: entry.handle,
                             rel_path: child_rel,
                         }),
-                        DirEntryKind::FileData => stack.push(WalkItem::File {
-                            handle: entry.handle,
-                            rel_path: child_rel,
-                        }),
-                        DirEntryKind::Symlink => stack.push(WalkItem::Symlink {
-                            handle: entry.handle,
-                            rel_path: child_rel,
-                        }),
+                        DirEntryKind::FileData | DirEntryKind::Symlink => {
+                            stack.push(WalkItem::Link {
+                                handle: entry.handle,
+                                kind: child_dnode.obj_type,
+                                rel_path: child_rel,
+                            })
+                        }
                     }
                 }
             }
-            WalkItem::File { handle, rel_path } => {
-                let child_path_str = String::from_utf8_lossy(&rel_path).into_owned();
-                if !visited.insert(handle.id) {
-                    return Err(ToolsError::InvalidObject {
-                        id: handle.id,
-                        reason: format!(
-                            "file referenced more than once (second path: {child_path_str})"
-                        ),
-                    });
+            WalkItem::Link {
+                handle,
+                kind,
+                rel_path,
+            } => {
+                // Every name of an object after the first is a hard link.
+                if let Some(link) = links.get_mut(&handle.id) {
+                    link.names += 1;
+                } else {
+                    let dnode = objset.get_dnode_checked(handle, dev, cache, layout)?;
+                    let content_digest = verify_file_or_symlink(
+                        dev,
+                        cache,
+                        layout,
+                        handle.id,
+                        &dnode,
+                        max_birth_txg,
+                        &String::from_utf8_lossy(&rel_path),
+                        accountant,
+                    )?;
+                    visited.insert(handle.id);
+                    let link = LinkedObject {
+                        dnode,
+                        content_digest,
+                        names: 1,
+                        first_path: rel_path.clone(),
+                    };
+                    links.insert(handle.id, link);
                 }
-                let child_dnode = objset.get_dnode_checked(handle, dev, cache, layout)?;
-                if child_dnode.nlink != 1 {
-                    return Err(ToolsError::LinkCountMismatch {
-                        path: child_path_str,
-                        expected: 1,
-                        found: child_dnode.nlink,
-                    });
-                }
-                verify_object_tree(
-                    dev,
-                    cache,
-                    layout,
-                    handle.id,
-                    &child_dnode,
-                    max_birth_txg,
-                    BlockOwnerKind::FileData,
-                    None,
-                    &mut |blk, owner| accountant.record_dataset(blk, owner),
-                )?;
-                let content_digest =
-                    read_and_digest_object(dev, cache, layout, handle.id, &child_dnode)?;
-                files += 1;
-                total_bytes = total_bytes.saturating_add(child_dnode.size);
-                tree_digest.push_node(
-                    &rel_path,
-                    ObjectType::FileData,
-                    child_dnode.mode,
-                    child_dnode.size,
+                let LinkedObject {
+                    dnode,
                     content_digest,
-                );
+                    ..
+                } = &links[&handle.id];
+                if kind == ObjectType::Symlink {
+                    symlinks += 1;
+                } else {
+                    files += 1;
+                    total_bytes = total_bytes.saturating_add(dnode.size);
+                }
+                tree_digest.push_node(&rel_path, kind, dnode.mode, dnode.size, *content_digest);
             }
-            WalkItem::Symlink { handle, rel_path } => {
-                let child_path_str = String::from_utf8_lossy(&rel_path).into_owned();
-                if !visited.insert(handle.id) {
-                    return Err(ToolsError::InvalidObject {
-                        id: handle.id,
-                        reason: format!(
-                            "symlink referenced more than once (second path: {child_path_str})"
-                        ),
-                    });
-                }
-                let child_dnode = objset.get_dnode_checked(handle, dev, cache, layout)?;
-                if child_dnode.nlink != 1 {
-                    return Err(ToolsError::LinkCountMismatch {
-                        path: child_path_str,
-                        expected: 1,
-                        found: child_dnode.nlink,
-                    });
-                }
-                if child_dnode.size == 0 {
-                    return Err(ToolsError::InvalidObject {
-                        id: handle.id,
-                        reason: format!("empty symlink target at {child_path_str}"),
-                    });
-                }
-                verify_object_tree(
-                    dev,
-                    cache,
-                    layout,
-                    handle.id,
-                    &child_dnode,
-                    max_birth_txg,
-                    BlockOwnerKind::Symlink,
-                    None,
-                    &mut |blk, owner| accountant.record_dataset(blk, owner),
-                )?;
-                let target = read_object_all_bytes(
-                    dev,
-                    cache,
-                    layout,
-                    handle.id,
-                    &child_dnode,
-                    MAX_VERIFY_SYMLINK_BYTES,
-                )?;
-                let content_digest = digest_bytes(&target, BLOCK_SIZE);
-                symlinks += 1;
-                tree_digest.push_node(
-                    &rel_path,
-                    ObjectType::Symlink,
-                    child_dnode.mode,
-                    child_dnode.size,
-                    content_digest,
-                );
-            }
+        }
+    }
+
+    for link in links.values() {
+        if link.dnode.nlink != link.names {
+            return Err(ToolsError::LinkCountMismatch {
+                path: String::from_utf8_lossy(&link.first_path).into_owned(),
+                expected: link.names,
+                found: link.dnode.nlink,
+            });
         }
     }
 

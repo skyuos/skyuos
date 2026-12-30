@@ -43,6 +43,8 @@ pub enum Errno {
     EBUSY = 16,
     /// File exists.
     EEXIST = 17,
+    /// Link between two file systems.
+    EXDEV = 18,
     /// No such device.
     ENODEV = 19,
     /// Not a directory.
@@ -194,6 +196,7 @@ impl From<FsError> for Errno {
     /// - [`FsError::AlreadyExists`] → [`Errno::EEXIST`]
     /// - [`FsError::NotDirectory`] → [`Errno::ENOTDIR`]
     /// - [`FsError::IsDirectory`] → [`Errno::EISDIR`]
+    /// - [`FsError::DirectoryLink`] → [`Errno::EPERM`]
     /// - [`FsError::DirectoryNotEmpty`] → [`Errno::ENOTEMPTY`]
     /// - [`FsError::InvalidArgument`] → [`Errno::EINVAL`]
     /// - [`FsError::NameTooLong`] → [`Errno::ENAMETOOLONG`]
@@ -206,6 +209,7 @@ impl From<FsError> for Errno {
             FsError::AlreadyExists => Self::EEXIST,
             FsError::NotDirectory => Self::ENOTDIR,
             FsError::IsDirectory => Self::EISDIR,
+            FsError::DirectoryLink => Self::EPERM,
             FsError::DirectoryNotEmpty => Self::ENOTEMPTY,
             FsError::InvalidArgument => Self::EINVAL,
             FsError::NameTooLong => Self::ENAMETOOLONG,

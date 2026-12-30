@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use frame_api::{EventMask, VerifiedFrame};
 use snapfs_core::{
     CreateAttrs, DirEntryKind, FileAttr, FsError, FsOps, ObjHandle, ObjectType, BLOCK_SIZE,
-    MAX_DIR_NAME_LEN, MAX_PATH_LEN,
+    MAX_DIR_NAME_LEN, MAX_PATH_LEN, MAX_SYMLINK_DEPTH,
 };
 
 use crate::console::{IoVec, IOVEC_SIZE, UIO_MAXIOV};
@@ -19,6 +19,7 @@ use crate::fd_table::{
     FDTable, FdFlags, OfdKind, OpenFileDesc, OpenFlags, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL,
     O_TRUNC,
 };
+use crate::misc_syscalls::{resolve_pseudo_path, PseudoPathMatch};
 use crate::task::Task;
 use crate::user_copy::{
     copy_cstr_from_user, copy_from_user_chunked, copy_to_user_chunked, validate_user_range,
@@ -31,6 +32,8 @@ pub const AT_FDCWD: i32 = -100;
 pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 /// `unlinkat` flag: remove an empty directory instead of unlinking a file.
 pub const AT_REMOVEDIR: u32 = 0x200;
+/// `linkat` flag: if the old path names a symbolic link, link to what it leads to.
+pub const AT_SYMLINK_FOLLOW: u32 = 0x400;
 /// `statx` flag: operate on `dirfd` itself when `path` is empty.
 pub const AT_EMPTY_PATH: u32 = 0x1000;
 
@@ -628,7 +631,9 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
     let ofd_flags = raw_flags.for_ofd();
     let now_ns = frame.wall_clock_ns();
 
-    if has_nofollow {
+    // `O_EXCL` fails for any link, wherever it leads.
+    let exclusive = has_creat && has_excl;
+    if has_nofollow && !exclusive {
         if let Ok(nofollow_entry) = fs.lookup_path_at_nofollow(base, &path) {
             if nofollow_entry.kind == DirEntryKind::Symlink {
                 return Err(Errno::ELOOP);
@@ -636,9 +641,14 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
         }
     }
 
-    match fs.lookup_path_at(base, &path) {
+    let found = if exclusive {
+        fs.lookup_path_at_nofollow(base, &path)
+    } else {
+        fs.lookup_path_at(base, &path)
+    };
+    match found {
         Ok(entry) => {
-            if has_creat && has_excl {
+            if exclusive {
                 return Err(Errno::EEXIST);
             }
             match entry.kind {
@@ -678,39 +688,95 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
             if has_dir {
                 return Err(Errno::EINVAL);
             }
-            let split = split_parent_and_leaf(&path)?;
-            if split.trailing_slash {
-                return Err(Errno::EISDIR);
-            }
-            let leaf = split.leaf.ok_or(Errno::EISDIR)?;
-            if leaf == b"." || leaf == b".." {
-                return Err(Errno::EISDIR);
-            }
             if fds.len() >= fds.max_fds() {
                 return Err(Errno::EMFILE);
             }
-            let parent = fs
-                .lookup_path_at(base, split.parent_path)
-                .map_err(Errno::from)?;
-            if parent.kind != DirEntryKind::Directory {
-                return Err(Errno::ENOTDIR);
-            }
             let file_mode = S_IFREG | (mode & 0o7777 & !ctx.umask());
             let attrs = CreateAttrs::new(file_mode, ctx.uid(), ctx.gid(), now_ns);
-            let handle = fs.create(parent.handle, leaf, attrs).map_err(Errno::from)?;
+            let (parent, leaf, handle) = create_file_at(fs, base, path, attrs)?;
             match fds.alloc(
                 OpenFileDesc::new(OfdKind::File(handle), ofd_flags),
                 fd_flags,
             ) {
                 Ok(fd) => Ok(fd as u64),
                 Err(err) => {
-                    let _ = fs.unlink(parent.handle, leaf, now_ns);
+                    let _ = fs.unlink(parent, &leaf, now_ns);
                     Err(err)
                 }
             }
         }
         Err(err) => Err(Errno::from(err)),
     }
+}
+
+/// Creates the file `path`, which an earlier lookup did not find. If the last name
+/// is a symbolic link, creates the file it leads to.
+///
+/// Returns the new file's directory, name and handle.
+fn create_file_at<S: FsOps>(
+    fs: &mut S,
+    mut base: ObjHandle,
+    mut path: Vec<u8>,
+    attrs: CreateAttrs,
+) -> Result<(ObjHandle, Vec<u8>, ObjHandle), Errno> {
+    for _ in 0..=MAX_SYMLINK_DEPTH {
+        let split = split_parent_and_leaf(&path)?;
+        let leaf = split.leaf.ok_or(Errno::EISDIR)?;
+        if split.trailing_slash || leaf == b"." || leaf == b".." {
+            return Err(Errno::EISDIR);
+        }
+        let parent = fs
+            .lookup_path_at(base, split.parent_path)
+            .map_err(Errno::from)?;
+        if parent.kind != DirEntryKind::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        if is_pseudo_name(fs, parent.handle, leaf)? {
+            // Links into `/dev` and `/proc` are not followed. Don't create a
+            // regular file with the name of a device.
+            return Err(Errno::ENOENT);
+        }
+        match fs.create(parent.handle, leaf, attrs) {
+            Ok(handle) => return Ok((parent.handle, leaf.to_vec(), handle)),
+            // The lookup found nothing, so this can only be a link to a missing file.
+            Err(FsError::AlreadyExists) => {}
+            Err(err) => return Err(Errno::from(err)),
+        }
+        let link = fs.lookup_at(parent.handle, leaf).map_err(Errno::from)?;
+        if link.kind != DirEntryKind::Symlink {
+            return Err(Errno::EEXIST);
+        }
+        base = parent.handle;
+        path = fs.readlink(link.handle).map_err(Errno::from)?;
+    }
+    Err(Errno::ELOOP)
+}
+
+/// Returns whether `name` in the SnapFS directory `dir` is the name of a device, or
+/// of anything in `/proc`: whether `dir` is a directory that `/dev` or `/proc` hides.
+fn is_pseudo_name<S: FsOps>(fs: &mut S, dir: ObjHandle, name: &[u8]) -> Result<bool, Errno> {
+    const PSEUDO_DIRS: [&[u8]; 8] = [
+        b"/dev",
+        b"/proc",
+        b"/proc/self",
+        b"/proc/self/fd",
+        b"/proc/sys",
+        b"/proc/sys/kernel",
+        b"/proc/sys/kernel/random",
+        b"/proc/sys/vm",
+    ];
+    for pseudo_dir in PSEUDO_DIRS {
+        let path = [pseudo_dir, b"/", name].concat();
+        if !matches!(resolve_pseudo_path(&path), Ok(PseudoPathMatch::Node(_))) {
+            continue;
+        }
+        match fs.lookup_path(pseudo_dir) {
+            Ok(entry) if entry.handle == dir => return Ok(true),
+            Ok(_) | Err(FsError::NotFound | FsError::NotDirectory) => {}
+            Err(err) => return Err(Errno::from(err)),
+        }
+    }
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1793,6 +1859,96 @@ pub fn sys_mkdirat<F: VerifiedFrame, S: FsOps>(
     let dir_mode = S_IFDIR | (mode & 0o7777 & !ctx.umask());
     let attrs = CreateAttrs::new(dir_mode, ctx.uid(), ctx.gid(), frame.wall_clock_ns());
     fs.mkdir(parent.handle, leaf, attrs).map_err(Errno::from)?;
+    Ok(0)
+}
+
+/// Finds the directory and the name for a new link at `path`.
+fn resolve_new_link<'p, S: FsOps>(
+    fds: &FDTable,
+    fs: &mut S,
+    ctx: &FsContext,
+    dirfd: i32,
+    path: &'p [u8],
+) -> Result<(ObjHandle, &'p [u8]), Errno> {
+    let split = split_parent_and_leaf(path)?;
+    let base = resolve_base_dir(fs, fds, ctx, dirfd, path)?;
+    let leaf = split.leaf.ok_or(Errno::EEXIST)?;
+    if leaf == b"." || leaf == b".." {
+        return Err(Errno::EEXIST);
+    }
+    let parent = fs
+        .lookup_path_at(base, split.parent_path)
+        .map_err(Errno::from)?;
+    if parent.kind != DirEntryKind::Directory {
+        return Err(Errno::ENOTDIR);
+    }
+    if split.trailing_slash {
+        // Only `mkdir` can create a name that is written with a slash at the end.
+        fs.lookup_at(parent.handle, leaf).map_err(Errno::from)?;
+        return Err(Errno::EEXIST);
+    }
+    Ok((parent.handle, leaf))
+}
+
+/// Handles Linux `symlinkat(target, dirfd, path)` over [`FsOps::symlink`].
+///
+/// `target` is stored as it is: it does not have to exist.
+pub fn sys_symlinkat<S: FsOps>(
+    fds: &FDTable,
+    fs: &mut S,
+    ctx: &FsContext,
+    target: &[u8],
+    dirfd: i32,
+    path: &[u8],
+    now_ns: u64,
+) -> Result<u64, Errno> {
+    if target.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    let (parent, leaf) = resolve_new_link(fds, fs, ctx, dirfd, path)?;
+    // The mode of a symbolic link is always 0777, whatever the umask.
+    let attrs = CreateAttrs::new(S_IFLNK | 0o777, ctx.uid(), ctx.gid(), now_ns);
+    fs.symlink(parent, leaf, target, attrs)
+        .map_err(Errno::from)?;
+    Ok(0)
+}
+
+/// Handles Linux `linkat(olddirfd, oldpath, newdirfd, newpath, flags)` over
+/// [`FsOps::link`].
+#[allow(clippy::too_many_arguments)]
+pub fn sys_linkat<S: FsOps>(
+    fds: &FDTable,
+    fs: &mut S,
+    ctx: &FsContext,
+    olddirfd: i32,
+    oldpath: &[u8],
+    newdirfd: i32,
+    newpath: &[u8],
+    flags: u32,
+    now_ns: u64,
+) -> Result<u64, Errno> {
+    if (flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let handle = if oldpath.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
+        match olddirfd {
+            AT_FDCWD => ctx.cwd(),
+            fd => match fds.get(fd)?.kind {
+                OfdKind::File(handle) | OfdKind::Dir(handle) => handle,
+                _ => return Err(Errno::EXDEV),
+            },
+        }
+    } else {
+        let base = resolve_base_dir(fs, fds, ctx, olddirfd, oldpath)?;
+        let entry = if (flags & AT_SYMLINK_FOLLOW) != 0 {
+            fs.lookup_path_at(base, oldpath)
+        } else {
+            fs.lookup_path_at_nofollow(base, oldpath)
+        };
+        entry.map_err(Errno::from)?.handle
+    };
+    let (parent, leaf) = resolve_new_link(fds, fs, ctx, newdirfd, newpath)?;
+    fs.link(handle, parent, leaf, now_ns).map_err(Errno::from)?;
     Ok(0)
 }
 
@@ -3197,6 +3353,203 @@ mod tests {
     }
 
     #[test]
+    fn symlinkat_and_linkat_create_names_and_check_them() {
+        let mut h = Harness::new();
+        let dir_meta = CreateAttrs::new(0o040_755, 0, 0, 1);
+        let dir = h.fs.mkdir_path(b"/d", dir_meta).unwrap();
+        let file =
+            h.fs.create_path(b"/d/f", CreateAttrs::new(0o100_644, 0, 0, 1))
+                .unwrap();
+        h.ctx.set_umask(0o077);
+        h.ctx.set_cwd(dir);
+        let rw = OpenFlags::from_bits_truncate(O_RDWR);
+        let dirfd = h
+            .fds
+            .alloc(OpenFileDesc::new(OfdKind::Dir(dir), rw), FdFlags::EMPTY)
+            .unwrap();
+        let filefd = h
+            .fds
+            .alloc(OpenFileDesc::new(OfdKind::File(file), rw), FdFlags::EMPTY)
+            .unwrap();
+
+        let symlink = |h: &mut Harness, target: &[u8], dirfd: i32, path: &[u8]| {
+            sys_symlinkat(&h.fds, &mut h.fs, &h.ctx, target, dirfd, path, 7)
+        };
+        assert_eq!(symlink(&mut h, b"f", AT_FDCWD, b"s"), Ok(0));
+        assert_eq!(symlink(&mut h, b"missing/", dirfd, b"../broken"), Ok(0));
+        let link = h.fs.lookup_path_at_nofollow(dir, b"/d/s").unwrap();
+        let attr = h.fs.getattr(link.handle).unwrap();
+        assert_eq!(
+            compose_posix_mode(attr.obj_type, attr.mode),
+            S_IFLNK | 0o777
+        );
+        assert_eq!((attr.size, attr.nlink, attr.mtime_ns), (1, 1, 7));
+        assert_eq!(h.fs.lookup_path(b"/d/s").unwrap().handle, file);
+        for (target, path, err) in [
+            (b"".as_slice(), b"new".as_slice(), Errno::ENOENT),
+            (b"f", b"", Errno::ENOENT),
+            (b"f", b"s", Errno::EEXIST),
+            (b"f", b"/broken", Errno::EEXIST),
+            (b"f", b"/", Errno::EEXIST),
+            (b"f", b".", Errno::EEXIST),
+            (b"f", b"..", Errno::EEXIST),
+            (b"f", b"new/", Errno::ENOENT),
+            (b"f", b"f/", Errno::EEXIST),
+            (b"f", b"no/new", Errno::ENOENT),
+            (b"f", b"f/new", Errno::ENOTDIR),
+            (&[b't'; MAX_PATH_LEN], b"new", Errno::ENAMETOOLONG),
+        ] {
+            let got = symlink(&mut h, target, AT_FDCWD, path);
+            assert_eq!(got, Err(err), "{}", path.escape_ascii());
+        }
+        assert_eq!(symlink(&mut h, b"f", filefd, b"new"), Err(Errno::ENOTDIR));
+        assert_eq!(symlink(&mut h, b"f", 99, b"new"), Err(Errno::EBADF));
+
+        let link = |h: &mut Harness, old: (i32, &[u8]), new: (i32, &[u8]), flags: u32| {
+            sys_linkat(
+                &h.fds, &mut h.fs, &h.ctx, old.0, old.1, new.0, new.1, flags, 9,
+            )
+        };
+        let cwd = AT_FDCWD;
+        assert_eq!(link(&mut h, (cwd, b"f"), (dirfd, b"../hard"), 0), Ok(0));
+        assert_eq!(h.fs.lookup_path(b"/hard").unwrap().handle, file);
+        // A symbolic link gets a second name itself, unless told to follow it.
+        assert_eq!(link(&mut h, (cwd, b"s"), (cwd, b"s2"), 0), Ok(0));
+        let (s, s2) = (
+            h.fs.lookup_path_at_nofollow(dir, b"/d/s").unwrap().handle,
+            h.fs.lookup_path_at_nofollow(dir, b"/d/s2").unwrap().handle,
+        );
+        assert_eq!(s, s2);
+        let follow = AT_SYMLINK_FOLLOW;
+        assert_eq!(link(&mut h, (cwd, b"s"), (cwd, b"h3"), follow), Ok(0));
+        let empty = AT_EMPTY_PATH;
+        assert_eq!(link(&mut h, (filefd, b""), (cwd, b"h4"), empty), Ok(0));
+        assert_eq!(h.fs.lookup_path(b"/d/h4").unwrap().handle, file);
+        assert_eq!(h.fs.getattr(file).unwrap().nlink, 4);
+        for (old, new, flags, err) in [
+            ((cwd, b"f".as_slice()), b"s".as_slice(), 0, Errno::EEXIST),
+            ((cwd, b"f"), b"new/", 0, Errno::ENOENT),
+            ((cwd, b"f/"), b"new", 0, Errno::ENOTDIR),
+            ((cwd, b"no"), b"new", 0, Errno::ENOENT),
+            ((cwd, b"/broken"), b"new", follow, Errno::ENOENT),
+            ((cwd, b"."), b"new", 0, Errno::EPERM),
+            ((cwd, b"."), b"s", 0, Errno::EEXIST),
+            ((cwd, b""), b"new", 0, Errno::ENOENT),
+            ((cwd, b""), b"new", empty, Errno::EPERM),
+            ((dirfd, b""), b"new", empty, Errno::EPERM),
+            ((0, b""), b"new", empty, Errno::EXDEV),
+            ((cwd, b"f"), b"new", AT_SYMLINK_NOFOLLOW, Errno::EINVAL),
+        ] {
+            let got = link(&mut h, old, (cwd, new), flags);
+            assert_eq!(got, Err(err), "{}", old.1.escape_ascii());
+        }
+        assert_eq!(h.fs.getattr(file).unwrap().nlink, 4);
+    }
+
+    #[test]
+    fn open_creates_the_file_that_a_dangling_link_leads_to() {
+        let mut h = Harness::new();
+        let dir_meta = CreateAttrs::new(0o040_755, 0, 0, 1);
+        h.fs.mkdir_path(b"/d", dir_meta).unwrap();
+        h.fs.create_path(b"/file", CreateAttrs::new(0o100_644, 0, 0, 1))
+            .unwrap();
+        let mut symlink = |target: &[u8], path: &[u8]| {
+            sys_symlinkat(&h.fds, &mut h.fs, &h.ctx, target, AT_FDCWD, path, 1).unwrap();
+        };
+        symlink(b"d/hop", b"/link");
+        symlink(b"../made", b"/d/hop");
+        symlink(b"beside", b"/d/near");
+        symlink(b"no/file", b"/no_dir");
+        symlink(b"newdir/", b"/slash");
+        symlink(b"/file/x", b"/in_file");
+        // Links into directories that `/dev` and `/proc` hide.
+        for dir in [b"/dev".as_slice(), b"/proc", b"/proc/sys", b"/proc/sys/vm"] {
+            h.fs.mkdir_path(dir, dir_meta).unwrap();
+        }
+        let mut symlink = |target: &[u8], path: &[u8]| {
+            sys_symlinkat(&h.fds, &mut h.fs, &h.ctx, target, AT_FDCWD, path, 1).unwrap();
+        };
+        let hidden: [(&[u8], &[u8]); 7] = [
+            (b"/dev/null", b"/abs"),
+            (b"dev/null", b"/rel"),
+            (b"../dev/zero", b"/d/up"),
+            (b"/dev", b"/devl"),
+            (b"/devl/random", b"/two"),
+            (b"proc/uptime", b"/up"),
+            (b"d/../proc/sys/vm/overcommit_memory", b"/vm"),
+        ];
+        for (target, path) in hidden {
+            symlink(target, path);
+        }
+        for i in 0..=MAX_SYMLINK_DEPTH {
+            let (name, target) = (format!("/c{i}"), format!("c{}", i + 1));
+            symlink(target.as_bytes(), name.as_bytes());
+        }
+
+        let open = |h: &mut Harness, path: &[u8], flags: u32| {
+            h.put_cstr(USER_BASE, path);
+            sys_openat(
+                &mut h.frame,
+                &h.task,
+                &mut h.fds,
+                &mut h.fs,
+                &mut h.ctx,
+                AT_FDCWD,
+                USER_BASE,
+                flags,
+                0o644,
+            )
+        };
+        let create = O_CREAT | O_RDWR;
+        for (path, flags, err) in [
+            (b"/link".as_slice(), O_RDWR, Errno::ENOENT),
+            (b"/link", create | O_EXCL, Errno::EEXIST),
+            (
+                b"/link",
+                create | crate::misc_syscalls::O_NOFOLLOW,
+                Errno::ELOOP,
+            ),
+            (b"/no_dir", create, Errno::ENOENT),
+            (b"/slash", create, Errno::EISDIR),
+            (b"/abs", create, Errno::ENOENT),
+            (b"/rel", create, Errno::ENOENT),
+            (b"/d/up", create, Errno::ENOENT),
+            (b"/devl/null", create, Errno::ENOENT),
+            (b"/two", create, Errno::ENOENT),
+            (b"/up", create, Errno::ENOENT),
+            (b"/vm", create, Errno::ENOENT),
+            (b"/c0", create, Errno::ELOOP),
+            // `O_EXCL` doesn't follow the link at the end.
+            (b"/c0", create | O_EXCL, Errno::EEXIST),
+            (b"/rel", create | O_EXCL, Errno::EEXIST),
+            (b"/in_file", create | O_EXCL, Errno::EEXIST),
+            (
+                b"/link",
+                create | O_EXCL | crate::misc_syscalls::O_NOFOLLOW,
+                Errno::EEXIST,
+            ),
+        ] {
+            let got = open(&mut h, path, flags);
+            assert_eq!(got, Err(err), "{}", path.escape_ascii());
+        }
+        assert!(h.fs.lookup_path(b"/made").is_err());
+
+        let fd = open(&mut h, b"/link", create).unwrap() as i32;
+        let made = h.fs.lookup_path(b"/made").unwrap().handle;
+        assert_eq!(h.fds.get(fd).unwrap().kind, OfdKind::File(made));
+        assert_eq!(h.fs.lookup_path(b"/link").unwrap().handle, made);
+        // The target starts at the directory of the link.
+        assert!(open(&mut h, b"/d/near", create).is_ok());
+        assert!(h.fs.lookup_path(b"/d/beside").is_ok());
+        // Other names in `/dev` are in SnapFS.
+        assert!(open(&mut h, b"/devl/mine", create).is_ok());
+        assert!(h.fs.lookup_path(b"/dev/mine").is_ok());
+        // A chain as long as Linux allows.
+        assert!(open(&mut h, b"/c1", create).is_ok());
+        assert!(open(&mut h, b"/c41", O_RDONLY).is_ok());
+    }
+
+    #[test]
     fn dir_ops_rename_truncate_and_fsync_durability() {
         let mut h = Harness::new();
         let p1 = USER_BASE;
@@ -3538,6 +3891,26 @@ mod tests {
             meta: CreateAttrs,
         ) -> Result<ObjHandle, FsError> {
             self.0.borrow_mut().mkdir(parent, name, meta)
+        }
+
+        fn symlink(
+            &mut self,
+            parent: ObjHandle,
+            name: &[u8],
+            target: &[u8],
+            meta: CreateAttrs,
+        ) -> Result<ObjHandle, FsError> {
+            self.0.borrow_mut().symlink(parent, name, target, meta)
+        }
+
+        fn link(
+            &mut self,
+            handle: ObjHandle,
+            parent: ObjHandle,
+            name: &[u8],
+            now_ns: u64,
+        ) -> Result<(), FsError> {
+            self.0.borrow_mut().link(handle, parent, name, now_ns)
         }
 
         fn unlink(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {

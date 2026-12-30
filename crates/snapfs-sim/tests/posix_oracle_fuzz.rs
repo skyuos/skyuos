@@ -32,7 +32,7 @@ use snapfs_core::{
     dir::{self, DirEntryKind, MAX_DIR_NAME_LEN},
     read_object_block, BlockCache, BlockIo, BlockIoError, CreateAttrs, Dnode, FileAttr, FsError,
     FsOps, NoHoldHook, ObjHandle, ObjSet, ObjectType, Pool, PoolLayout, ReleaseTracker, SetAttr,
-    SnapFs, VolumeState, BLOCK_SIZE, MAX_FILE_SIZE,
+    SnapFs, VolumeState, BLOCK_SIZE, MAX_FILE_SIZE, MAX_PATH_LEN,
 };
 use snapfs_sim::{FaultPlan, FaultTarget, OpKind, SeededRng, SimBlockDev, SubsetPolicy};
 
@@ -52,9 +52,9 @@ struct CanonicalNode {
     mtime_ns: u64,
     ctime_ns: u64,
     size: u64,
-    /// Exact logical file bytes for `FileData`; empty for `Directory`.
+    /// Exact logical file bytes for `FileData`, the target for `Symlink`; empty for `Directory`.
     data: Vec<u8>,
-    /// Sorted raw-byte entry names for `Directory`; empty for `FileData`.
+    /// Sorted raw-byte entry names for `Directory`; empty for the rest.
     entries: Vec<Vec<u8>>,
 }
 
@@ -77,6 +77,7 @@ enum ExpectedErr {
     DirectoryNotEmpty,
     InvalidArgument,
     NameTooLong,
+    DirectoryLink,
     StaleOrNotFound,
 }
 
@@ -91,6 +92,7 @@ impl ExpectedErr {
                 | (Self::DirectoryNotEmpty, FsError::DirectoryNotEmpty)
                 | (Self::InvalidArgument, FsError::InvalidArgument)
                 | (Self::NameTooLong, FsError::NameTooLong)
+                | (Self::DirectoryLink, FsError::DirectoryLink)
                 | (
                     Self::StaleOrNotFound,
                     FsError::StaleHandle | FsError::NotFound
@@ -122,7 +124,7 @@ struct OracleInode {
 impl OracleInode {
     fn size(&self) -> u64 {
         match self.obj_type {
-            ObjectType::FileData => self.data.len() as u64,
+            ObjectType::FileData | ObjectType::Symlink => self.data.len() as u64,
             _ => 0,
         }
     }
@@ -179,6 +181,14 @@ impl OracleState {
         self.inodes
             .values()
             .filter(|i| i.obj_type == ObjectType::FileData)
+            .map(|i| i.handle)
+            .collect()
+    }
+
+    fn live_symlinks(&self) -> Vec<ObjHandle> {
+        self.inodes
+            .values()
+            .filter(|i| i.obj_type == ObjectType::Symlink)
             .map(|i| i.handle)
             .collect()
     }
@@ -285,6 +295,39 @@ impl OracleState {
         Ok(())
     }
 
+    fn link(
+        &mut self,
+        handle: ObjHandle,
+        parent: ObjHandle,
+        name: &[u8],
+        now_ns: u64,
+    ) -> Result<(), ExpectedErr> {
+        let inode = self.inodes.get(&handle).ok_or(ExpectedErr::NotFound)?;
+        self.check_create_pre(parent, name)?;
+        if inode.obj_type == ObjectType::Directory {
+            return Err(ExpectedErr::DirectoryLink);
+        }
+        let inode = self.inodes.get_mut(&handle).unwrap();
+        inode.nlink += 1;
+        inode.ctime_ns = now_ns;
+        let p = self.inodes.get_mut(&parent).unwrap();
+        p.entries.insert(name.to_vec(), handle);
+        p.mtime_ns = now_ns;
+        p.ctime_ns = now_ns;
+        Ok(())
+    }
+
+    /// Takes one name from a file or symbolic link, and removes it with its last name.
+    fn drop_link(&mut self, handle: ObjHandle, now_ns: u64) {
+        let inode = self.inodes.get_mut(&handle).unwrap();
+        if inode.nlink == 1 || inode.obj_type == ObjectType::Directory {
+            self.inodes.remove(&handle);
+        } else {
+            inode.nlink -= 1;
+            inode.ctime_ns = now_ns;
+        }
+    }
+
     fn write(
         &mut self,
         handle: ObjHandle,
@@ -362,7 +405,7 @@ impl OracleState {
         p.entries.remove(name);
         p.mtime_ns = now_ns;
         p.ctime_ns = now_ns;
-        self.inodes.remove(&target);
+        self.drop_link(target, now_ns);
         Ok(())
     }
 
@@ -398,6 +441,10 @@ impl OracleState {
             return Err(ExpectedErr::NotDirectory);
         }
         if src_dir == dst_dir && src_name == dst_name {
+            return Ok(());
+        }
+        if self.lookup(dst_dir, dst_name) == Ok(src_handle) {
+            // Two names of one object: POSIX says that nothing happens.
             return Ok(());
         }
         let src_type = self.inodes.get(&src_handle).unwrap().obj_type;
@@ -469,7 +516,7 @@ impl OracleState {
         }
 
         if let Some(old) = replaced {
-            self.inodes.remove(&old);
+            self.drop_link(old, now_ns);
         }
         Ok(())
     }
@@ -656,6 +703,26 @@ fn walk_snapfs(
                 walk_snapfs(fs, entry.handle, child_path, out);
             }
         }
+        ObjectType::Symlink => {
+            let data = fs.readlink(handle).expect("readlink on live handle");
+            out.insert(
+                path,
+                CanonicalNode {
+                    obj_type: attr.obj_type,
+                    mode: attr.mode,
+                    uid: attr.uid,
+                    gid: attr.gid,
+                    nlink: attr.nlink,
+                    flags: attr.flags,
+                    atime_ns: attr.atime_ns,
+                    mtime_ns: attr.mtime_ns,
+                    ctime_ns: attr.ctime_ns,
+                    size: attr.size,
+                    data,
+                    entries: Vec::new(),
+                },
+            );
+        }
         other => panic!("unexpected object type {other:?}"),
     }
 }
@@ -726,7 +793,7 @@ fn walk_objset(
         .get_dnode_checked(handle, io, cache, layout)
         .expect("snapshot dnode lookup");
     match dnode.obj_type {
-        ObjectType::FileData => {
+        ObjectType::FileData | ObjectType::Symlink => {
             let data = read_objset_file_bytes(io, cache, layout, &dnode);
             out.insert(
                 path,
@@ -1104,7 +1171,7 @@ fn run_differential_fuzz_seed(
     for step in 0..ops {
         clock += 10;
         let ctx = format!("seed={seed} step={step}");
-        let choice = rng.gen_range_usize(100);
+        let choice = rng.gen_range_usize(110);
         let dirs = oracle.live.live_dirs();
         let files = oracle.live.live_files();
         let mut mutated = false;
@@ -1177,6 +1244,72 @@ fn run_differential_fuzz_seed(
                         assert!(
                             exp.matches(&err),
                             "{ctx}: mkdir err expected {exp:?}, got {err:?}"
+                        );
+                    }
+                }
+            }
+            // symlink (or intentional EEXIST)
+            100..=104 => {
+                let parent = dirs[rng.gen_range_usize(dirs.len())];
+                let name = pick_name(&mut rng);
+                let len = if rng.gen_range_usize(4) == 0 {
+                    1 + rng.gen_range_usize(MAX_PATH_LEN - 1)
+                } else {
+                    1 + rng.gen_range_usize(40)
+                };
+                let target: Vec<u8> = (0..len)
+                    .map(|_| b'a' + (rng.next_u64() % 26) as u8)
+                    .collect();
+                let meta = CreateAttrs {
+                    mode: 0o120_777,
+                    uid: (rng.next_u64() & 0xF) as u32,
+                    gid: (rng.next_u64() & 0xF) as u32,
+                    now_ns: clock,
+                };
+                let got = fs.symlink(parent, name, &target, meta);
+                match oracle.live.check_create_pre(parent, name) {
+                    Ok(()) => {
+                        let handle = got.unwrap_or_else(|e| panic!("{ctx}: symlink failed: {e:?}"));
+                        oracle
+                            .live
+                            .create_entry(parent, name, ObjectType::Symlink, meta, handle)
+                            .unwrap();
+                        oracle.live.inodes.get_mut(&handle).unwrap().data = target;
+                        mutated = true;
+                        cov.symlinks += 1;
+                    }
+                    Err(exp) => {
+                        let err = got.unwrap_err();
+                        assert!(
+                            exp.matches(&err),
+                            "{ctx}: symlink err expected {exp:?}, got {err:?}"
+                        );
+                    }
+                }
+            }
+            // link (file or symlink, or intentional EEXIST / EPERM)
+            105..=109 => {
+                let mut objects = files.clone();
+                objects.extend(oracle.live.live_symlinks());
+                let handle = if objects.is_empty() || rng.gen_range_usize(12) == 0 {
+                    dirs[rng.gen_range_usize(dirs.len())]
+                } else {
+                    objects[rng.gen_range_usize(objects.len())]
+                };
+                let parent = dirs[rng.gen_range_usize(dirs.len())];
+                let name = pick_name(&mut rng);
+                let got = fs.link(handle, parent, name, clock);
+                match oracle.live.link(handle, parent, name, clock) {
+                    Ok(()) => {
+                        got.unwrap_or_else(|e| panic!("{ctx}: link failed: {e:?}"));
+                        mutated = true;
+                        cov.links += 1;
+                    }
+                    Err(exp) => {
+                        let err = got.unwrap_err();
+                        assert!(
+                            exp.matches(&err),
+                            "{ctx}: link err expected {exp:?}, got {err:?}"
                         );
                     }
                 }
@@ -1297,9 +1430,8 @@ fn run_differential_fuzz_seed(
                     Ok(()) => {
                         fs.unlink(parent, &name, clock)
                             .unwrap_or_else(|e| panic!("{ctx}: unlink failed unexpectedly: {e:?}"));
-                        if let Some(h) = removed_handle {
-                            freed_handles.push(h);
-                        }
+                        freed_handles
+                            .extend(removed_handle.filter(|h| !oracle.live.inodes.contains_key(h)));
                         mutated = true;
                         cov.unlinks += 1;
                     }
@@ -1316,14 +1448,16 @@ fn run_differential_fuzz_seed(
             61..=66 => {
                 let parent = dirs[rng.gen_range_usize(dirs.len())];
                 let name: Vec<u8> = {
+                    let only_dirs = rng.next_bool();
                     let entries: Vec<Vec<u8>> = oracle
                         .live
                         .inodes
                         .get(&parent)
                         .unwrap()
                         .entries
-                        .keys()
-                        .cloned()
+                        .iter()
+                        .filter(|(_, child)| !only_dirs || dirs.contains(child))
+                        .map(|(name, _)| name.clone())
                         .collect();
                     if !entries.is_empty() && rng.gen_range_usize(3) != 0 {
                         entries[rng.gen_range_usize(entries.len())].clone()
@@ -1405,9 +1539,9 @@ fn run_differential_fuzz_seed(
                     Ok(()) => {
                         fs.rename(src_dir, &src_name, dst_dir, &dst_name, clock)
                             .unwrap_or_else(|e| panic!("{ctx}: rename failed unexpectedly: {e:?}"));
-                        if let Some(h) = replaced_handle {
-                            freed_handles.push(h);
-                        }
+                        freed_handles.extend(
+                            replaced_handle.filter(|h| !oracle.live.inodes.contains_key(h)),
+                        );
                         mutated = true;
                         cov.renames += 1;
                     }
@@ -2115,6 +2249,12 @@ fn differential_fuzz_crash_at_every_boundary() {
     assert!(total_cov.unlinks >= 20, "too few unlinks: {:?}", total_cov);
     assert!(total_cov.rmdirs >= 5, "too few rmdirs: {:?}", total_cov);
     assert!(total_cov.renames >= 20, "too few renames: {:?}", total_cov);
+    assert!(
+        total_cov.symlinks >= 20,
+        "too few symlinks: {:?}",
+        total_cov
+    );
+    assert!(total_cov.links >= 20, "too few links: {:?}", total_cov);
     assert!(total_cov.fsyncs >= 40, "too few fsyncs: {:?}", total_cov);
     assert!(total_cov.syncs >= 20, "too few syncs: {:?}", total_cov);
     assert!(
@@ -2345,6 +2485,8 @@ struct OpCoverage {
     unlinks: usize,
     rmdirs: usize,
     renames: usize,
+    symlinks: usize,
+    links: usize,
     fsyncs: usize,
     syncs: usize,
     create_snaps: usize,
@@ -2361,6 +2503,8 @@ impl OpCoverage {
         self.unlinks += other.unlinks;
         self.rmdirs += other.rmdirs;
         self.renames += other.renames;
+        self.symlinks += other.symlinks;
+        self.links += other.links;
         self.fsyncs += other.fsyncs;
         self.syncs += other.syncs;
         self.create_snaps += other.create_snaps;
@@ -2481,7 +2625,9 @@ fn run_post_recovery_mutate_probe(
         if path == b"/" {
             continue;
         }
-        let entry = reopened.lookup_path(path).expect("pre-probe entry present");
+        let entry = reopened
+            .lookup_path_at_nofollow(root, path)
+            .expect("pre-probe entry present");
         let attr = reopened.getattr(entry.handle).expect("pre-probe getattr");
         assert_eq!(attr.obj_type, exp_node.obj_type, "{ctx}: pre-probe type");
         if exp_node.obj_type == ObjectType::FileData {
@@ -2493,6 +2639,10 @@ fn run_post_recovery_mutate_probe(
                     .expect("pre-probe read");
             }
             assert_eq!(file_buf, exp_node.data, "{ctx}: pre-probe file data");
+        }
+        if exp_node.obj_type == ObjectType::Symlink {
+            let target = reopened.readlink(entry.handle).expect("pre-probe readlink");
+            assert_eq!(target, exp_node.data, "{ctx}: pre-probe link target");
         }
     }
 }

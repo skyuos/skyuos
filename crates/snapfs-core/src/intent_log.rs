@@ -113,6 +113,10 @@ pub enum LogRecordKind {
     PunchHole = 7,
     /// Generic caller-defined payload (`8`).
     Raw = 8,
+    /// Symbolic link creation (`9`).
+    Symlink = 9,
+    /// Additional directory entry for an existing object (`10`).
+    Link = 10,
 }
 
 impl LogRecordKind {
@@ -128,6 +132,8 @@ impl LogRecordKind {
             6 => Some(Self::SetAttr),
             7 => Some(Self::PunchHole),
             8 => Some(Self::Raw),
+            9 => Some(Self::Symlink),
+            10 => Some(Self::Link),
             _ => None,
         }
     }

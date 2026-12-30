@@ -35,9 +35,12 @@ use linux_abi::socket_syscalls::{
 };
 use linux_abi::syscall::{
     SYS_ACCEPT4, SYS_BIND, SYS_CHDIR, SYS_CLOCK_GETTIME, SYS_CLOCK_NANOSLEEP, SYS_CONNECT,
-    SYS_EXIT_GROUP, SYS_FORK, SYS_GETSOCKNAME, SYS_LISTEN, SYS_MKDIR, SYS_MMAP, SYS_NEWFSTATAT,
-    SYS_OPENAT, SYS_RECVFROM, SYS_RENAME, SYS_SENDTO, SYS_SOCKET, SYS_SOCKETPAIR, SYS_STATX,
-    SYS_WAIT4,
+    SYS_EXECVE, SYS_EXIT_GROUP, SYS_FGETXATTR, SYS_FLISTXATTR, SYS_FORK, SYS_FREMOVEXATTR,
+    SYS_FSETXATTR, SYS_GETCWD, SYS_GETSOCKNAME, SYS_GETXATTR, SYS_LGETXATTR, SYS_LINK, SYS_LINKAT,
+    SYS_LISTEN, SYS_LISTXATTR, SYS_LLISTXATTR, SYS_LREMOVEXATTR, SYS_LSETXATTR, SYS_MKDIR,
+    SYS_MMAP, SYS_NEWFSTATAT, SYS_OPENAT, SYS_READLINK, SYS_RECVFROM, SYS_REMOVEXATTR, SYS_RENAME,
+    SYS_SENDTO, SYS_SETXATTR, SYS_SOCKET, SYS_SOCKETPAIR, SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT,
+    SYS_UNLINK, SYS_WAIT4,
 };
 use linux_abi::{EntropyError, EntropyMode, EntropySource};
 use net_core::SocketAddrV4;
@@ -411,6 +414,190 @@ fn lx31b_fable_followups_automount_pseudo_escape_and_mkdir_dev() {
             },
         ),
     );
+}
+
+/// One scripted system call and what it must return. Strings are copied to user memory.
+struct Call {
+    nr: u64,
+    args: Vec<Arg>,
+    want: Result<u64, Errno>,
+    /// What it must have written to `OUT_VA`.
+    out: &'static [u8],
+}
+
+#[derive(Clone, Copy)]
+enum Arg {
+    Num(u64),
+    Str(&'static str),
+}
+
+const OUT_VA: u64 = SCRATCH_VA + 2048;
+
+fn call(nr: u64, args: &[Arg], want: Result<u64, Errno>) -> Call {
+    Call {
+        nr,
+        args: args.to_vec(),
+        want,
+        out: b"",
+    }
+}
+
+fn run_calls(files: &[(&str, &[u8])], calls: Vec<Call>) {
+    let mut done = 0;
+    let total = calls.len();
+    let count = Rc::new(RefCell::new(0));
+    let seen = count.clone();
+    run_kernel(
+        files,
+        Box::new(move |asid, regs, mem| {
+            if done > 0 {
+                let last: &Call = &calls[done - 1];
+                let want = last.want.unwrap_or_else(|e| e.to_linux_ret());
+                assert_eq!(regs.rax, want, "call {} (nr {})", done - 1, last.nr);
+                let mut out = vec![0u8; last.out.len()];
+                mem.copy_from_user(asid, OUT_VA, &mut out).unwrap();
+                assert_eq!(out, last.out, "output of call {}", done - 1);
+            }
+            *seen.borrow_mut() = done;
+            let Some(next) = calls.get(done) else {
+                return syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs);
+            };
+            done += 1;
+            let mut args = [0u64; 5];
+            let mut va = SCRATCH_VA;
+            for (slot, arg) in args.iter_mut().zip(&next.args) {
+                *slot = match *arg {
+                    Arg::Num(n) => n,
+                    Arg::Str(s) => {
+                        let at = va;
+                        mem.copy_to_user(asid, at, s.as_bytes()).unwrap();
+                        mem.copy_to_user(asid, at + s.len() as u64, b"\0").unwrap();
+                        va += s.len() as u64 + 1;
+                        at
+                    }
+                };
+            }
+            let [a0, a1, a2, a3, a4] = args;
+            syscall_exit(next.nr, a0, a1, a2, a3, a4, regs)
+        }),
+    );
+    assert_eq!(*count.borrow(), total);
+}
+
+#[test]
+fn links_xattrs_and_real_paths_through_the_dispatcher() {
+    use Arg::{Num, Str};
+    let map = || {
+        let args = [SCRATCH_VA, PAGE_SIZE, PROT_RW, MAP_PRIV_ANON_FIXED].map(Num);
+        call(SYS_MMAP, &args, Ok(SCRATCH_VA))
+    };
+    let cwd_is = |path: &'static [u8]| Call {
+        out: path,
+        ..call(SYS_GETCWD, &[Num(OUT_VA), Num(64)], Ok(path.len() as u64))
+    };
+    let cwd = Num(AT_FDCWD);
+    let mut calls = vec![
+        map(),
+        call(SYS_SYMLINK, &[Str("real/dir"), Str("/link")], Ok(0)),
+        call(SYS_SYMLINKAT, &[Str("/init"), cwd, Str("prog")], Ok(0)),
+        call(
+            SYS_SYMLINK,
+            &[Str("x"), Str("/dev/null")],
+            Err(Errno::EEXIST),
+        ),
+        call(SYS_SYMLINK, &[Str("x"), Str("/proc/x")], Err(Errno::EROFS)),
+        // `getcwd` returns the real path, and `..` leaves the real directory.
+        call(SYS_CHDIR, &[Str("link")], Ok(0)),
+        cwd_is(b"/real/dir\0"),
+        call(SYS_LINK, &[Str("f"), Str("../hard")], Ok(0)),
+        call(SYS_UNLINK, &[Str("/real/dir/f")], Ok(0)),
+        call(
+            SYS_LINKAT,
+            &[cwd, Str("../../prog"), cwd, Str("p"), Num(0)],
+            Ok(0),
+        ),
+        call(
+            SYS_LINK,
+            &[Str("/proc/uptime"), Str("n")],
+            Err(Errno::EXDEV),
+        ),
+        call(SYS_LINK, &[Str("/dir"), Str("n")], Err(Errno::ENOENT)),
+        call(SYS_CHDIR, &[Str("..")], Ok(0)),
+        cwd_is(b"/real\0"),
+        call(SYS_CHDIR, &[Str("hard")], Err(Errno::ENOTDIR)),
+        call(SYS_CHDIR, &[Str("../link/../../proc")], Ok(0)),
+        cwd_is(b"/proc\0"),
+        call(SYS_SYMLINK, &[Str("x"), Str("../made")], Ok(0)),
+        call(SYS_CHDIR, &[Str("../link")], Ok(0)),
+        cwd_is(b"/real/dir\0"),
+    ];
+    for nr in [SYS_LISTXATTR, SYS_LLISTXATTR] {
+        for (path, want) in [
+            ("/real", Ok(0)),
+            ("p", Ok(0)),
+            ("/dev/null", Ok(0)),
+            ("/proc/none", Err(Errno::ENOENT)),
+            ("none", Err(Errno::ENOENT)),
+        ] {
+            calls.push(call(nr, &[Str(path), Num(OUT_VA), Num(64)], want));
+        }
+    }
+    // Only the calls that follow links notice that `/made` is broken.
+    for (nr, want) in [
+        (SYS_LISTXATTR, Err(Errno::ENOENT)),
+        (SYS_LLISTXATTR, Ok(0)),
+        (SYS_GETXATTR, Err(Errno::ENOENT)),
+        (SYS_LGETXATTR, Err(Errno::EOPNOTSUPP)),
+        (SYS_SETXATTR, Err(Errno::ENOENT)),
+        (SYS_LSETXATTR, Err(Errno::EOPNOTSUPP)),
+        (SYS_REMOVEXATTR, Err(Errno::ENOENT)),
+        (SYS_LREMOVEXATTR, Err(Errno::EOPNOTSUPP)),
+    ] {
+        calls.push(call(nr, &[Str("/made"), Str("user.a")], want));
+    }
+    for (nr, fd, want) in [
+        (SYS_FLISTXATTR, 0, Ok(0)),
+        (SYS_FLISTXATTR, 77, Err(Errno::EBADF)),
+        (SYS_FGETXATTR, 0, Err(Errno::EOPNOTSUPP)),
+        (SYS_FSETXATTR, 0, Err(Errno::EOPNOTSUPP)),
+        (SYS_FREMOVEXATTR, 0, Err(Errno::EOPNOTSUPP)),
+    ] {
+        calls.push(call(nr, &[Num(fd), Str("user.a")], want));
+    }
+    // The arguments are checked although no attribute can be set.
+    let long_name: &'static str = Box::leak("n".repeat(256).into_boxed_str());
+    for (name, value, size, flags, want) in [
+        (Str(&long_name[1..]), OUT_VA, 2048, 3, Errno::EOPNOTSUPP),
+        (Str(long_name), OUT_VA, 1, 0, Errno::ERANGE),
+        (Str(""), OUT_VA, 1, 0, Errno::ERANGE),
+        (Num(0), OUT_VA, 1, 0, Errno::EFAULT),
+        (Str("user.a"), 0, 1, 0, Errno::EFAULT),
+        (Str("user.a"), 0, 65_536, 0, Errno::EFAULT),
+        (Str("user.a"), 0, 65_537, 0, Errno::E2BIG),
+        (Str("user.a"), OUT_VA, 1, 4, Errno::EINVAL),
+    ] {
+        let args = [Str("/real"), name, Num(value), Num(size), Num(flags)];
+        calls.push(call(SYS_SETXATTR, &args, Err(want)));
+    }
+    calls.push(call(
+        SYS_GETXATTR,
+        &[Str("/real"), Str(""), Num(0), Num(0)],
+        Err(Errno::ERANGE),
+    ));
+    calls.extend([
+        call(SYS_CHDIR, &[Str("/real")], Ok(0)),
+        call(SYS_EXECVE, &[Str("../prog"), Num(0), Num(0)], Ok(0)),
+        map(),
+        Call {
+            out: b"/init",
+            ..call(
+                SYS_READLINK,
+                &[Str("/proc/self/exe"), Num(OUT_VA), Num(64)],
+                Ok(5),
+            )
+        },
+    ]);
+    run_calls(&[("/real/dir/f", b"data")], calls);
 }
 
 #[test]
@@ -1858,6 +2045,24 @@ fn lx31b_fable_dgram_caps_tcp_dup_bind_nofollow_dotdot_root_fault_ptrs_and_share
                 _name: &[u8],
                 _m: CreateAttrs,
             ) -> Result<ObjHandle, FsError> {
+                Err(FsError::InvalidArgument)
+            }
+            fn symlink(
+                &mut self,
+                _d: ObjHandle,
+                _name: &[u8],
+                _t: &[u8],
+                _m: CreateAttrs,
+            ) -> Result<ObjHandle, FsError> {
+                Err(FsError::InvalidArgument)
+            }
+            fn link(
+                &mut self,
+                _h: ObjHandle,
+                _d: ObjHandle,
+                _name: &[u8],
+                _n: u64,
+            ) -> Result<(), FsError> {
                 Err(FsError::InvalidArgument)
             }
             fn unlink(&mut self, _d: ObjHandle, _name: &[u8], _n: u64) -> Result<(), FsError> {
