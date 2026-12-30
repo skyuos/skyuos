@@ -597,9 +597,14 @@ impl Pool {
     /// snapshot still holds is not counted.
     pub fn headroom(&self) -> i64 {
         let free = i64::try_from(self.allocator.allocatable_blocks()).unwrap_or(i64::MAX);
-        let after = free.saturating_sub_unsigned(self.objset.flush_blocks());
-        // Allocating the blocks of the allocation tree can split one free extent.
-        let extents = self.allocator.on_disk_free_extents().len() + 1;
+        let flushed = self.objset.flush_blocks();
+        let after = free.saturating_sub_unsigned(flushed);
+        // The commit also frees the old copies of the blocks it writes for the object set
+        // and for the allocation tree. Allocating those of the tree can split one extent.
+        let extents = self.allocator.on_disk_free_extents().len()
+            + flushed as usize
+            + self.alloc_tree_bps.len()
+            + 1;
         let tree_blocks = |freed| total_tree_blocks(extents + freed).unwrap_or(usize::MAX) as u64;
         // Counting the runs takes longer, and matters only if there is little space.
         let freed = self.pending_freed.list.len();

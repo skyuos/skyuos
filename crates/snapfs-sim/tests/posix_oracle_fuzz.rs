@@ -2135,12 +2135,21 @@ fn differential_fuzz_crash_at_every_boundary() {
 
 #[test]
 fn differential_fuzz_tiny_pool_nospace_rollback_8_seeds() {
+    let mut early_commits = 0;
     for seed in 0x1001u64..0x1009u64 {
         let data_blocks = 64 + (seed % 3) * 8; // 64 (MIN_DATA_BLOCKS), 72, 80
         let log_blocks = 8;
         let layout = make_layout(data_blocks, log_blocks);
         let cache_cap = 16;
         let mut clock = 5_000u64;
+        let tree_after_power_loss = |fs: &SnapFs<SimBlockDev>| {
+            let mut dev_clone = fs.io().clone();
+            dev_clone.crash_power_loss();
+            let mut reopened = SnapFs::open(dev_clone, layout, None, cache_cap, false)
+                .expect("reopen tiny pool")
+                .expect("valid uberblock");
+            read_snapfs_tree(&mut reopened)
+        };
         let dev = SimBlockDev::new(layout.total_blocks()).with_recording(false);
         let mut fs = SnapFs::format(dev, layout, make_key(0x21, seed), cache_cap, clock, false)
             .expect("format tiny pool");
@@ -2152,7 +2161,9 @@ fn differential_fuzz_tiny_pool_nospace_rollback_8_seeds() {
         for step in 0..90 {
             clock += 10;
             let ctx = format!("nospace seed={seed} step={step}");
-            let before_live = oracle.live.canonical_view();
+            let before = oracle.live.clone();
+            let before_live = before.canonical_view();
+            let before_txg = fs.pool().committed_txg();
             let dirs = oracle.live.live_dirs();
             let files = oracle.live.live_files();
             let op = rng.gen_range_usize(10);
@@ -2286,6 +2297,18 @@ fn differential_fuzz_tiny_pool_nospace_rollback_8_seeds() {
                     Err(e) => panic!("{ctx}: unexpected sync err: {e:?}"),
                 },
             }
+            // With so little space, mutations also commit, before or after their change.
+            if op < 8 && fs.pool().committed_txg() != before_txg {
+                let recovered = tree_after_power_loss(&fs);
+                if recovered == before_live {
+                    oracle.durable = before;
+                } else {
+                    oracle.commit_durable();
+                }
+                let durable = oracle.durable.canonical_view();
+                assert_eq!(recovered, durable, "{ctx}: early commit");
+                early_commits += 1;
+            }
         }
 
         // Verify live matches oracle and power-loss reopen matches durable oracle.
@@ -2295,13 +2318,8 @@ fn differential_fuzz_tiny_pool_nospace_rollback_8_seeds() {
             "seed={seed}: live mismatch"
         );
         // Power-loss reopen must recover the exact last acknowledged durable state.
-        let mut dev_clone = fs.io().clone();
-        dev_clone.crash_power_loss();
-        let mut reopened = SnapFs::open(dev_clone, layout, None, cache_cap, false)
-            .expect("reopen tiny pool")
-            .expect("valid uberblock");
         assert_eq!(
-            read_snapfs_tree(&mut reopened),
+            tree_after_power_loss(&fs),
             oracle.durable.canonical_view(),
             "seed={seed}: reopened durable mismatch"
         );
@@ -2310,6 +2328,7 @@ fn differential_fuzz_tiny_pool_nospace_rollback_8_seeds() {
             "seed={seed}: expected to hit real NoSpace on tiny pool"
         );
     }
+    assert!(early_commits > 0);
 }
 
 // ---------------------------------------------------------------------------
