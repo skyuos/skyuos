@@ -15,8 +15,7 @@
 //!   clear any alternate signal stack while preserving ignored signals and the signal mask.
 //! - `RseqTable::clear_for_task(tid)` (`LX12`) to unregister any `rseq` ABI area belonging to the
 //!   replaced image.
-//! - `FsContext::on_ofd_closed(ofd_id)` for any closed directory descriptors in
-//!   [`ExecveResult::cloexec_closed`], and external pipe/eventfd close hooks as appropriate.
+//! - External pipe/eventfd close hooks for the descriptors in [`ExecveResult::cloexec_closed`].
 //! - Route subsequent user page faults and kernel user-copy fault-ins through
 //!   [`crate::file_mmap::resolve_file_page_fault`] so CoW file-backed ELF mappings are handled
 //!   correctly (see `docs/skyuos-m3-notes.md` `## LX07` and `## LX08`).
@@ -560,8 +559,7 @@ pub struct ExecveResult {
     /// Loaded image geometry and telemetry.
     pub image: LoadedImageInfo,
     /// Open file descriptions whose reference count dropped to `0` during `O_CLOEXEC` cleanup
-    /// (in ascending descriptor order), so callers can notify `FsContext::on_ofd_closed` / IPC
-    /// tables.
+    /// (in ascending descriptor order), so callers can notify IPC tables.
     pub cloexec_closed: Vec<OpenFileDesc<OfdKind>>,
     /// When `new_asid != old_asid` and immediate `old_vmas.teardown` returns an error, carries
     /// `(old_asid, remaining_old_vmas)` so callers can queue it on deferred teardown without

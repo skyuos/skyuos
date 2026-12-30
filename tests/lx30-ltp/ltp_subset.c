@@ -53,6 +53,7 @@ typedef i64 ssize_t;
 #define SYS_FDATASYNC      75
 #define SYS_TRUNCATE       76
 #define SYS_FTRUNCATE      77
+#define SYS_CHDIR          80
 #define SYS_RMDIR          84
 #define SYS_UMASK          95
 #define SYS_SYSINFO        99
@@ -789,6 +790,96 @@ static int case_fs_dir_rename_unlink_rmdir(void) {
     if (r2 != 0) return fail_val("unlinkat file", r2);
     if (r3 != 0) return fail_val("rmdir", r3);
     return 0;
+}
+
+/* Runs with `/ltp_up/a/b` as the working directory. */
+static int parent_dir_checks(void) {
+    struct linux_statx up, dot;
+    long r;
+
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"../../f", O_CREAT | O_EXCL | O_RDWR, 0644);
+    if (fd < 0) return fail_val("create ../../f", fd);
+    r = sc3(SYS_WRITE, fd, (long)"data", 4);
+    sc1(SYS_CLOSE, fd);
+    if (r != 4) return fail_val("write ../../f", r);
+    r = sc2(SYS_TRUNCATE, (long)"../../f", 2);
+    if (r != 0) return fail_val("truncate ../../f", r);
+    r = sc5(SYS_STATX, AT_FDCWD, (long)"/ltp_up/f", 0, STATX_BASIC_STATS, (long)&up);
+    if (r != 0 || up.stx_size != 2) return fail_val("statx /ltp_up/f", r);
+
+    r = sc5(SYS_RENAMEAT2, AT_FDCWD, (long)"../../f", AT_FDCWD, (long)"../g", 0);
+    if (r != 0) return fail_val("rename ../../f ../g", r);
+    r = sc3(SYS_UNLINKAT, AT_FDCWD, (long)"../g", 0);
+    if (r != 0) return fail_val("unlink ../g", r);
+
+    /* `..` from an open directory, and past `/`. */
+    long dfd = sc4(SYS_OPENAT, AT_FDCWD, (long)"..", O_RDONLY | O_DIRECTORY, 0);
+    if (dfd < 0) return fail_val("open ..", dfd);
+    r = sc5(SYS_STATX, dfd, (long)"..", 0, STATX_BASIC_STATS, (long)&up);
+    /* A device and a `/proc` file, not new files with their names. */
+    long zero = sc4(SYS_OPENAT, dfd, (long)"../../dev/zero", O_CREAT | O_RDWR, 0644);
+    long stat = sc4(SYS_OPENAT, dfd, (long)"../../proc/self/stat", O_RDONLY, 0);
+    /* A `..` leaves a directory that must be there. */
+    long gone = sc4(SYS_OPENAT, dfd, (long)"missing/../../../dev/zero", O_RDONLY, 0);
+    long file = sc4(SYS_OPENAT, dfd, (long)"../../init/../dev/zero", O_RDONLY, 0);
+    sc1(SYS_CLOSE, dfd);
+    if (r != 0) return fail_val("statx .. of a directory fd", r);
+    if (zero < 0) return fail_val("open ../../dev/zero", zero);
+    if (stat < 0) return fail_val("open ../../proc/self/stat", stat);
+    if (gone != -ENOENT) return fail_val("open missing/../../../dev/zero", gone);
+    if (file != -ENOTDIR) return fail_val("open ../../init/../dev/zero", file);
+    char buf[8];
+    long zeros = sc3(SYS_READ, zero, (long)buf, 8);
+    r = sc3(SYS_READ, stat, (long)buf, 8);
+    sc1(SYS_CLOSE, zero);
+    sc1(SYS_CLOSE, stat);
+    if (zeros != 8) return fail_val("read ../../dev/zero", zeros);
+    if (r != 8) return fail_val("read ../../proc/self/stat", r);
+    r = sc5(SYS_STATX, AT_FDCWD, (long)"../../../../ltp_up", 0, STATX_BASIC_STATS, (long)&dot);
+    if (r != 0) return fail_val("statx past /", r);
+    if (up.stx_ino != dot.stx_ino) return fail("two paths to one directory differ");
+
+    /* `..` follows a directory that moves. */
+    r = sc5(SYS_RENAMEAT2, AT_FDCWD, (long)"/ltp_up/a/b", AT_FDCWD, (long)"/ltp_up/b", 0);
+    if (r != 0) return fail_val("move the working directory", r);
+    r = sc5(SYS_STATX, AT_FDCWD, (long)"..", 0, STATX_BASIC_STATS, (long)&dot);
+    if (r != 0) return fail_val("statx .. after a move", r);
+    if (up.stx_ino != dot.stx_ino) return fail(".. is still the old parent");
+
+    long pid = sc0(SYS_FORK);
+    if (pid < 0) return fail_val("fork", pid);
+    if (pid == 0) {
+        const char *argv[] = { "/bin/echo_exit", "skyuos", NULL };
+        const char *envp[] = { "LX30_ENV=ok", NULL };
+        (void)sc3(SYS_EXECVE, (long)"../../bin/echo_exit", (long)argv, (long)envp);
+        sc1(SYS_EXIT_GROUP, 99);
+        __builtin_unreachable();
+    }
+    int status = 0;
+    r = sc4(SYS_WAIT4, pid, (long)&status, 0, 0);
+    if (r != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 73) {
+        return fail_val("execve ../../bin/echo_exit", status);
+    }
+    return 0;
+}
+
+static int case_fs_parent_dir_paths(void) {
+    long r = sc3(SYS_MKDIRAT, AT_FDCWD, (long)"/ltp_up", 0755);
+    if (r == 0) r = sc3(SYS_MKDIRAT, AT_FDCWD, (long)"/ltp_up/a", 0755);
+    if (r == 0) r = sc3(SYS_MKDIRAT, AT_FDCWD, (long)"/ltp_up/a/b", 0755);
+    if (r == 0) r = sc1(SYS_CHDIR, (long)"/ltp_up/a/b");
+    int rc = r == 0 ? parent_dir_checks() : fail_val("mkdirat or chdir", r);
+
+    r = sc1(SYS_CHDIR, (long)"/");
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_up/f", 0);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_up/a/g", 0);
+    (void)sc1(SYS_RMDIR, (long)"/ltp_up/b");
+    (void)sc1(SYS_RMDIR, (long)"/ltp_up/a/b");
+    (void)sc1(SYS_RMDIR, (long)"/ltp_up/a");
+    long gone = sc1(SYS_RMDIR, (long)"/ltp_up");
+    if (rc == 0 && r != 0) return fail_val("chdir /", r);
+    if (rc == 0 && gone != 0) return fail_val("rmdir", gone);
+    return rc;
 }
 
 static int case_fs_fsync_fdatasync(void) {
@@ -1641,6 +1732,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("fs_readv_writev", case_fs_readv_writev);
     run_case("fs_fstat_statx_getdents64", case_fs_fstat_statx_getdents64);
     run_case("fs_dir_rename_unlink_rmdir", case_fs_dir_rename_unlink_rmdir);
+    run_case("fs_parent_dir_paths", case_fs_parent_dir_paths);
     run_case("fs_fsync_fdatasync", case_fs_fsync_fdatasync);
     run_case("fs_truncate_unlink_large", case_fs_truncate_unlink_large);
     run_case("fs_negative_errnos", case_fs_negative_errnos);
