@@ -107,9 +107,9 @@ pub const CLONE_SUPPORTED_FLAGS: u64 = CLONE_VM
 
 /// `wait4` option: return immediately (`0`) if matching children exist but none have exited.
 pub const WNOHANG: u32 = 1;
-/// `wait4` option: also report stopped children (accepted; no job-control stop state).
+/// `wait4` option: also report children that a signal has stopped.
 pub const WUNTRACED: u32 = 2;
-/// `wait4` option: also report continued children (accepted; no job-control continue state).
+/// `wait4` option: also report stopped children that `SIGCONT` has continued.
 pub const WCONTINUED: u32 = 8;
 
 /// Valid `wait4` option bitmask.
@@ -731,6 +731,33 @@ impl ExitStatus {
     }
 }
 
+/// A change of a child that is still alive. `wait4` reports it once, if asked to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobEvent {
+    /// The signal with this number stopped the child.
+    Stopped(u32),
+    /// `SIGCONT` continued the child.
+    Continued,
+}
+
+impl JobEvent {
+    /// Returns the `wait4` option that asks for this event.
+    const fn wait_option(self) -> u32 {
+        match self {
+            Self::Stopped(_) => WUNTRACED,
+            Self::Continued => WCONTINUED,
+        }
+    }
+
+    /// Returns the `wstatus` of `wait4` for this event.
+    pub const fn to_wstatus(self) -> i32 {
+        match self {
+            Self::Stopped(sig) => (sig as i32) << 8 | 0x7f,
+            Self::Continued => 0xffff,
+        }
+    }
+}
+
 /// Per-task execution context and inherited metadata owned by [`ProcessTable`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessRecord {
@@ -780,6 +807,8 @@ pub struct ThreadGroup {
     pub children: BTreeSet<TaskId>,
     /// Recorded termination status once `exit_group`, signal death, or last-thread exit occurs.
     pub exit_status: Option<ExitStatus>,
+    /// The last time that a signal stopped or continued the process, until `wait4` reports it.
+    pub job_event: Option<JobEvent>,
     /// `true` once `exit_group` or fatal signal teardown has started.
     pub exiting: bool,
     /// `true` once all threads have exited and the group awaits `wait4` reaping.
@@ -806,6 +835,9 @@ pub struct ExitOutcome {
     pub reparented_children: usize,
     /// Waiters woken because a matching child became zombie or was reparented while zombie.
     pub woken_waiters: Vec<TaskId>,
+    /// Process groups that this exit has left without a process that could continue them. If any
+    /// of their processes is stopped, they get `SIGHUP` and `SIGCONT`.
+    pub orphaned_groups: Vec<TaskId>,
     /// `(parent_tgid, exit_signal)` to notify via `LX11-signals` when the group became zombie.
     pub parent_notify_signal: Option<(TaskId, u32)>,
     /// Set to `Some(code)` when `init` (PID 1) terminated so `ConsoleRingWriter` can publish once.
@@ -823,6 +855,8 @@ pub enum WaitResult {
         wstatus: i32,
         status: ExitStatus,
     },
+    /// A matching child was stopped or continued. It is still a child.
+    Changed { pid: TaskId, wstatus: i32 },
     /// Matching children exist, none are zombie, and [`WNOHANG`] was set.
     NoHang,
     /// Matching children exist, none are zombie, and the waiter has been registered to block.
@@ -878,7 +912,23 @@ struct WaiterEntry {
 struct WaitPeek {
     waiter_tgid: TaskId,
     waiter_pgid: TaskId,
-    zombie: Option<(TaskId, ExitStatus)>,
+    child: Option<(TaskId, ChildStatus)>,
+}
+
+/// What `wait4` reports about a child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildStatus {
+    Ended(ExitStatus),
+    Changed(JobEvent),
+}
+
+impl ChildStatus {
+    const fn to_wstatus(self) -> i32 {
+        match self {
+            Self::Ended(status) => status.to_wstatus(),
+            Self::Changed(event) => event.to_wstatus(),
+        }
+    }
 }
 
 impl WaiterEntry {
@@ -1448,6 +1498,7 @@ impl ProcessTable {
                 threads: BTreeSet::from([pid]),
                 children: BTreeSet::new(),
                 exit_status: None,
+                job_event: None,
                 exiting: false,
                 zombie: false,
             },
@@ -1903,6 +1954,7 @@ impl ProcessTable {
                     threads: BTreeSet::from([child_tid]),
                     children: BTreeSet::new(),
                     exit_status: None,
+                    job_event: None,
                     exiting: false,
                     zombie: false,
                 },
@@ -2097,6 +2149,7 @@ impl ProcessTable {
     /// - Returns [`WaitResult::Blocked`] when blocking is required (registering `waiter_tid` so
     ///   subsequent child exits include it in [`ExitOutcome::woken_waiters`]).
     /// - On reaping, removes the zombie thread group and frees its PID slot.
+    /// - With `WUNTRACED` or `WCONTINUED`, a child that was stopped or continued is reported once.
     pub fn wait4(
         &mut self,
         waiter_tid: TaskId,
@@ -2104,12 +2157,16 @@ impl ProcessTable {
         options: u32,
     ) -> Result<WaitResult, Errno> {
         let peek = self.peek_wait4(waiter_tid, pid, options)?;
-        if let Some((child_tgid, status)) = peek.zombie {
-            self.commit_reap(waiter_tid, peek.waiter_tgid, child_tgid);
-            return Ok(WaitResult::Reaped {
-                pid: child_tgid,
-                wstatus: status.to_wstatus(),
-                status,
+        if let Some((pid, status)) = peek.child {
+            self.commit_wait(waiter_tid, peek.waiter_tgid, pid, status);
+            let wstatus = status.to_wstatus();
+            return Ok(match status {
+                ChildStatus::Ended(status) => WaitResult::Reaped {
+                    pid,
+                    wstatus,
+                    status,
+                },
+                ChildStatus::Changed(_) => WaitResult::Changed { pid, wstatus },
             });
         }
         if (options & WNOHANG) != 0 {
@@ -2167,7 +2224,7 @@ impl ProcessTable {
         }
 
         let peek = self.peek_wait4(waiter_tid, pid, options)?;
-        if let Some((reaped, status)) = peek.zombie {
+        if let Some((child, status)) = peek.child {
             let wstatus = status.to_wstatus();
             // Phase 1: resolve DemandZero/CoW pages for both output buffers before writing either.
             let asid = {
@@ -2222,8 +2279,8 @@ impl ProcessTable {
             }
 
             // Phase 3: commit reap strictly after all fallible user writes succeed.
-            self.commit_reap(waiter_tid, peek.waiter_tgid, reaped);
-            return Ok(SyscallOutcome::Return(u64::from(reaped.get())));
+            self.commit_wait(waiter_tid, peek.waiter_tgid, child, status);
+            return Ok(SyscallOutcome::Return(u64::from(child.get())));
         }
 
         if (options & WNOHANG) != 0 {
@@ -2267,7 +2324,7 @@ impl ProcessTable {
         let children: Vec<TaskId> = waiter_tg.children.iter().copied().collect();
 
         let mut matched_any = false;
-        let mut zombie: Option<(TaskId, ExitStatus)> = None;
+        let mut child = None;
         for child_tgid in children {
             let Some(child_tg) = self.thread_groups.get(&child_tgid) else {
                 continue;
@@ -2278,7 +2335,12 @@ impl ProcessTable {
             matched_any = true;
             if child_tg.zombie {
                 let status = child_tg.exit_status.unwrap_or(ExitStatus::Exited(0));
-                zombie = Some((child_tgid, status));
+                child = Some((child_tgid, ChildStatus::Ended(status)));
+                break;
+            }
+            let event = child_tg.job_event;
+            if let Some(event) = event.filter(|event| options & event.wait_option() != 0) {
+                child = Some((child_tgid, ChildStatus::Changed(event)));
                 break;
             }
         }
@@ -2290,12 +2352,25 @@ impl ProcessTable {
         Ok(WaitPeek {
             waiter_tgid,
             waiter_pgid,
-            zombie,
+            child,
         })
     }
 
-    fn commit_reap(&mut self, waiter_tid: TaskId, waiter_tgid: TaskId, child_tgid: TaskId) {
+    /// Records that `wait4` has reported `status` of a child, which releases it if it has ended.
+    fn commit_wait(
+        &mut self,
+        waiter_tid: TaskId,
+        waiter_tgid: TaskId,
+        child_tgid: TaskId,
+        status: ChildStatus,
+    ) {
         self.waiters.remove(&waiter_tid);
+        if let ChildStatus::Changed(_) = status {
+            if let Some(child_tg) = self.thread_groups.get_mut(&child_tgid) {
+                child_tg.job_event = None;
+            }
+            return;
+        }
         if let Some(parent_tg) = self.thread_groups.get_mut(&waiter_tgid) {
             parent_tg.children.remove(&child_tgid);
         }
@@ -2365,6 +2440,7 @@ impl ProcessTable {
             cleared_child_tids,
             reparented_children: 0,
             woken_waiters: Vec::new(),
+            orphaned_groups: Vec::new(),
             parent_notify_signal: None,
             init_exit_code: None,
             teardown_err,
@@ -2464,6 +2540,7 @@ impl ProcessTable {
             cleared_child_tids,
             reparented_children: 0,
             woken_waiters: Vec::new(),
+            orphaned_groups: Vec::new(),
             parent_notify_signal: None,
             init_exit_code: None,
             teardown_err,
@@ -2479,6 +2556,20 @@ impl ProcessTable {
         outcome: &mut ExitOutcome,
     ) {
         let init = init_pid();
+        // The groups that this process could continue until now, and its own, which its parent
+        // could continue.
+        let mut groups = BTreeSet::new();
+        if let Some(tg) = self.thread_groups.get(&tgid) {
+            let relatives = tg.children.iter().map(|child| (child, &tgid));
+            for (child, parent) in relatives.chain([(&tgid, &tg.ppid)]) {
+                let child = self.thread_groups.get(child);
+                if let Some((child, parent)) = child.zip(self.thread_groups.get(parent)) {
+                    if !child.zombie && child.sid == parent.sid && child.pgid != parent.pgid {
+                        groups.insert(child.pgid);
+                    }
+                }
+            }
+        }
         let (ppid, pgid, exit_signal, children, final_status) = {
             let Some(tg) = self.thread_groups.get_mut(&tgid) else {
                 return;
@@ -2533,12 +2624,38 @@ impl ProcessTable {
             }
         }
 
+        groups.retain(|&pgid| self.is_orphaned_group(pgid));
+        outcome.orphaned_groups = groups.into_iter().collect();
+
         if ppid != tgid {
             if exit_signal != 0 {
                 outcome.parent_notify_signal = Some((ppid, exit_signal));
             }
             self.wake_matching_waiters(ppid, tgid, pgid, &mut outcome.woken_waiters);
         }
+    }
+
+    /// Notes that a signal has stopped or continued `tgid`, for `wait4`. Returns the tasks that
+    /// wait for that child and have to look again.
+    pub fn set_job_event(&mut self, tgid: TaskId, event: JobEvent) -> Vec<TaskId> {
+        let mut woken = Vec::new();
+        if let Some(tg) = self.thread_groups.get_mut(&tgid) {
+            tg.job_event = Some(event);
+            let (ppid, pgid) = (tg.ppid, tg.pgid);
+            self.wake_matching_waiters(ppid, tgid, pgid, &mut woken);
+        }
+        woken
+    }
+
+    /// Returns `true` if no process of the group `pgid` has a parent in another group of the same
+    /// session. Then nobody can continue the group after a stop.
+    pub fn is_orphaned_group(&self, pgid: TaskId) -> bool {
+        !self.thread_groups.values().any(|tg| {
+            let parent = self.thread_groups.get(&tg.ppid);
+            tg.pgid == pgid
+                && !tg.zombie
+                && parent.is_some_and(|p| !p.zombie && p.pgid != pgid && p.sid == tg.sid)
+        })
     }
 
     fn wake_matching_waiters(
@@ -3737,6 +3854,90 @@ mod tests {
             .exit_group(frame.user_space_mut(), &mut alloc, init, 0)
             .unwrap();
         assert_eq!(alloc.free_pages(), alloc.total_pages());
+    }
+
+    #[test]
+    fn wait4_reports_stopped_and_continued_children_once() {
+        let mut frame = MockFrame::default();
+        let (mut alloc, mut procs, init) = setup_init(&mut frame);
+        let mut fork = |procs: &mut ProcessTable, parent| {
+            let child = procs.fork_process(frame.user_space_mut(), &mut alloc, parent);
+            child.unwrap()
+        };
+        let (a, b) = (fork(&mut procs, init), fork(&mut procs, init));
+        let both = WNOHANG | WUNTRACED | WCONTINUED;
+
+        assert_eq!(
+            procs.wait4(init, a.get() as i32, 0),
+            Ok(WaitResult::Blocked)
+        );
+        assert_eq!(procs.set_job_event(b, JobEvent::Stopped(20)), []);
+        assert_eq!(procs.set_job_event(a, JobEvent::Stopped(19)), [init]);
+        // Only those that ask hear about it.
+        assert_eq!(procs.wait4(init, -1, WNOHANG), Ok(WaitResult::NoHang));
+        let continued = WNOHANG | WCONTINUED;
+        assert_eq!(procs.wait4(init, -1, continued), Ok(WaitResult::NoHang));
+        let changed = |pid, wstatus| Ok(WaitResult::Changed { pid, wstatus });
+        assert_eq!(procs.wait4(init, -1, WUNTRACED), changed(a, 0x137f));
+        assert_eq!(procs.wait4(init, -1, both), changed(b, 0x147f));
+        assert_eq!(procs.wait4(init, -1, both), Ok(WaitResult::NoHang));
+
+        // The last change counts.
+        assert_eq!(procs.set_job_event(a, JobEvent::Stopped(19)), []);
+        assert_eq!(procs.set_job_event(a, JobEvent::Continued), []);
+        let stopped = WNOHANG | WUNTRACED;
+        assert_eq!(procs.wait4(init, -1, stopped), Ok(WaitResult::NoHang));
+        assert_eq!(procs.wait4(init, -1, WCONTINUED), changed(a, 0xffff));
+
+        // The end of the child comes first.
+        procs.set_job_event(b, JobEvent::Stopped(19));
+        procs
+            .exit_group(frame.user_space_mut(), &mut alloc, b, 3)
+            .unwrap();
+        let status = ExitStatus::Exited(3);
+        let reaped = WaitResult::Reaped {
+            pid: b,
+            wstatus: 0x300,
+            status,
+        };
+        assert_eq!(procs.wait4(init, -1, both), Ok(reaped));
+        assert_eq!(procs.wait4(init, -1, both), Ok(WaitResult::NoHang));
+    }
+
+    #[test]
+    fn exits_report_the_process_groups_they_orphan() {
+        let mut frame = MockFrame::default();
+        let (mut alloc, mut procs, init) = setup_init(&mut frame);
+        // `init` starts a shell in its own session. The shell has the job `a`, `b` in one group,
+        // and the job `c` in another.
+        let mut fork = |procs: &mut ProcessTable, parent, group: Option<TaskId>| {
+            let child = procs.fork_process(frame.user_space_mut(), &mut alloc, parent);
+            let child = child.unwrap();
+            procs.thread_group_mut(child).unwrap().pgid = group.unwrap_or(child);
+            child
+        };
+        let shell = fork(&mut procs, init, None);
+        procs.thread_group_mut(shell).unwrap().sid = shell;
+        let a = fork(&mut procs, shell, None);
+        let b = fork(&mut procs, a, Some(a));
+        let c = fork(&mut procs, shell, None);
+        let d = fork(&mut procs, c, Some(shell));
+        let orphaned = |procs: &ProcessTable| [shell, a, c].map(|g| procs.is_orphaned_group(g));
+        // `d` is in the group of the shell, and its parent `c` is not.
+        assert_eq!(orphaned(&procs), [false, false, false]);
+
+        let mut exit = |procs: &mut ProcessTable, tid| {
+            let exited = procs.exit_group(frame.user_space_mut(), &mut alloc, tid, 0);
+            exited.unwrap().orphaned_groups
+        };
+        // `b` stays without a parent that could continue it.
+        assert_eq!(exit(&mut procs, a), [a]);
+        assert_eq!(orphaned(&procs), [false, true, false]);
+        assert_eq!(exit(&mut procs, d), [shell]);
+        assert_eq!(exit(&mut procs, shell), [c]);
+        assert_eq!(orphaned(&procs), [true, true, true]);
+        assert_eq!(exit(&mut procs, c), []);
+        assert_eq!(exit(&mut procs, b), []);
     }
 
     #[test]

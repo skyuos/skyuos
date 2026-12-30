@@ -204,7 +204,9 @@ typedef i64 ssize_t;
 #define IN_NONBLOCK    O_NONBLOCK
 
 /* ---- Process / clone3 / futex / signals ---- */
-#define WNOHANG 1
+#define WNOHANG    1
+#define WUNTRACED  2
+#define WCONTINUED 8
 #define WIFEXITED(s)   (((s) & 0x7f) == 0)
 #define WEXITSTATUS(s) (((s) >> 8) & 0xff)
 #define WTERMSIG(s)    ((s) & 0x7f)
@@ -232,6 +234,7 @@ typedef i64 ssize_t;
 #define SIGCHLD    17
 #define SIGCONT    18
 #define SIGSTOP    19
+#define SIGTSTP    20
 #define SIG_BLOCK  0
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
@@ -2084,7 +2087,7 @@ static void wait_for_eof(long read_fd) {
     __builtin_unreachable();
 }
 
-/* Starts and ends a background pipeline the way a shell with job control does. */
+/* Starts, stops, continues and ends jobs the way a shell with job control does. */
 static int case_proc_job_control(void) {
     int hold[2];
     long r = sc1(SYS_PIPE, (long)hold);
@@ -2127,6 +2130,43 @@ static int case_proc_job_control(void) {
     int status = 0;
     SHELL_CHECK(6, sc4(SYS_WAIT4, -pids[0], (long)&status, 0, 0) == pids[0] && status == 0);
     SHELL_CHECK(7, sc4(SYS_WAIT4, 0, (long)&status, WNOHANG, 0) == -ECHILD);
+
+    /* Ctrl-Z and `fg`. The shell hears once from each process, if it asks. */
+    const int changes[2][3] = {
+        { SIGTSTP, WUNTRACED, SIGTSTP << 8 | 0x7f },
+        { SIGCONT, WCONTINUED, 0xffff },
+    };
+    for (int i = 0; i < 2; i++) {
+        SHELL_CHECK(12, sc2(SYS_KILL, -pids[0], changes[i][0]) == 0);
+        long first = 0;
+        for (int j = 0; j < 2; j++) {
+            r = sc4(SYS_WAIT4, -pids[0], (long)&status, changes[i][1], 0);
+            SHELL_CHECK(13, (r == pids[1] || r == pids[2]) && r != first);
+            SHELL_CHECK(14, status == changes[i][2]);
+            first = r;
+        }
+        int options = WNOHANG | WUNTRACED | WCONTINUED;
+        SHELL_CHECK(15, sc4(SYS_WAIT4, -pids[0], (long)&status, options, 0) == 0);
+    }
+
+    /* A shell that exits with a stopped job. `SIGHUP` ends the job, which closes the pipe. */
+    int alive[2];
+    SHELL_CHECK(16, sc1(SYS_PIPE, (long)alive) == 0);
+    long inner = sc0(SYS_FORK);
+    if (inner == 0) {
+        long job = sc0(SYS_FORK);
+        if (job == 0) wait_for_eof(hold[0]);
+        sc2(SYS_SETPGID, job, job);
+        sc2(SYS_KILL, job, SIGSTOP);
+        r = sc4(SYS_WAIT4, job, (long)&status, WUNTRACED, 0);
+        sc1(SYS_EXIT_GROUP, r == job && status == (SIGSTOP << 8 | 0x7f) ? 0 : 1);
+    }
+    sc1(SYS_CLOSE, alive[1]);
+    SHELL_CHECK(17, sc4(SYS_WAIT4, inner, (long)&status, 0, 0) == inner && status == 0);
+    char c;
+    SHELL_CHECK(18, sc3(SYS_READ, alive[0], (long)&c, 1) == 0);
+    sc1(SYS_CLOSE, alive[0]);
+
     SHELL_CHECK(8, sc2(SYS_KILL, -pids[0], SIGTERM) == 0);
     for (int i = 0; i < 2; i++) {
         r = sc4(SYS_WAIT4, -pids[0], (long)&status, 0, 0);
