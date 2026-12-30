@@ -51,6 +51,15 @@ typedef i64 ssize_t;
 #define SYS_ALARM          37
 #define SYS_SETITIMER      38
 #define SYS_GETPID         39
+#define SYS_SOCKET         41
+#define SYS_CONNECT        42
+#define SYS_SENDTO         44
+#define SYS_RECVFROM       45
+#define SYS_SENDMSG        46
+#define SYS_RECVMSG        47
+#define SYS_BIND           49
+#define SYS_LISTEN         50
+#define SYS_GETSOCKOPT     55
 #define SYS_FORK           57
 #define SYS_EXECVE         59
 #define SYS_EXIT           60
@@ -114,6 +123,7 @@ typedef i64 ssize_t;
 #define SYS_READLINKAT     267
 #define SYS_EPOLL_PWAIT    281
 #define SYS_FALLOCATE      285
+#define SYS_ACCEPT4        288
 #define SYS_EVENTFD2       290
 #define SYS_EPOLL_CREATE1  291
 #define SYS_DUP3           292
@@ -131,6 +141,7 @@ typedef i64 ssize_t;
 #define ESRCH   3
 #define EINTR   4
 #define EIO     5
+#define ENXIO   6
 #define EBADF   9
 #define ECHILD  10
 #define EAGAIN  11
@@ -142,6 +153,8 @@ typedef i64 ssize_t;
 #define EISDIR  21
 #define EINVAL  22
 #define EOPNOTSUPP 95
+#define EADDRINUSE 98
+#define ECONNREFUSED 111
 
 /* ---- Open / fcntl / seek flags ---- */
 #define AT_FDCWD     (-100)
@@ -262,6 +275,7 @@ typedef i64 ssize_t;
 
 #define S_IFMT  0170000u
 #define S_IFREG 0100000u
+#define S_IFSOCK 0140000u
 
 /* ---- Terminals ---- */
 #define TCGETS     0x5401
@@ -2023,6 +2037,153 @@ static int case_ipc_pty(void) {
  * 4. Processes, threads (clone3 + futex), execve & signals tests
  * ============================================================================ */
 
+#define AF_UNIX     1
+#define SOCK_STREAM 1
+#define SOCK_DGRAM  2
+#define SOL_SOCKET  1
+#define SO_PEERCRED 17
+#define SCM_RIGHTS  1
+
+struct sockaddr_un {
+    u16 family;
+    char path[108];
+};
+
+struct msghdr {
+    void *name;
+    u32 namelen, pad0;
+    struct iovec *iov;
+    size_t iovlen;
+    void *control;
+    size_t controllen;
+    u32 flags, pad1;
+};
+
+struct fd_message {
+    size_t len;
+    i32 level, type, fd, pad;
+};
+
+/* Returns a socket of `type`, bound to `path` if that is not NULL. */
+static long unix_socket(int type, const char *path) {
+    long fd = sc3(SYS_SOCKET, AF_UNIX, type | O_CLOEXEC, 0);
+    struct sockaddr_un addr = {.family = AF_UNIX};
+    if (path == NULL || fd < 0) return fd;
+    memcpy(addr.path, path, c_strlen(path));
+    long r = sc3(SYS_BIND, fd, (long)&addr, sizeof(addr));
+    if (r < 0) sc1(SYS_CLOSE, fd);
+    return r < 0 ? r : fd;
+}
+
+static long unix_connect(long fd, const char *path) {
+    struct sockaddr_un addr = {.family = AF_UNIX};
+    memcpy(addr.path, path, c_strlen(path));
+    return sc3(SYS_CONNECT, fd, (long)&addr, sizeof(addr));
+}
+
+/* Sends one byte with `fd`, or receives one. Returns the descriptor. */
+static long pass_fd(long sock, long fd) {
+    char byte = '!';
+    struct iovec iov = {&byte, 1};
+    struct fd_message m = {20, SOL_SOCKET, SCM_RIGHTS, (i32)fd, 0};
+    struct msghdr msg = {.iov = &iov, .iovlen = 1, .control = &m, .controllen = sizeof(m)};
+    long r = sc3(fd < 0 ? SYS_RECVMSG : SYS_SENDMSG, sock, (long)&msg, 0);
+    if (r != 1) return r < 0 ? r : -EIO;
+    return m.len == 20 && m.type == SCM_RIGHTS ? m.fd : -EINVAL;
+}
+
+/* A program that shows its output with the help of a server: `tmux attach`. */
+static int unix_client(void) {
+    int out[2];
+    char buf[16] = {0};
+    long sock = unix_socket(SOCK_STREAM, NULL);
+    if (sc2(SYS_PIPE2, (long)out, O_CLOEXEC) != 0) return 1;
+    if (unix_connect(sock, "server.sock") != 0) return 2;
+    if (sc3(SYS_WRITE, sock, (long)"attach", 6) != 6) return 3;
+    if (pass_fd(sock, out[1]) != out[1]) return 4;
+    sc1(SYS_CLOSE, out[1]);
+    /* The end comes when the server has closed its descriptor too. */
+    if (sc3(SYS_READ, out[0], (long)buf, sizeof(buf)) != 5) return 5;
+    if (c_memcmp(buf, "hello", 5) != 0) return 6;
+    if (sc3(SYS_READ, out[0], (long)buf, sizeof(buf)) != 0) return 7;
+    if (sc3(SYS_READ, sock, (long)buf, sizeof(buf)) != 0) return 8;
+    return 0;
+}
+
+static int unix_server(long server, long client) {
+    char buf[16] = {0};
+    i32 cred[3] = {0};
+    u32 len = sizeof(cred);
+    long conn = sc4(SYS_ACCEPT4, server, 0, 0, O_CLOEXEC);
+    if (conn < 0) return fail_val("accept4", conn);
+    long r = sc5(SYS_GETSOCKOPT, conn, SOL_SOCKET, SO_PEERCRED, (long)cred, (long)&len);
+    if (r != 0 || cred[0] != client) return fail_val("SO_PEERCRED", cred[0]);
+    r = sc3(SYS_READ, conn, (long)buf, 6);
+    if (r != 6 || c_memcmp(buf, "attach", 6) != 0) return fail_val("read from the client", r);
+    long fd = pass_fd(conn, -1);
+    if (fd < 0) return fail_val("SCM_RIGHTS", fd);
+    if (sc3(SYS_WRITE, fd, (long)"hello", 5) != 5) return fail("write to the passed descriptor");
+    sc1(SYS_CLOSE, fd);
+    sc1(SYS_CLOSE, conn);
+    int status = -1;
+    if (sc4(SYS_WAIT4, client, (long)&status, 0, 0) != client) return fail("wait4");
+    if (status != 0) return fail_val("the client failed", status >> 8);
+    return 0;
+}
+
+static int unix_datagrams(void) {
+    long one = unix_socket(SOCK_DGRAM, "one.sock"), two = unix_socket(SOCK_DGRAM, "two.sock");
+    struct sockaddr_un from = {0};
+    u32 len = sizeof(from);
+    char buf[16];
+    if (one < 0 || two < 0) return fail("bind for datagrams");
+    long r = unix_connect(one, "two.sock");
+    if (r != 0) return fail_val("connect for datagrams", r);
+    if (sc3(SYS_WRITE, one, (long)"first", 5) != 5) return fail("first datagram");
+    if (sc3(SYS_WRITE, one, (long)"2nd", 3) != 3) return fail("second datagram");
+    /* What doesn't fit is lost, and the next one starts at its own start. */
+    r = sc6(SYS_RECVFROM, two, (long)buf, 2, 0, (long)&from, (long)&len);
+    if (r != 2 || !c_streq(from.path, "one.sock")) return fail_val("sender of a datagram", r);
+    r = sc3(SYS_READ, two, (long)buf, sizeof(buf));
+    if (r != 3 || c_memcmp(buf, "2nd", 3) != 0) return fail_val("end of a datagram", r);
+    r = sc6(SYS_SENDTO, two, (long)"x", 1, 0, (long)&from, len);
+    if (r != 1) return fail_val("sendto the sender", r);
+    sc1(SYS_CLOSE, one);
+    sc1(SYS_CLOSE, two);
+    return 0;
+}
+
+static int unix_socket_checks(void) {
+    long server = unix_socket(SOCK_STREAM, "server.sock");
+    if (server < 0) return fail_val("bind", server);
+    long r = unix_socket(SOCK_STREAM, "server.sock");
+    if (r != -EADDRINUSE) return fail_val("bind to a name in use", r);
+    struct linux_statx st = {0};
+    r = sc5(SYS_STATX, AT_FDCWD, (long)"server.sock", 0, STATX_BASIC_STATS, (long)&st);
+    if (r != 0 || (st.stx_mode & S_IFMT) != S_IFSOCK) return fail_val("type of the file", st.stx_mode);
+    r = sc4(SYS_OPENAT, AT_FDCWD, (long)"server.sock", O_RDWR, 0);
+    if (r != -ENXIO) return fail_val("open of a socket", r);
+    long sock = unix_socket(SOCK_STREAM, NULL);
+    r = unix_connect(sock, "server.sock");
+    if (r != -ECONNREFUSED) return fail_val("connect before listen", r);
+    if (sc2(SYS_LISTEN, server, 4) != 0) return fail("listen");
+    long pid = sc0(SYS_FORK);
+    if (pid == 0) sc1(SYS_EXIT_GROUP, unix_client());
+    if (unix_server(server, pid) != 0) return -1;
+    sc1(SYS_CLOSE, server);
+    r = unix_connect(sock, "server.sock");
+    if (r != -ECONNREFUSED) return fail_val("connect to a closed server", r);
+    sc1(SYS_CLOSE, sock);
+    return unix_datagrams();
+}
+
+static int case_ipc_unix_socket(void) {
+    static const char *names[] = {"server.sock", "one.sock", "two.sock"};
+    int rc = unix_socket_checks();
+    for (int i = 0; i < 3; i++) sc3(SYS_UNLINKAT, AT_FDCWD, (long)names[i], 0);
+    return rc;
+}
+
 static int case_proc_fork_cow_wait4(void) {
     /* Verify ECHILD when no children exist. */
     int st0 = 0;
@@ -2849,6 +3010,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("ipc_eventfd2", case_ipc_eventfd2);
     run_case("ipc_epoll", case_ipc_epoll);
     run_case("ipc_pty", case_ipc_pty);
+    run_case("ipc_unix_socket", case_ipc_unix_socket);
 
     /* 4. Processes, threads, futex & signals */
     run_case("proc_fork_cow_wait4", case_proc_fork_cow_wait4);

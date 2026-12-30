@@ -19,7 +19,6 @@ use linux_abi::fd_table::FDTable;
 use linux_abi::file_locks::{
     flock_from_conflict, FileLockEntry, FileLockTable, FlockArg, LockOwner,
 };
-use linux_abi::local_socket::{LocalSocketState, AF_UNIX};
 use linux_abi::process::{CloneArgs, CLONE_CLEAR_SIGHAND, CLONE_SIGHAND, CLONE_VFORK, CLONE_VM};
 use linux_abi::scheduler::{clock_gettime, Scheduler};
 use linux_abi::socket_syscalls::SocketTable;
@@ -31,16 +30,15 @@ use linux_abi::syscall::{
 use linux_abi::task::{Task, TaskId};
 use linux_abi::{EntropyError, EntropyMode, EntropySource};
 use net_core::{
-    instant_from_nanos, L3Config, L3Interface, NetDevice, NetTokenTransport, RecvFlags,
-    RxFillStatus, SendFlags, SocketReadiness, SocketStack, TransportError, TransportSlotCounts,
-    AF_INET, IPPROTO_TCP, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_STREAM,
+    instant_from_nanos, L3Config, L3Interface, NetDevice, NetTokenTransport, RxFillStatus,
+    SocketStack, TransportError, TransportSlotCounts, AF_INET, IPPROTO_TCP, SOCK_DGRAM,
+    SOCK_STREAM,
 };
 use snapfs_core::{
     BlockId, BlockIo, BlockIoError, CreateAttrs, FsOps, ObjHandle, PoolLayout, SnapFs,
 };
 use virtio_guest::net::VirtioNetHdr;
 
-const SOCK_SEQPACKET: i32 = 5;
 const TCP_KEEPINTVL: i32 = 5;
 const TCP_KEEPCNT: i32 = 6;
 const AT_FDCWD: u64 = (-100i64) as u64;
@@ -386,34 +384,6 @@ fn clone_args_accepts_vfork_and_clear_sighand_and_rejects_conflict() {
 }
 
 #[test]
-fn unix_seqpacket_preserves_record_boundaries_truncates_and_signals_eof() {
-    let mut ls = LocalSocketState::new();
-    let (a, b) = ls.create_unix_pair(SOCK_SEQPACKET).unwrap();
-
-    assert_eq!(ls.sendto(b, b"abc", SendFlags::default(), None).unwrap(), 3);
-    assert_eq!(ls.sendto(b, b"def", SendFlags::default(), None).unwrap(), 3);
-
-    // Short first read truncates and discards remainder ("c").
-    let mut short = [0u8; 2];
-    let (n1, _) = ls.recvfrom(a, &mut short, RecvFlags::default()).unwrap();
-    assert_eq!((n1, &short[..n1]), (2, &b"ab"[..]));
-
-    // Second read returns exact next record ("def").
-    let mut buf = [0u8; 16];
-    let (n2, _) = ls.recvfrom(a, &mut buf, RecvFlags::default()).unwrap();
-    assert_eq!((n2, &buf[..n2]), (3, &b"def"[..]));
-
-    // Closing peer must wake reader with READABLE|RDHUP|HUP and return 0 (EOF).
-    assert_eq!(ls.close(b), Some(a));
-    let readiness = ls.poll_readiness(a).unwrap();
-    assert!(readiness.contains(SocketReadiness::READABLE));
-    assert!(readiness.contains(SocketReadiness::RDHUP));
-    assert!(readiness.contains(SocketReadiness::HUP));
-    let (eof, _) = ls.recvfrom(a, &mut buf, RecvFlags::default()).unwrap();
-    assert_eq!(eof, 0);
-}
-
-#[test]
 fn tcp_keepintvl_and_keepcnt_persist_per_socket_and_reject_non_tcp() {
     let mut fds = FDTable::new(16);
     let mut table = SocketTable::new(minimal_stack());
@@ -424,9 +394,6 @@ fn tcp_keepintvl_and_keepcnt_persist_per_socket_and_reject_non_tcp() {
         .sys_socket(&mut fds, AF_INET, SOCK_STREAM, IPPROTO_TCP)
         .unwrap();
     let fd_udp = table.sys_socket(&mut fds, AF_INET, SOCK_DGRAM, 0).unwrap();
-    let (u0, _u1) = table
-        .sys_socketpair(&mut fds, AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)
-        .unwrap();
 
     assert_eq!(
         table.sys_setsockopt(&fds, fd_a, IPPROTO_TCP, TCP_KEEPINTVL, &1i32.to_ne_bytes()),
@@ -486,15 +453,7 @@ fn tcp_keepintvl_and_keepcnt_persist_per_socket_and_reject_non_tcp() {
         Err(Errno::ENOPROTOOPT)
     );
     assert_eq!(
-        table.sys_setsockopt(&fds, u0, IPPROTO_TCP, TCP_KEEPCNT, &5i32.to_ne_bytes()),
-        Err(Errno::ENOPROTOOPT)
-    );
-    assert_eq!(
         table.sys_getsockopt(&fds, fd_udp, IPPROTO_TCP, TCP_KEEPINTVL),
-        Err(Errno::ENOPROTOOPT)
-    );
-    assert_eq!(
-        table.sys_getsockopt(&fds, u0, IPPROTO_TCP, TCP_KEEPCNT),
         Err(Errno::ENOPROTOOPT)
     );
 }
@@ -1350,55 +1309,6 @@ fn agent_kernel_eof_read_checks_access_and_pwrite64_preserves_partial_at_max_siz
         }),
     );
     assert_eq!(code, 0);
-}
-
-#[test]
-fn unix_seqpacket_so_type_and_msg_trunc_via_socket_table() {
-    use linux_abi::socket_syscalls::{SocketOpOutcome, MSG_TRUNC, SOL_SOCKET, SO_TYPE};
-    let mut fds = FDTable::new(16);
-    let mut table = SocketTable::new(minimal_stack());
-    let (s0, s1) = table
-        .sys_socketpair(&mut fds, AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)
-        .unwrap();
-
-    // SO_TYPE must report SOCK_SEQPACKET (5), not SOCK_DGRAM (2).
-    assert_eq!(
-        table.sys_getsockopt(&fds, s0, SOL_SOCKET, SO_TYPE).unwrap(),
-        5i32.to_ne_bytes()
-    );
-
-    // Send two 6-byte records and read into a 2-byte buffer without and with input MSG_TRUNC.
-    assert!(matches!(
-        table
-            .sys_sendto_for_task(&fds, s1, b"abcdef", 0, None, None)
-            .unwrap(),
-        SocketOpOutcome::Ready(6)
-    ));
-    assert!(matches!(
-        table
-            .sys_sendto_for_task(&fds, s1, b"123456", 0, None, None)
-            .unwrap(),
-        SocketOpOutcome::Ready(6)
-    ));
-
-    let mut small = [0u8; 2];
-    let SocketOpOutcome::Ready(r1) = table
-        .sys_recvfrom_detailed_for_task(&fds, s0, &mut small, 0, None)
-        .unwrap()
-    else {
-        panic!("expected Ready");
-    };
-    assert_eq!((r1.ret_len, r1.copy_len, r1.truncated), (2, 2, true));
-    assert_eq!(&small, b"ab");
-
-    let SocketOpOutcome::Ready(r2) = table
-        .sys_recvfrom_detailed_for_task(&fds, s0, &mut small, MSG_TRUNC, None)
-        .unwrap()
-    else {
-        panic!("expected Ready");
-    };
-    assert_eq!((r2.ret_len, r2.copy_len, r2.truncated), (6, 2, true));
-    assert_eq!(&small, b"12");
 }
 
 #[test]

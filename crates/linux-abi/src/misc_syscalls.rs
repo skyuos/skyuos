@@ -1833,7 +1833,7 @@ fn default_fd_target(desc: &OpenFileDesc<OfdKind>) -> Vec<u8> {
             }
         },
         OfdKind::Epoll(_) => buf.push_bytes_trunc(b"anon_inode:[eventpoll]"),
-        OfdKind::Socket(id) => {
+        OfdKind::Socket(id) | OfdKind::Unix(id) => {
             let _ = write!(buf, "socket:[{}]", id.get());
         }
         OfdKind::File(h) => {

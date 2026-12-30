@@ -1,4 +1,4 @@
-//! In-kernel `AF_UNIX` (`socketpair`) and `127.0.0.1` loopback `AF_INET` TCP/UDP sockets.
+//! In-kernel `127.0.0.1` loopback `AF_INET` TCP/UDP sockets.
 //!
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, panic-free backing store integrated directly into
 //! [`SocketTable`](crate::socket_syscalls::SocketTable) so `epoll`, `poll`, `ppoll`, `read`,
@@ -11,13 +11,11 @@ use alloc::vec::Vec;
 
 use net_core::{
     PollOutcome, RecvFlags, SendFlags, ShutdownHow, SocketAddrV4, SocketError, SocketHandleId,
-    SocketOps, SocketOption, SocketOptionValue, SocketReadiness, AF_INET, SOCK_DGRAM, SOCK_STREAM,
+    SocketOps, SocketOption, SocketOptionValue, SocketReadiness, SOCK_DGRAM, SOCK_STREAM,
 };
 
 use crate::socket_syscalls::SocketPollOps;
 
-/// Linux `AF_UNIX` / `AF_LOCAL` address family (`1`).
-pub const AF_UNIX: i32 = 1;
 /// Local IPv4 loopback address (`127.0.0.1`).
 pub const LOOPBACK_IP: [u8; 4] = [127, 0, 0, 1];
 /// Unspecified IPv4 address (`0.0.0.0`).
@@ -64,7 +62,7 @@ pub const fn is_loopback_ip(addr: SocketAddrV4) -> bool {
 }
 
 /// Placeholder [`SocketPollOps`] used when an `AgentKernel` boots without an external `virtio-net`
-/// device, allowing `AF_UNIX` and `127.0.0.1` loopback sockets to operate normally.
+/// device, allowing `127.0.0.1` loopback sockets to operate normally.
 #[derive(Debug, Default)]
 pub struct NoNicSocketOps;
 
@@ -331,7 +329,6 @@ impl StreamBuf {
 
 #[derive(Debug)]
 struct LocalSock {
-    domain: i32,
     sock_type: i32,
     local_addr: Option<SocketAddrV4>,
     peer_addr: Option<SocketAddrV4>,
@@ -358,14 +355,12 @@ struct LocalSock {
     so_error: i32,
     linger_onoff: bool,
     linger_secs: u32,
-    is_seqpacket: bool,
     set_options: Vec<(SocketOption, SocketOptionValue)>,
 }
 
 impl LocalSock {
-    fn new(domain: i32, sock_type: i32) -> Self {
+    fn new(sock_type: i32) -> Self {
         Self {
-            domain,
             sock_type,
             local_addr: None,
             peer_addr: None,
@@ -392,7 +387,6 @@ impl LocalSock {
             so_error: 0,
             linger_onoff: false,
             linger_secs: 0,
-            is_seqpacket: false,
             set_options: Vec::new(),
         }
     }
@@ -411,9 +405,9 @@ pub const LOCAL_MAX_DGRAMS: usize = 64;
 /// Fixed per-datagram accounting charge (bytes) covering tuple/Vec metadata.
 pub const LOCAL_DGRAM_OVERHEAD: usize = 64;
 /// Global memory cap (bytes) across all queued local datagrams.
-pub const LOCAL_TOTAL_MEM_CAP: usize = 2 * 1024 * 1024;
+pub const LOCAL_TOTAL_MEM_CAP: usize = 1024 * 1024;
 
-/// Pure in-kernel table for `AF_UNIX` `socketpair` and `127.0.0.1` loopback TCP/UDP sockets.
+/// Pure in-kernel table for `127.0.0.1` loopback TCP/UDP sockets.
 #[derive(Debug)]
 pub struct LocalSocketState {
     next_slot: u32,
@@ -526,12 +520,6 @@ impl LocalSocketState {
                 s.peer_handle
                     .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
                     .is_some_and(|p| p.rx_stream.len() < LOCAL_BUF_CAP)
-            } else if s.domain == AF_UNIX {
-                s.peer_handle
-                    .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
-                    .is_some_and(|p| {
-                        p.rx_dgram.len() < LOCAL_MAX_DGRAMS && p.rx_bytes < LOCAL_BUF_CAP
-                    })
             } else {
                 true
             };
@@ -579,23 +567,10 @@ impl LocalSocketState {
                     if s.sock_type != SOCK_DGRAM || s.shut_wr || s.peer_closed || s.listening {
                         return None;
                     }
-                    let has_peer_space = if s.domain == AF_UNIX {
-                        s.peer_handle
-                            .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
-                            .is_some_and(|p| {
-                                p.rx_dgram.len() < LOCAL_MAX_DGRAMS && p.rx_bytes < LOCAL_BUF_CAP
-                            })
-                    } else {
-                        true
-                    };
-                    if has_peer_space {
-                        Some(SocketHandleId::new(
-                            (k & 0xFFFF_FFFF) as u32,
-                            (k >> 32) as u32,
-                        ))
-                    } else {
-                        None
-                    }
+                    Some(SocketHandleId::new(
+                        (k & 0xFFFF_FFFF) as u32,
+                        (k >> 32) as u32,
+                    ))
                 })
                 .collect();
             to_wake.extend(dgram_writers);
@@ -623,7 +598,6 @@ impl LocalSocketState {
             self.tcp_listeners.contains_key(&port)
                 || self.sockets.iter().any(|(&k, other)| {
                     k != exclude_key
-                        && other.domain == AF_INET
                         && other.sock_type == SOCK_STREAM
                         && other.local_addr.is_some_and(|la| {
                             la.port == port
@@ -668,43 +642,8 @@ impl LocalSocketState {
         }
         let h = self.alloc_handle();
         self.sockets
-            .insert(LocalSock::key_of(h), LocalSock::new(AF_INET, sock_type));
+            .insert(LocalSock::key_of(h), LocalSock::new(sock_type));
         Ok(h)
-    }
-
-    /// Allocates a connected `AF_UNIX` socket pair (`SOCK_STREAM`, `SOCK_DGRAM`,
-    /// or `SOCK_SEQPACKET`).
-    pub fn create_unix_pair(
-        &mut self,
-        sock_type: i32,
-    ) -> Result<(SocketHandleId, SocketHandleId), SocketError> {
-        const SOCK_SEQPACKET: i32 = 5;
-        let (stored_type, is_seqpacket) = match sock_type {
-            SOCK_STREAM => (SOCK_STREAM, false),
-            SOCK_DGRAM => (SOCK_DGRAM, false),
-            SOCK_SEQPACKET => (SOCK_DGRAM, true),
-            _ => return Err(SocketError::ProtocolNotSupported),
-        };
-        let a = self.alloc_handle();
-        let b = self.alloc_handle();
-        let mut sa = LocalSock::new(AF_UNIX, stored_type);
-        let mut sb = LocalSock::new(AF_UNIX, stored_type);
-        sa.peer_handle = Some(b);
-        sb.peer_handle = Some(a);
-        sa.is_seqpacket = is_seqpacket;
-        sb.is_seqpacket = is_seqpacket;
-        self.sockets.insert(LocalSock::key_of(a), sa);
-        self.sockets.insert(LocalSock::key_of(b), sb);
-        self.mark_dirty(a);
-        self.mark_dirty(b);
-        Ok((a, b))
-    }
-
-    /// Returns `true` if `handle` refers to an `AF_UNIX` local socket.
-    pub fn is_unix(&self, handle: SocketHandleId) -> bool {
-        self.sockets
-            .get(&LocalSock::key_of(handle))
-            .is_some_and(|s| s.domain == AF_UNIX)
     }
 
     /// Returns `true` if `handle` is an unbound `AF_INET` socket eligible for promotion to an
@@ -713,17 +652,17 @@ impl LocalSocketState {
         let Some(s) = self.sockets.get(&LocalSock::key_of(handle)) else {
             return false;
         };
-        s.domain == AF_INET && !s.listening && s.peer_handle.is_none() && s.peer_addr.is_none()
+        !s.listening && s.peer_handle.is_none() && s.peer_addr.is_none()
     }
 
-    /// Inspects `(domain, sock_type, local_addr)` without removing the local endpoint,
+    /// Inspects `(sock_type, local_addr)` without removing the local endpoint,
     /// allowing atomic promotion to an external NIC backend.
     pub fn peek_for_promotion(
         &self,
         handle: SocketHandleId,
-    ) -> Option<(i32, i32, Option<SocketAddrV4>)> {
+    ) -> Option<(i32, Option<SocketAddrV4>)> {
         let s = self.sockets.get(&LocalSock::key_of(handle))?;
-        Some((s.domain, s.sock_type, s.local_addr))
+        Some((s.sock_type, s.local_addr))
     }
 
     /// Returns `true` if `handle` is currently a listening `SOCK_STREAM` socket.
@@ -754,12 +693,12 @@ impl LocalSocketState {
             .unwrap_or_default()
     }
 
-    /// Removes and returns `(domain, sock_type, local_addr)` when promoting an `AF_INET` socket
+    /// Removes and returns `(sock_type, local_addr)` when promoting an `AF_INET` socket
     /// to an external NIC backend.
     pub fn remove_for_promotion(
         &mut self,
         handle: SocketHandleId,
-    ) -> Option<(i32, i32, Option<SocketAddrV4>)> {
+    ) -> Option<(i32, Option<SocketAddrV4>)> {
         let key = LocalSock::key_of(handle);
         let s = self.sockets.remove(&key)?;
         self.reclaim_sock_mem(key, &s);
@@ -772,7 +711,7 @@ impl LocalSocketState {
                 self.tcp_listeners.remove(&la.port);
             }
         }
-        Some((s.domain, s.sock_type, s.local_addr))
+        Some((s.sock_type, s.local_addr))
     }
 
     /// Binds a local `AF_INET` socket to `127.0.0.1` or `0.0.0.0`.
@@ -781,16 +720,13 @@ impl LocalSocketState {
             return Err(SocketError::AddressNotAvailable);
         }
         let key = LocalSock::key_of(handle);
-        let (domain, sock_type, already_bound, reuse_addr) = {
+        let (sock_type, already_bound, reuse_addr) = {
             let s = self
                 .sockets
                 .get(&key)
                 .ok_or(SocketError::BadFileDescriptor)?;
-            (s.domain, s.sock_type, s.local_addr.is_some(), s.reuse_addr)
+            (s.sock_type, s.local_addr.is_some(), s.reuse_addr)
         };
-        if domain != AF_INET {
-            return Err(SocketError::InvalidArgument);
-        }
         if already_bound {
             return Err(SocketError::InvalidArgument);
         }
@@ -823,14 +759,14 @@ impl LocalSocketState {
     /// Transitions a loopback `SOCK_STREAM` socket into the listening state.
     pub fn listen(&mut self, handle: SocketHandleId, backlog: usize) -> Result<(), SocketError> {
         let key = LocalSock::key_of(handle);
-        let (domain, sock_type, cur_addr, already_listening) = {
+        let (sock_type, cur_addr, already_listening) = {
             let s = self
                 .sockets
                 .get(&key)
                 .ok_or(SocketError::BadFileDescriptor)?;
-            (s.domain, s.sock_type, s.local_addr, s.listening)
+            (s.sock_type, s.local_addr, s.listening)
         };
-        if domain != AF_INET || sock_type != SOCK_STREAM {
+        if sock_type != SOCK_STREAM {
             return Err(SocketError::NotSupported);
         }
         if already_listening {
@@ -900,22 +836,18 @@ impl LocalSocketState {
             return Err(SocketError::AddressNotAvailable);
         }
         let key = LocalSock::key_of(handle);
-        let (domain, sock_type, cur_local, has_peer, listening) = {
+        let (sock_type, cur_local, has_peer, listening) = {
             let s = self
                 .sockets
                 .get(&key)
                 .ok_or(SocketError::BadFileDescriptor)?;
             (
-                s.domain,
                 s.sock_type,
                 s.local_addr,
                 s.peer_handle.is_some(),
                 s.listening,
             )
         };
-        if domain != AF_INET {
-            return Err(SocketError::AlreadyConnected);
-        }
         if listening {
             return Err(SocketError::InvalidArgument);
         }
@@ -971,7 +903,7 @@ impl LocalSocketState {
             }
         };
         let server_h = self.alloc_handle();
-        let mut server_sock = LocalSock::new(AF_INET, SOCK_STREAM);
+        let mut server_sock = LocalSock::new(SOCK_STREAM);
         server_sock.local_addr = Some(target_addr);
         server_sock.peer_addr = Some(client_local);
         server_sock.peer_handle = Some(handle);
@@ -992,7 +924,7 @@ impl LocalSocketState {
         Ok(())
     }
 
-    /// Sends bytes over an `AF_UNIX` socketpair endpoint or loopback `AF_INET` socket.
+    /// Sends bytes over a loopback `AF_INET` socket.
     pub fn sendto(
         &mut self,
         handle: SocketHandleId,
@@ -1001,13 +933,12 @@ impl LocalSocketState {
         dest: Option<SocketAddrV4>,
     ) -> Result<usize, SocketError> {
         let key = LocalSock::key_of(handle);
-        let (domain, sock_type, shut_wr, peer_h, peer_closed, peer_addr, local_addr) = {
+        let (sock_type, shut_wr, peer_h, peer_closed, peer_addr, local_addr) = {
             let s = self
                 .sockets
                 .get(&key)
                 .ok_or(SocketError::BadFileDescriptor)?;
             (
-                s.domain,
                 s.sock_type,
                 s.shut_wr,
                 s.peer_handle,
@@ -1028,9 +959,6 @@ impl LocalSocketState {
                 .sockets
                 .get_mut(&LocalSock::key_of(target_h))
                 .ok_or(SocketError::BrokenPipe)?;
-            if domain == AF_UNIX && target.shut_rd {
-                return Err(SocketError::BrokenPipe);
-            }
             let avail = LOCAL_BUF_CAP.saturating_sub(target.rx_stream.len());
             let global_avail = LOCAL_TOTAL_MEM_CAP.saturating_sub(self.total_dgram_mem);
             let max_send = avail.min(global_avail);
@@ -1061,45 +989,33 @@ impl LocalSocketState {
             self.mark_dirty(handle);
             Ok(written)
         } else {
-            // SOCK_DGRAM: AF_UNIX socketpair uses peer_handle; AF_INET uses dest or peer_addr.
             if data.len() > LOCAL_BUF_CAP {
                 return Err(SocketError::MessageTooLong);
             }
-            let (target_h, src_addr) = if domain == AF_UNIX {
-                if peer_closed {
-                    return Err(SocketError::ConnectionReset);
-                }
-                (
-                    peer_h.ok_or(SocketError::NotConnected)?,
-                    SocketAddrV4::new(UNSPEC_IP, 0),
-                )
-            } else {
-                let target_addr = match dest.or(peer_addr) {
-                    Some(a) => a,
-                    None => return Err(SocketError::DestinationAddressRequired),
-                };
-                if !is_loopback_or_unspec(target_addr) {
-                    return Err(SocketError::AddressNotAvailable);
-                }
-                let src = match local_addr {
-                    Some(a) if a.ip == UNSPEC_IP => SocketAddrV4::new(LOOPBACK_IP, a.port),
-                    Some(a) => a,
-                    None => {
-                        let port = self.alloc_ephemeral_port(false, LOOPBACK_IP, key)?;
-                        let a = SocketAddrV4::new(LOOPBACK_IP, port);
-                        self.udp_bindings.insert(port, handle);
-                        if let Some(s) = self.sockets.get_mut(&key) {
-                            s.local_addr = Some(a);
-                        }
-                        a
-                    }
-                };
-                let target = *self
-                    .udp_bindings
-                    .get(&target_addr.port)
-                    .ok_or(SocketError::ConnectionRefused)?;
-                (target, src)
+            let target_addr = match dest.or(peer_addr) {
+                Some(a) => a,
+                None => return Err(SocketError::DestinationAddressRequired),
             };
+            if !is_loopback_or_unspec(target_addr) {
+                return Err(SocketError::AddressNotAvailable);
+            }
+            let src_addr = match local_addr {
+                Some(a) if a.ip == UNSPEC_IP => SocketAddrV4::new(LOOPBACK_IP, a.port),
+                Some(a) => a,
+                None => {
+                    let port = self.alloc_ephemeral_port(false, LOOPBACK_IP, key)?;
+                    let a = SocketAddrV4::new(LOOPBACK_IP, port);
+                    self.udp_bindings.insert(port, handle);
+                    if let Some(s) = self.sockets.get_mut(&key) {
+                        s.local_addr = Some(a);
+                    }
+                    a
+                }
+            };
+            let target_h = *self
+                .udp_bindings
+                .get(&target_addr.port)
+                .ok_or(SocketError::ConnectionRefused)?;
             let charge = data.len().saturating_add(LOCAL_DGRAM_OVERHEAD);
             let target = self
                 .sockets
@@ -1107,14 +1023,10 @@ impl LocalSocketState {
                 .ok_or(SocketError::ConnectionRefused)?;
             // Connected AF_INET UDP filters out datagrams from unrelated senders before queueing
             // or marking readiness (matching net-core recv_udp semantics).
-            if domain == AF_INET {
-                if let Some(expected_peer) = target.peer_addr {
-                    if expected_peer != src_addr {
-                        return Ok(data.len());
-                    }
+            if let Some(expected_peer) = target.peer_addr {
+                if expected_peer != src_addr {
+                    return Ok(data.len());
                 }
-            } else if target.shut_rd {
-                return Err(SocketError::BrokenPipe);
             }
             let global_full = self.total_dgram_mem.saturating_add(charge) > LOCAL_TOTAL_MEM_CAP;
             if target.rx_dgram.len() >= LOCAL_MAX_DGRAMS
@@ -1123,7 +1035,7 @@ impl LocalSocketState {
             {
                 // Linux SOCK_DGRAM semantics: blocking AF_INET UDP drops on full receive buffer
                 // rather than hanging forever; nonblocking returns WouldBlock.
-                if domain == AF_INET && !flags.dont_wait {
+                if !flags.dont_wait {
                     return Ok(data.len());
                 }
                 if global_full {
@@ -1151,7 +1063,7 @@ impl LocalSocketState {
         }
     }
 
-    /// Receives bytes from an `AF_UNIX` socketpair endpoint or loopback `AF_INET` socket.
+    /// Receives bytes from a loopback `AF_INET` socket.
     pub fn recvfrom(
         &mut self,
         handle: SocketHandleId,
@@ -1221,18 +1133,16 @@ impl LocalSocketState {
                 let mem_before = self.total_dgram_mem;
                 let was_full = mem_before >= LOCAL_TOTAL_MEM_CAP;
                 let free_before = LOCAL_TOTAL_MEM_CAP.saturating_sub(mem_before);
-                if s.domain == AF_INET {
-                    if let Some(expected_peer) = s.peer_addr {
-                        while let Some((src, _)) = s.rx_dgram.front() {
-                            if *src == expected_peer {
-                                break;
-                            }
-                            if let Some((_, p)) = s.rx_dgram.pop_front() {
-                                s.rx_bytes = s.rx_bytes.saturating_sub(p.len());
-                                self.total_dgram_mem = self
-                                    .total_dgram_mem
-                                    .saturating_sub(p.len().saturating_add(LOCAL_DGRAM_OVERHEAD));
-                            }
+                if let Some(expected_peer) = s.peer_addr {
+                    while let Some((src, _)) = s.rx_dgram.front() {
+                        if *src == expected_peer {
+                            break;
+                        }
+                        if let Some((_, p)) = s.rx_dgram.pop_front() {
+                            s.rx_bytes = s.rx_bytes.saturating_sub(p.len());
+                            self.total_dgram_mem = self
+                                .total_dgram_mem
+                                .saturating_sub(p.len().saturating_add(LOCAL_DGRAM_OVERHEAD));
                         }
                     }
                 }
@@ -1248,11 +1158,7 @@ impl LocalSocketState {
                     }
                     popped
                 };
-                let src_opt = if s.domain == AF_INET {
-                    popped_opt.as_ref().map(|(a, _)| *a)
-                } else {
-                    None
-                };
+                let src_opt = popped_opt.as_ref().map(|(a, _)| *a);
                 let peer = s.peer_handle;
                 let free_after = LOCAL_TOTAL_MEM_CAP.saturating_sub(self.total_dgram_mem);
                 let crossed_dgram_min =
@@ -1263,11 +1169,6 @@ impl LocalSocketState {
                 let Some((_, payload)) = popped_opt else {
                     if wake_global {
                         self.notify_global_mem_available(was_full, crossed_dgram_min);
-                    }
-                    if let Some(cur) = self.sockets.get(&key) {
-                        if cur.is_seqpacket && (cur.peer_closed || cur.peer_shut_wr) {
-                            return Ok((0, None));
-                        }
                     }
                     return Err(SocketError::WouldBlock);
                 };
@@ -1379,10 +1280,6 @@ impl LocalSocketState {
             if s.peer_closed {
                 r |= SocketReadiness::HUP;
             }
-            let peer_shut_rd = s.domain == AF_UNIX
-                && s.peer_handle
-                    .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
-                    .is_some_and(|p| p.shut_rd);
             let needed = self
                 .global_mem_waiters
                 .get(&LocalSock::key_of(handle))
@@ -1393,58 +1290,29 @@ impl LocalSocketState {
                 .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
                 .is_none_or(|p| p.rx_stream.len() < LOCAL_BUF_CAP);
             if !s.shut_wr
-                && (peer_shut_rd
-                    || (!s.peer_closed
-                        && self.total_dgram_mem.saturating_add(needed) <= LOCAL_TOTAL_MEM_CAP
-                        && peer_space))
+                && !s.peer_closed
+                && self.total_dgram_mem.saturating_add(needed) <= LOCAL_TOTAL_MEM_CAP
+                && peer_space
             {
                 r |= SocketReadiness::WRITABLE;
             }
         } else {
-            let has_readable_dgram = if s.domain == AF_INET {
-                if let Some(expected_peer) = s.peer_addr {
-                    s.rx_dgram.iter().any(|(src, _)| *src == expected_peer)
-                } else {
-                    !s.rx_dgram.is_empty()
-                }
+            let has_readable_dgram = if let Some(expected_peer) = s.peer_addr {
+                s.rx_dgram.iter().any(|(src, _)| *src == expected_peer)
             } else {
                 !s.rx_dgram.is_empty()
             };
-            if has_readable_dgram
-                || s.shut_rd
-                || (s.is_seqpacket && (s.peer_closed || s.peer_shut_wr))
-            {
+            if has_readable_dgram || s.shut_rd {
                 r |= SocketReadiness::READABLE;
             }
-            if s.is_seqpacket && (s.peer_closed || s.peer_shut_wr) {
-                r |= SocketReadiness::RDHUP;
-            }
-            if s.is_seqpacket && s.peer_closed {
-                r |= SocketReadiness::HUP;
-            }
-            let peer_shut_rd = s.domain == AF_UNIX
-                && s.peer_handle
-                    .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
-                    .is_some_and(|p| p.shut_rd);
             let min_needed = self
                 .global_mem_waiters
                 .get(&LocalSock::key_of(handle))
                 .copied()
                 .unwrap_or(LOCAL_DGRAM_OVERHEAD);
-            let peer_dgram_space = if s.domain == AF_UNIX {
-                s.peer_handle
-                    .and_then(|ph| self.sockets.get(&LocalSock::key_of(ph)))
-                    .is_none_or(|p| {
-                        p.rx_dgram.len() < LOCAL_MAX_DGRAMS && p.rx_bytes < LOCAL_BUF_CAP
-                    })
-            } else {
-                true
-            };
             if !s.shut_wr
                 && (s.peer_closed
-                    || peer_shut_rd
-                    || (self.total_dgram_mem.saturating_add(min_needed) <= LOCAL_TOTAL_MEM_CAP
-                        && peer_dgram_space))
+                    || self.total_dgram_mem.saturating_add(min_needed) <= LOCAL_TOTAL_MEM_CAP)
             {
                 r |= SocketReadiness::WRITABLE;
             }
@@ -1452,7 +1320,7 @@ impl LocalSocketState {
         Ok(r)
     }
 
-    /// Returns the local bound address (or `0.0.0.0:0` if unbound / `AF_UNIX`).
+    /// Returns the local bound address (or `0.0.0.0:0` if unbound).
     pub fn getsockname(&self, handle: SocketHandleId) -> Result<SocketAddrV4, SocketError> {
         let s = self
             .sockets
@@ -1468,13 +1336,7 @@ impl LocalSocketState {
             .sockets
             .get(&LocalSock::key_of(handle))
             .ok_or(SocketError::BadFileDescriptor)?;
-        if let Some(pa) = s.peer_addr {
-            return Ok(pa);
-        }
-        if s.peer_handle.is_some() && s.domain == AF_UNIX {
-            return Ok(SocketAddrV4::new(UNSPEC_IP, 0));
-        }
-        Err(SocketError::NotConnected)
+        s.peer_addr.ok_or(SocketError::NotConnected)
     }
 
     /// Stores supported socket options on a local socket.
@@ -1541,7 +1403,7 @@ impl LocalSocketState {
                 s.tcp_keep_idle = n as u32;
             }
             SocketOption::TcpKeepIntvl => {
-                if s.domain == AF_UNIX || s.sock_type != SOCK_STREAM {
+                if s.sock_type != SOCK_STREAM {
                     return Err(SocketError::NoProtocolOption);
                 }
                 let n = as_int(value)?;
@@ -1550,7 +1412,7 @@ impl LocalSocketState {
                 }
             }
             SocketOption::TcpKeepCnt => {
-                if s.domain == AF_UNIX || s.sock_type != SOCK_STREAM {
+                if s.sock_type != SOCK_STREAM {
                     return Err(SocketError::NoProtocolOption);
                 }
                 let n = as_int(value)?;
@@ -1598,7 +1460,7 @@ impl LocalSocketState {
             SocketOption::IpTtl => SocketOptionValue::U32(s.ip_ttl),
             SocketOption::TcpKeepIdle => SocketOptionValue::U32(s.tcp_keep_idle),
             SocketOption::TcpKeepIntvl => {
-                if s.domain == AF_UNIX || s.sock_type != SOCK_STREAM {
+                if s.sock_type != SOCK_STREAM {
                     return Err(SocketError::NoProtocolOption);
                 }
                 s.set_options
@@ -1607,7 +1469,7 @@ impl LocalSocketState {
                     .map_or(SocketOptionValue::U32(75), |(_, v)| *v)
             }
             SocketOption::TcpKeepCnt => {
-                if s.domain == AF_UNIX || s.sock_type != SOCK_STREAM {
+                if s.sock_type != SOCK_STREAM {
                     return Err(SocketError::NoProtocolOption);
                 }
                 s.set_options
@@ -1616,9 +1478,7 @@ impl LocalSocketState {
                     .map_or(SocketOptionValue::U32(9), |(_, v)| *v)
             }
             SocketOption::TcpMaxSeg => SocketOptionValue::U32(1460),
-            SocketOption::Type => {
-                SocketOptionValue::Int(if s.is_seqpacket { 5 } else { s.sock_type })
-            }
+            SocketOption::Type => SocketOptionValue::Int(s.sock_type),
             SocketOption::Error => {
                 let e = s.so_error;
                 s.so_error = 0;
@@ -1666,7 +1526,12 @@ mod tests {
 
         // End-to-end via LocalSocketState::sendto:
         let mut ls = LocalSocketState::new();
-        let (a, b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+        let server = ls.create_inet(SOCK_STREAM).unwrap();
+        ls.listen(server, 1).unwrap();
+        let a = ls.create_inet(SOCK_STREAM).unwrap();
+        let addr = ls.getsockname(server).unwrap();
+        ls.connect(a, addr).unwrap();
+        let (b, _) = ls.accept(server).unwrap();
         let sf = SendFlags {
             dont_wait: true,
             no_signal: false,
@@ -1698,7 +1563,7 @@ mod tests {
         assert_eq!(ls.sendto(a, &data[4096..], sf, None), Ok(4096));
         assert_eq!(ls.total_dgram_mem, ls.stream_rx_capacity(b));
         let mut rx_all = vec![0u8; 8192];
-        assert_eq!(ls.recvfrom(b, &mut rx_all, rf), Ok((8192, None)));
+        assert_eq!(ls.recvfrom(b, &mut rx_all, rf).map(|got| got.0), Ok(8192));
         assert_eq!(rx_all, data);
         assert_eq!(ls.total_dgram_mem, 0);
         assert_eq!(ls.stream_rx_capacity(b), 0);
@@ -1712,7 +1577,10 @@ mod tests {
         let cap_after_first = ls.stream_rx_capacity(b);
         assert_eq!(ls.total_dgram_mem, cap_after_first);
         let mut head_part = vec![0u8; 1500];
-        assert_eq!(ls.recvfrom(b, &mut head_part, rf), Ok((1500, None)));
+        assert_eq!(
+            ls.recvfrom(b, &mut head_part, rf).map(|got| got.0),
+            Ok(1500)
+        );
         assert_eq!(head_part, half[..1500]);
         // First chunk is still live because front_off == 1500 < 4096.
         assert_eq!(ls.total_dgram_mem, ls.stream_rx_capacity(b));
@@ -1731,7 +1599,10 @@ mod tests {
         // Drain full stream and assert exact byte sequence & zero leaked charge.
         let expected_len = (4096 - 1500) + second_write.len();
         let mut drained = vec![0u8; expected_len];
-        assert_eq!(ls.recvfrom(b, &mut drained, rf), Ok((expected_len, None)));
+        assert_eq!(
+            ls.recvfrom(b, &mut drained, rf).map(|got| got.0),
+            Ok(expected_len)
+        );
         assert_eq!(&drained[..2596], &half[1500..]);
         assert_eq!(&drained[2596..], second_write.as_slice());
         assert_eq!(ls.total_dgram_mem, 0);
@@ -1741,7 +1612,7 @@ mod tests {
         assert_eq!(ls.sendto(a, b"x", sf, None), Ok(1));
         assert_eq!(ls.total_dgram_mem, ls.stream_rx_capacity(b));
         let mut one = [0u8; 1];
-        assert_eq!(ls.recvfrom(b, &mut one, rf), Ok((1, None)));
+        assert_eq!(ls.recvfrom(b, &mut one, rf).map(|got| got.0), Ok(1));
         assert_eq!(ls.total_dgram_mem, 0);
 
         let _ = ls.close(a);

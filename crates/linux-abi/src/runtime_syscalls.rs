@@ -16,7 +16,7 @@ use crate::errno::Errno;
 use crate::fd_table::{FDTable, OfdKind, FD_CLOEXEC, F_GETFL, F_SETFD, F_SETFL, O_NONBLOCK};
 use crate::file_syscalls::{
     compose_posix_mode, resolve_base_dir, FsContext, LinuxStat, AT_EMPTY_PATH, AT_FDCWD,
-    AT_SYMLINK_NOFOLLOW, DEFAULT_UMASK, STAT_SIZE_BYTES,
+    AT_SYMLINK_NOFOLLOW, DEFAULT_UMASK, STAT_SIZE_BYTES, S_IFSOCK,
 };
 use crate::misc_syscalls::{
     readlink_pseudo_node, resolve_pseudo_path, ProcSnapshot, PseudoFs, PseudoNode, PseudoPathMatch,
@@ -976,9 +976,13 @@ pub fn sys_newfstatat<F: VerifiedFrame, S: FsOps>(
                 _ => LinuxStat {
                     st_mode: match ofd.kind {
                         OfdKind::Pipe(_) => 0o010_600,
-                        OfdKind::Socket(_) => 0o140_777,
+                        OfdKind::Socket(_) | OfdKind::Unix(_) => S_IFSOCK | 0o777,
                         OfdKind::Stdin | OfdKind::Stdout | OfdKind::Stderr => 0o020_620,
                         _ => 0o0600,
+                    },
+                    st_ino: match ofd.kind {
+                        OfdKind::Socket(id) | OfdKind::Unix(id) => id.get(),
+                        _ => 0,
                     },
                     st_nlink: 1,
                     ..Default::default()

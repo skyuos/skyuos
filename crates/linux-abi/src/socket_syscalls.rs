@@ -28,7 +28,7 @@ pub use net_core::{
 use crate::epoll::EpollSource;
 use crate::errno::Errno;
 use crate::fd_table::{FDTable, FdFlags, ObjectId, OfdKind, OpenFileDesc, OpenFlags};
-use crate::local_socket::{is_local_handle, is_loopback_or_unspec, LocalSocketState, AF_UNIX};
+use crate::local_socket::{is_local_handle, is_loopback_or_unspec, LocalSocketState};
 use crate::scheduler::Scheduler;
 use crate::task::TaskId;
 use crate::wait_queue::{
@@ -703,7 +703,7 @@ impl<S: SocketOps> SocketTable<S> {
         Ok(sr)
     }
 
-    /// Drains readiness transitions recorded by local sockets (`AF_UNIX` / `127.0.0.1`) and
+    /// Drains readiness transitions recorded by local sockets (`127.0.0.1`) and
     /// notifies wait queues and `epoll` watchers immediately.
     pub fn drain_local_dirty<H: ReadinessHook + ?Sized>(
         &mut self,
@@ -750,8 +750,7 @@ impl<S: SocketOps> SocketTable<S> {
         if !self.local.is_promotable_inet(old_handle) {
             return Err(Errno::EINVAL);
         }
-        let Some((domain, sock_type, local_addr)) = self.local.peek_for_promotion(old_handle)
-        else {
+        let Some((sock_type, local_addr)) = self.local.peek_for_promotion(old_handle) else {
             return Err(Errno::EBADF);
         };
         // Reject a second explicit bind before allocating a replacement socket.
@@ -761,7 +760,7 @@ impl<S: SocketOps> SocketTable<S> {
         let opts = self.local.options_for_promotion(old_handle);
         let new_handle = self
             .ops
-            .socket(domain, sock_type, protocol)
+            .socket(AF_INET, sock_type, protocol)
             .map_err(Errno::from)?;
         for (opt, val) in &opts {
             if let Err(err) = self.ops.setsockopt(new_handle, *opt, *val) {
@@ -1034,71 +1033,6 @@ impl<S: SocketOps> SocketTable<S> {
                 Err(err)
             }
         }
-    }
-
-    /// Implements Linux `socketpair(domain, type, protocol, sv)` for `AF_UNIX`.
-    pub fn sys_socketpair(
-        &mut self,
-        fds: &mut FDTable,
-        domain: i32,
-        raw_type: i32,
-        protocol: i32,
-    ) -> Result<(i32, i32), Errno> {
-        if domain != AF_UNIX {
-            return Err(Errno::EAFNOSUPPORT);
-        }
-        if protocol != 0 {
-            return Err(Errno::EPROTONOSUPPORT);
-        }
-        let (base_type, ofd_flags, fd_flags) = parse_socket_type_flags(raw_type)?;
-        let (h0, h1) = self
-            .local
-            .create_unix_pair(base_type)
-            .map_err(Errno::from)?;
-        let obj0 = match self.insert_entry(h0, base_type) {
-            Ok(id) => id,
-            Err(err) => {
-                let _ = self.local.close(h0);
-                let _ = self.local.close(h1);
-                return Err(err);
-            }
-        };
-        let obj1 = match self.insert_entry(h1, base_type) {
-            Ok(id) => id,
-            Err(err) => {
-                let mut hook = NoopReadinessHook;
-                self.remove_and_close_entry(obj0, None, &mut hook);
-                let _ = self.local.close(h1);
-                return Err(err);
-            }
-        };
-        let fd0 = match fds.alloc(
-            OpenFileDesc::new(OfdKind::Socket(obj0), ofd_flags),
-            fd_flags,
-        ) {
-            Ok(fd) => fd,
-            Err(err) => {
-                let mut hook = NoopReadinessHook;
-                self.remove_and_close_entry(obj0, None, &mut hook);
-                self.remove_and_close_entry(obj1, None, &mut hook);
-                return Err(err);
-            }
-        };
-        let fd1 = match fds.alloc(
-            OpenFileDesc::new(OfdKind::Socket(obj1), ofd_flags),
-            fd_flags,
-        ) {
-            Ok(fd) => fd,
-            Err(err) => {
-                let _ = fds.close(fd0);
-                let mut hook = NoopReadinessHook;
-                self.remove_and_close_entry(obj0, None, &mut hook);
-                self.remove_and_close_entry(obj1, None, &mut hook);
-                return Err(err);
-            }
-        };
-        let _ = self.local.take_dirty();
-        Ok((fd0, fd1))
     }
 
     /// Implements Linux `bind(fd, addr)`.

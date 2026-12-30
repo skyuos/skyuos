@@ -30,6 +30,7 @@ EXPECTED_CASES=(
   ipc_eventfd2
   ipc_epoll
   ipc_pty
+  ipc_unix_socket
   proc_fork_cow_wait4
   proc_clone3_futex
   proc_execve_helper

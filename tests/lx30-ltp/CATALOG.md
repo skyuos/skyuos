@@ -10,7 +10,7 @@
 >
 > On 100% pass, `/init` prints `LX30_SUITE_OK` alongside `IT02_FIRST_BOOT_MARKER` (retained solely so `cvm-hv`'s existing `It02SerialConsoleSink` detects completion without changing `it02_runner.rs`) and exits via `exit_group(42)`. Any failure exits `1`.
 
-## Included Cases (36 Cases, 5 Categories)
+## Included Cases (37 Cases, 5 Categories)
 
 ### 1. Filesystem & SnapFS (13)
 
@@ -40,7 +40,7 @@
 | `mm_mprotect_munmap` | `mprotect01`, `munmap01` | `RW -> R -> RW` transitions verifying `PROT_READ` rejects writes (`SIGSEGV` in forked child) and `munmap` rejects reads (`SIGSEGV` in forked child) |
 | `mm_brk` | `brk01` | `brk(0)` query, grow 2 pages, verify demand-zero bytes before writing, shrink back |
 
-### 3. Descriptors, Pipes, Terminals & Event Loop (5)
+### 3. Descriptors, Pipes, Terminals, Unix Sockets & Event Loop (6)
 
 | Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
 |---|---|---|
@@ -49,6 +49,7 @@
 | `ipc_eventfd2` | `eventfd2_01` | `EFD_NONBLOCK` empty `-EAGAIN`, counter write/drain, `EFD_SEMAPHORE` step-by-step decrement |
 | `ipc_epoll` | `epoll_create1_01`, `epoll_ctl01`, `epoll_wait01`, `epoll_pwait01` | Pipe + eventfd registration (`ADD`/`DEL`), `EPOLLOUT`, `EPOLLIN` via `epoll_pwait`, `EPOLLHUP` on closed pipe write end |
 | `ipc_pty` | `ptem01`, `ptem02`, `hangup01` | A program types into a shell on a pseudo-terminal. Backspace corrects the line. A job in the background stops when it reads, reads the line after the shell has put it in the foreground, and ends with Ctrl-C. In raw mode the shell gets Ctrl-C and Enter as bytes. After the shell has ended, `read` on the master gives `EIO` |
+| `ipc_unix_socket` | `bind01`, `bind04`, `bind05`, `connect01`, `getsockopt02`, `sendmsg01`, `recvmsg01` | A client sends its output pipe to a server with a socket file, as `tmux attach` does, and gets the output of the server from it. `SO_PEERCRED` names the client. `bind` to a name in use gives `EADDRINUSE`, `open` of the file `ENXIO`, and `connect` without a server `ECONNREFUSED`. Datagrams keep their ends and the name of their sender |
 
 ### 4. Processes, Threads, Futex & Signals (9)
 

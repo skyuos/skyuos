@@ -36,6 +36,7 @@ pub mod socket_syscalls;
 pub mod syscall;
 pub mod task;
 pub mod timerfd;
+pub mod unix_socket;
 pub mod user_copy;
 pub mod vm_mappings;
 pub mod wait_queue;

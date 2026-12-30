@@ -197,6 +197,8 @@ pub enum WaitQueueKind {
     Inotify,
     /// Pseudo-terminal wait queue.
     Pty,
+    /// `AF_UNIX` socket wait queue.
+    Unix,
     /// Socket wait queue (`LX15`).
     Socket,
     /// `epoll` instance wait queue (`LX14`).
@@ -213,6 +215,7 @@ impl fmt::Display for WaitQueueKind {
             Self::TimerFd => f.write_str("timerfd"),
             Self::Inotify => f.write_str("inotify"),
             Self::Pty => f.write_str("pty"),
+            Self::Unix => f.write_str("unix"),
             Self::Socket => f.write_str("socket"),
             Self::Epoll => f.write_str("epoll"),
             Self::Custom => f.write_str("custom"),
