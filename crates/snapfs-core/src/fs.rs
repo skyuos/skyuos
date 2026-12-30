@@ -263,6 +263,16 @@ impl FsError {
             _ => false,
         }
     }
+
+    /// Returns `true` if the pool had too few free blocks, including when a
+    /// [`TxgError`] wraps that failure.
+    pub const fn is_no_space(&self) -> bool {
+        match self {
+            Self::NoSpace => true,
+            Self::Txg(err) => err.is_no_space(),
+            _ => false,
+        }
+    }
 }
 
 const fn intent_log_error_is_io(err: &IntentLogError) -> bool {
@@ -1397,8 +1407,8 @@ impl<D: BlockIo> SnapFs<D> {
 
     /// Commits the open TXG if it holds [`MAX_UNCOMMITTED_TXG_BYTES`] or more.
     ///
-    /// Only an I/O error is returned. Any other failure, such as no space for
-    /// the commit, leaves the TXG open and is reported by `fsync` or `sync`.
+    /// Having no space for the commit is not an error here: the TXG stays open,
+    /// and `fsync` or `sync` reports it. Every other error is returned.
     ///
     /// Does nothing when the caller routes [`TxgCommitResult::freed`] itself or
     /// has holds in its own [`CheckpointStep`], because this commit has no result
@@ -1410,7 +1420,7 @@ impl<D: BlockIo> SnapFs<D> {
             return Ok(());
         }
         match self.checkpoint_and_sync(now_ns, false) {
-            Err(err) if err.is_io_error() => Err(err),
+            Err(err) if !err.is_no_space() => Err(err),
             _ => Ok(()),
         }
     }
@@ -3571,6 +3581,16 @@ mod tests {
             Err(FsError::Io(BlockIoError::IoError))
         );
         assert_eq!(fs.volume_state(), VolumeState::Failed);
+
+        // So does any other error except having no space, here from a log writer
+        // that belongs to a different layout.
+        let (mut fs, _, f) = mount_for_oversized_txg();
+        overwrite_until(&mut fs, f, over).unwrap();
+        fs.writer = IntentLogWriter::new(PoolLayout::new(6072, 16).unwrap(), 0, 0).unwrap();
+        assert_eq!(
+            fs.write(f, 0, b"x", 9_000),
+            Err(FsError::IntentLog(IntentLogError::LayoutMismatch))
+        );
 
         // Callers that route freed blocks themselves keep control of commits.
         let (mut fs, _, f) = mount_for_oversized_txg();
