@@ -18,8 +18,9 @@
 //!    (tightened to require post-tree after barrier #2 on TXG spans), strict
 //!    pre-uberblock flush barrier ordering, injected write/flush faults at every
 //!    commit index, torn/corrupted newest uberblock fallback (primary, mirror,
-//!    both, wrong slot, and `min_txg` rewind rejection), and zero orphan/leaked
-//!    blocks.
+//!    both, wrong slot, and `min_txg` rewind rejection), zero orphan/leaked
+//!    blocks, and an `fsync` that commits earlier unsynced writes too large for
+//!    the log.
 //! 3. **Forged and gapped log records:** direct raw-block injection into the
 //!    intent-log ring covering (a) forged/bit-flipped payload, MAC, in-place
 //!    header-field mutations without re-MACing (`seq`, `txg`, `start_block`,
@@ -42,7 +43,7 @@ use snapfs_core::{
     BlockIoError, CreateAttrs, FileAttr, FsError, FsOps, IntentLogError, IntentLogWriter, IntentOp,
     LogAppendEntry, LogRecordKind, ObjHandle, ObjectType, Pool, PoolLayout, ReplayStopReason,
     SetAttr, SnapFs, Txg, UberblockError, VolumeState, BLOCK_SIZE, LOG_KEY_LEN,
-    LOG_RECORD_HEADER_LEN, LOG_RECORD_MAGIC, MIN_LOG_BLOCKS, SECTOR_SIZE,
+    LOG_RECORD_HEADER_LEN, LOG_RECORD_MAGIC, MAX_PENDING_LOG_BYTES, MIN_LOG_BLOCKS, SECTOR_SIZE,
     UBERBLOCK_CHECKSUM_OFFSET, UBERBLOCK_RING_SLOTS, WRITE_OP_HEADER_LEN,
 };
 use snapfs_sim::{FaultPlan, FaultTarget, OpKind, SeededRng, SimBlockDev, SubsetPolicy};
@@ -1714,6 +1715,60 @@ fn seq2_flush_ordering_monotonic_durability_and_barrier_order() {
 
     let (_pool, dev) = fs.into_parts();
     verify_barrier_spans(&dev, layout, &spans, try_lz4, 0x2222_9999, false);
+}
+
+#[test]
+fn seq2_fsync_after_oversized_unsynced_writes_is_all_or_nothing() {
+    const CHUNK: usize = 64 * 1024;
+    let layout = PoolLayout::new(832, 256).unwrap();
+    let mut clock = 30_000u64;
+    let dev = SimBlockDev::new(layout.total_blocks()).with_recording(false);
+    let mut fs = SnapFs::format(dev, layout, make_key(1, 0x3333), 32, clock, false).unwrap();
+    let root = fs.root();
+    let mut oracle = PosixOracle::new(root, clock);
+    let meta = CreateAttrs::new(0o100_644, 0, 0, clock + 1);
+    let [big, small] = [&b"big"[..], b"small"].map(|name| {
+        let h = fs.create(root, name, meta).unwrap();
+        oracle
+            .live
+            .create_entry(root, name, ObjectType::FileData, meta, h);
+        h
+    });
+    fs.sync(clock + 2).unwrap();
+    oracle.commit_durable();
+    let pre = oracle.durable.canonical_view();
+
+    // Unsynced writes past the limit empty the `fsync` queue. Their blocks are
+    // still in the volatile cache when recording starts.
+    for i in 0..=MAX_PENDING_LOG_BYTES / CHUNK {
+        clock += 1;
+        let data = vec![i as u8 + 1; CHUNK];
+        let off = (i * CHUNK) as u64;
+        fs.write(big, off, &data, clock).unwrap();
+        oracle.live.write(big, off, &data, clock);
+    }
+    assert_eq!(fs.pending_log_ops_len(), 0);
+    fs.io_mut().clear_recorder();
+    fs.io_mut().set_recording(true);
+
+    // The `fsync` of a later small write must bring the big ones with it.
+    clock += 1;
+    fs.write(small, 0, b"small", clock).unwrap();
+    oracle.live.write(small, 0, b"small", clock);
+    assert!(fs.fsync(small, clock + 1).unwrap().wrote_uberblock);
+    oracle.commit_durable();
+
+    let (_pool, dev) = fs.into_parts();
+    let span = BarrierSpan {
+        label: "fsync_after_oversized_unsynced_writes",
+        is_txg_commit: true,
+        start_idx: 0,
+        end_idx: dev.recorder().len(),
+        pre_tree: pre,
+        post_tree: oracle.durable.canonical_view(),
+        allowed_mid_trees: Vec::new(),
+    };
+    verify_barrier_spans(&dev, layout, &[span], false, 0x3333_9999, true);
 }
 
 #[test]

@@ -6,3 +6,12 @@ license.workspace = true
 
 [dependencies]
 snapfs-core = { path = "../snapfs-core" }
+
+[dev-dependencies]
+# `tests/small_heap.rs` runs on the agent kernel's own heap allocator.
+ostd-hv = { path = "../ostd-hv" }
+
+# Runs without the test harness, whose threads the single-vCPU allocator rejects.
+[[test]]
+name = "small_heap"
+harness = false

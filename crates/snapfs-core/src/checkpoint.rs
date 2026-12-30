@@ -163,6 +163,9 @@ pub enum CheckpointError {
     NoCommittedUberblock,
     /// `SnapFs` checkpoint entrypoint was called without an attached [`CheckpointStep`].
     StepNotAttached,
+    /// `SnapFs::checkpoint_for_send_with_step` was called while another
+    /// [`CheckpointStep`] is attached.
+    StepAlreadyAttached,
     /// Snapshot control ring is full (`head.wrapping_sub(tail) >= SLOTS`).
     RingFull,
     /// Snapshot control ring is empty (`head == tail`).
@@ -210,6 +213,9 @@ impl fmt::Display for CheckpointError {
             }
             Self::StepNotAttached => {
                 f.write_str("no CheckpointStep is attached to this SnapFs instance")
+            }
+            Self::StepAlreadyAttached => {
+                f.write_str("another CheckpointStep is attached to this SnapFs instance")
             }
             Self::RingFull => f.write_str("snapshot control ring is full"),
             Self::RingEmpty => f.write_str("snapshot control ring is empty"),

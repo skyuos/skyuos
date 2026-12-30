@@ -949,6 +949,7 @@ dependencies = [
 name = "snapfs-sim"
 version = "0.1.0"
 dependencies = [
+ "ostd-hv",
  "snapfs-core",
 ]
 

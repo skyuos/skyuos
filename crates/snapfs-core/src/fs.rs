@@ -53,10 +53,11 @@ use crate::dir::{
 use crate::dnode::{max_blocks_for_nlevels, Dnode, MAX_NLEVELS};
 use crate::fsync::{
     coalesce_intent_ops, decode_intent_op, effective_coalesce_max_bytes, encode_intent_op,
-    IntentOp, IntentOpCodecError, COALESCE_MAX_EXTENT_BYTES,
+    IntentOp, IntentOpCodecError, COALESCE_MAX_EXTENT_BYTES, WRITE_OP_HEADER_LEN,
 };
 use crate::intent_log::{
-    AppendOutcome, GroupAppendSummary, IntentLogError, IntentLogWriter, LogAppendEntry,
+    record_len_blocks, AppendOutcome, GroupAppendSummary, IntentLogError, IntentLogWriter,
+    LogAppendEntry,
 };
 use crate::intent_log_replay::{replay_intent_log, ReplayStopReason};
 use crate::objset::{ObjHandle, ObjSetError};
@@ -67,6 +68,23 @@ use crate::uberblock::{ObjectType, PoolLayout, Uberblock, UberblockError};
 
 /// Maximum accepted pathname length in bytes (Linux `PATH_MAX`).
 pub const MAX_PATH_LEN: usize = 4096;
+
+/// Most intent-log space, in bytes, that operations queued for the next `fsync`
+/// may need before `fsync` switches to a full TXG commit.
+///
+/// Queued writes hold a copy of their data, so without a limit a program that
+/// never calls `fsync` would use up the kernel heap. File data is written to
+/// its final blocks straight away, so above this size a commit also writes less
+/// than logging the same data a second time.
+pub const MAX_PENDING_LOG_BYTES: usize = 1024 * 1024;
+
+/// Heap bytes of uncommitted TXG state at which the next mutation first commits
+/// the TXG.
+///
+/// Every copy-on-write block adds a [`BlkPtr`] to the open TXG and every changed
+/// object a [`Dnode`], and only a commit releases them. This bounds both for
+/// programs that never call `fsync` or `sync`.
+pub const MAX_UNCOMMITTED_TXG_BYTES: usize = 512 * 1024;
 
 /// Maximum symbolic link expansion depth during path traversal (Linux `SYMLOOP_MAX`).
 pub const MAX_SYMLINK_DEPTH: usize = 40;
@@ -242,6 +260,16 @@ impl FsError {
             Self::Tree(TreeError::Io(_)) => true,
             Self::Cow(CowError::Io(_) | CowError::Tree(TreeError::Io(_))) => true,
             Self::IntentLog(err) => intent_log_error_is_io(err),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if the pool had too few free blocks, including when a
+    /// [`TxgError`] wraps that failure.
+    pub const fn is_no_space(&self) -> bool {
+        match self {
+            Self::NoSpace => true,
+            Self::Txg(err) => err.is_no_space(),
             _ => false,
         }
     }
@@ -429,6 +457,7 @@ fn map_checkpoint_to_fs_error(err: CheckpointError) -> FsError {
         | CheckpointError::BlkPtr(_)
         | CheckpointError::NoCommittedUberblock
         | CheckpointError::StepNotAttached
+        | CheckpointError::StepAlreadyAttached
         | CheckpointError::RingFull
         | CheckpointError::RingEmpty
         | CheckpointError::RingCorrupt
@@ -848,12 +877,21 @@ pub struct SnapFs<D: BlockIo> {
     auto_drain_deferred_frees: bool,
     coalesce_max_bytes: usize,
     pending_log_ops: Vec<IntentOp>,
+    /// Intent-log bytes `pending_log_ops` would need, before coalescing.
+    pending_log_bytes: usize,
+    /// `true` when a mutation in the open TXG is in neither the intent log nor
+    /// `pending_log_ops`, so only a full TXG commit can make it durable.
+    needs_txg_commit: bool,
     /// `true` when `pool.is_dirty()` reflects only mutations already durable in
     /// the intent log (so a repeated clean `fsync` is a zero-I/O no-op).
     log_covers_dirty: bool,
     last_fsync_summary: Option<GroupAppendSummary>,
     last_replay_stop_reason: Option<ReplayStopReason>,
     checkpoint_step: Option<CheckpointStep>,
+    /// `true` when a [`CheckpointStep`] outside this instance may have active
+    /// holds, so that draining freed blocks could recycle one they still need.
+    /// Has no effect while a step is attached, as that is then the only one.
+    external_holds: bool,
     pending_revokes: Vec<hv_abi::snap_ctrl::SnapRevoke>,
     #[cfg(test)]
     inject_post_dir_fault: Option<(PostDirStep, FsError)>,
@@ -869,7 +907,10 @@ impl<D: BlockIo> fmt::Debug for SnapFs<D> {
             .field("auto_drain_deferred_frees", &self.auto_drain_deferred_frees)
             .field("coalesce_max_bytes", &self.coalesce_max_bytes)
             .field("pending_log_ops_len", &self.pending_log_ops.len())
+            .field("pending_log_bytes", &self.pending_log_bytes)
+            .field("needs_txg_commit", &self.needs_txg_commit)
             .field("log_covers_dirty", &self.log_covers_dirty)
+            .field("external_holds", &self.external_holds)
             .field("last_replay_stop_reason", &self.last_replay_stop_reason)
             .finish()
     }
@@ -911,10 +952,13 @@ impl<D: BlockIo> SnapFs<D> {
             auto_drain_deferred_frees: true,
             coalesce_max_bytes: COALESCE_MAX_EXTENT_BYTES,
             pending_log_ops: Vec::new(),
+            pending_log_bytes: 0,
+            needs_txg_commit: false,
             log_covers_dirty: false,
             last_fsync_summary: None,
             last_replay_stop_reason: None,
             checkpoint_step: None,
+            external_holds: false,
             pending_revokes: Vec::new(),
             #[cfg(test)]
             inject_post_dir_fault: None,
@@ -973,10 +1017,13 @@ impl<D: BlockIo> SnapFs<D> {
             auto_drain_deferred_frees: true,
             coalesce_max_bytes: COALESCE_MAX_EXTENT_BYTES,
             pending_log_ops: Vec::new(),
+            pending_log_bytes: 0,
+            needs_txg_commit: false,
             log_covers_dirty: had_records,
             last_fsync_summary: None,
             last_replay_stop_reason: Some(stop_reason),
             checkpoint_step: None,
+            external_holds: false,
             pending_revokes: Vec::new(),
             #[cfg(test)]
             inject_post_dir_fault: None,
@@ -1051,7 +1098,11 @@ impl<D: BlockIo> SnapFs<D> {
         self.coalesce_max_bytes = max_bytes.max(1);
     }
 
-    /// Returns the number of dirty filesystem operations awaiting `fsync`.
+    /// Returns the number of operations queued for the next intent-log `fsync`.
+    ///
+    /// Zero does not mean the filesystem is clean: operations are not queued
+    /// without a committed session key or past [`MAX_PENDING_LOG_BYTES`], and
+    /// the next `fsync` then commits the TXG instead.
     #[inline]
     pub fn pending_log_ops_len(&self) -> usize {
         self.pending_log_ops.len()
@@ -1081,10 +1132,19 @@ impl<D: BlockIo> SnapFs<D> {
     /// Configures automatic deferred-free draining after durable commits.
     ///
     /// `FS12` callers managing send holds should disable this and route
-    /// `TxgCommitResult::freed` through `release(bp, freeing_txg)`.
+    /// `TxgCommitResult::freed` through `release(bp, freeing_txg)`. Without an
+    /// attached [`CheckpointStep`] they must then also call `fsync` or `sync`
+    /// often enough to bound the open TXG, because
+    /// [`MAX_UNCOMMITTED_TXG_BYTES`] no longer commits it for them.
+    ///
+    /// Enabling it also states that no [`CheckpointStep`] outside this instance
+    /// has active holds, so mutations may commit an oversized TXG again.
     #[inline]
     pub fn set_auto_drain_deferred_frees(&mut self, enabled: bool) {
         self.auto_drain_deferred_frees = enabled;
+        if enabled {
+            self.external_holds = false;
+        }
     }
 
     /// Returns whether LZ4 compression is attempted for new data blocks.
@@ -1130,14 +1190,18 @@ impl<D: BlockIo> SnapFs<D> {
     }
 
     /// Attaches a [`CheckpointStep`] so non-doorbell commits (`fsync`, `sync`,
-    /// and the checkpoint commit preceding `rotate_log_key`) route freed blocks
-    /// through active send holds and enforce `hold_reserve_blocks` instead of
-    /// auto-draining, and mutating `FsOps` calls reclaim holds on `NoSpace`
-    /// (§6.3 step 4).
+    /// mutations that commit an oversized TXG, and the checkpoint commit
+    /// preceding `rotate_log_key`) route freed blocks through active send holds
+    /// and enforce `hold_reserve_blocks` instead of auto-draining, and mutating
+    /// `FsOps` calls reclaim holds on `NoSpace` (§6.3 step 4).
     ///
     /// Note: `IntentLogWriter::rotate_and_commit_log_key` commits its new
     /// session key directly through `pool.commit_txg` (it does not route freed
     /// metadata blocks through the attached step).
+    ///
+    /// Freed blocks are checked against the attached step only, so no other step
+    /// may have active holds. A caller that used an external step with
+    /// [`Self::checkpoint_for_send_with_step`] must attach that same step.
     pub fn attach_checkpoint_step(&mut self, step: CheckpointStep) {
         self.checkpoint_step = Some(step);
     }
@@ -1148,8 +1212,13 @@ impl<D: BlockIo> SnapFs<D> {
     /// leaves those blocks in `on_disk_free \ allocatable` until remount unless
     /// released first via [`CheckpointStep::drop_all_on_restart`] (or until the
     /// returned step is re-attached / drained).
+    ///
+    /// If the step has active holds, mutations stop committing an oversized TXG,
+    /// as described for [`Self::checkpoint_for_send_with_step`].
     pub fn detach_checkpoint_step(&mut self) -> Option<CheckpointStep> {
-        self.checkpoint_step.take()
+        let step = self.checkpoint_step.take()?;
+        self.external_holds = !step.holds().is_empty();
+        Some(step)
     }
 
     /// Returns an immutable reference to the attached [`CheckpointStep`], if any.
@@ -1187,7 +1256,7 @@ impl<D: BlockIo> SnapFs<D> {
             .checkpoint_step
             .take()
             .ok_or(CheckpointError::StepNotAttached)?;
-        let res = self.checkpoint_for_send_with_step(&mut step, now_ns, force);
+        let res = self.checkpoint_with(&mut step, now_ns, force);
         self.checkpoint_step = Some(step);
         res
     }
@@ -1195,10 +1264,34 @@ impl<D: BlockIo> SnapFs<D> {
     /// Runs [`Self::checkpoint_for_send`] with an externally owned
     /// [`CheckpointStep`].
     ///
-    /// **Caveat:** If no step is attached via [`Self::attach_checkpoint_step`],
+    /// Fails with [`CheckpointError::StepAlreadyAttached`], without committing or
+    /// placing a hold, while a step is attached. Later commits would route freed
+    /// blocks through that one only and could reuse blocks that `step` holds.
+    ///
+    /// **Caveat:** Until `step` is attached via [`Self::attach_checkpoint_step`],
     /// subsequent non-doorbell commits (`fsync`, `sync`) still obey
     /// `auto_drain_deferred_frees` and will not route frees into `step`.
+    ///
+    /// Mutations never make such a commit on their own while `step` may have
+    /// active holds: once this has placed one, they stop committing an oversized
+    /// TXG until the step is attached or
+    /// [`Self::set_auto_drain_deferred_frees`] turns draining back on. Until
+    /// then the open TXG grows with every change.
     pub fn checkpoint_for_send_with_step(
+        &mut self,
+        step: &mut CheckpointStep,
+        now_ns: u64,
+        force: bool,
+    ) -> Result<CheckpointAck, CheckpointError> {
+        if self.checkpoint_step.is_some() {
+            return Err(CheckpointError::StepAlreadyAttached);
+        }
+        let res = self.checkpoint_with(step, now_ns, force);
+        self.external_holds |= !step.holds().is_empty();
+        res
+    }
+
+    fn checkpoint_with(
         &mut self,
         step: &mut CheckpointStep,
         now_ns: u64,
@@ -1230,7 +1323,7 @@ impl<D: BlockIo> SnapFs<D> {
                         return Err(CheckpointError::IntentLog(err));
                     }
                 }
-                self.pending_log_ops.clear();
+                self.clear_pending_log();
                 self.log_covers_dirty = false;
             }
         }
@@ -1257,7 +1350,7 @@ impl<D: BlockIo> SnapFs<D> {
             let (releases, decode_errors) =
                 step.drain_p2g_releases(&mut self.pool, p2g_data, p2g_head, p2g_tail)?;
             let ack = if checkpoint_tick {
-                Some(self.checkpoint_for_send_with_step(&mut step, now_ns, force)?)
+                Some(self.checkpoint_with(&mut step, now_ns, force)?)
             } else {
                 None
             };
@@ -1285,14 +1378,65 @@ impl<D: BlockIo> SnapFs<D> {
         self.latch_if_io(fs_err)
     }
 
-    #[inline]
-    fn record_intent_op(&mut self, op: IntentOp) {
-        self.pending_log_ops.push(op);
+    /// Queues a completed mutation carrying `data_len` bytes of file data for the
+    /// next `fsync`.
+    ///
+    /// Without a committed session key, or once the queue would need more than
+    /// [`MAX_PENDING_LOG_BYTES`] of log, drops the queue without building `op`
+    /// and leaves durability to a full TXG commit. Later operations are not
+    /// queued either until that commit, because logging them alone would lose
+    /// the dropped ones.
+    fn record_intent_op(&mut self, data_len: usize, op: impl FnOnce() -> IntentOp) {
         self.log_covers_dirty = false;
+        if !self.needs_txg_commit && self.writer.is_key_committed() {
+            // Metadata operations always fit in one block, names included.
+            let bytes = record_len_blocks(WRITE_OP_HEADER_LEN.saturating_add(data_len))
+                .ok()
+                .and_then(|blocks| (blocks as usize).checked_mul(BLOCK_SIZE))
+                .and_then(|len| len.checked_add(self.pending_log_bytes))
+                .filter(|&total| total <= MAX_PENDING_LOG_BYTES);
+            if let Some(bytes) = bytes {
+                self.pending_log_ops.push(op());
+                self.pending_log_bytes = bytes;
+                return;
+            }
+        }
+        self.clear_pending_log();
+        self.needs_txg_commit = true;
+    }
+
+    /// Empties the `fsync` queue once its operations are durable or a TXG commit
+    /// has been made responsible for them.
+    #[inline]
+    fn clear_pending_log(&mut self) {
+        self.pending_log_ops.clear();
+        self.pending_log_bytes = 0;
+        self.needs_txg_commit = false;
+    }
+
+    /// Commits the open TXG if it holds [`MAX_UNCOMMITTED_TXG_BYTES`] or more.
+    ///
+    /// Having no space for the commit is not an error here: the TXG stays open,
+    /// and `fsync` or `sync` reports it. Every other error is returned.
+    ///
+    /// Does nothing when the caller routes [`TxgCommitResult::freed`] itself or
+    /// has holds in its own [`CheckpointStep`], because this commit has no result
+    /// to hand the freed blocks back in.
+    fn commit_oversized_txg(&mut self, now_ns: u64) -> Result<(), FsError> {
+        let caller_routes_frees = self.checkpoint_step.is_none()
+            && (self.external_holds || !self.auto_drain_deferred_frees);
+        if caller_routes_frees || self.pool.uncommitted_bytes() < MAX_UNCOMMITTED_TXG_BYTES {
+            return Ok(());
+        }
+        match self.checkpoint_and_sync(now_ns, false) {
+            Err(err) if !err.is_no_space() => Err(err),
+            _ => Ok(()),
+        }
     }
 
     /// Executes a mutating filesystem operation transactionally against a
-    /// pre-operation [`Pool`] and pending-log snapshot.
+    /// pre-operation [`Pool`] snapshot. Callers queue the matching [`IntentOp`]
+    /// with [`Self::record_intent_op`] only after this succeeds.
     ///
     /// On [`FsError::NoSpace`] while a [`CheckpointStep`] with active holds is
     /// attached, rolls back the failed attempt, reclaims holds oldest-to-newest
@@ -1300,17 +1444,19 @@ impl<D: BlockIo> SnapFs<D> {
     /// `pending_revokes`), and retries in a bounded loop (§6.3 step 4).
     ///
     /// Any non-I/O error restores `objset`, `allocator`, `pending_allocated`,
-    /// `pending_freed`, `metadata_dirty`, `pending_log_ops`, and
-    /// `log_covers_dirty` atomically so no partial namespace or allocation
-    /// mutation can leak into a later `fsync`. Any I/O error permanently
-    /// latches [`VolumeState::Failed`].
+    /// `pending_freed`, and `metadata_dirty` atomically so no partial namespace
+    /// or allocation mutation can leak into a later `fsync`. Any I/O error
+    /// permanently latches [`VolumeState::Failed`].
+    ///
+    /// An oversized open TXG is committed first, so memory use stays bounded
+    /// without an `fsync`.
     fn run_atomic<T>(
         &mut self,
+        now_ns: u64,
         mut f: impl FnMut(&mut Self) -> Result<T, FsError>,
     ) -> Result<T, FsError> {
         self.ensure_mut_clean()?;
-        let pending_len = self.pending_log_ops.len();
-        let saved_log_covers = self.log_covers_dirty;
+        self.commit_oversized_txg(now_ns)?;
         loop {
             let snap = self.pool.txn_snapshot();
             match f(self) {
@@ -1321,8 +1467,6 @@ impl<D: BlockIo> SnapFs<D> {
                         return Err(err);
                     }
                     self.pool.restore_txn_snapshot(snap);
-                    self.pending_log_ops.truncate(pending_len);
-                    self.log_covers_dirty = saved_log_covers;
                     if err == FsError::NoSpace
                         && self
                             .checkpoint_step
@@ -1526,17 +1670,17 @@ impl<D: BlockIo> SnapFs<D> {
         kind: DirEntryKind,
         meta: CreateAttrs,
     ) -> Result<ObjHandle, FsError> {
-        self.run_atomic(|this| {
-            let target = this.create_entry_inner(parent, name, kind, meta, None)?;
-            this.record_intent_op(IntentOp::Create {
-                parent,
-                name: name.to_vec(),
-                is_dir: kind == DirEntryKind::Directory,
-                meta,
-                expected_handle: target,
-            });
-            Ok(target)
-        })
+        let target = self.run_atomic(meta.now_ns, |this| {
+            this.create_entry_inner(parent, name, kind, meta, None)
+        })?;
+        self.record_intent_op(0, || IntentOp::Create {
+            parent,
+            name: name.to_vec(),
+            is_dir: kind == DirEntryKind::Directory,
+            meta,
+            expected_handle: target,
+        });
+        Ok(target)
     }
 
     fn setattr_inner(&mut self, handle: ObjHandle, attr: SetAttr) -> Result<FileAttr, FsError> {
@@ -1978,7 +2122,7 @@ impl<D: BlockIo> SnapFs<D> {
                 .zero_free_ring(&mut self.pool, &mut self.io)
                 .map_err(|e| self.latch_if_intent_io(e))?;
         }
-        self.pending_log_ops.clear();
+        self.clear_pending_log();
         self.log_covers_dirty = false;
         Ok(res)
     }
@@ -1995,6 +2139,7 @@ impl<D: BlockIo> SnapFs<D> {
             if !self.pool.is_dirty() || self.log_covers_dirty {
                 return Ok(self.noop_commit_result());
             }
+            // Changes that were never queued, or were dropped from the queue.
             return self.checkpoint_and_sync(now_ns, false);
         }
 
@@ -2009,17 +2154,20 @@ impl<D: BlockIo> SnapFs<D> {
             .max_log_record_bytes()
             .ok_or(FsError::IntentLog(IntentLogError::RecordTooLarge))?;
         let eff_max = effective_coalesce_max_bytes(self.coalesce_max_bytes, max_log_record_bytes);
-        let coalesced = coalesce_intent_ops(&self.pending_log_ops, eff_max);
-        if coalesced.is_empty() {
-            self.pending_log_ops.clear();
+        // Replace the queue rather than keep both, so that at most three copies of
+        // its data (queue, payloads, ring buffer) are in memory at once.
+        self.pending_log_ops = coalesce_intent_ops(&self.pending_log_ops, eff_max);
+        if self.pending_log_ops.is_empty() {
+            self.clear_pending_log();
             return Ok(self.noop_commit_result());
         }
 
-        let mut payloads = Vec::with_capacity(coalesced.len());
-        for op in &coalesced {
+        let mut payloads = Vec::with_capacity(self.pending_log_ops.len());
+        for op in &self.pending_log_ops {
             payloads.push(encode_intent_op(op)?);
         }
-        let entries: Vec<LogAppendEntry<'_>> = coalesced
+        let entries: Vec<LogAppendEntry<'_>> = self
+            .pending_log_ops
             .iter()
             .zip(payloads.iter())
             .map(|(op, payload)| LogAppendEntry::new(op.record_kind(), payload.as_slice()))
@@ -2031,11 +2179,11 @@ impl<D: BlockIo> SnapFs<D> {
             .append_group(&mut self.pool, &mut self.io, txg, &entries)
         {
             Ok(AppendOutcome::Empty) => {
-                self.pending_log_ops.clear();
+                self.clear_pending_log();
                 Ok(self.noop_commit_result())
             }
             Ok(AppendOutcome::Appended(summary)) => {
-                self.pending_log_ops.clear();
+                self.clear_pending_log();
                 self.log_covers_dirty = true;
                 self.last_fsync_summary = Some(summary);
                 Ok(self.noop_commit_result())
@@ -2106,11 +2254,13 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
     }
 
     fn setattr(&mut self, handle: ObjHandle, attr: SetAttr) -> Result<FileAttr, FsError> {
-        self.run_atomic(|this| {
-            let out = this.setattr_inner(handle, attr)?;
-            this.record_intent_op(IntentOp::SetAttr { handle, attr });
-            Ok(out)
-        })
+        let now_ns = attr
+            .ctime_ns
+            .or_else(|| self.pool.last_uberblock().map(|ub| ub.timestamp_ns))
+            .unwrap_or(0);
+        let out = self.run_atomic(now_ns, |this| this.setattr_inner(handle, attr))?;
+        self.record_intent_op(0, || IntentOp::SetAttr { handle, attr });
+        Ok(out)
     }
 
     fn read(&mut self, handle: ObjHandle, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -2154,30 +2304,28 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         data: &[u8],
         now_ns: u64,
     ) -> Result<usize, FsError> {
-        self.run_atomic(|this| {
-            let written = this.write_inner(handle, offset, data, now_ns)?;
-            if written > 0 {
-                this.record_intent_op(IntentOp::Write {
-                    handle,
-                    offset,
-                    data: data.to_vec(),
-                    now_ns,
-                });
-            }
-            Ok(written)
-        })
+        let written = self.run_atomic(now_ns, |this| {
+            this.write_inner(handle, offset, data, now_ns)
+        })?;
+        if written > 0 {
+            self.record_intent_op(data.len(), || IntentOp::Write {
+                handle,
+                offset,
+                data: data.to_vec(),
+                now_ns,
+            });
+        }
+        Ok(written)
     }
 
     fn truncate(&mut self, handle: ObjHandle, new_size: u64, now_ns: u64) -> Result<(), FsError> {
-        self.run_atomic(|this| {
-            this.truncate_inner(handle, new_size, now_ns)?;
-            this.record_intent_op(IntentOp::Truncate {
-                handle,
-                new_size,
-                now_ns,
-            });
-            Ok(())
-        })
+        self.run_atomic(now_ns, |this| this.truncate_inner(handle, new_size, now_ns))?;
+        self.record_intent_op(0, || IntentOp::Truncate {
+            handle,
+            new_size,
+            now_ns,
+        });
+        Ok(())
     }
 
     fn create(
@@ -2199,29 +2347,25 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
     }
 
     fn unlink(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
-        self.run_atomic(|this| {
-            this.unlink_inner(parent, name, now_ns)?;
-            this.record_intent_op(IntentOp::Unlink {
-                parent,
-                name: name.to_vec(),
-                is_rmdir: false,
-                now_ns,
-            });
-            Ok(())
-        })
+        self.run_atomic(now_ns, |this| this.unlink_inner(parent, name, now_ns))?;
+        self.record_intent_op(0, || IntentOp::Unlink {
+            parent,
+            name: name.to_vec(),
+            is_rmdir: false,
+            now_ns,
+        });
+        Ok(())
     }
 
     fn rmdir(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
-        self.run_atomic(|this| {
-            this.rmdir_inner(parent, name, now_ns)?;
-            this.record_intent_op(IntentOp::Unlink {
-                parent,
-                name: name.to_vec(),
-                is_rmdir: true,
-                now_ns,
-            });
-            Ok(())
-        })
+        self.run_atomic(now_ns, |this| this.rmdir_inner(parent, name, now_ns))?;
+        self.record_intent_op(0, || IntentOp::Unlink {
+            parent,
+            name: name.to_vec(),
+            is_rmdir: true,
+            now_ns,
+        });
+        Ok(())
     }
 
     fn rename(
@@ -2232,19 +2376,19 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         dst_name: &[u8],
         now_ns: u64,
     ) -> Result<(), FsError> {
-        self.run_atomic(|this| {
-            let did_mutate = this.rename_inner(src_dir, src_name, dst_dir, dst_name, now_ns)?;
-            if did_mutate {
-                this.record_intent_op(IntentOp::Rename {
-                    src_dir,
-                    src_name: src_name.to_vec(),
-                    dst_dir,
-                    dst_name: dst_name.to_vec(),
-                    now_ns,
-                });
-            }
-            Ok(())
-        })
+        let did_mutate = self.run_atomic(now_ns, |this| {
+            this.rename_inner(src_dir, src_name, dst_dir, dst_name, now_ns)
+        })?;
+        if did_mutate {
+            self.record_intent_op(0, || IntentOp::Rename {
+                src_dir,
+                src_name: src_name.to_vec(),
+                dst_dir,
+                dst_name: dst_name.to_vec(),
+                now_ns,
+            });
+        }
+        Ok(())
     }
 
     fn readdir(
@@ -3297,6 +3441,289 @@ mod tests {
         assert_eq!(&check[..12], b"small-prefix");
         assert_eq!(&check[12..16], &[0u8; 4]);
         assert_eq!(&check[16..], big.as_slice());
+    }
+
+    #[test]
+    fn ops_without_session_key_are_not_queued_and_fsync_commits_them() {
+        let layout = test_layout();
+        let (_pool, io) = mount_fresh(false).into_parts();
+        let mut fs = SnapFs::open(io, layout, None, 32, false).unwrap().unwrap();
+        assert!(!fs.log_writer().is_key_committed());
+
+        let f = fs.create_path(b"/f", file_meta(10)).unwrap();
+        fs.write(f, 0, b"kept", 11).unwrap();
+        assert_eq!(fs.pending_log_ops_len(), 0);
+        assert!(fs.fsync(f, 12).unwrap().wrote_uberblock);
+        // Nothing changed since, so another `fsync` is free.
+        let writes = fs.io().write_count;
+        assert!(!fs.fsync(f, 13).unwrap().wrote_uberblock);
+        assert_eq!(fs.io().write_count, writes);
+
+        // Unqueued changes also survive a key rotation, which starts a new log.
+        fs.write(f, 4, b" too", 14).unwrap();
+        fs.rotate_log_key([0x66; 32], 15).unwrap();
+        fs.setattr(
+            f,
+            SetAttr {
+                mode: Some(0o100_600),
+                ..SetAttr::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs.pending_log_ops_len(), 1);
+        assert!(!fs.fsync(f, 16).unwrap().wrote_uberblock);
+
+        let (_pool, mut io) = fs.into_parts();
+        io.simulate_power_loss();
+        let mut reopened = SnapFs::open(io, layout, None, 32, false).unwrap().unwrap();
+        let mut buf = [0u8; 16];
+        let n = reopened.read(f, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"kept too");
+        assert_eq!(reopened.getattr(f).unwrap().mode, 0o100_600);
+    }
+
+    #[test]
+    fn oversized_fsync_queue_is_dropped_and_next_fsync_commits_everything() {
+        const CHUNK: usize = 64 * 1024;
+        // 32 primary + 512 log (2 MiB) + 1024 data + 32 mirror = 1600 blocks.
+        let layout = PoolLayout::new(1600, 512).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x3C; 32], 64, 1_000, false).unwrap();
+        let big = fs.create_path(b"/big", file_meta(10)).unwrap();
+        let small = fs.create_path(b"/small", file_meta(11)).unwrap();
+        assert!(!fs.fsync(small, 12).unwrap().wrote_uberblock);
+
+        // Each 64 KiB write needs 17 log blocks with its header, so 15 fit in 1 MiB.
+        let chunk = |i: usize| vec![i as u8 + 1; CHUNK];
+        for i in 0..15 {
+            fs.write(big, (i * CHUNK) as u64, &chunk(i), 20).unwrap();
+        }
+        assert_eq!(fs.pending_log_ops_len(), 15);
+        assert!(fs.pending_log_bytes <= MAX_PENDING_LOG_BYTES);
+        fs.write(big, (15 * CHUNK) as u64, &chunk(15), 20).unwrap();
+        assert_eq!(fs.pending_log_ops_len(), 0);
+
+        // A later small write must not be logged without the dropped ones.
+        fs.write(small, 0, b"small", 21).unwrap();
+        assert_eq!(fs.pending_log_ops_len(), 0);
+        assert!(fs.fsync(small, 22).unwrap().wrote_uberblock);
+
+        // The commit covers everything, so the log is in use again.
+        fs.write(small, 5, b" logged", 23).unwrap();
+        assert_eq!(fs.pending_log_ops_len(), 1);
+        assert!(!fs.fsync(small, 24).unwrap().wrote_uberblock);
+
+        let (_pool, mut io) = fs.into_parts();
+        io.simulate_power_loss();
+        let mut reopened = SnapFs::open(io, layout, None, 64, false).unwrap().unwrap();
+        let mut buf = vec![0u8; CHUNK];
+        for i in 0..16 {
+            let n = reopened.read(big, (i * CHUNK) as u64, &mut buf).unwrap();
+            assert_eq!(n, CHUNK);
+            assert!(buf == chunk(i), "chunk {i} lost");
+        }
+        let n = reopened.read(small, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"small logged");
+    }
+
+    /// Overwrites one block with an increasing counter until `stop` returns true.
+    fn overwrite_until(
+        fs: &mut SnapFs<FaultMemIo>,
+        f: ObjHandle,
+        mut stop: impl FnMut(&SnapFs<FaultMemIo>, u64) -> bool,
+    ) -> Result<(), FsError> {
+        for i in 1u64.. {
+            fs.write(f, 0, &i.to_le_bytes(), 100 + i)?;
+            if stop(fs, i) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Volume whose data region holds more overwrites than one TXG may keep open.
+    fn mount_for_oversized_txg() -> (SnapFs<FaultMemIo>, PoolLayout, ObjHandle) {
+        let layout = PoolLayout::new(6072, 8).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x2D; 32], 32, 1_000, false).unwrap();
+        let f = fs.create_path(b"/f", file_meta(10)).unwrap();
+        fs.sync(11).unwrap();
+        (fs, layout, f)
+    }
+
+    #[test]
+    fn oversized_open_txg_commits_between_operations_without_fsync() {
+        let (mut fs, layout, f) = mount_for_oversized_txg();
+        let start = fs.pool().committed_txg();
+        let mut last = 0;
+        let mut most = 0;
+        overwrite_until(&mut fs, f, |fs, i| {
+            last = i;
+            most = most.max(fs.pool().uncommitted_bytes());
+            fs.pool().committed_txg() > start
+        })
+        .unwrap();
+        assert!(most >= MAX_UNCOMMITTED_TXG_BYTES);
+        assert!(most < MAX_UNCOMMITTED_TXG_BYTES + 1024);
+        assert!(fs.pool().uncommitted_bytes() < 1024);
+
+        // The commit ran before write `last`, so exactly the earlier ones survive.
+        let (_pool, mut io) = fs.into_parts();
+        io.simulate_power_loss();
+        let mut reopened = SnapFs::open(io, layout, None, 32, false).unwrap().unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(reopened.read(f, 0, &mut buf).unwrap(), 8);
+        assert_eq!(u64::from_le_bytes(buf), last - 1);
+    }
+
+    #[test]
+    fn oversized_open_txg_commit_failures() {
+        let over =
+            |fs: &SnapFs<FaultMemIo>, _| fs.pool().uncommitted_bytes() >= MAX_UNCOMMITTED_TXG_BYTES;
+
+        // An I/O error fails the operation and latches the volume.
+        let (mut fs, _, f) = mount_for_oversized_txg();
+        overwrite_until(&mut fs, f, over).unwrap();
+        fs.io_mut().fail_next_write = true;
+        assert_eq!(
+            fs.write(f, 0, b"x", 9_000),
+            Err(FsError::Io(BlockIoError::IoError))
+        );
+        assert_eq!(fs.volume_state(), VolumeState::Failed);
+
+        // So does any other error except having no space, here from a log writer
+        // that belongs to a different layout.
+        let (mut fs, _, f) = mount_for_oversized_txg();
+        overwrite_until(&mut fs, f, over).unwrap();
+        fs.writer = IntentLogWriter::new(PoolLayout::new(6072, 16).unwrap(), 0, 0).unwrap();
+        assert_eq!(
+            fs.write(f, 0, b"x", 9_000),
+            Err(FsError::IntentLog(IntentLogError::LayoutMismatch))
+        );
+
+        // Callers that route freed blocks themselves keep control of commits.
+        let (mut fs, _, f) = mount_for_oversized_txg();
+        fs.set_auto_drain_deferred_frees(false);
+        let start = fs.pool().committed_txg();
+        assert_eq!(
+            overwrite_until(&mut fs, f, |_, _| false),
+            Err(FsError::NoSpace)
+        );
+        assert_eq!(fs.pool().committed_txg(), start);
+        assert!(fs.pool().uncommitted_bytes() > MAX_UNCOMMITTED_TXG_BYTES);
+
+        // With no space for the commit, an operation that needs none still works,
+        // and `sync` is what reports the error.
+        fs.set_auto_drain_deferred_frees(true);
+        let mode = SetAttr {
+            mode: Some(0o100_600),
+            ..SetAttr::default()
+        };
+        assert_eq!(fs.setattr(f, mode).unwrap().mode, 0o100_600);
+        assert_eq!(fs.pool().committed_txg(), start);
+        assert_eq!(fs.sync(9_001), Err(FsError::NoSpace));
+        assert_eq!(fs.volume_state(), VolumeState::Clean);
+    }
+
+    #[test]
+    fn external_checkpoint_is_rejected_while_a_step_is_attached() {
+        let (mut fs, _, f) = mount_for_oversized_txg();
+        let attached = CheckpointStep::for_pool_with_nonce([7; 16], fs.pool(), 7, false);
+        let mut external = CheckpointStep::for_pool_with_nonce([7; 16], fs.pool(), 8, false);
+        fs.attach_checkpoint_step(attached);
+        fs.write(f, 0, b"unsynced", 40).unwrap();
+
+        // Nothing is written, not even with a dirty pool and `force`.
+        let txg = fs.pool().committed_txg();
+        fs.io_mut().fail_next_write = true;
+        assert!(matches!(
+            fs.checkpoint_for_send_with_step(&mut external, 50, true),
+            Err(CheckpointError::StepAlreadyAttached)
+        ));
+        assert!(fs.io().fail_next_write);
+        fs.io_mut().fail_next_write = false;
+        assert_eq!(fs.pool().committed_txg(), txg);
+        assert!(fs.pool().is_dirty());
+        assert!(external.holds().is_empty());
+
+        // The attached step still works, and detaching it allows the external one.
+        assert!(!fs.checkpoint_for_send(60, true).unwrap().is_skipped());
+        let mut detached = fs.detach_checkpoint_step().unwrap();
+        detached.drop_all_on_restart(fs.pool_mut()).unwrap();
+        fs.checkpoint_for_send_with_step(&mut external, 70, true)
+            .unwrap();
+        assert_eq!(external.holds().active_hold_count(), 1);
+    }
+
+    #[test]
+    fn oversized_open_txg_never_recycles_externally_held_root() {
+        use hv_abi::snap_ctrl::{SnapRelease, SnapReleaseOutcome};
+
+        // The hold is outside `SnapFs` either because the caller always owned the
+        // step, or because it detached the step while the hold was active.
+        for detach in [false, true] {
+            let (mut fs, _, f) = mount_for_oversized_txg();
+            let mut step = CheckpointStep::for_pool([7; 16], fs.pool(), false);
+            let ack = if detach {
+                fs.attach_checkpoint_step(step);
+                let ack = fs.checkpoint_for_send(50, true).unwrap();
+                step = fs.detach_checkpoint_step().unwrap();
+                ack
+            } else {
+                fs.checkpoint_for_send_with_step(&mut step, 50, true)
+                    .unwrap()
+            };
+            let CheckpointAck::Committed {
+                hold_id, root_bp, ..
+            } = ack
+            else {
+                panic!("expected a committed checkpoint");
+            };
+            let root = root_bp.offset_blocks;
+            let held = fs.io().read_visible(root);
+            let txg = fs.pool().committed_txg();
+
+            // Mutations past the limit must not commit, which would free the root
+            // without asking the hold.
+            let mut extra = 0;
+            overwrite_until(&mut fs, f, |fs, _| {
+                extra += u32::from(fs.pool().uncommitted_bytes() >= MAX_UNCOMMITTED_TXG_BYTES);
+                extra == 20 || fs.pool().committed_txg() > txg
+            })
+            .unwrap();
+            assert_eq!(fs.pool().committed_txg(), txg, "detach={detach}");
+            assert!(!fs.pool().allocator().is_allocatable(root));
+
+            // With the step attached they commit again, and the hold keeps the root.
+            fs.attach_checkpoint_step(step);
+            fs.write(f, 0, b"attached", 9_000).unwrap();
+            assert!(fs.pool().committed_txg() > txg);
+            assert!(!fs.pool().allocator().is_allocatable(root));
+            assert_eq!(fs.io().read_visible(root), held);
+
+            // Releasing the hold frees it.
+            let mut step = fs.detach_checkpoint_step().unwrap();
+            let release = SnapRelease {
+                outcome: SnapReleaseOutcome::Staged,
+                hold_id,
+            };
+            step.apply_snap_release(release, fs.pool_mut()).unwrap();
+            assert!(fs.pool().allocator().is_allocatable(root));
+
+            // Two ways to say that no hold is left, so commits may resume.
+            if detach {
+                fs.attach_checkpoint_step(step);
+                fs.detach_checkpoint_step().unwrap();
+            } else {
+                fs.set_auto_drain_deferred_frees(true);
+            }
+            let txg = fs.pool().committed_txg();
+            overwrite_until(&mut fs, f, |fs, i| {
+                fs.pool().committed_txg() > txg || i > 5_000
+            })
+            .unwrap();
+            assert!(fs.pool().committed_txg() > txg);
+        }
     }
 
     #[test]

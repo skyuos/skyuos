@@ -542,6 +542,14 @@ impl Pool {
             || self.metadata_dirty
     }
 
+    /// Returns the heap bytes of per-block and per-object state that the open TXG
+    /// holds until [`Self::commit_txg`] releases it.
+    #[inline]
+    pub fn uncommitted_bytes(&self) -> usize {
+        (self.pending_allocated.len() + self.pending_freed.len()) * size_of::<BlkPtr>()
+            + self.objset.dirty_count() * size_of::<Dnode>()
+    }
+
     /// Returns the number of live (non-free) 4 KiB blocks in the CoW data region.
     #[inline]
     pub fn used_blocks(&self) -> u64 {
