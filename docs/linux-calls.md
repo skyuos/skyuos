@@ -34,7 +34,7 @@ The last column says where a call does less than on Linux.
 
 | Calls | Differences |
 |---|---|
-| `mmap`, `munmap`, `mprotect`, `brk` | No huge pages. Pages of a shared file map stay in memory until they are unmapped |
+| `mmap`, `munmap`, `mprotect`, `brk` | No huge pages |
 | `madvise` | Only `MADV_DONTNEED` does something |
 
 ### Processes and threads
@@ -153,11 +153,12 @@ These fail with `ENOSYS`. Many programs use something else then, as the last col
 |---|---|
 | Processes and threads | 64 in an agent. Chrome needs 50 to 130 |
 | Open files | 1,024 in a process |
+| Arguments and variables for `execve` | 4,096 bytes each, not 128 KiB as on Linux |
 | Paths | 4,096 bytes, as on Linux. Through symbolic links, a path can lead at most 2,048 directories below its start |
 | TCP and UDP sockets | 32 that talk to other hosts, with 8 KiB for each direction. All others share 1 MiB |
-| Unix sockets | 1,024, with 1 MiB of unread messages in all |
+| Unix sockets | 1,024, with 1 MiB of unread messages in all. These can carry 1,024 descriptors in all |
 | Pipes | 64 KiB each, 1 MiB of unread data in all |
-| Pseudo-terminals | 64 |
-| `inotify` | 128 objects, 8,192 watches |
+| Pseudo-terminals | 32 |
+| `inotify` | 128 objects, 8,192 watches, and 512 KiB for unread events in all |
 | `epoll` | 4 levels of `epoll` descriptors in each other |
-| Shared file maps | Each page needs kernel memory. About 1 GB fits at once |
+| Shared file maps | They can be larger than the memory for them. When more than 24 MiB of their pages are in memory, the kernel saves and unloads them. One call can use 32 MiB |
