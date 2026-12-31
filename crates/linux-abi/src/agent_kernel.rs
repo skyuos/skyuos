@@ -13270,6 +13270,12 @@ mod tests {
             (PAGES / 2..PAGES).find_map(|i| Some((i, p.store(map + i * PAGE_SIZE, &[2]).err()?)));
         let (failed, err) = failed.expect("no space for all pages");
         assert_eq!(err, Errno::EIO, "SIGBUS");
+        // An access that fails leaves nothing in memory.
+        let free = p.kernel.frame_alloc.free_pages();
+        for i in failed..PAGES {
+            assert_eq!(p.store(map + i * PAGE_SIZE, &[2]), Err(Errno::EIO));
+        }
+        assert_eq!(p.kernel.frame_alloc.free_pages(), free);
         assert_eq!(p.load(map + failed * PAGE_SIZE, 1).unwrap(), [0]);
 
         assert_eq!(p.call(SYS_MSYNC, &[map, PAGES * PAGE_SIZE, 4]), Ok(0));
@@ -13294,6 +13300,82 @@ mod tests {
             .iter()
             .step_by(BLOCK_SIZE)
             .all(|&b| b == 3));
+    }
+
+    #[test]
+    fn pages_without_space_on_a_full_disk_do_not_harm_others() {
+        const PAGES: u64 = 40;
+        let mut p = Stepped::boot(&[("/one", b"old"), ("/many", &[7; 40 * BLOCK_SIZE])]);
+        let (one, many) = (p.open("/one", 0), p.open("/many", 0));
+        let one = p.call(SYS_MMAP, &map_shared(1, one)).unwrap();
+        let many = p.call(SYS_MMAP, &map_shared(PAGES, many)).unwrap();
+        let msync = |p: &mut Stepped, map, pages| p.call(SYS_MSYNC, &[map, pages * PAGE_SIZE, 4]);
+        for i in 0..PAGES {
+            p.store(many + i * PAGE_SIZE, &[1]).unwrap();
+        }
+        assert_eq!(msync(&mut p, many, PAGES), Ok(0));
+        p.store(one, b"new").unwrap();
+        let fill = p.open("/fill", O_CREAT);
+        let mut offset = 0;
+        while let Ok(n) = p.call(SYS_PWRITE64, &[fill, TEST_SCRATCH_VA, PAGE_SIZE, offset]) {
+            offset += n;
+        }
+        // The kernel writes to pages that are in memory without asking SnapFS for space.
+        for i in 0..PAGES {
+            let va = many + i * PAGE_SIZE;
+            assert_eq!(p.call(SYS_GET_ROBUST_LIST, &[0, va, va + 8]), Ok(0));
+        }
+        assert_eq!(msync(&mut p, one, 1), Ok(0));
+        assert_eq!(p.contents("/one"), b"new");
+
+        // Saving those pages fails until there is space, and nothing is lost.
+        for _ in 0..2 {
+            assert_eq!(msync(&mut p, many, PAGES), Err(28));
+        }
+        assert_eq!(p.call(SYS_FTRUNCATE, &[fill, 0]), Ok(0));
+        assert_eq!(msync(&mut p, many, PAGES), Ok(0));
+        let saved = p.contents("/many");
+        for page in saved.as_chunks::<BLOCK_SIZE>().0 {
+            assert_eq!(
+                page[..17],
+                [&[0; 8], &24u64.to_le_bytes()[..], &[7]].concat()
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_that_cannot_be_mapped_does_not_stay_in_memory() {
+        let mut p = Stepped::boot(&[("/data", &[7; 32 * BLOCK_SIZE])]);
+        let fd = p.open("/data", 0);
+        const MAP: u64 = 0x7000_0000;
+        let args = [MAP, 32 * PAGE_SIZE, 3, 0x11, fd];
+        assert_eq!(p.call(SYS_MMAP, &args), Ok(MAP));
+        // Use up the page tables with a mapping in each 2 MiB.
+        let asid = p.task.asid();
+        let gpa = p.kernel.frame_alloc.alloc().unwrap().gpa();
+        let mut used = Vec::new();
+        for va in (0x10_0000_0000..).step_by(1 << 21) {
+            let us = p.kernel.frame.user_space_mut();
+            if us.map_untyped(asid, va, gpa, ProtFlags::READ).is_err() {
+                break;
+            }
+            used.push(va);
+        }
+        let free = |p: &Stepped| (p.kernel.frame_alloc.free_pages(), p.kernel.fs.free_blocks());
+        let before = free(&p);
+        for i in 0..4 {
+            assert!(p.load(MAP + i * PAGE_SIZE, 1).is_err());
+            assert!(p.store(MAP + i * PAGE_SIZE, &[1]).is_err());
+            assert_eq!(free(&p), before);
+        }
+        for va in used {
+            let us = p.kernel.frame.user_space_mut();
+            us.unmap(asid, va, PAGE_SIZE).unwrap();
+        }
+        p.store(MAP + 1, &[1]).unwrap();
+        assert_eq!(p.load(MAP, 3).unwrap(), [7, 1, 7]);
+        assert_eq!(p.call(SYS_MUNMAP, &[MAP, 32 * PAGE_SIZE]), Ok(0));
+        assert_eq!(p.contents("/data")[..3], [7, 1, 7]);
     }
 
     #[test]
