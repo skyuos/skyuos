@@ -1011,15 +1011,26 @@ pub struct QueuedSignal {
     pub info: SigInfo,
 }
 
+/// Gives back memory that `queue` needed when it was longer.
+fn shrink(queue: &mut VecDeque<QueuedSignal>) {
+    if queue.capacity() > 4 * queue.len().max(4) {
+        queue.shrink_to(2 * queue.len());
+    }
+}
+
 /// Per-task or per-thread-group pending signal state.
 ///
 /// - Standard signals (`1..=31`) coalesce in a bitmask (storing the first `SigInfo`).
 /// - Real-time signals (`32..=64`) are stored FIFO in a bounded queue capped at `max_rt_queued`
 ///   (default [`MAX_RT_SIGNALS_PER_TASK`]), returning [`Errno::EAGAIN`] when full.
+/// - Signals of `timer_create` timers (`SI_TIMER`) are never merged or refused, as on Linux. Each
+///   timer has at most one, see [`ProcessTimers`](crate::process_timers::ProcessTimers).
 #[derive(Clone, Debug)]
 pub struct PendingSignals {
     std_mask: u64,
     std_info: Box<[Option<SigInfo>; 31]>,
+    /// Signals of timers that came while the same standard signal was pending, oldest first.
+    std_timer_queue: VecDeque<QueuedSignal>,
     rt_mask: u64,
     rt_queue: VecDeque<QueuedSignal>,
     max_rt_queued: usize,
@@ -1037,6 +1048,7 @@ impl PendingSignals {
         Self {
             std_mask: 0,
             std_info: Box::new([None; 31]),
+            std_timer_queue: VecDeque::new(),
             rt_mask: 0,
             rt_queue: VecDeque::new(),
             max_rt_queued,
@@ -1073,18 +1085,22 @@ impl PendingSignals {
     ///
     /// Standard signals (`1..=31`) coalesce if already pending (returning `Ok(false)`).
     /// Real-time signals (`32..=64`) append FIFO up to `max_rt_queued`, returning
-    /// [`Errno::EAGAIN`] when full.
+    /// [`Errno::EAGAIN`] when full. There is always room for the signal of a timer.
     pub fn enqueue(&mut self, sig: u32, info: SigInfo) -> Result<bool, Errno> {
         if !is_valid_signal(sig) {
             return Err(Errno::EINVAL);
         }
         let bit = 1u64 << (sig - 1);
+        let from_timer = info.si_code == SI_TIMER;
         if is_rt_signal(sig) {
-            if self.rt_queue.len() >= self.max_rt_queued {
+            if self.rt_queue.len() >= self.max_rt_queued && !from_timer {
                 return Err(Errno::EAGAIN);
             }
             self.rt_queue.push_back(QueuedSignal { sig, info });
             self.rt_mask |= bit;
+            Ok(true)
+        } else if (self.std_mask & bit) != 0 && from_timer {
+            self.std_timer_queue.push_back(QueuedSignal { sig, info });
             Ok(true)
         } else if (self.std_mask & bit) != 0 {
             // Standard signals coalesce; keep the original pending instance.
@@ -1099,32 +1115,38 @@ impl PendingSignals {
     /// Returns the pending `sig` that timer `timer_id` sent.
     fn timer_signal_mut(&mut self, sig: u32, timer_id: i32) -> Option<&mut SigInfo> {
         let from_timer = |info: &SigInfo| info.si_code == SI_TIMER && info.si_pid == timer_id;
-        if is_rt_signal(sig) {
-            self.rt_queue
-                .iter_mut()
-                .find(|item| item.sig == sig && from_timer(&item.info))
-                .map(|item| &mut item.info)
-        } else {
-            self.std_info
-                .get_mut((sig as usize).wrapping_sub(1))?
-                .as_mut()
-                .filter(|info| from_timer(info))
+        let slot = self.std_info.get_mut((sig as usize).wrapping_sub(1));
+        if let Some(info) = slot
+            .and_then(Option::as_mut)
+            .filter(|info| from_timer(info))
+        {
+            return Some(info);
         }
+        self.rt_queue
+            .iter_mut()
+            .chain(self.std_timer_queue.iter_mut())
+            .find(|item| item.sig == sig && from_timer(&item.info))
+            .map(|item| &mut item.info)
     }
 
-    /// Removes the pending signals that `timer_create` timers sent.
-    fn clear_timer_signals(&mut self) {
-        for (sig, slot) in (1u32..).zip(self.std_info.iter_mut()) {
-            if slot.is_some_and(|info| info.si_code == SI_TIMER) {
-                *slot = None;
-                self.std_mask &= !(1u64 << (sig - 1));
+    /// Removes the pending signals that `timer_create` timers sent, or only those of `timer_id`.
+    fn clear_timer_signals(&mut self, timer_id: Option<i32>) {
+        let from_timer = |info: &SigInfo| {
+            info.si_code == SI_TIMER && timer_id.is_none_or(|timer_id| info.si_pid == timer_id)
+        };
+        self.std_timer_queue.retain(|item| !from_timer(&item.info));
+        for sig in 1..SIGRTMIN {
+            if self.std_info[(sig - 1) as usize].is_some_and(|info| from_timer(&info)) {
+                self.take_signal(sig);
             }
         }
-        self.rt_queue.retain(|item| item.info.si_code != SI_TIMER);
+        self.rt_queue.retain(|item| !from_timer(&item.info));
         self.rt_mask = self
             .rt_queue
             .iter()
             .fold(0, |mask, item| mask | (1u64 << (item.sig - 1)));
+        shrink(&mut self.std_timer_queue);
+        shrink(&mut self.rt_queue);
     }
 
     /// Removes all pending instances of `sig` (`1..=64`).
@@ -1136,9 +1158,12 @@ impl PendingSignals {
         if is_rt_signal(sig) {
             self.rt_queue.retain(|item| item.sig != sig);
             self.rt_mask &= !bit;
+            shrink(&mut self.rt_queue);
         } else {
             self.std_mask &= !bit;
             self.std_info[(sig - 1) as usize] = None;
+            self.std_timer_queue.retain(|item| item.sig != sig);
+            shrink(&mut self.std_timer_queue);
         }
     }
 
@@ -1156,12 +1181,16 @@ impl PendingSignals {
                 }
             }
             self.std_mask &= !std_clear;
+            self.std_timer_queue
+                .retain(|item| (std_clear & (1u64 << (item.sig - 1))) == 0);
+            shrink(&mut self.std_timer_queue);
         }
         let rt_clear = bits & !STD_SIGNALS_MASK;
         if rt_clear != 0 {
             self.rt_queue
                 .retain(|item| (rt_clear & (1u64 << (item.sig - 1))) == 0);
             self.rt_mask &= !rt_clear;
+            shrink(&mut self.rt_queue);
         }
     }
 
@@ -1191,6 +1220,7 @@ impl PendingSignals {
         if is_rt_signal(sig) {
             let pos = self.rt_queue.iter().position(|item| item.sig == sig)?;
             let item = self.rt_queue.remove(pos)?;
+            shrink(&mut self.rt_queue);
             if !self.rt_queue.iter().any(|q| q.sig == sig) {
                 self.rt_mask &= !bit;
             }
@@ -1199,14 +1229,19 @@ impl PendingSignals {
             if (self.std_mask & bit) == 0 {
                 return None;
             }
-            self.std_mask &= !bit;
-            let info = self.std_info[(sig - 1) as usize]
-                .take()
-                .unwrap_or_else(|| SigInfo {
-                    si_signo: sig as i32,
-                    si_code: SI_KERNEL,
-                    ..SigInfo::default()
-                });
+            let next = self.std_timer_queue.iter().position(|item| item.sig == sig);
+            let next = next.and_then(|pos| self.std_timer_queue.remove(pos));
+            shrink(&mut self.std_timer_queue);
+            if next.is_none() {
+                self.std_mask &= !bit;
+            }
+            let slot = &mut self.std_info[(sig - 1) as usize];
+            let info = core::mem::replace(slot, next.map(|item| item.info));
+            let info = info.unwrap_or_else(|| SigInfo {
+                si_signo: sig as i32,
+                si_code: SI_KERNEL,
+                ..SigInfo::default()
+            });
             Some(QueuedSignal { sig, info })
         }
     }
@@ -1726,18 +1761,24 @@ pub fn take_waited_signal(
     Some(taken)
 }
 
-/// Removes the pending signals of the `timer_create` timers of `tgid`, which `execve` deletes.
-pub fn discard_timer_signals(procs: &mut ProcessTable, signals: &mut SignalTable, tgid: TaskId) {
+/// Removes the pending signals of the `timer_create` timers of `tgid`, or only those of
+/// `timer_id`. Timers that are set again or deleted, as `execve` does with all, take theirs back.
+pub fn discard_timer_signals(
+    procs: &mut ProcessTable,
+    signals: &mut SignalTable,
+    tgid: TaskId,
+    timer_id: Option<i32>,
+) {
     let Some(group) = procs.thread_group(tgid) else {
         return;
     };
     for tid in &group.threads {
         if let Some(queue) = signals.pending_by_task.get_mut(tid) {
-            queue.clear_timer_signals();
+            queue.clear_timer_signals(timer_id);
         }
     }
     if let Some(queue) = signals.pending_by_group.get_mut(&tgid) {
-        queue.clear_timer_signals();
+        queue.clear_timer_signals(timer_id);
     }
     sync_group_pending_masks(procs, signals, tgid);
 }
@@ -2572,9 +2613,7 @@ pub fn kill_with_outcome(
         match signals.enqueue_group(tgid, sig_u32, info) {
             Ok(_) => {
                 sync_group_pending_masks(procs, signals, tgid);
-                if sig_u32 != SIGCONT || action.is_caught() {
-                    record_unmasked_group_wakes(procs, signals, tgid, sig_u32, &mut outcome);
-                }
+                record_unmasked_group_wakes(procs, signals, tgid, sig_u32, action, &mut outcome);
                 outcome.delivered += 1;
             }
             Err(err) => {
@@ -2657,8 +2696,8 @@ fn send_thread_signal_with_outcome(
     signals.enqueue_task(target_tid, sig_u32, info)?;
     sync_group_pending_masks(procs, signals, target_tgid);
     let stopped = signals.is_group_stopped(target_tgid);
-    let masked = target_blocked.difference(signals.waited(target_tid));
-    if should_wake_for_signal(sig_u32, masked, action, stopped)
+    let is_waited = signals.waited(target_tid).contains(sig_u32);
+    if should_wake_for_signal(sig_u32, target_blocked, action, is_waited, stopped)
         && (sig_u32 == SIGKILL || !outcome.resumed_tids.contains(&target_tid))
     {
         push_unique(&mut outcome.wake_tids, target_tid);
@@ -2765,9 +2804,7 @@ pub fn send_signal_group(
     }
     signals.enqueue_group(tgid, sig, info)?;
     sync_group_pending_masks(procs, signals, tgid);
-    if sig != SIGCONT || action.is_caught() {
-        record_unmasked_group_wakes(procs, signals, tgid, sig, &mut outcome);
-    }
+    record_unmasked_group_wakes(procs, signals, tgid, sig, action, &mut outcome);
     outcome.delivered = 1;
     Ok(outcome)
 }
@@ -2839,8 +2876,8 @@ pub fn send_signal_task(
     signals.enqueue_task(tid, sig, info)?;
     sync_group_pending_masks(procs, signals, tgid);
     let stopped = signals.is_group_stopped(tgid);
-    let masked = blocked.difference(signals.waited(tid));
-    if should_wake_for_signal(sig, masked, action, stopped)
+    let is_waited = signals.waited(tid).contains(sig);
+    if should_wake_for_signal(sig, blocked, action, is_waited, stopped)
         && (sig == SIGKILL || !outcome.resumed_tids.contains(&tid))
     {
         push_unique(&mut outcome.wake_tids, tid);
@@ -2901,10 +2938,13 @@ pub fn force_signal<F: VerifiedFrame>(
     )
 }
 
+/// Returns `true` if `sig` must wake a thread that blocks `blocked`. `is_waited` says if the
+/// thread waits for `sig` in `rt_sigtimedwait`.
 fn should_wake_for_signal(
     sig: u32,
     blocked: SigSet,
     action: SigAction,
+    is_waited: bool,
     group_stopped: bool,
 ) -> bool {
     if sig == SIGKILL {
@@ -2913,9 +2953,10 @@ fn should_wake_for_signal(
     if group_stopped {
         return false;
     }
-    if sig == SIGSTOP {
+    if sig == SIGSTOP || is_waited {
         return true;
     }
+    // Without a handler, `SIGCONT` has had its effect already.
     !blocked.contains(sig) && (sig != SIGCONT || action.is_caught())
 }
 
@@ -2952,6 +2993,7 @@ fn record_unmasked_group_wakes(
     signals: &SignalTable,
     tgid: TaskId,
     sig: u32,
+    action: SigAction,
     outcome: &mut SignalSendOutcome,
 ) {
     // Ordinary signals must not wake threads in a job-control-stopped group; only SIGKILL
@@ -2967,10 +3009,10 @@ fn record_unmasked_group_wakes(
             continue;
         }
         if let Some(rec) = procs.process(tid) {
+            let blocked = SigSet::from_raw(rec.sigmask);
+            let is_waited = signals.waited(tid).contains(sig);
             if !rec.task.is_terminal()
-                && (is_uncatchable_signal(sig)
-                    || !SigSet::from_raw(rec.sigmask).contains(sig)
-                    || signals.waited(tid).contains(sig))
+                && should_wake_for_signal(sig, blocked, action, is_waited, false)
             {
                 push_unique(&mut outcome.wake_tids, tid);
             }
@@ -4780,6 +4822,49 @@ mod tests {
             .unwrap();
         assert_eq!(queued.info.si_code, SI_TKILL);
         assert_eq!(queued.info.si_pid, p1.get() as i32);
+    }
+
+    #[test]
+    fn sigcont_without_a_handler_wakes_only_the_thread_that_waits_for_it() {
+        let mut env = TestEnv::new();
+        let sender = env.add_process(1, 1, 1, Credentials::default());
+        let target = env.add_process(2, 1, 2, Credentials::default());
+        let cont = SigSet::from_signal(SIGCONT);
+        type Send = fn(&mut TestEnv, TaskId, TaskId) -> SignalSendOutcome;
+        let senders: [Send; 4] = [
+            |env, from, to| {
+                let (pid, sig) = (to.get() as i32, SIGCONT as i32);
+                kill_with_outcome(&mut env.procs, &mut env.signals, from, pid, sig).unwrap()
+            },
+            |env, from, to| {
+                let (tid, sig) = (to.get() as i32, SIGCONT as i32);
+                tkill_with_outcome(&mut env.procs, &mut env.signals, from, tid, sig).unwrap()
+            },
+            |env, _, to| {
+                let info = SigInfo::for_kernel(SIGCONT);
+                send_signal_group(&mut env.procs, &mut env.signals, to, SIGCONT, info).unwrap()
+            },
+            |env, _, to| {
+                let info = SigInfo::for_kernel(SIGCONT);
+                send_signal_task(&mut env.procs, &mut env.signals, to, SIGCONT, info).unwrap()
+            },
+        ];
+        for (i, send) in senders.into_iter().enumerate() {
+            for blocked in [SigSet::EMPTY, cont] {
+                env.procs.set_sigmask(target, blocked.bits()).unwrap();
+                for (waited, woken) in [
+                    (SigSet::EMPTY, alloc::vec![]),
+                    (SigSet::from_signal(SIGUSR1), alloc::vec![]),
+                    (cont, alloc::vec![target]),
+                ] {
+                    env.signals.set_waited(target, waited);
+                    let sent = send(&mut env, sender, target);
+                    assert_eq!(sent.wake_tids, woken, "sender {i}, waits for {waited:?}");
+                    let taken = take_waited_signal(&mut env.procs, &mut env.signals, target, cont);
+                    assert_eq!(taken.map(|sig| sig.sig), Some(SIGCONT));
+                }
+            }
+        }
     }
 
     #[test]
