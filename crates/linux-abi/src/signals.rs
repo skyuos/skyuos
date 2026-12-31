@@ -2548,9 +2548,7 @@ pub fn kill_with_outcome(
         match signals.enqueue_group(tgid, sig_u32, info) {
             Ok(_) => {
                 sync_group_pending_masks(procs, signals, tgid);
-                if sig_u32 != SIGCONT || action.is_caught() {
-                    record_unmasked_group_wakes(procs, signals, tgid, sig_u32, &mut outcome);
-                }
+                record_unmasked_group_wakes(procs, signals, tgid, sig_u32, action, &mut outcome);
                 outcome.delivered += 1;
             }
             Err(err) => {
@@ -2633,8 +2631,8 @@ fn send_thread_signal_with_outcome(
     signals.enqueue_task(target_tid, sig_u32, info)?;
     sync_group_pending_masks(procs, signals, target_tgid);
     let stopped = signals.is_group_stopped(target_tgid);
-    let masked = target_blocked.difference(signals.waited(target_tid));
-    if should_wake_for_signal(sig_u32, masked, action, stopped)
+    let is_waited = signals.waited(target_tid).contains(sig_u32);
+    if should_wake_for_signal(sig_u32, target_blocked, action, is_waited, stopped)
         && (sig_u32 == SIGKILL || !outcome.resumed_tids.contains(&target_tid))
     {
         push_unique(&mut outcome.wake_tids, target_tid);
@@ -2741,9 +2739,7 @@ pub fn send_signal_group(
     }
     signals.enqueue_group(tgid, sig, info)?;
     sync_group_pending_masks(procs, signals, tgid);
-    if sig != SIGCONT || action.is_caught() {
-        record_unmasked_group_wakes(procs, signals, tgid, sig, &mut outcome);
-    }
+    record_unmasked_group_wakes(procs, signals, tgid, sig, action, &mut outcome);
     outcome.delivered = 1;
     Ok(outcome)
 }
@@ -2791,8 +2787,8 @@ pub fn send_signal_task(
     signals.enqueue_task(tid, sig, info)?;
     sync_group_pending_masks(procs, signals, tgid);
     let stopped = signals.is_group_stopped(tgid);
-    let masked = blocked.difference(signals.waited(tid));
-    if should_wake_for_signal(sig, masked, action, stopped)
+    let is_waited = signals.waited(tid).contains(sig);
+    if should_wake_for_signal(sig, blocked, action, is_waited, stopped)
         && (sig == SIGKILL || !outcome.resumed_tids.contains(&tid))
     {
         push_unique(&mut outcome.wake_tids, tid);
@@ -2853,10 +2849,13 @@ pub fn force_signal<F: VerifiedFrame>(
     )
 }
 
+/// Returns `true` if `sig` must wake a thread that blocks `blocked`. `is_waited` says if the
+/// thread waits for `sig` in `rt_sigtimedwait`.
 fn should_wake_for_signal(
     sig: u32,
     blocked: SigSet,
     action: SigAction,
+    is_waited: bool,
     group_stopped: bool,
 ) -> bool {
     if sig == SIGKILL {
@@ -2865,9 +2864,10 @@ fn should_wake_for_signal(
     if group_stopped {
         return false;
     }
-    if sig == SIGSTOP {
+    if sig == SIGSTOP || is_waited {
         return true;
     }
+    // Without a handler, `SIGCONT` has had its effect already.
     !blocked.contains(sig) && (sig != SIGCONT || action.is_caught())
 }
 
@@ -2904,6 +2904,7 @@ fn record_unmasked_group_wakes(
     signals: &SignalTable,
     tgid: TaskId,
     sig: u32,
+    action: SigAction,
     outcome: &mut SignalSendOutcome,
 ) {
     // Ordinary signals must not wake threads in a job-control-stopped group; only SIGKILL
@@ -2919,10 +2920,10 @@ fn record_unmasked_group_wakes(
             continue;
         }
         if let Some(rec) = procs.process(tid) {
+            let blocked = SigSet::from_raw(rec.sigmask);
+            let is_waited = signals.waited(tid).contains(sig);
             if !rec.task.is_terminal()
-                && (is_uncatchable_signal(sig)
-                    || !SigSet::from_raw(rec.sigmask).contains(sig)
-                    || signals.waited(tid).contains(sig))
+                && should_wake_for_signal(sig, blocked, action, is_waited, false)
             {
                 push_unique(&mut outcome.wake_tids, tid);
             }
@@ -4715,6 +4716,49 @@ mod tests {
             .unwrap();
         assert_eq!(queued.info.si_code, SI_TKILL);
         assert_eq!(queued.info.si_pid, p1.get() as i32);
+    }
+
+    #[test]
+    fn sigcont_without_a_handler_wakes_only_the_thread_that_waits_for_it() {
+        let mut env = TestEnv::new();
+        let sender = env.add_process(1, 1, 1, Credentials::default());
+        let target = env.add_process(2, 1, 2, Credentials::default());
+        let cont = SigSet::from_signal(SIGCONT);
+        type Send = fn(&mut TestEnv, TaskId, TaskId) -> SignalSendOutcome;
+        let senders: [Send; 4] = [
+            |env, from, to| {
+                let (pid, sig) = (to.get() as i32, SIGCONT as i32);
+                kill_with_outcome(&mut env.procs, &mut env.signals, from, pid, sig).unwrap()
+            },
+            |env, from, to| {
+                let (tid, sig) = (to.get() as i32, SIGCONT as i32);
+                tkill_with_outcome(&mut env.procs, &mut env.signals, from, tid, sig).unwrap()
+            },
+            |env, _, to| {
+                let info = SigInfo::for_kernel(SIGCONT);
+                send_signal_group(&mut env.procs, &mut env.signals, to, SIGCONT, info).unwrap()
+            },
+            |env, _, to| {
+                let info = SigInfo::for_kernel(SIGCONT);
+                send_signal_task(&mut env.procs, &mut env.signals, to, SIGCONT, info).unwrap()
+            },
+        ];
+        for (i, send) in senders.into_iter().enumerate() {
+            for blocked in [SigSet::EMPTY, cont] {
+                env.procs.set_sigmask(target, blocked.bits()).unwrap();
+                for (waited, woken) in [
+                    (SigSet::EMPTY, alloc::vec![]),
+                    (SigSet::from_signal(SIGUSR1), alloc::vec![]),
+                    (cont, alloc::vec![target]),
+                ] {
+                    env.signals.set_waited(target, waited);
+                    let sent = send(&mut env, sender, target);
+                    assert_eq!(sent.wake_tids, woken, "sender {i}, waits for {waited:?}");
+                    let taken = take_waited_signal(&mut env.procs, &mut env.signals, target, cont);
+                    assert_eq!(taken.map(|sig| sig.sig), Some(SIGCONT));
+                }
+            }
+        }
     }
 
     #[test]

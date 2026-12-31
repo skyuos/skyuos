@@ -151,9 +151,63 @@ pub const fn alarm_seconds(left: TimeSpec) -> u64 {
     }
 }
 
+/// A timer that sends a signal, at most once per [`MIN_TICK_NS`].
+#[derive(Clone, Copy, Debug)]
+struct SignalTimer {
+    timer: IntervalTimer,
+    /// Earliest time of the next signal. Expirations before it count as overruns.
+    not_before_ns: u64,
+}
+
+impl SignalTimer {
+    const fn new(clock_id: i32) -> Self {
+        Self {
+            timer: IntervalTimer::new(clock_id),
+            not_before_ns: 0,
+        }
+    }
+
+    /// Arms or disarms the timer like [`IntervalTimer::settime`].
+    fn settime(
+        &mut self,
+        flags: u32,
+        spec: ITimerSpec,
+        now_ns: u64,
+        wall_offset_ns: i64,
+    ) -> Result<ITimerSpec, Errno> {
+        let old = self.timer.settime(flags, spec, now_ns, wall_offset_ns)?;
+        self.not_before_ns = 0;
+        Ok(old)
+    }
+
+    /// Takes the expirations up to `now_ns`, or none if it is too early for another signal.
+    fn take_due(&mut self, now_ns: u64) -> u64 {
+        if now_ns < self.not_before_ns {
+            return 0;
+        }
+        self.timer.advance(now_ns);
+        let ticks = self.timer.take_expirations();
+        if ticks > 0 {
+            self.not_before_ns = now_ns.saturating_add(MIN_TICK_NS);
+        }
+        ticks
+    }
+
+    /// Returns when the timer needs service: as soon as it may send a signal if it has expirations
+    /// that nobody took yet.
+    fn due_ns(&self) -> Option<u64> {
+        let due_ns = if self.timer.expirations() > 0 {
+            0
+        } else {
+            self.timer.deadline_ns()?
+        };
+        Some(due_ns.max(self.not_before_ns))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PosixTimer {
-    timer: IntervalTimer,
+    timer: SignalTimer,
     event: TimerEvent,
     /// Overruns of the last signal that this timer sent.
     overrun: i32,
@@ -164,7 +218,7 @@ struct PosixTimer {
 
 #[derive(Debug)]
 struct GroupTimers {
-    real: IntervalTimer,
+    real: SignalTimer,
     posix: BTreeMap<i32, PosixTimer>,
     next_id: i32,
 }
@@ -175,24 +229,6 @@ pub struct ProcessTimers {
     groups: BTreeMap<TaskId, GroupTimers>,
     /// Earliest deadline of all timers that send a signal.
     next_deadline_ns: Option<u64>,
-}
-
-/// Takes the expirations of `timer` up to `now_ns`, and those due before it may fire again.
-fn take_due(timer: &mut IntervalTimer, now_ns: u64) -> u64 {
-    timer.advance(now_ns);
-    if timer.expirations() > 0 {
-        timer.advance(now_ns.saturating_add(MIN_TICK_NS));
-    }
-    timer.take_expirations()
-}
-
-/// Returns when `timer` needs service: at once if it has expirations that nobody took yet.
-fn due_ns(timer: &IntervalTimer) -> Option<u64> {
-    if timer.expirations() > 0 {
-        Some(0)
-    } else {
-        timer.deadline_ns()
-    }
 }
 
 fn add_overrun(overrun: i32, ticks: u64) -> i32 {
@@ -213,13 +249,13 @@ impl ProcessTimers {
                 let posix = group.posix.values().filter(|t| t.event.target.is_some());
                 posix.map(|t| &t.timer).chain([&group.real])
             })
-            .filter_map(due_ns)
+            .filter_map(SignalTimer::due_ns)
             .min();
     }
 
     fn group_mut(&mut self, tgid: TaskId) -> &mut GroupTimers {
         self.groups.entry(tgid).or_insert_with(|| GroupTimers {
-            real: IntervalTimer::new(CLOCK_MONOTONIC),
+            real: SignalTimer::new(CLOCK_MONOTONIC),
             posix: BTreeMap::new(),
             next_id: 0,
         })
@@ -234,7 +270,7 @@ impl ProcessTimers {
     pub fn real(&self, tgid: TaskId, now_ns: u64) -> ITimerSpec {
         self.groups
             .get(&tgid)
-            .map_or(ITimerSpec::ZERO, |group| group.real.gettime(now_ns))
+            .map_or(ITimerSpec::ZERO, |group| group.real.timer.gettime(now_ns))
     }
 
     /// Sets the `ITIMER_REAL` timer of `tgid`, and returns the old setting.
@@ -263,7 +299,7 @@ impl ProcessTimers {
         let id = group.next_id;
         group.next_id = id.checked_add(1).unwrap_or(0);
         let timer = PosixTimer {
-            timer: IntervalTimer::new(clock_id),
+            timer: SignalTimer::new(clock_id),
             event,
             overrun: 0,
             previous_overrun: 0,
@@ -299,7 +335,7 @@ impl ProcessTimers {
 
     /// Returns the remaining time and the interval of timer `id` of `tgid`.
     pub fn gettime(&self, tgid: TaskId, id: i32, now_ns: u64) -> Result<ITimerSpec, Errno> {
-        Ok(self.posix(tgid, id)?.timer.gettime(now_ns))
+        Ok(self.posix(tgid, id)?.timer.timer.gettime(now_ns))
     }
 
     /// Returns how many expirations the last delivered signal of timer `id` stands for, in
@@ -354,7 +390,7 @@ impl ProcessTimers {
             return sent;
         }
         for (&tgid, group) in &mut self.groups {
-            if take_due(&mut group.real, now_ns) > 0 {
+            if group.real.take_due(now_ns) > 0 {
                 let info = SigInfo::for_kernel(SIGALRM);
                 sent.extend(send_signal_group(procs, signals, tgid, SIGALRM, info));
             }
@@ -362,7 +398,7 @@ impl ProcessTimers {
                 let Some(target) = timer.event.target else {
                     continue;
                 };
-                let ticks = take_due(&mut timer.timer, now_ns);
+                let ticks = timer.timer.take_due(now_ns);
                 if ticks == 0 {
                     continue;
                 }
@@ -398,7 +434,7 @@ mod tests {
     use super::*;
     use crate::fd_table::{FDTable, DEFAULT_MAX_FDS};
     use crate::process::init_pid;
-    use crate::signals::{SigSet, SI_TIMER};
+    use crate::signals::{SigSet, SI_KERNEL, SI_TIMER};
     use crate::vm_mappings::VmMapSet;
     use hv_abi::UserRegs;
 
@@ -524,10 +560,49 @@ mod tests {
         let id = timers.create(tid, CLOCK_MONOTONIC, event).unwrap();
         timers.settime(tid, id, 0, every(1, 1), 0, 0).unwrap();
         timers.expire(MS, &mut procs, &mut signals);
-        assert_eq!(timers.next_deadline_ns(), Some(MS + MIN_TICK_NS + 1));
+        let next = MS + MIN_TICK_NS;
+        assert_eq!(timers.next_deadline_ns(), Some(next));
         let info = take(&mut signals, tid).unwrap();
-        assert_eq!(u64::from(info.si_uid), MS + MIN_TICK_NS - 1);
+        assert_eq!(u64::from(info.si_uid), MS - 1);
         assert_eq!((info.si_signo, info.si_value), (14, id as u64));
+        // Other timers don't make it fire earlier.
+        timers.set_real(tid, every(1, 0), MS).unwrap();
+        timers.expire(next - 1, &mut procs, &mut signals);
+        assert_eq!(take(&mut signals, tid).unwrap().si_code, SI_KERNEL);
+        assert_eq!(take(&mut signals, tid), None);
+        timers.expire(next, &mut procs, &mut signals);
+        assert_eq!(
+            u64::from(take(&mut signals, tid).unwrap().si_uid),
+            MIN_TICK_NS - 1
+        );
+        // A new setting starts at once.
+        timers.settime(tid, id, 0, every(1, 0), next, 0).unwrap();
+        assert_eq!(timers.next_deadline_ns(), Some(next + 1));
+    }
+
+    #[test]
+    fn a_timer_never_fires_ahead_of_its_time() {
+        let (mut procs, mut signals, mut timers, tid) = setup();
+        let event = TimerEvent::from_le_bytes(&event(10, 0, 0), &procs, tid).unwrap();
+        let id = timers.create(tid, CLOCK_MONOTONIC, event).unwrap();
+        for (interval, late) in [(MIN_TICK_NS, 0), (MS, MS - 1), (MS, MS - MIN_TICK_NS / 2)] {
+            let spec = every(interval, interval);
+            timers.settime(tid, id, 0, spec, 0, 0).unwrap();
+            timers.set_real(tid, spec, 0).unwrap();
+            for tick in 1..=5 {
+                // Both send a signal for each expiration, however late the last one was.
+                let now = tick * interval + if tick % 2 == 1 { late } else { 0 };
+                let now = now.max(timers.next_deadline_ns().unwrap());
+                assert!(now < (tick + 1) * interval, "tick {tick} at {now}");
+                assert_eq!(timers.expire(now, &mut procs, &mut signals).len(), 2);
+                assert_eq!(take(&mut signals, tid).unwrap().si_signo, 10);
+                assert_eq!(take(&mut signals, tid).unwrap().si_signo, 14);
+                assert_eq!(timers.overrun(tid, id, &mut signals), Ok(0));
+                let left = every((tick + 1) * interval - now, interval);
+                assert_eq!(timers.gettime(tid, id, now), Ok(left));
+                assert_eq!(timers.real(tid, now), left);
+            }
+        }
     }
 
     #[test]

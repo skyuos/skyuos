@@ -3184,7 +3184,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 if left == Some(0) {
                     return Err(Errno::EAGAIN);
                 }
-                if has_signal {
+                discard_ignored_signals(&mut self.procs, &mut self.signals, tid);
+                if has_signal_to_take(&self.procs, &self.signals, tid) {
                     return Err(Errno::EINTR);
                 }
                 self.signals.set_waited(tid, set);
@@ -9679,6 +9680,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 if timeout.is_some_and(TimeSpec::is_zero) {
                     return Err(Errno::EAGAIN);
                 }
+                discard_ignored_signals(self.procs, self.signals, tid);
                 if self.is_signal_deliverable(tid) {
                     return Err(Errno::EINTR);
                 }
@@ -19885,6 +19887,39 @@ mod tests {
         assert_eq!(end.handled, [14; 3]);
         let late_ns = end.now_ns - 65_000_000;
         assert!(late_ns <= DEFAULT_QUANTUM_NS, "{late_ns} ns late");
+    }
+
+    #[test]
+    fn a_signal_that_does_nothing_leaves_rt_sigtimedwait_alone() {
+        let elf = make_static_elf64(&[0x90; 16], b"", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &elf)]);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+        let entropy = DeterministicEntropySource::from_u64(4);
+        let config = test_config(TEST_LOG_BLOCKS, false);
+        let mut kernel = AgentKernel::boot(frame, blk, config, entropy).unwrap();
+        let tid = init_pid();
+        let wait = || PendingSyscall::SigTimedWait {
+            set: SigSet::from_signal(10),
+            info_va: 0,
+            deadline_ns: None,
+        };
+        // `SIGCONT` has no handler. `SIGUSR2` would end the process.
+        for (sig, expected) in [(18, Ok(None)), (12, Err(Errno::EINTR)), (10, Ok(Some(10)))] {
+            let info = SigInfo::for_kernel(sig);
+            assert_eq!(kernel.signals.enqueue_group(tid, sig, info), Ok(true));
+            let act = crate::SigAction {
+                sa_handler: if sig == 12 { SCRIPT_HANDLER_VA } else { 0 },
+                ..crate::SigAction::DEFAULT
+            };
+            let sighand = kernel.procs.process(tid).unwrap().sighand;
+            kernel.signals.set_action(sighand, sig, act).unwrap();
+            let mut task = kernel.procs.task(tid).unwrap().clone();
+            assert_eq!(kernel.resume_pending_syscall(&mut task, wait()), expected);
+            let goes_on = expected == Ok(None);
+            assert_eq!(kernel.pending_syscall.remove(&tid).is_some(), goes_on);
+            assert_eq!(kernel.signals.waited(tid).is_empty(), !goes_on);
+        }
     }
 
     #[test]
