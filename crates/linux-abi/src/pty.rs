@@ -182,6 +182,14 @@ impl Pty {
         }
     }
 
+    /// Types `c`, but only if there is room. Linux drops it otherwise too.
+    fn type_byte(&mut self, c: u8, effects: &mut Vec<PtyEffect>) {
+        if self.typed.len() < TYPED_SIZE {
+            self.typed.push_back(c);
+        }
+        self.process_typed(effects);
+    }
+
     /// Gives typed characters to the line discipline.
     fn process_typed(&mut self, effects: &mut Vec<PtyEffect>) {
         let room = self.typed_room();
@@ -716,8 +724,7 @@ impl PtyTable {
                 }
                 (TCIOFF | TCION, PtySide::Master) if pty.master_paused => {}
                 (TCIOFF | TCION, PtySide::Master) => {
-                    pty.typed.push_back(if arg == TCION { 0x11 } else { 0x13 });
-                    pty.process_typed(effects);
+                    pty.type_byte(if arg == TCION { 0x11 } else { 0x13 }, effects);
                 }
                 _ => return Err(Errno::EINVAL),
             },
@@ -827,8 +834,7 @@ impl PtyTable {
                 if is_master {
                     return Err(Errno::EINVAL);
                 }
-                pty.typed.push_back(data[0]);
-                pty.process_typed(effects);
+                pty.type_byte(data[0], effects);
             }
             TIOCGWINSZ => data[..WINSIZE_SIZE].copy_from_slice(&pty.window_size),
             TIOCSWINSZ => {

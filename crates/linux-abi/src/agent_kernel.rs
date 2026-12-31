@@ -5912,8 +5912,10 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
             ofd.flags().contains(OpenFlags::NONBLOCK)
         };
         self.ptys.wait_queue_mut(io.end)?.remove_waiter(tid);
+        // If the read waits, its deadline is after this time, so that there is a time to sleep for.
+        let now_ns = frame.monotonic_ns();
         let result = if io.is_read {
-            self.read(frame, task, &mut io, nonblock, interrupted)
+            self.read(frame, task, &mut io, now_ns, nonblock, interrupted)
         } else {
             self.write(frame, task, &mut io, nonblock, interrupted)
         };
@@ -5929,11 +5931,7 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
             .wait_queue_mut(io.end)?
             .add_waiter(tid, events | PollEvents::HUP);
         if let Some(deadline_ns) = io.wait.deadline_ns {
-            let rem = deadline_ns.saturating_sub(frame.monotonic_ns());
-            let ts = TimeSpec {
-                tv_sec: (rem / NSEC_PER_SEC) as i64,
-                tv_nsec: (rem % NSEC_PER_SEC) as i64,
-            };
+            let ts = TimeSpec::from_ns(deadline_ns.saturating_sub(now_ns));
             let sched = &mut *self.sched;
             sched.sleep_timeout(frame, tid, ts, Errno::ETIMEDOUT)?;
         } else {
@@ -5950,6 +5948,7 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
         frame: &mut F,
         task: &Task,
         io: &mut TerminalIo,
+        now_ns: u64,
         nonblock: bool,
         interrupted: bool,
     ) -> Result<Option<u64>, Errno> {
@@ -5957,7 +5956,6 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
             .iovs
             .iter()
             .fold(0, |sum: usize, &(_, len)| sum.saturating_add(len));
-        let now_ns = frame.monotonic_ns();
         let ptys = &mut *self.ptys;
         let ready = ptys.prepare_read(io.end, max, &mut io.wait, now_ns, nonblock, interrupted)?;
         if ready == Readiness::Wait {
@@ -12829,6 +12827,9 @@ mod tests {
         preempt_inject: Option<(Arc<std::sync::atomic::AtomicBool>, EventMask)>,
         /// Set by user code that computes until the armed timer interrupts it.
         computing: Arc<std::sync::atomic::AtomicBool>,
+        /// How far the clock moves on each time that the kernel reads it.
+        ns_per_look: u64,
+        looked_ns: std::sync::atomic::AtomicU64,
     }
 
     impl TestFrame {
@@ -12854,6 +12855,8 @@ mod tests {
                 inject_ack_error: None,
                 preempt_inject: None,
                 computing: Arc::default(),
+                ns_per_look: 0,
+                looked_ns: Default::default(),
             }
         }
     }
@@ -12910,7 +12913,8 @@ mod tests {
         }
 
         fn monotonic_ns(&self) -> u64 {
-            self.inner.monotonic_ns()
+            let step = self.ns_per_look;
+            self.inner.monotonic_ns() + self.looked_ns.fetch_add(step, Ordering::SeqCst)
         }
 
         fn wall_clock_ns(&self) -> u64 {
@@ -22659,6 +22663,63 @@ mod tests {
             ],
         );
         assert_eq!(end.now_ns, 400_000_000);
+    }
+
+    #[test]
+    fn a_timed_read_ends_even_if_its_time_is_over_before_it_waits() {
+        let mut c = Crowd::boot();
+        let (_, shell) = c.open_shell();
+        let mut settings = crate::line_discipline::Termios {
+            lflag: 0,
+            ..Default::default()
+        };
+        // VTIME and VMIN
+        settings.cc[5] = 2;
+        settings.cc[6] = 0;
+        let va = c.store(shell, &settings.to_bytes());
+        let args = [4, TCSETS.into(), va, 0];
+        assert_eq!(c.call(shell, SYS_IOCTL, args), Ok(0));
+        for ns_per_look in [100_000_000, 200_000_000, 300_000_000] {
+            c.kernel.frame.ns_per_look = ns_per_look;
+            assert_eq!(c.read(shell, 4), Some(Ok(vec![])), "{ns_per_look}");
+        }
+    }
+
+    #[test]
+    fn a_full_terminal_drops_simulated_input() {
+        let mut c = Crowd::boot();
+        let (master, shell) = c.open_shell();
+        let raw = crate::line_discipline::Termios {
+            lflag: 0,
+            iflag: 0,
+            ..Default::default()
+        };
+        let va = c.store(shell, &raw.to_bytes());
+        let args = [4, TCSETS.into(), va, 0];
+        assert_eq!(c.call(shell, SYS_IOCTL, args), Ok(0));
+        const SET_FLAGS: u64 = 4;
+        let nonblock = (O_RDWR | crate::O_NONBLOCK).into();
+        for (pid, fd) in [(1, master), (shell, 4)] {
+            let args = [fd, SET_FLAGS, nonblock, 0];
+            assert_eq!(c.call(pid, SYS_FCNTL, args), Ok(0));
+        }
+        let mut typed = 0;
+        while let Ok(count) = c.write(1, master, &[b'x'; 1000]) {
+            typed += count as usize;
+        }
+        // Neither of these calls can use up more memory of the kernel.
+        for _ in 0..3 {
+            assert_eq!(c.ioctl(shell, 4, TIOCSTI, b'y'.into()), Ok(b'y'.into()));
+            assert_eq!(c.call(1, SYS_IOCTL, [master, TCXONC.into(), 2, 0]), Ok(0));
+        }
+        let mut input = Vec::new();
+        while let Some(Ok(more)) = c.read(shell, 4) {
+            input.extend(more);
+        }
+        assert_eq!(input.len(), typed);
+        assert!(input.iter().all(|&byte| byte == b'x'));
+        assert_eq!(c.ioctl(shell, 4, TIOCSTI, b'y'.into()), Ok(b'y'.into()));
+        assert_eq!(c.read(shell, 4), Some(Ok(b"y".to_vec())));
     }
 
     #[test]
