@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use frame_api::{VerifiedFrame, VmSpaceOps};
 use hv_abi::USER_VA_LIMIT;
-use snapfs_core::{DirEntryKind, FsOps, ObjHandle, MAX_SYMLINK_DEPTH};
+use snapfs_core::{DirEntryKind, FsError, FsOps, ObjHandle, MAX_SYMLINK_DEPTH};
 
 use crate::errno::Errno;
 use crate::fd_table::{FDTable, OfdKind, FD_CLOEXEC, F_GETFL, F_SETFD, F_SETFL, O_NONBLOCK};
@@ -783,8 +783,11 @@ pub fn classify_at_path<S: FsOps>(
                         _ => fs.root(),
                     },
                 };
-                // Whoever uses the path gets the same errors.
-                fs.find_exit(base, path, follow).unwrap_or(None)
+                match fs.find_exit(base, path, follow) {
+                    Err(FsError::NameTooLong) => return Err(Errno::ENAMETOOLONG),
+                    // Whoever uses the path gets the same errors.
+                    found => found.unwrap_or(None),
+                }
             }
             ResolvedPathKind::Pseudo(PseudoNode::DevFd, _) if follow => {
                 Some(b"/proc/self/fd".to_vec())

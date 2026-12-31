@@ -121,7 +121,8 @@ const RECLAIM_STEP_HEADROOM: i64 = 16;
 pub const MAX_SYMLINK_DEPTH: usize = 40;
 
 /// Names in the root directory where the kernel shows files of its own instead of those of SnapFS.
-/// A symbolic link that leads there is an exit from SnapFS. See [`FsOps::find_exit`].
+/// A symbolic link that leads there is an exit from SnapFS, and so is one that leads on from a
+/// directory of SnapFS with such a name. See [`FsOps::find_exit`].
 pub const EXIT_NAMES: [&[u8]; 2] = [b"dev", b"proc"];
 
 /// Directory entries that [`FsOps::dir_path`] reads at a time to find a name.
@@ -655,7 +656,8 @@ enum WalkStart {
 
 enum WalkEnd {
     Found(Walk),
-    /// The path goes on at this absolute path. A symbolic link led to one of [`EXIT_NAMES`].
+    /// The path goes on at this absolute path. A symbolic link led to one of [`EXIT_NAMES`], or
+    /// out of a directory below it.
     Exit(Vec<u8>),
 }
 
@@ -716,6 +718,30 @@ fn walk_path<F: FsOps + ?Sized>(
     }
 }
 
+/// Returns which of the directories [`EXIT_NAMES`] a walk has come to, which `stack` is about.
+fn exit_dir<F: FsOps + ?Sized>(
+    fs: &mut F,
+    stack: &[DirEntry],
+) -> Result<Option<&'static [u8]>, FsError> {
+    let root = fs.root();
+    match stack {
+        [top, dir] if top.handle == root => {
+            Ok(EXIT_NAMES.into_iter().find(|name| *name == dir.name))
+        }
+        [dir] if dir.handle != root => {
+            for name in EXIT_NAMES {
+                match fs.lookup_at(root, name) {
+                    Ok(entry) if entry.handle == dir.handle => return Ok(Some(name)),
+                    Ok(_) | Err(FsError::NotFound) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
 fn walk<F: FsOps + ?Sized>(
     fs: &mut F,
     base: ObjHandle,
@@ -768,15 +794,22 @@ fn walk<F: FsOps + ?Sized>(
             return Err(FsError::NameTooLong);
         }
         let parent_handle = stack.last().map(|e| e.handle).unwrap_or(start);
-        if stop_at_exit
-            && symlink_depth > 0
-            && parent_handle == root
-            && EXIT_NAMES.contains(&comp.as_slice())
-        {
-            let mut exit = [b"/", comp.as_slice()].concat();
+        let left_through = if !stop_at_exit || symlink_depth == 0 {
+            None
+        } else if parent_handle == root && EXIT_NAMES.contains(&comp.as_slice()) {
+            Some(Vec::new())
+        } else {
+            exit_dir(fs, &stack)?.map(|name| [b"/", name].concat())
+        };
+        if let Some(mut exit) = left_through {
+            exit.push(b'/');
+            exit.extend_from_slice(&comp);
             while let Some(name) = pending.pop() {
                 exit.push(b'/');
                 exit.extend_from_slice(&name);
+                if exit.len() > MAX_PATH_LEN {
+                    return Err(FsError::NameTooLong);
+                }
             }
             if trailing_slash {
                 exit.push(b'/');
@@ -812,6 +845,11 @@ fn walk<F: FsOps + ?Sized>(
         stack.push(next);
     }
 
+    if stop_at_exit && symlink_depth > 0 {
+        if let Some(name) = exit_dir(fs, &stack)? {
+            return Ok(WalkEnd::Exit([b"/", name].concat()));
+        }
+    }
     let target = stack.pop().ok_or(FsError::NotFound)?;
     if trailing_slash && target.kind != DirEntryKind::Directory {
         return Err(FsError::NotDirectory);
@@ -5286,6 +5324,17 @@ mod tests {
         ] {
             fs.symlink(sub, name, target, link_meta(11)).unwrap();
         }
+        // SnapFS has files in `/dev` too, and links between them.
+        let dev = fs.lookup_path(b"/dev").unwrap().handle;
+        let below = fs.mkdir(dev, b"below", dir_meta(10)).unwrap();
+        for (dir, name, target) in [
+            (dev, &b"to-null"[..], &b"null"[..]),
+            (below, b"up", b".."),
+            (below, b"here", b"up/below/f"),
+            (below, b"root", b"../.."),
+        ] {
+            fs.symlink(dir, name, target, link_meta(11)).unwrap();
+        }
         let found = |exit: &[u8]| Ok(Some(exit.to_vec()));
         for (base, path, follow, want) in [
             (root, &b"/sub/null"[..], true, found(b"/dev/null")),
@@ -5296,6 +5345,23 @@ mod tests {
             (sub, b"proc/self/exe", false, found(b"/proc/self/exe")),
             (sub, b"proc/../f", true, found(b"/proc/../f")),
             (sub, b"inside/proc", true, found(b"/proc")),
+            (root, b"/dev/to-null", true, found(b"/dev/null")),
+            (root, b"/dev/to-null", false, Ok(None)),
+            (root, b"dev/below/up/x/y/", true, found(b"/dev/x/y/")),
+            (root, b"/dev/below/up/", false, found(b"/dev")),
+            (
+                root,
+                b"/dev/below/up/below/..",
+                false,
+                found(b"/dev/below/.."),
+            ),
+            (below, b"up", true, found(b"/dev")),
+            (below, b"up", false, Ok(None)),
+            (below, b"up/x", false, found(b"/dev/x")),
+            (below, b"here", true, found(b"/dev/below/f")),
+            (below, b"up/../sub", true, Ok(None)),
+            (below, b"root/sub", true, Ok(None)),
+            (below, b"root/dev", true, found(b"/dev")),
             // Only a link leads out, and only to the names in the root directory.
             (root, b"/dev/f", true, Ok(None)),
             (sub, b"../dev/f", true, Ok(None)),

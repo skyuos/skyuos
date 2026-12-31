@@ -5,6 +5,7 @@
 //! [`KernelSyscallDispatch::classify_path`] finds out what a path stands for.
 
 use super::*;
+use crate::fd_table::O_RDONLY;
 use crate::file_syscalls::{
     new_fd_flags, open_file_at, open_found_file, resolve_base_dir, validate_statx_flags, LinuxStat,
     Statx, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS, S_IFDIR, S_IFMT,
@@ -414,7 +415,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             OfdKind::Dir(dir) => (dir, DirEntryKind::Directory),
             _ if flags & O_DIRECTORY != 0 => return Err(Errno::ENOTDIR),
             OfdKind::Pipe(_) | OfdKind::Stdin | OfdKind::Stdout | OfdKind::Stderr => {
-                let ofd = OpenFileDesc::new(ofd.kind, open_flags.for_ofd());
+                // The console has one kind of descriptor for reading, and others for writing.
+                let kind = match (ofd.kind, flags & O_ACCMODE) {
+                    (OfdKind::Stdin, O_WRONLY) => OfdKind::Stdout,
+                    (OfdKind::Stdout | OfdKind::Stderr, O_RDONLY) => OfdKind::Stdin,
+                    (kind, _) => kind,
+                };
+                let ofd = OpenFileDesc::new(kind, open_flags.for_ofd());
                 if let OfdKind::Pipe(_) = ofd.kind {
                     self.pipes.retain_ofd(&ofd)?;
                 }

@@ -1805,6 +1805,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     _ => ((signals & !sigmask) != 0).then(|| pending.clone()),
                 };
                 let resume_res = self.resume_pending_syscall(&mut task, pending);
+                // Only `handle_syscall` can start over at a link out of SnapFS.
+                debug_assert!(!matches!(resume_res, Err(Errno::LeavesFs)));
                 self.settle_terminals();
                 if self.settle_unix_sockets() {
                     self.release_unused_files();
@@ -23029,6 +23031,14 @@ mod tests {
         c.close(1, writer2);
         assert_eq!(c.read(1, reader2), Some(Ok(vec![])));
 
+        // The console can be opened for reading and for writing, whichever way it is open.
+        for fd in 0..3 {
+            let output = open(&mut c, fd, O_WRONLY);
+            assert_eq!(c.write(1, output, b"text"), Ok(4));
+            let input = open(&mut c, fd, O_RDONLY);
+            assert_eq!(c.read(1, input), Some(Ok(vec![])));
+        }
+
         // What has no name to be opened by.
         let [socket, _] = c.socket_pair(1, SOCK_STREAM);
         let event = c.call(1, SYS_EVENTFD2, [0; 4]).unwrap();
@@ -23102,6 +23112,91 @@ mod tests {
         assert_eq!(c.call_at_path(SYS_CHDIR, 0, "/devices", [0; 4]), 0);
         assert_eq!(c.mode(SYS_STAT, "null").unwrap() & S_IFMT, S_IFCHR);
         assert!(c.kernel.fs.reports_exits());
+    }
+
+    #[test]
+    fn links_in_dev_lead_to_devices() {
+        let mut c = Crowd::boot();
+        for (target, path) in [
+            ("null", "/dev/rel"),
+            ("fd/1", "/dev/out"),
+            ("shm/file", "/dev/file"),
+            ("b", "/dev/a"),
+            ("a", "/dev/b"),
+            ("..", "/dev/shm/up"),
+            ("../null", "/dev/shm/null"),
+            ("up/shm/next", "/dev/shm/first"),
+        ] {
+            c.symlink(target, path);
+        }
+        assert_eq!(c.call_at_path(SYS_MKDIR, 0, "/d", [0, 0o755, 0, 0]), 0);
+        let file = c.open(1, "/f", O_CREAT).unwrap();
+        for dir in ["/d", "/dev/shm"] {
+            assert_eq!(c.call_at_path(SYS_CHDIR, 0, dir, [0; 4]), 0);
+            for path in [
+                "/dev/rel",
+                "/dev/shm/null",
+                "/dev/shm/up/null",
+                "/dev/shm/up/shm/../null",
+                "../dev/rel",
+                "../dev/../dev/shm/up/rel",
+            ] {
+                let path = path.replace("../dev", if dir == "/d" { "../dev" } else { "../../dev" });
+                assert_eq!(c.mode(SYS_STAT, &path).unwrap() & S_IFMT, S_IFCHR, "{path}");
+                let null = c.open(1, &path, O_CREAT | O_TRUNC).unwrap();
+                assert_eq!(c.write(1, null, b"gone"), Ok(4));
+                assert_eq!(c.read(1, null), Some(Ok(vec![])));
+                c.close(1, null);
+            }
+        }
+        assert_eq!(c.mode(SYS_STAT, "null").unwrap() & S_IFMT, S_IFCHR);
+        assert_eq!(c.mode(SYS_STAT, "up/null").unwrap() & S_IFMT, S_IFCHR);
+        assert_eq!(c.mode(SYS_STAT, "/dev/out").unwrap() & S_IFMT, S_IFCHR);
+        assert_eq!(c.mode(SYS_LSTAT, "/dev/rel").unwrap() & S_IFMT, S_IFLNK);
+        assert_eq!(c.mode(SYS_STAT, "/dev/a"), Err(Errno::ELOOP as i64));
+
+        // The names of devices are in use, by whatever path.
+        for path in ["/dev/null", "/dev/shm/up/null", "/dev/shm/up/fd/1"] {
+            let in_use = -(Errno::EEXIST as i64);
+            assert_eq!(c.call_at_path(SYS_MKDIR, 0, path, [0; 4]), in_use, "{path}");
+            let names = c.store(1, &[b"/f\0", path.as_bytes(), b"\0"].concat());
+            for nr in [SYS_LINK, SYS_SYMLINK] {
+                let args = [names, names + 3, 0, 0];
+                assert_eq!(c.call(1, nr, args), Err(-in_use), "{path}");
+            }
+        }
+        // Other names lead to the files that SnapFS has in `/dev`.
+        for (path, real) in [
+            ("/dev/file", "/dev/shm/file"),
+            ("/dev/shm/first", "/dev/shm/next"),
+            ("/dev/shm/up/shm/third", "/dev/shm/third"),
+        ] {
+            let fd = c.open(1, path, O_CREAT).unwrap();
+            let link = c.read_link(&format!("/proc/self/fd/{fd}"));
+            assert_eq!(link, Ok(real.as_bytes().to_vec()));
+        }
+        let snapfs = &mut c.kernel.fs;
+        snapfs.report_exits(false);
+        assert_eq!(snapfs.lookup_path(b"/dev/null"), Err(FsError::NotFound));
+        snapfs.report_exits(true);
+
+        assert_eq!(c.call_at_path(SYS_CHDIR, 0, "/dev/shm/up", [0; 4]), 0);
+        assert_eq!(c.mode(SYS_STAT, "null").unwrap() & S_IFMT, S_IFCHR);
+        c.close(1, file);
+
+        // The way out has a limited length.
+        let long = "./".repeat(1_000);
+        c.symlink(&format!("/dev/{long}"), "/long1");
+        c.symlink(&format!("/long1/{long}"), "/long2");
+        c.symlink(&format!("/long2/{long}"), "/long3");
+        assert_eq!(c.mode(SYS_STAT, "/long2").unwrap() & S_IFMT, S_IFDIR);
+        let too_long = Errno::ENAMETOOLONG as i64;
+        assert_eq!(c.mode(SYS_STAT, "/long3"), Err(too_long));
+        assert_eq!(c.open(1, "/long3", O_CREAT), Err(too_long));
+        // So it has for the second path, when the first one has led out already.
+        let names = c.store(1, b"/dev/shm/up/shm/third\0/long3/new\0");
+        let args = [names, names + 22, 0, 0];
+        assert_eq!(c.call(1, SYS_LINK, args), Err(too_long));
     }
 
     #[test]
