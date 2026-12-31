@@ -462,6 +462,9 @@ impl SharedFilePages {
         alloc: &mut FrameAllocator,
         key: FileCacheKey,
     ) -> Result<(), Errno> {
+        if self.is_changed(&key) {
+            self.kept = 0;
+        }
         self.remove_changed(key);
         self.without_space.remove(&key);
         if let Some(frame) = self.frames.remove(&key) {
