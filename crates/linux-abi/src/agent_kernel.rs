@@ -27234,6 +27234,25 @@ mod tests {
         assert_eq!(at_start(&mut p, inherited), "");
         let new = open(&mut p);
         assert_eq!(at_start(&mut p, new[0]), "SECRET=x\0");
+
+        // When its first thread has ended, a process shows no memory, and another thread can start
+        // the next program.
+        let mut worker = p.on(&mut child, |p| p.thread());
+        p.on(&mut child, |p| p.exit(false));
+        let ended = open(&mut p);
+        for private in [new[0], new[1], ended[0], ended[1]] {
+            assert_eq!(at_start(&mut p, private), "");
+        }
+        p.on(&mut worker, |p| {
+            exec(p, "/bin/init", "last", "SECRET=y").unwrap();
+            assert_eq!(p.task.tid.get(), 2);
+        });
+        for private in [new[0], new[1], ended[0], ended[1]] {
+            assert_eq!(at_start(&mut p, private), "");
+        }
+        assert_eq!(at_start(&mut p, ended[2]), "last\0");
+        let last = open(&mut p);
+        assert_eq!(at_start(&mut p, last[0]), "SECRET=y\0");
     }
 
     #[test]
