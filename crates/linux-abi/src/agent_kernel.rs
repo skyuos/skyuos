@@ -6550,6 +6550,22 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         }
     }
 
+    /// Reads the array of the buffers of a message.
+    fn read_message_parts<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        as_id: AddrSpaceId,
+        asid: u16,
+        header: &MsgHdr,
+    ) -> Result<Vec<IoVec>, Errno> {
+        if header.msg_iovlen > MAX_MSG_IOV as u64 {
+            return Err(Errno::EMSGSIZE);
+        }
+        let len = header.msg_iovlen as usize * IOVEC_SIZE;
+        self.ensure_readable(frame, as_id, asid, header.msg_iov, len)?;
+        read_msg_iovecs(frame, asid, header.msg_iov, header.msg_iovlen)
+    }
+
     /// Runs [`Self::ensure_writable`] for calls that write their results without it. They find errors
     /// themselves.
     fn ensure_results_writable<F: VerifiedFrame>(
@@ -10483,7 +10499,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 }
                 let raw_msg = self.read_user(frame, as_id, asid, msg_va)?;
                 let hdr = MsgHdr::from_le_bytes(raw_msg);
-                let control_len = hdr.msg_controllen.min(MAX_SOCKET_IO_BYTES as u64) as usize;
+                if hdr.msg_controllen > MAX_SOCKET_IO_BYTES as u64 {
+                    return Err(Errno::EINVAL);
+                }
+                let control_len = hdr.msg_controllen as usize;
                 self.ensure_readable(frame, as_id, asid, hdr.msg_control, control_len)?;
                 validate_msg_control(frame, asid, hdr.msg_control, hdr.msg_controllen)?;
                 let dest = if hdr.msg_name != 0 {
@@ -10497,9 +10516,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 } else {
                     None
                 };
-                let iovs_len = (hdr.msg_iovlen as usize).min(MAX_MSG_IOV) * 16;
-                self.ensure_readable(frame, as_id, asid, hdr.msg_iov, iovs_len)?;
-                let iovs = read_msg_iovecs(frame, asid, hdr.msg_iov, hdr.msg_iovlen)?;
+                let iovs = self.read_message_parts(frame, as_id, asid, &hdr)?;
                 let mut payload = Vec::new();
                 for iov in &iovs {
                     let avail = MAX_SOCKET_IO_BYTES.saturating_sub(payload.len());
@@ -10577,9 +10594,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         self.ensure_writable(frame, as_id, asid, hdr.msg_name, name_cap)?;
                     }
                 }
-                let iovs_len = (hdr.msg_iovlen as usize).min(MAX_MSG_IOV) * 16;
-                self.ensure_readable(frame, as_id, asid, hdr.msg_iov, iovs_len)?;
-                let iovs = read_msg_iovecs(frame, asid, hdr.msg_iov, hdr.msg_iovlen)?;
+                let iovs = self.read_message_parts(frame, as_id, asid, &hdr)?;
                 // P2-9: Cap faulted/validated iovec bytes at MAX_SOCKET_IO_BYTES.
                 let mut total_cap = 0usize;
                 for iov in &iovs {
@@ -25646,6 +25661,34 @@ mod tests {
         assert_eq!(c.call(1, SYS_RECVMMSG, [b, va, 4, errors]), again);
         assert_eq!(c.call(1, SYS_RECVMSG, [b, va, errors, 0]), again);
         assert_eq!(c.call(1, SYS_RECVMMSG, [b, va, 4, 0]), Ok(1));
+    }
+
+    #[test]
+    fn a_message_with_a_wrong_length_fails_whatever_its_pointers_are() {
+        let mut c = Crowd::boot();
+        let [udp, _] = c.udp_pair(1);
+        let [unix, _] = c.socket_pair(1, SOCK_DGRAM);
+        for socket in [udp, unix] {
+            // Too many buffers, at address 0, for one message and for several.
+            let mut raw = [0; 64];
+            raw[24..32].copy_from_slice(&2_000u64.to_le_bytes());
+            let va = c.store(1, &raw);
+            for nr in [SYS_SENDMSG, SYS_RECVMSG] {
+                assert_eq!(c.call(1, nr, [socket, va, 0, 0]), Err(90)); // EMSGSIZE
+            }
+            for nr in [SYS_SENDMMSG, SYS_RECVMMSG] {
+                assert_eq!(c.call(1, nr, [socket, va, 1, 0]), Err(90));
+            }
+        }
+        let mut raw = [0; 64];
+        raw[40..48].copy_from_slice(&(1u64 << 31).to_le_bytes());
+        let va = c.store(1, &raw);
+        let invalid = Err(Errno::EINVAL as i64);
+        assert_eq!(c.call(1, SYS_SENDMSG, [udp, va, 0, 0]), invalid);
+        raw[40..48].copy_from_slice(&16u64.to_le_bytes());
+        let va = c.store(1, &raw);
+        let fault = Err(Errno::EFAULT as i64);
+        assert_eq!(c.call(1, SYS_SENDMSG, [udp, va, 0, 0]), fault);
     }
 
     /// A file with the arguments of socket calls, so far from each other that a fault loads only

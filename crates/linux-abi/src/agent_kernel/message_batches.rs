@@ -86,7 +86,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             return Ok(Transfer::Whole);
         }
         let header = MsgHdr::from_le_bytes(self.read_user(frame, as_id, asid, va)?);
-        let iovs = read_msg_iovecs(frame, asid, header.msg_iov, header.msg_iovlen)?;
+        let iovs = self.read_message_parts(frame, as_id, asid, &header)?;
         let size = iovs
             .iter()
             .fold(0u64, |sum, iov| sum.saturating_add(iov.iov_len));
