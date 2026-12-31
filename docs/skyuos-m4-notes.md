@@ -248,7 +248,7 @@ Shared implementation notes for Milestone M4 (*Agent workloads*). Each task owns
   - `crates/linux-abi/src/pty.rs`: `/dev/ptmx`, `/dev/pts/N`, `/dev/tty`, controlling terminals and the foreground process group.
     - `PtyTable` notes the signals to send and the tasks to wake. `AgentKernel` does both after the call (`take_effects`, `wake`).
     - A process in the background that reads gets `SIGTTIN`. One that changes the terminal gets `SIGTTOU`, and also one that writes if `TOSTOP` is set. When the last master is closed or the session leader exits, the foreground group gets `SIGHUP` and `SIGCONT`.
-    - Limits: 64 pseudo-terminals.
+    - Limits: 32 pseudo-terminals. The buffers of each take 33 KiB, which are allocated when it is opened (`ENOMEM`). A long write to a terminal lets other tasks run when its time slice is over.
     - Differences from Linux: `TIOCVHANGUP`, `TIOCCONS`, the `TCGETA` family and the calls for modem lines fail with `ENOTTY`, and `TIOCSTI` on a master fails with `EINVAL`. In `/proc`, a descriptor for `/dev/tty` shows the name of the slave. When the input is full, Ctrl-S and Ctrl-Q wait behind the other characters.
   - `crates/linux-abi/src/lib.rs`: Exports `wait_queue`, `pipe`, `eventfd` and re-exports all public items plus `O_DIRECT`.
 - Exported hooks for `LX14` (`epoll`):

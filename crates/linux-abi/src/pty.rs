@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use crate::errno::Errno;
 use crate::line_discipline::{
-    LineDiscipline, Termios, OUTPUT_SENT_SIZE, TERMIOS2_SIZE, TERMIOS_SIZE, TOSTOP,
+    fixed_queue, LineDiscipline, Termios, OUTPUT_SENT_SIZE, TERMIOS2_SIZE, TERMIOS_SIZE, TOSTOP,
 };
 use crate::process::{ProcessTable, ThreadGroup};
 use crate::scheduler::Scheduler;
@@ -25,8 +25,8 @@ use crate::wait_queue::{
     PollEvents, ReadinessHook, WaitQueue, WaitQueueId, WaitQueueIdAlloc, WaitQueueKind, WatcherId,
 };
 
-/// Most pseudo-terminals at a time.
-pub const MAX_PTYS: u32 = 64;
+/// Most pseudo-terminals at a time. The buffers of each take 33 KiB.
+pub const MAX_PTYS: u32 = 32;
 /// Major device number of slaves. The minor number is the number of the pseudo-terminal.
 pub const PTS_MAJOR: u32 = 136;
 
@@ -106,7 +106,7 @@ pub struct PtyEnd {
 }
 
 /// Something that the kernel does after a call on a terminal.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PtyEffect {
     /// Sends the signal `sig` to the process group `group`.
     Signal { group: TaskId, sig: u32 },
@@ -198,10 +198,11 @@ impl Pty {
             self.line.wake_other_side |= PollEvents::WRITABLE;
         }
         for sig in self.line.take_signals() {
-            effects.extend(
-                self.foreground
-                    .map(|group| PtyEffect::Signal { group, sig }),
-            );
+            let signal = self
+                .foreground
+                .map(|group| PtyEffect::Signal { group, sig });
+            // One call can type a key many times.
+            effects.extend(signal.filter(|signal| !effects.contains(signal)));
         }
     }
 
@@ -280,8 +281,8 @@ impl PtyTable {
         let free = (0..MAX_PTYS).find(|index| !self.ptys.contains_key(index));
         let index = free.ok_or(Errno::ENOSPC)?;
         let pty = Pty {
-            line: LineDiscipline::default(),
-            typed: VecDeque::new(),
+            line: LineDiscipline::new().map_err(|_| Errno::ENOMEM)?,
+            typed: fixed_queue(TYPED_SIZE).map_err(|_| Errno::ENOMEM)?,
             master_paused: false,
             master_files: 1,
             slave_files: 0,

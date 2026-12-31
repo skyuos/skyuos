@@ -1802,12 +1802,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         }
                     }
                     Ok(None) => {
-                        if let Some(rec) = self.procs.process_mut(tid) {
-                            rec.task.state = TaskState::Blocked;
-                        }
-                        if self.sched.current_id() == Some(tid) {
-                            let _ = self.sched.block_current();
-                        }
+                        self.suspend_unfinished(&task);
                         steps += 1;
                         continue;
                     }
@@ -1980,29 +1975,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             // applies to every subsequent lookup and writeback in this iteration.
             let tid = task.tid;
 
-            // P1-A: Preserve `Blocked` set directly on either `ProcessTable` (`wait4`) or
-            // `Scheduler` (`nanosleep`, `FUTEX_WAIT`, blocking pipes/eventfd/epoll) instead
-            // of clobbering it back to `Runnable` from the stale local clone.
-            let proc_blocked = self
-                .procs
-                .process(tid)
-                .is_some_and(|r| r.task.state == TaskState::Blocked);
-            let sched_blocked = self
-                .sched
-                .task(tid)
-                .is_some_and(|t| t.state == TaskState::Blocked);
-            let sched_deselected = self.sched.current_id() != Some(tid);
-            if (proc_blocked || sched_blocked || sched_deselected)
-                && task.state == TaskState::Runnable
-            {
-                task.state = TaskState::Blocked;
-            }
-            if let Some(rec) = self.procs.process_mut(tid) {
-                rec.task = task.clone();
-            }
-            if let Some(st) = self.sched.task_mut(tid) {
-                *st = task.clone();
-            }
+            self.save_stepped(&mut task);
             let was_syscall = matches!(
                 step_outcome,
                 StepOutcome::Syscall { .. } | StepOutcome::Yield
@@ -2050,13 +2023,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     self.handle_task_exit(tid, code, true);
                 }
                 StepOutcome::Yield => {
-                    if self.sched.current_id() == Some(tid) {
-                        if task.state == TaskState::Blocked {
-                            let _ = self.sched.block_current();
-                        } else {
-                            let _ = self.sched.yield_current();
-                        }
-                    }
+                    self.deselect(&task);
                 }
                 StepOutcome::EventsHandled { disposition, .. } => {
                     if disposition == EventDisposition::Preempt {
@@ -2094,6 +2061,53 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let code = self.init_exit_code.unwrap_or(0);
         self.publish_init_exit_once(code);
         Ok(code)
+    }
+
+    /// Stores `task` after one step of it.
+    fn save_stepped(&mut self, task: &mut Task) {
+        let tid = task.tid;
+        // P1-A: Preserve `Blocked` set directly on either `ProcessTable` (`wait4`) or
+        // `Scheduler` (`nanosleep`, `FUTEX_WAIT`, blocking pipes/eventfd/epoll) instead
+        // of clobbering it back to `Runnable` from the stale local clone.
+        let proc_blocked = self
+            .procs
+            .process(tid)
+            .is_some_and(|r| r.task.state == TaskState::Blocked);
+        let sched_blocked = self
+            .sched
+            .task(tid)
+            .is_some_and(|t| t.state == TaskState::Blocked);
+        let sched_deselected = self.sched.current_id() != Some(tid);
+        if (proc_blocked || sched_blocked || sched_deselected) && task.state == TaskState::Runnable
+        {
+            task.state = TaskState::Blocked;
+        }
+        if let Some(rec) = self.procs.process_mut(tid) {
+            rec.task = task.clone();
+        }
+        if let Some(st) = self.sched.task_mut(tid) {
+            *st = task.clone();
+        }
+    }
+
+    /// Suspends `task`, whose pending call has gone on but is not finished. It is still runnable if
+    /// the call only lets other tasks run.
+    fn suspend_unfinished(&mut self, task: &Task) {
+        if let Some(rec) = self.procs.process_mut(task.tid) {
+            rec.task.state = task.state;
+        }
+        self.deselect(task);
+    }
+
+    /// Lets the next task run. `task` comes to the end of the queue, unless it is blocked.
+    fn deselect(&mut self, task: &Task) {
+        if self.sched.current_id() == Some(task.tid) {
+            if task.state == TaskState::Blocked {
+                let _ = self.sched.block_current();
+            } else {
+                let _ = self.sched.yield_current();
+            }
+        }
     }
 
     fn resume_pending_syscall(
@@ -5879,6 +5893,15 @@ fn wake_signaled_tasks(
 /// Most bytes that go to a terminal at once.
 const TERMINAL_WRITE_CHUNK: usize = 2048;
 
+/// How far a read from a terminal or a write to it got.
+enum TerminalProgress {
+    Done(u64),
+    /// It has to wait for the other side of the terminal.
+    Wait,
+    /// It can go on, but the time slice of the task is over.
+    Preempted,
+}
+
 /// The parts of the kernel that reading and writing a terminal needs.
 struct TerminalKernel<'a, B: BlockIo> {
     procs: &'a mut ProcessTable,
@@ -5914,14 +5937,33 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
         self.ptys.wait_queue_mut(io.end)?.remove_waiter(tid);
         // If the read waits, its deadline is after this time, so that there is a time to sleep for.
         let now_ns = frame.monotonic_ns();
-        let result = if io.is_read {
-            self.read(frame, task, &mut io, now_ns, nonblock, interrupted)
+        let progress = if io.is_read {
+            self.read(frame, task, &mut io, now_ns, nonblock, interrupted)?
         } else {
-            self.write(frame, task, &mut io, nonblock, interrupted)
+            self.write(frame, task, &mut io, nonblock, interrupted)?
         };
-        if result != Ok(None) {
-            return result;
-        }
+        task.state = match progress {
+            TerminalProgress::Done(count) => return Ok(Some(count)),
+            TerminalProgress::Wait => {
+                self.wait(frame, tid, &io, now_ns)?;
+                TaskState::Blocked
+            }
+            // The main loop lets the next task run.
+            TerminalProgress::Preempted => TaskState::Runnable,
+        };
+        self.pending_syscall
+            .insert(tid, PendingSyscall::TerminalIo(io));
+        Ok(None)
+    }
+
+    /// Blocks the task `tid` until the terminal may be ready for `io`.
+    fn wait<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        tid: TaskId,
+        io: &TerminalIo,
+        now_ns: u64,
+    ) -> Result<(), Errno> {
         let events = if io.is_read {
             PollEvents::READABLE
         } else {
@@ -5937,10 +5979,7 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
         } else {
             self.sched.block_task(tid)?;
         }
-        self.pending_syscall
-            .insert(tid, PendingSyscall::TerminalIo(io));
-        task.state = TaskState::Blocked;
-        Ok(None)
+        Ok(())
     }
 
     fn read<F: VerifiedFrame>(
@@ -5951,7 +5990,7 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
         now_ns: u64,
         nonblock: bool,
         interrupted: bool,
-    ) -> Result<Option<u64>, Errno> {
+    ) -> Result<TerminalProgress, Errno> {
         let max = io
             .iovs
             .iter()
@@ -5959,7 +5998,7 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
         let ptys = &mut *self.ptys;
         let ready = ptys.prepare_read(io.end, max, &mut io.wait, now_ns, nonblock, interrupted)?;
         if ready == Readiness::Wait {
-            return Ok(None);
+            return Ok(TerminalProgress::Wait);
         }
         let as_id = self.procs.process(task.tid).ok_or(Errno::ESRCH)?.addr_space;
         let mut left = max.min(ptys.readable_len(io.end));
@@ -5985,7 +6024,7 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
             copy_to_user_chunked(frame, task.asid(), va, now, |_, _| Ok(()))?;
             left = later;
         }
-        Ok(Some(data.len() as u64))
+        Ok(TerminalProgress::Done(data.len() as u64))
     }
 
     fn write<F: VerifiedFrame>(
@@ -5995,9 +6034,10 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
         io: &mut TerminalIo,
         nonblock: bool,
         interrupted: bool,
-    ) -> Result<Option<u64>, Errno> {
+    ) -> Result<TerminalProgress, Errno> {
         let as_id = self.procs.process(task.tid).ok_or(Errno::ESRCH)?.addr_space;
         let mut buf = [0u8; TERMINAL_WRITE_CHUNK];
+        let old_done = io.done;
         let stopped = loop {
             // Find what comes after the bytes that are written already.
             let mut skip = io.done;
@@ -6009,8 +6049,15 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
                 None
             });
             let Some((va, len)) = rest else {
-                return Ok(Some(io.done as u64));
+                return Ok(TerminalProgress::Done(io.done as u64));
             };
+            if interrupted && io.done > 0 {
+                break Errno::EINTR;
+            }
+            // There may always be room, for example if a program types a line that is too long.
+            if io.done > old_done && self.sched.current_quantum_expired(frame.monotonic_ns()) {
+                return Ok(TerminalProgress::Preempted);
+            }
             let chunk = &mut buf[..len.min(TERMINAL_WRITE_CHUNK)];
             let copied = ensure_user_readable_any(
                 frame,
@@ -6027,14 +6074,14 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
             match copied.and_then(|_| self.ptys.write(io.end, chunk)) {
                 Ok(0) if interrupted => break Errno::EINTR,
                 Ok(0) if nonblock => break Errno::EAGAIN,
-                Ok(0) => return Ok(None),
+                Ok(0) => return Ok(TerminalProgress::Wait),
                 Ok(count) => io.done += count,
                 Err(err) => break err,
             }
         };
         match io.done {
             0 => Err(stopped),
-            done => Ok(Some(done as u64)),
+            done => Ok(TerminalProgress::Done(done as u64)),
         }
     }
 }
@@ -13767,9 +13814,13 @@ mod tests {
         /// Makes the scheduler run the current process, so that its calls can block.
         fn schedule(&mut self) {
             let k = &mut self.kernel;
-            while k.sched.pick_next(&mut k.frame) != Some(self.task.tid) {
+            for _ in 0..100 {
+                if k.sched.pick_next(&mut k.frame) == Some(self.task.tid) {
+                    return;
+                }
                 assert!(k.sched.yield_current().is_some());
             }
+            panic!("the current process is not runnable");
         }
 
         /// Watches `path` for all events and `flags`.
@@ -22584,6 +22635,79 @@ mod tests {
         assert_eq!(p.call(SYS_CLOSE, &[master]), Ok(0));
         assert_eq!(list(&mut p), [".", "..", "ptmx"]);
         assert!(p.kernel.events.ptys.is_empty());
+    }
+
+    #[test]
+    fn a_long_write_to_a_terminal_lets_other_tasks_run() {
+        let mut p = Stepped::boot(&[]);
+        let path = p.path(0, "/dev/ptmx");
+        let master = p.call(SYS_OPEN, &[path, O_RDWR.into(), 0]).unwrap();
+        let keys = TEST_SCRATCH_VA + 1024;
+        p.store(keys, &[b'a'; 1024]).unwrap();
+        const PARTS: u64 = 60;
+        const LEN: u64 = PARTS * 1024;
+        let iov = [keys, 1024].map(u64::to_le_bytes).concat();
+        p.store(TEST_SCRATCH_VA, &iov.repeat(PARTS as usize))
+            .unwrap();
+        // The first process gets no signals without a handler.
+        let mut other = p.fork();
+        p.switch(&mut other);
+        let tid = p.task.tid;
+        p.kernel.frame.ns_per_look = DEFAULT_QUANTUM_NS / 10;
+        for is_killed in [false, true] {
+            // The line is too long, so all of this is dropped, and the write never has to wait.
+            p.schedule();
+            let args = [master, TEST_SCRATCH_VA, PARTS];
+            assert!(p.call(SYS_WRITEV, &args).is_ok());
+            // The main loop does this after a call that is not finished.
+            p.kernel.save_stepped(&mut p.task);
+            p.kernel.deselect(&p.task);
+            let mut turns = 1;
+            let written = loop {
+                // The other task comes first.
+                let k = &mut p.kernel;
+                assert_eq!(k.sched.pick_next(&mut k.frame), Some(other.tid));
+                if is_killed {
+                    p.switch(&mut other);
+                    assert_eq!(p.call(SYS_KILL, &[tid.get().into(), 10]), Ok(0));
+                    p.switch(&mut other);
+                }
+                p.schedule();
+                let pending = p.kernel.pending_syscall.remove(&tid).unwrap();
+                let result = p.kernel.resume_pending_syscall(&mut p.task, pending);
+                turns += 1;
+                if let Some(written) = result.unwrap() {
+                    break written;
+                }
+                p.kernel.suspend_unfinished(&p.task);
+            };
+            if is_killed {
+                assert!(turns == 2 && (1..LEN).contains(&written), "{written}");
+            } else {
+                assert!(turns > 3 && written == LEN, "{turns} {written}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_that_is_typed_often_sends_one_signal() {
+        let mut c = Crowd::boot();
+        let (_, shell) = c.open_shell();
+        let master = PtyEnd {
+            index: 0,
+            side: PtySide::Master,
+        };
+        let ptys = &mut c.kernel.events.ptys;
+        for _ in 0..100 {
+            assert_eq!(ptys.write(master, &[3; 2048]), Ok(2048));
+        }
+        assert_eq!(ptys.write(master, &[0x1c]), Ok(1));
+        let group = TaskId::new(shell).unwrap();
+        let signal = |sig| PtyEffect::Signal { group, sig };
+        assert_eq!(
+            ptys.take_effects(),
+            [signal(SIGINT), signal(crate::signals::SIGQUIT)]
+        );
     }
 
     #[test]
