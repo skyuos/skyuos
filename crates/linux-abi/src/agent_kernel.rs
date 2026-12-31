@@ -3290,7 +3290,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 if left == Some(0) {
                     return Err(Errno::EAGAIN);
                 }
-                if has_signal {
+                discard_ignored_signals(&mut self.procs, &mut self.signals, tid);
+                if has_signal_to_take(&self.procs, &self.signals, tid) {
                     return Err(Errno::EINTR);
                 }
                 self.signals.set_waited(tid, set);
@@ -5692,7 +5693,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     fn wait_for_signal(
         &mut self,
         task: &mut Task,
-        fs_info_id: FsInfoId,
         mask: Option<SigSet>,
     ) -> Result<SyscallOutcome, Errno> {
         let tid = task.tid;
@@ -5705,17 +5705,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             None => None,
         };
         discard_ignored_signals(self.procs, self.signals, tid);
-        if self.is_signal_deliverable(tid) {
-            self.task_runtime
-                .entry(tid)
-                .or_insert_with(|| TaskRuntimeState::new(b"init", fs_info_id))
-                .pending_sigmask_restore = saved_sigmask;
-            return Err(Errno::EINTR);
+        // A signal that is already pending ends the wait like one that comes later.
+        if !self.is_signal_deliverable(tid) {
+            self.sched.block_task(tid)?;
+            task.state = TaskState::Blocked;
         }
-        self.sched.block_task(tid)?;
         self.pending_syscall
             .insert(tid, PendingSyscall::SigSuspend { saved_sigmask });
-        task.state = TaskState::Blocked;
         Ok(SyscallOutcome::Yield(0))
     }
 
@@ -9530,7 +9526,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 }
                 self.signals.reset_on_exec(sighand_id);
                 self.process_timers.delete_on_exec(task.tgid);
-                discard_timer_signals(self.procs, self.signals, task.tgid);
+                discard_timer_signals(self.procs, self.signals, task.tgid, None);
                 if let Some(tg) = self.procs.thread_group_mut(task.tgid) {
                     tg.has_execed = true;
                 }
@@ -9748,13 +9744,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 self.write_user(frame, as_id, asid, args.args[0], &raw[..len])?;
                 Ok(SyscallOutcome::Return(0))
             }
-            SYS_PAUSE => self.wait_for_signal(task, fs_info_id, None),
+            SYS_PAUSE => self.wait_for_signal(task, None),
             SYS_RT_SIGSUSPEND => {
                 if args.args[1] != SIGSET_SIZE as u64 {
                     return Err(Errno::EINVAL);
                 }
                 let mask = self.read_user(frame, as_id, asid, args.args[0])?;
-                self.wait_for_signal(task, fs_info_id, Some(SigSet::from_le_bytes(mask)))
+                self.wait_for_signal(task, Some(SigSet::from_le_bytes(mask)))
             }
             SYS_RT_SIGTIMEDWAIT => {
                 let [set_va, info_va, timeout_va, set_len, ..] = args.args;
@@ -9788,6 +9784,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 if timeout.is_some_and(TimeSpec::is_zero) {
                     return Err(Errno::EAGAIN);
                 }
+                discard_ignored_signals(self.procs, self.signals, tid);
                 if self.is_signal_deliverable(tid) {
                     return Err(Errno::EINTR);
                 }
@@ -9972,6 +9969,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     now_ns,
                     wall_clock_offset_ns(frame, now_ns)?,
                 )?;
+                discard_timer_signals(self.procs, self.signals, task.tgid, Some(id as i32));
                 self.sync_extra_timer_deadline();
                 if old_va != 0 {
                     self.write_user(frame, as_id, asid, old_va, &old.to_le_bytes())?;
@@ -9991,7 +9989,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(count as u64))
             }
             SYS_TIMER_DELETE => {
-                self.process_timers.delete(task.tgid, args.args[0] as i32)?;
+                let id = args.args[0] as i32;
+                self.process_timers.delete(task.tgid, id)?;
+                discard_timer_signals(self.procs, self.signals, task.tgid, Some(id));
                 self.sync_extra_timer_deadline();
                 Ok(SyscallOutcome::Return(0))
             }
@@ -20071,6 +20071,39 @@ mod tests {
     }
 
     #[test]
+    fn a_signal_that_does_nothing_leaves_rt_sigtimedwait_alone() {
+        let elf = make_static_elf64(&[0x90; 16], b"", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &elf)]);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+        let entropy = DeterministicEntropySource::from_u64(4);
+        let config = test_config(TEST_LOG_BLOCKS, false);
+        let mut kernel = AgentKernel::boot(frame, blk, config, entropy).unwrap();
+        let tid = init_pid();
+        let wait = || PendingSyscall::SigTimedWait {
+            set: SigSet::from_signal(10),
+            info_va: 0,
+            deadline_ns: None,
+        };
+        // `SIGCONT` has no handler. `SIGUSR2` would end the process.
+        for (sig, expected) in [(18, Ok(None)), (12, Err(Errno::EINTR)), (10, Ok(Some(10)))] {
+            let info = SigInfo::for_kernel(sig);
+            assert_eq!(kernel.signals.enqueue_group(tid, sig, info), Ok(true));
+            let act = crate::SigAction {
+                sa_handler: if sig == 12 { SCRIPT_HANDLER_VA } else { 0 },
+                ..crate::SigAction::DEFAULT
+            };
+            let sighand = kernel.procs.process(tid).unwrap().sighand;
+            kernel.signals.set_action(sighand, sig, act).unwrap();
+            let mut task = kernel.procs.task(tid).unwrap().clone();
+            assert_eq!(kernel.resume_pending_syscall(&mut task, wait()), expected);
+            let goes_on = expected == Ok(None);
+            assert_eq!(kernel.pending_syscall.remove(&tid).is_some(), goes_on);
+            assert_eq!(kernel.signals.waited(tid).is_empty(), !goes_on);
+        }
+    }
+
+    #[test]
     fn posix_timers_queue_signals_with_their_value_and_overruns() {
         let mut event = [0u8; SIGEVENT_SIZE];
         event[..8].copy_from_slice(&0x1234_5678_9ABCu64.to_le_bytes());
@@ -20129,6 +20162,80 @@ mod tests {
             let raw: [u8; 128] = end.read(va, 128).try_into().unwrap();
             let expected = SigInfo::for_timer(34, 0, overrun, 0x1234_5678_9ABC);
             assert_eq!(raw, expected.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn timers_with_the_same_signal_each_send_it() {
+        let events = [7u64, 8].map(|value| {
+            let mut event = [0u8; SIGEVENT_SIZE];
+            event[..8].copy_from_slice(&value.to_le_bytes());
+            event[8..12].copy_from_slice(&10i32.to_le_bytes());
+            event
+        });
+        // The interval is more than a `u64` of nanoseconds.
+        let once = ITimerSpec {
+            it_interval: TimeSpec {
+                tv_sec: i64::MAX,
+                tv_nsec: 0,
+            },
+            it_value: TimeSpec::from_ns(1_000_000),
+        };
+        let set = SigSet::from_signal(10);
+        let (data, [event7, event8, once, never, set, nap, id, info, left]) = script_data([
+            &events[0],
+            &events[1],
+            &once.to_le_bytes(),
+            &[0; 32],
+            &set.to_le_bytes(),
+            &TimeSpec::from_ns(1_000_000).to_le_bytes(),
+            &[0xAA; 4],
+            &[0; 512],
+            &[0; 32],
+        ]);
+        let wait = |info| (SYS_RT_SIGTIMEDWAIT, [set, info, never, 8], Ok(10));
+        let none = (SYS_RT_SIGTIMEDWAIT, [set, 0, never, 8], Err(Errno::EAGAIN));
+        let end = run_script(
+            &data,
+            vec![
+                (SYS_RT_SIGPROCMASK, [0, set, 0, 8], Ok(0)),
+                (SYS_TIMER_CREATE, [1, event7, id, 0], Ok(0)),
+                (SYS_TIMER_CREATE, [1, event8, id, 0], Ok(0)),
+                (SYS_TIMER_SETTIME, [0, 0, once, 0], Ok(0)),
+                (SYS_TIMER_SETTIME, [1, 0, once, 0], Ok(0)),
+                (SYS_TIMER_GETTIME, [1, left, 0, 0], Ok(0)),
+                (SYS_NANOSLEEP, [nap, 0, 0, 0], Ok(0)),
+                wait(info),
+                wait(info + 128),
+                none,
+                // One comes after a signal of `kill`, but another `kill` adds nothing.
+                (SYS_TIMER_SETTIME, [0, 0, once, 0], Ok(0)),
+                (SYS_KILL, [1, 10, 0, 0], Ok(0)),
+                (SYS_NANOSLEEP, [nap, 0, 0, 0], Ok(0)),
+                (SYS_KILL, [1, 10, 0, 0], Ok(0)),
+                wait(info + 256),
+                wait(info + 384),
+                none,
+                // Setting or deleting a timer takes its signal back.
+                (SYS_TIMER_SETTIME, [0, 0, once, 0], Ok(0)),
+                (SYS_TIMER_SETTIME, [1, 0, once, 0], Ok(0)),
+                (SYS_NANOSLEEP, [nap, 0, 0, 0], Ok(0)),
+                (SYS_TIMER_SETTIME, [0, 0, never, 0], Ok(0)),
+                (SYS_TIMER_DELETE, [1, 0, 0, 0], Ok(0)),
+                none,
+            ],
+        );
+        assert!(end.handled.is_empty());
+        let spec: [u8; 32] = end.read(left, 32).try_into().unwrap();
+        let interval = ITimerSpec::from_le_bytes(&spec).it_interval;
+        assert_eq!(interval, TimeSpec::from_ns(i64::MAX as u64));
+        for (at, expected) in [
+            (info, SigInfo::for_timer(10, 0, 0, 7)),
+            (info + 128, SigInfo::for_timer(10, 1, 0, 8)),
+            (info + 256, SigInfo::for_kill(10, init_pid(), 0)),
+            (info + 384, SigInfo::for_timer(10, 0, 0, 7)),
+        ] {
+            assert_eq!(end.read(at, 128), expected.to_le_bytes());
         }
     }
 
