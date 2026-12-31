@@ -69,6 +69,8 @@ pub enum Errno {
     EROFS = 30,
     /// Broken pipe.
     EPIPE = 32,
+    /// Numerical argument out of domain.
+    EDOM = 33,
     /// Numerical result out of range.
     ERANGE = 34,
     /// Resource deadlock would occur.
@@ -91,10 +93,14 @@ pub enum Errno {
     EDESTADDRREQ = 89,
     /// Message too long.
     EMSGSIZE = 90,
+    /// Protocol wrong type for socket.
+    EPROTOTYPE = 91,
     /// Protocol not available.
     ENOPROTOOPT = 92,
     /// Protocol not supported.
     EPROTONOSUPPORT = 93,
+    /// Socket type not supported.
+    ESOCKTNOSUPPORT = 94,
     /// Operation not supported on transport endpoint.
     EOPNOTSUPP = 95,
     /// Address family not supported by protocol.
@@ -111,6 +117,8 @@ pub enum Errno {
     EISCONN = 106,
     /// Transport endpoint is not connected.
     ENOTCONN = 107,
+    /// Too many references: cannot splice.
+    ETOOMANYREFS = 109,
     /// Connection timed out.
     ETIMEDOUT = 110,
     /// Connection refused.

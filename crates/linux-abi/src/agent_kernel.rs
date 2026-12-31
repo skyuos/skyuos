@@ -4,6 +4,8 @@
 //! Strictly `#![no_std]` (`extern crate alloc`) and `#![forbid(unsafe_code)]`.
 //! Bare-metal entry glue lives in `crates/ostd-hv/src/bin/agent-kernel.rs`.
 
+mod unix_calls;
+
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec;
@@ -11,6 +13,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use core::fmt;
 use core::mem::offset_of;
+use unix_calls::{Caller, IoBuffers, UnixIo, UserMemory};
 
 use frame_api::{EventMask, FrameError, UntypedSliceOps, VerifiedFrame, VmSpaceOps};
 use hv_abi::arena::{
@@ -23,7 +26,7 @@ use hv_abi::{
     ArenaRegion, BootInfo, BootInfoError, ProtFlags, UserRegs, INIT_CMDLINE_MAX, PAGE_SIZE,
     USER_VA_LIMIT,
 };
-use net_core::SOCK_STREAM;
+use net_core::{AF_INET, SOCK_STREAM};
 use snapfs_core::{
     boot_hold_id_seed_with_nonce, encode_g2p_revoke_slot, read_p2g_slot, BlockId, BlockIo,
     BlockIoError, CheckpointAck, CheckpointError, CheckpointStep, CreateAttrs, DirEntry,
@@ -158,6 +161,7 @@ use crate::syscall::{
 };
 use crate::task::{Task, TaskId, TaskState};
 use crate::timerfd::{ITimerSpec, TimerFdTable, ITIMERSPEC_SIZE};
+use crate::unix_socket::AF_UNIX;
 use crate::user_copy::{
     copy_cstr_from_user, copy_from_user_chunked, copy_to_user_chunked, validate_user_range,
 };
@@ -676,6 +680,7 @@ enum PendingSyscall {
         iov_slices: Vec<(u64, usize)>,
     },
     TerminalIo(TerminalIo),
+    UnixIo(Box<UnixIo>),
     Wait4 {
         pid: i32,
         wstatus_ptr: u64,
@@ -755,7 +760,7 @@ struct TerminalIo {
     fd: i32,
     end: PtyEnd,
     is_read: bool,
-    iovs: Vec<(u64, usize)>,
+    buffers: IoBuffers,
     /// Number of bytes that are written already.
     done: usize,
     wait: ReadWait,
@@ -1793,6 +1798,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 };
                 let resume_res = self.resume_pending_syscall(&mut task, pending);
                 self.settle_terminals();
+                if self.settle_unix_sockets() {
+                    self.release_unused_files();
+                }
                 self.service_deferred_snap_doorbell();
                 self.collect_and_flush_snap_revokes(0);
                 match resume_res {
@@ -1866,7 +1874,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 .get_mut(&tid)
                 .and_then(|rt| rt.blocked_syscall.take())
                 .filter(|_| task.regs.rax == Errno::EINTR.to_linux_ret());
-            let restart_nr = interrupted_nr.filter(|&nr| restarts_after_handler(nr, &task.regs));
+            let restart_nr = interrupted_nr.filter(|&nr| match &interrupted {
+                Some((PendingSyscall::UnixIo(io), _)) => io.restarts_after_handler(),
+                _ => restarts_after_handler(nr, &task.regs),
+            });
             self.signals.set_restart_nr(restart_nr);
             let delivery = self.try_deliver_pending_signal(tid);
             self.signals.set_restart_nr(None);
@@ -1897,6 +1908,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     for task in tasks.into_iter().flatten() {
                         rewind_to_syscall(&mut task.regs, nr);
                     }
+                }
+            } else {
+                // The call is over, and with it the hold on the files that it was to send.
+                drop(interrupted);
+                if self.settle_unix_sockets() {
+                    self.release_unused_files();
                 }
             }
             if let Some(delivery) = delivery {
@@ -2235,6 +2252,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 };
                 kernel.run_io(&mut latch, task, io, has_signal)
             }
+            PendingSyscall::UnixIo(io) => self.resume_unix_io(task, *io, has_signal),
             PendingSyscall::EpollWait(wait) => {
                 self.resume_pending_epoll(task, as_id, wait, has_signal)
             }
@@ -3671,6 +3689,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 .sockets
                 .as_ref()
                 .is_some_and(|sockets| sockets.sock_type_for_fd(fds, fd) == Ok(SOCK_STREAM)),
+            Ok(OfdKind::Unix(id)) => self.events.unix.is_stream(id),
             _ => false,
         };
         if !is_stream || flags & MSG_NOSIGNAL != 0 {
@@ -3824,6 +3843,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             let ptys = &mut self.events.ptys;
             ptys.leave_session(&mut self.procs, group_tgid);
             self.settle_terminals();
+            self.settle_unix_sockets();
             for pgid in outcome.orphaned_groups {
                 let is_stopped = |(&tgid, tg): (&TaskId, &ThreadGroup)| {
                     tg.pgid == pgid && self.signals.is_group_stopped(tgid)
@@ -3862,6 +3882,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         for change in &changes {
             if let NameChange::Moved { from, to, file, .. } = change {
                 self.procs.follow_rename(*file, from, to);
+                for sent in self.events.unix.files_in_messages() {
+                    if matches!(sent.kind, OfdKind::File(moved) | OfdKind::Dir(moved) if moved == *file)
+                    {
+                        sent.follow_rename(from, to);
+                    }
+                }
                 self.events.inotify.follow_rename(*file, from, to);
             }
         }
@@ -3961,7 +3987,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         if !self.fs.has_unlinked() {
             return;
         }
-        let in_use = self.procs.files_in_use().collect();
+        let sockets = &self.events.unix;
+        let in_messages = sockets
+            .files_in_messages()
+            .filter_map(|file| match file.kind {
+                OfdKind::File(handle) => Some(handle),
+                _ => None,
+            });
+        let in_use = self.procs.files_in_use().chain(in_messages).collect();
         // The call that led here has done its work, so there is no one to give an
         // error to. After an I/O error, SnapFS fails every later call.
         let _ = self.fs.reap_unlinked(self.frame.wall_clock_ns(), &in_use);
@@ -4610,11 +4643,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             (raw_outcome, None)
         };
 
+        let has_closed = self.settle_unix_sockets();
         if let StepOutcome::Syscall { nr, ret } = result.0 {
             if ret == Errno::EPIPE.to_linux_ret() {
                 self.signal_broken_pipe(task, nr);
             }
-            if may_drop_a_file(nr) {
+            if has_closed || may_drop_a_file(nr) {
                 self.release_unused_files();
             } else {
                 self.finish_file_changes();
@@ -5179,11 +5213,13 @@ fn eval_poll_fds(
             OfdKind::Pipe(_) => pipes
                 .readiness_for_fd(fds, pfd.fd)
                 .unwrap_or(PollEvents::from_bits_truncate(POLLERR)),
-            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) => {
-                events
-                    .readiness_for_fd(fds, pfd.fd)
-                    .unwrap_or(PollEvents::from_bits_truncate(POLLERR))
-            }
+            OfdKind::EventFd(_)
+            | OfdKind::TimerFd(_)
+            | OfdKind::Inotify(_)
+            | OfdKind::Pty(_)
+            | OfdKind::Unix(_) => events
+                .readiness_for_fd(fds, pfd.fd)
+                .unwrap_or(PollEvents::from_bits_truncate(POLLERR)),
             OfdKind::Epoll(_) => epolls
                 .readiness_for_fd(fds, pfd.fd)
                 .unwrap_or(PollEvents::from_bits_truncate(POLLERR)),
@@ -5230,7 +5266,7 @@ fn attach_poll_waiters(
                     q.add_waiter(tid, interest);
                 }
             }
-            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) => {
+            kind if EventObjects::owns_kind(kind) => {
                 if let Ok(q) = events.wait_queue_mut_for_fd(fds, pfd.fd) {
                     q.add_waiter(tid, interest);
                 }
@@ -5282,9 +5318,11 @@ impl OfdRefHook for KernelOfdHook<'_> {
     fn retain_ofd(&mut self, ofd: &OpenFileDesc) -> Result<(), Errno> {
         match ofd.kind {
             OfdKind::Pipe(_) => self.pipes.retain_ofd(ofd),
-            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) => {
-                self.events.retain_ofd(ofd)
-            }
+            OfdKind::EventFd(_)
+            | OfdKind::TimerFd(_)
+            | OfdKind::Inotify(_)
+            | OfdKind::Pty(_)
+            | OfdKind::Unix(_) => self.events.retain_ofd(ofd),
             OfdKind::Epoll(_) => self.epolls.retain_ofd(ofd),
             OfdKind::Socket(_) => {
                 let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
@@ -5307,7 +5345,11 @@ impl OfdRefHook for KernelOfdHook<'_> {
                     .release_ofd_with_hook(ofd, self.sched, self.epolls);
                 let _ = self.epolls.flush_wakeups(self.sched);
             }
-            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) => {
+            OfdKind::EventFd(_)
+            | OfdKind::TimerFd(_)
+            | OfdKind::Inotify(_)
+            | OfdKind::Pty(_)
+            | OfdKind::Unix(_) => {
                 self.events.release_ofd(ofd);
             }
             OfdKind::Epoll(_) => {
@@ -5355,9 +5397,7 @@ impl EpollSource for CombinedEpollSource<'_> {
     fn readiness_for_fd(&self, fds: &FDTable, fd: i32) -> Result<PollEvents, Errno> {
         match fds.get(fd)?.kind {
             OfdKind::Pipe(_) => self.pipes.readiness_for_fd(fds, fd),
-            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) => {
-                self.events.readiness_for_fd(fds, fd)
-            }
+            kind if EventObjects::owns_kind(kind) => self.events.readiness_for_fd(fds, fd),
             OfdKind::Socket(_) => self
                 .sockets
                 .as_ref()
@@ -5376,7 +5416,7 @@ impl EpollSource for CombinedEpollSource<'_> {
     ) -> Result<WaitQueueId, Errno> {
         match fds.get(fd)?.kind {
             OfdKind::Pipe(_) => self.pipes.attach_watcher(fds, fd, watcher_id, interest),
-            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) => {
+            kind if EventObjects::owns_kind(kind) => {
                 self.events.attach_watcher(fds, fd, watcher_id, interest)
             }
             OfdKind::Socket(_) => self
@@ -5396,7 +5436,7 @@ impl EpollSource for CombinedEpollSource<'_> {
     ) -> Result<bool, Errno> {
         match fds.get(fd)?.kind {
             OfdKind::Pipe(_) => self.pipes.detach_watcher(fds, fd, watcher_id),
-            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) => {
+            kind if EventObjects::owns_kind(kind) => {
                 self.events.detach_watcher(fds, fd, watcher_id)
             }
             OfdKind::Socket(_) => self
@@ -6111,6 +6151,24 @@ struct TerminalKernel<'a, B: BlockIo> {
 }
 
 impl<B: BlockIo> TerminalKernel<'_, B> {
+    fn memory<'a, F: VerifiedFrame>(
+        &'a mut self,
+        frame: &'a mut F,
+        task: &Task,
+    ) -> Result<UserMemory<'a, F, B>, Errno> {
+        let rec = self.procs.process(task.tid).ok_or(Errno::ESRCH)?;
+        let as_id = rec.addr_space;
+        Ok(UserMemory {
+            frame,
+            procs: self.procs,
+            frame_alloc: self.frame_alloc,
+            file_cache: self.file_cache,
+            fs: self.fs,
+            as_id,
+            asid: task.asid(),
+        })
+    }
+
     /// Goes on with `io`. Returns `None` if it has to wait. `interrupted` is set if a signal ends
     /// the wait.
     fn run_io<F: VerifiedFrame>(
@@ -6148,6 +6206,7 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
             // The main loop lets the next task run.
             TerminalProgress::Preempted => TaskState::Runnable,
         };
+        io.buffers.keep_few();
         self.pending_syscall
             .insert(tid, PendingSyscall::TerminalIo(io));
         Ok(None)
@@ -6188,39 +6247,20 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
         nonblock: bool,
         interrupted: bool,
     ) -> Result<TerminalProgress, Errno> {
-        let max = io
-            .iovs
-            .iter()
-            .fold(0, |sum: usize, &(_, len)| sum.saturating_add(len));
+        self.memory(frame, task)?.reload(&mut io.buffers)?;
+        let max = io.buffers.size();
         let ptys = &mut *self.ptys;
         let ready = ptys.prepare_read(io.end, max, &mut io.wait, now_ns, nonblock, interrupted)?;
         if ready == Readiness::Wait {
             return Ok(TerminalProgress::Wait);
         }
-        let as_id = self.procs.process(task.tid).ok_or(Errno::ESRCH)?.addr_space;
-        let mut left = max.min(ptys.readable_len(io.end));
-        for &(va, len) in &io.iovs {
-            let len = len.min(left);
-            ensure_user_writable_any(
-                frame,
-                self.procs,
-                self.frame_alloc,
-                self.file_cache,
-                self.fs,
-                as_id,
-                task.asid(),
-                va,
-                len,
-            )?;
-            left -= len;
+        let len = max.min(ptys.readable_len(io.end));
+        let mut memory = self.memory(frame, task)?;
+        for (va, len) in io.buffers.parts(0, len) {
+            memory.make_writable(va, len)?;
         }
         let data = self.ptys.read(io.end, max);
-        let mut left = &data[..];
-        for &(va, len) in &io.iovs {
-            let (now, later) = left.split_at(len.min(left.len()));
-            copy_to_user_chunked(frame, task.asid(), va, now, |_, _| Ok(()))?;
-            left = later;
-        }
+        self.memory(frame, task)?.write_at(&io.buffers, 0, &data)?;
         Ok(TerminalProgress::Done(data.len() as u64))
     }
 
@@ -6232,20 +6272,16 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
         nonblock: bool,
         interrupted: bool,
     ) -> Result<TerminalProgress, Errno> {
-        let as_id = self.procs.process(task.tid).ok_or(Errno::ESRCH)?.addr_space;
+        let loaded = self.memory(frame, task)?.reload(&mut io.buffers);
         let mut buf = [0u8; TERMINAL_WRITE_CHUNK];
         let old_done = io.done;
         let stopped = loop {
+            if let Err(err) = loaded {
+                break err;
+            }
             // Find what comes after the bytes that are written already.
-            let mut skip = io.done;
-            let rest = io.iovs.iter().find_map(|&(va, len)| {
-                if skip < len {
-                    return Some((va.saturating_add(skip as u64), len - skip));
-                }
-                skip -= len;
-                None
-            });
-            let Some((va, len)) = rest else {
+            let left = io.buffers.size() - io.done;
+            let Some((va, len)) = io.buffers.parts(io.done, left).next() else {
                 return Ok(TerminalProgress::Done(io.done as u64));
             };
             if interrupted && io.done > 0 {
@@ -6256,19 +6292,8 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
                 return Ok(TerminalProgress::Preempted);
             }
             let chunk = &mut buf[..len.min(TERMINAL_WRITE_CHUNK)];
-            let copied = ensure_user_readable_any(
-                frame,
-                self.procs,
-                self.frame_alloc,
-                self.file_cache,
-                self.fs,
-                as_id,
-                task.asid(),
-                va,
-                chunk.len(),
-            )
-            .and_then(|()| copy_from_user_chunked(frame, task.asid(), va, chunk, |_, _| Ok(())));
-            match copied.and_then(|_| self.ptys.write(io.end, chunk)) {
+            let copied = self.memory(frame, task)?.read(va, chunk);
+            match copied.and_then(|()| self.ptys.write(io.end, chunk)) {
                 Ok(0) if interrupted => break Errno::EINTR,
                 Ok(0) if nonblock => break Errno::EAGAIN,
                 Ok(0) => return Ok(TerminalProgress::Wait),
@@ -6877,7 +6902,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         fd: i32,
         end: PtyEnd,
         is_read: bool,
-        iovs: Vec<(u64, usize)>,
+        buffers: IoBuffers,
     ) -> Result<SyscallOutcome, Errno> {
         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
         let flags = fds.get(fd)?.flags();
@@ -6895,7 +6920,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             fd,
             end,
             is_read,
-            iovs,
+            buffers,
             done: 0,
             wait: ReadWait::default(),
         };
@@ -7190,7 +7215,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     self.release_ofd(&ofd);
                 }
             }
-            OfdKind::Dir(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) => {
+            OfdKind::Dir(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) | OfdKind::Unix(_) => {
                 if let Some(ofd) = fds.close(fd)? {
                     self.release_ofd(&ofd);
                 }
@@ -7792,8 +7817,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         }
                     }
                     OfdKind::Pty(end) => {
-                        let iovs = vec![(buf_va, len)];
-                        return self.start_terminal_io(frame, task, fd_id, fd, end, true, iovs);
+                        let buffers = IoBuffers::one(buf_va, len);
+                        return self.start_terminal_io(frame, task, fd_id, fd, end, true, buffers);
+                    }
+                    OfdKind::Unix(id) => {
+                        let buffers = IoBuffers::one(buf_va, len);
+                        return self.read_or_write_unix(frame, task, fd, id, true, buffers);
                     }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
                     OfdKind::Stdout | OfdKind::Stderr | OfdKind::Epoll(_) => {
@@ -7994,8 +8023,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         }
                     }
                     OfdKind::Pty(end) => {
-                        let iovs = vec![(buf_va, len)];
-                        return self.start_terminal_io(frame, task, fd_id, fd, end, false, iovs);
+                        let buffers = IoBuffers::one(buf_va, len);
+                        return self.start_terminal_io(frame, task, fd_id, fd, end, false, buffers);
+                    }
+                    OfdKind::Unix(id) => {
+                        let buffers = IoBuffers::one(buf_va, len);
+                        return self.read_or_write_unix(frame, task, fd, id, false, buffers);
                     }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
                     OfdKind::Stdin
@@ -8296,10 +8329,15 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         }
                     }
                     OfdKind::Pty(end) => {
-                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
-                        let iovs = iovs.iter().map(|v| (v.iov_base, v.iov_len as usize));
-                        let iovs = iovs.collect();
-                        return self.start_terminal_io(frame, task, fd_id, fd, end, true, iovs);
+                        let buffers = self.vector_buffers(frame, task, iov_va, iovcnt)?;
+                        return self.start_terminal_io(frame, task, fd_id, fd, end, true, buffers);
+                    }
+                    OfdKind::Unix(id) => {
+                        let buffers = self.vector_buffers(frame, task, iov_va, iovcnt)?;
+                        if buffers.size() == 0 {
+                            return Ok(SyscallOutcome::Return(0));
+                        }
+                        return self.read_or_write_unix(frame, task, fd, id, true, buffers);
                     }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
                     OfdKind::Stdout | OfdKind::Stderr | OfdKind::Epoll(_) => {
@@ -8330,8 +8368,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     for iov in &iovs {
                         let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
                         let l = match kind {
-                            // This loads the buffers when it gets to them.
-                            OfdKind::Pty(_) => break,
+                            // These load the buffers when they get to them.
+                            OfdKind::Pty(_) | OfdKind::Unix(_) => break,
                             OfdKind::Pipe(_) => l.min(MAX_IO_CHUNK),
                             OfdKind::Socket(_) => l.min(MAX_SOCKET_IO_BYTES),
                             _ => l,
@@ -8480,10 +8518,15 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         }
                     }
                     OfdKind::Pty(end) => {
-                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
-                        let iovs = iovs.iter().map(|v| (v.iov_base, v.iov_len as usize));
-                        let iovs = iovs.collect();
-                        return self.start_terminal_io(frame, task, fd_id, fd, end, false, iovs);
+                        let buffers = self.vector_buffers(frame, task, iov_va, iovcnt)?;
+                        return self.start_terminal_io(frame, task, fd_id, fd, end, false, buffers);
+                    }
+                    OfdKind::Unix(id) => {
+                        let buffers = self.vector_buffers(frame, task, iov_va, iovcnt)?;
+                        if buffers.size() == 0 {
+                            return Ok(SyscallOutcome::Return(0));
+                        }
+                        return self.read_or_write_unix(frame, task, fd, id, false, buffers);
                     }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
                     OfdKind::Stdin
@@ -8843,7 +8886,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         copy_to_user_chunked(frame, asid, stat_va, &st, |_, _| Ok(()))?;
                         0
                     }
-                    OfdKind::Socket(obj_id) => {
+                    OfdKind::Socket(obj_id) | OfdKind::Unix(obj_id) => {
                         let mut st = [0u8; crate::file_syscalls::STAT_SIZE_BYTES];
                         // st_ino at offset 8, st_nlink at offset 16, st_mode at offset 24.
                         st[8..16].copy_from_slice(&obj_id.get().to_le_bytes());
@@ -10135,6 +10178,31 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             }
 
             // --- Networking: sockets (`LX15`) ---
+            SYS_SOCKET | SYS_SOCKETPAIR if args.args[0] as i32 == AF_UNIX => {
+                let [_, sock_type, protocol, pair_va, ..] = args.args;
+                let pair_va = (args.nr == SYS_SOCKETPAIR).then_some(pair_va);
+                self.open_unix(
+                    frame,
+                    task,
+                    fd_id,
+                    sock_type as i32,
+                    protocol as i32,
+                    pair_va,
+                )
+            }
+            SYS_BIND | SYS_LISTEN | SYS_CONNECT | SYS_ACCEPT | SYS_ACCEPT4 | SYS_SENDTO
+            | SYS_SENDMSG | SYS_RECVFROM | SYS_RECVMSG | SYS_SHUTDOWN | SYS_GETSOCKNAME
+            | SYS_GETPEERNAME | SYS_SETSOCKOPT | SYS_GETSOCKOPT
+                if self.unix_socket(fd_id, args.args[0]) != Ok(None) =>
+            {
+                let id = self.unix_socket(fd_id, args.args[0])?.ok_or(Errno::EBADF)?;
+                let caller = Caller {
+                    fd_table: fd_id,
+                    cwd_path: &cwd_path,
+                    pseudo_cwd,
+                };
+                self.unix_call(frame, task, &caller, id, args)
+            }
             SYS_SOCKET => {
                 let domain = args.args[0] as i32;
                 let sock_type = args.args[1] as i32;
@@ -10144,32 +10212,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let fd = sockets.sys_socket(fds, domain, sock_type, protocol)?;
                 Ok(SyscallOutcome::Return(fd as u64))
             }
-            SYS_SOCKETPAIR => {
-                let domain = args.args[0] as i32;
-                let sock_type = args.args[1] as i32;
-                let protocol = args.args[2] as i32;
-                let sv_va = args.args[3];
-                validate_user_range(sv_va, 8)?;
-                self.ensure_writable(frame, as_id, asid, sv_va, 8)?;
-                let (fd0, fd1) = {
-                    let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
-                    let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                    sockets.sys_socketpair(fds, domain, sock_type, protocol)?
-                };
-                let mut pair = [0u8; 8];
-                pair[0..4].copy_from_slice(&fd0.to_le_bytes());
-                pair[4..8].copy_from_slice(&fd1.to_le_bytes());
-                if let Err(err) = frame.user_space_mut().copy_to_user(asid, sv_va, &pair) {
-                    if let (Some(sockets), Some((fds, _))) =
-                        (self.sockets.as_deref_mut(), self.procs.fd_table_mut(fd_id))
-                    {
-                        let _ = sockets.close_fd_with_hook(fds, fd0, Some(self.sched), self.epolls);
-                        let _ = sockets.close_fd_with_hook(fds, fd1, Some(self.sched), self.epolls);
-                    }
-                    return Err(Errno::from(err));
-                }
-                Ok(SyscallOutcome::Return(0))
-            }
+            // Only `AF_UNIX` has them.
+            SYS_SOCKETPAIR if args.args[0] as i32 == AF_INET => Err(Errno::EOPNOTSUPP),
+            SYS_SOCKETPAIR => Err(Errno::EAFNOSUPPORT),
             SYS_BIND => {
                 let fd = args.args[0] as i32;
                 let addr_va = args.args[1];
@@ -11761,6 +11806,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                     match fds.get(fd)?.kind {
                         OfdKind::File(h) | OfdKind::Dir(h) => h,
+                        OfdKind::Unix(id) => {
+                            self.events.unix.set_mode(id, mode)?;
+                            return Ok(SyscallOutcome::Return(0));
+                        }
                         _ => return Ok(SyscallOutcome::Return(0)),
                     }
                 };
@@ -12394,6 +12443,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     if ![FIOCLEX, FIONCLEX, FIONBIO].contains(&cmd) {
                         return self
                             .terminal_ioctl(frame, task, as_id, fd_id, fd, end, cmd as u32, arg);
+                    }
+                }
+                if let OfdKind::Unix(id) = kind {
+                    let (cmd, arg) = (args.args[1], args.args[2]);
+                    if ![FIOCLEX, FIONCLEX, FIONBIO].contains(&cmd) {
+                        return self.unix_ioctl(frame, task, id, cmd as u32, arg);
                     }
                 }
                 let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
@@ -13068,6 +13123,7 @@ mod tests {
         VIRTIO_BLK_RING, VRING_AVAIL_IDX_OFFSET, VRING_AVAIL_RING_OFFSET, VRING_DESC_OFFSET,
         VRING_DESC_SIZE, VRING_USED_ELEM_SIZE, VRING_USED_IDX_OFFSET, VRING_USED_RING_OFFSET,
     };
+    use net_core::SOCK_DGRAM;
     use snapfs_core::{CreateAttrs, FsOps, PoolLayout, SnapFs, BLOCK_SIZE};
     use virtio_guest::{
         Desc, REQUIRED_BLK_FEATURES, RING_MASK, VIRTIO_BLK_NOTIFY_MASK, VIRTIO_BLK_REQ_HDR_SIZE,
@@ -13097,7 +13153,8 @@ mod tests {
         TIOCSWINSZ,
     };
     use crate::scheduler::CLOCK_MONOTONIC;
-    use crate::signals::{SIGINT, SIGTTIN, SIGTTOU, SIGWINCH};
+    use crate::signals::{SA_RESTART, SA_RESTORER, SIGINT, SIGTTIN, SIGTTOU, SIGUSR1, SIGWINCH};
+    use crate::unix_socket::{SOCK_SEQPACKET, SO_PASSCRED, SO_PEERCRED, SO_RCVTIMEO};
 
     const TEST_LOG_BLOCKS: u64 = 8;
     const TEST_TOTAL_BLOCKS: u64 = 256;
@@ -15412,7 +15469,7 @@ mod tests {
     }
 
     #[test]
-    fn a_terminal_loads_no_more_than_it_takes() {
+    fn a_terminal_or_a_unix_socket_loads_no_more_than_it_takes() {
         const PAGES: u64 = 60;
         let mut p = Stepped::boot(&[("/data", &[b'a'; PAGES as usize * BLOCK_SIZE])]);
         let fd = p.open("/data", 0);
@@ -15420,13 +15477,29 @@ mod tests {
         let limits = &mut p.kernel.file_cache.shared.limits;
         (limits.loaded, limits.most) = (20, 40);
         let len = PAGES * PAGE_SIZE;
-        for nr in [SYS_WRITE, SYS_WRITEV] {
-            let master = p.open("/dev/ptmx", crate::inotify::IN_NONBLOCK);
+        for (nr, socket) in [
+            (SYS_WRITE, false),
+            (SYS_WRITEV, false),
+            (SYS_WRITE, true),
+            (SYS_WRITEV, true),
+        ] {
+            let out = if socket {
+                let pair = [
+                    1,
+                    1 | u64::from(crate::inotify::IN_NONBLOCK),
+                    0,
+                    TEST_SCRATCH_VA,
+                ];
+                assert_eq!(p.call(SYS_SOCKETPAIR, &pair), Ok(0));
+                p.load(TEST_SCRATCH_VA, 1).unwrap()[0].into()
+            } else {
+                p.open("/dev/ptmx", crate::inotify::IN_NONBLOCK)
+            };
             let parts = [map, 100, map + 100, len - 100].map(u64::to_le_bytes);
             p.store(TEST_SCRATCH_VA, &parts.concat()).unwrap();
             let args = match nr {
-                SYS_WRITEV => [master, TEST_SCRATCH_VA, 2],
-                _ => [master, map, len],
+                SYS_WRITEV => [out, TEST_SCRATCH_VA, 2],
+                _ => [out, map, len],
             };
             assert!((101..len).contains(&p.call(nr, &args).unwrap()));
             assert!(p.kernel.file_cache.shared.len() <= 40);
@@ -23874,6 +23947,8 @@ mod tests {
     struct Program {
         /// The call to make next.
         next: Option<(u64, [u64; 4])>,
+        /// The fifth argument of every call.
+        fifth_arg: u64,
         /// Set while a call runs that the test wants the result of.
         is_calling: bool,
         /// The result of the last call.
@@ -23924,7 +23999,7 @@ mod tests {
                         }
                     }
                     let (nr, [a0, a1, a2, a3]) = call;
-                    syscall_exit(nr, a0, a1, a2, a3, 0, regs)
+                    syscall_exit(nr, a0, a1, a2, a3, program.fifth_arg, regs)
                 })));
             let config = test_config(TEST_LOG_BLOCKS, false);
             let rng = DeterministicEntropySource::from_u64(5);
@@ -23962,6 +24037,9 @@ mod tests {
             for _ in 0..60 {
                 self.kernel.max_steps = Some(1);
                 let _ = self.kernel.run();
+                // Nothing waits for a later call to finish the work of this one.
+                assert!(self.kernel.events.ptys.is_settled());
+                assert!(self.kernel.events.unix.is_settled());
                 let mut programs = self.programs.lock().unwrap();
                 match programs.get_mut(&asid).unwrap().result.take() {
                     Some(err) if err as i64 >= -4095 && (err as i64) < 0 => {
@@ -24038,6 +24116,184 @@ mod tests {
         fn read(&mut self, pid: u32, fd: u64) -> Option<Result<Vec<u8>, i64>> {
             self.start_read(pid, fd, 256);
             self.finish_read(pid)
+        }
+
+        fn close(&mut self, pid: u32, fd: u64) {
+            assert_eq!(self.call(pid, SYS_CLOSE, [fd, 0, 0, 0]), Ok(0));
+        }
+
+        fn set_option(&mut self, pid: u32, fd: u64, option: i32, value: &[u8]) {
+            let va = self.store(pid, value);
+            let asid = self.asid(pid);
+            let set_fifth = |this: &Self, arg| {
+                this.programs
+                    .lock()
+                    .unwrap()
+                    .get_mut(&asid)
+                    .unwrap()
+                    .fifth_arg = arg;
+            };
+            set_fifth(self, value.len() as u64);
+            let args = [fd, 1, option as u64, va];
+            assert_eq!(self.call(pid, SYS_SETSOCKOPT, args), Ok(0));
+            set_fifth(self, 0);
+        }
+
+        /// Returns the value of an option with `len` bytes.
+        fn option(&mut self, pid: u32, fd: u64, option: i32, len: u32) -> Vec<u8> {
+            let va = self.store(pid, &len.to_le_bytes());
+            let asid = self.asid(pid);
+            let set_fifth = |this: &Self, arg| {
+                this.programs
+                    .lock()
+                    .unwrap()
+                    .get_mut(&asid)
+                    .unwrap()
+                    .fifth_arg = arg;
+            };
+            set_fifth(self, va);
+            let args = [fd, 1, option as u64, va + 8];
+            assert_eq!(self.call(pid, SYS_GETSOCKOPT, args), Ok(0));
+            set_fifth(self, 0);
+            self.load::<64>(pid)[8..8 + len as usize].to_vec()
+        }
+
+        /// Returns two connected Unix sockets.
+        fn socket_pair(&mut self, pid: u32, kind: i32) -> [u64; 2] {
+            let args = [1, kind as u64, 0, TEST_SCRATCH_VA];
+            assert_eq!(self.call(pid, SYS_SOCKETPAIR, args), Ok(0));
+            let ends = self.load::<8>(pid);
+            [ends[0], ends[4]].map(u64::from)
+        }
+
+        /// Returns a pipe: the end for reading and the one for writing.
+        fn pipe(&mut self, pid: u32) -> [u64; 2] {
+            assert_eq!(self.call(pid, SYS_PIPE, [TEST_SCRATCH_VA, 0, 0, 0]), Ok(0));
+            let ends = self.load::<8>(pid);
+            [ends[0], ends[4]].map(u64::from)
+        }
+
+        /// Makes a call that takes the name of a Unix socket, such as `bind`.
+        fn call_with_name(&mut self, pid: u32, nr: u64, fd: u64, name: &[u8]) -> Result<u64, i64> {
+            let address = [&[1, 0], name].concat();
+            let va = self.store(pid, &address);
+            self.call(pid, nr, [fd, va, address.len() as u64, 0])
+        }
+
+        /// Returns the name that `getsockname` or `getpeername` reports.
+        fn name(&mut self, pid: u32, nr: u64, fd: u64) -> Result<Vec<u8>, i64> {
+            let va = self.store(pid, &110u32.to_le_bytes());
+            self.call(pid, nr, [fd, va + 8, va, 0])?;
+            let raw: [u8; 118] = self.load(pid);
+            assert_eq!(raw[8..10], [1, 0]);
+            Ok(raw[10..8 + usize::from(raw[0])].to_vec())
+        }
+
+        /// Stores a `struct msghdr` for `data`, with room for 128 bytes of it and for `control`.
+        fn store_message(&mut self, pid: u32, data: &[u8], len: u64, control: &[u8]) -> u64 {
+            let at = |offset: u64| TEST_SCRATCH_VA + offset;
+            let control_len = control.len() as u64;
+            let words = [0, 0, at(56), 1, at(200), control_len, 0, at(72), len];
+            let mut raw = words.map(u64::to_le_bytes).concat();
+            raw.extend(data);
+            raw.resize(200, 0);
+            raw.extend(control);
+            self.store(pid, &raw)
+        }
+
+        /// Sends pages to a socket until there is no more room. Returns the number of bytes.
+        fn fill(&mut self, pid: u32, fd: u64) -> u64 {
+            let mut sent = 0;
+            let no_wait = u64::from(crate::socket_syscalls::MSG_DONTWAIT);
+            let args = [fd, TEST_SCRATCH_VA, PAGE_SIZE, no_wait];
+            loop {
+                match self.call(pid, SYS_SENDTO, args) {
+                    Ok(len) => sent += len,
+                    Err(errno) => {
+                        assert_eq!(errno, Errno::EAGAIN as i64);
+                        return sent;
+                    }
+                }
+            }
+        }
+
+        /// Writes to a terminal until it is full, and returns the number of bytes.
+        fn fill_terminal(&mut self, pid: u32, fd: u64) -> u64 {
+            let set_flags = |this: &mut Self, flags| {
+                let args = [fd, crate::F_SETFL as u64, flags, 0];
+                assert_eq!(this.call(pid, SYS_FCNTL, args), Ok(0));
+            };
+            set_flags(self, u64::from(crate::fd_table::O_NONBLOCK));
+            let mut written = 0;
+            while let Ok(len) = self.write(pid, fd, &[0; 256]) {
+                written += len;
+            }
+            set_flags(self, 0);
+            written
+        }
+
+        /// Receives `left` bytes.
+        fn drain(&mut self, pid: u32, fd: u64, mut left: u64) {
+            while left > 0 {
+                let args = [fd, TEST_SCRATCH_VA, left.min(PAGE_SIZE), 0];
+                left -= self.call(pid, SYS_RECVFROM, args).unwrap();
+            }
+        }
+
+        /// Starts to send `data` with open files.
+        fn start_send_files(&mut self, pid: u32, fd: u64, data: &[u8], files: &[u64]) {
+            let mut control = (16 + 4 * files.len() as u64).to_le_bytes().to_vec();
+            control.extend([1i32, 1].map(i32::to_le_bytes).concat());
+            for &file in files {
+                control.extend((file as i32).to_le_bytes());
+            }
+            control.resize(control.len().next_multiple_of(8), 0);
+            let va = self.store_message(pid, data, data.len() as u64, &control);
+            self.start(pid, SYS_SENDMSG, [fd, va, 0, 0]);
+        }
+
+        /// Sends `data` with open files.
+        fn send_files(
+            &mut self,
+            pid: u32,
+            fd: u64,
+            data: &[u8],
+            files: &[u64],
+        ) -> Result<u64, i64> {
+            self.start_send_files(pid, fd, data, files);
+            self.finish(pid).unwrap()
+        }
+
+        /// Starts to receive up to 128 bytes, with room for `control` bytes of control messages.
+        fn start_receive(&mut self, pid: u32, fd: u64, control: usize) {
+            let va = self.store_message(pid, &[], 128, &std::vec![0; control]);
+            self.start(pid, SYS_RECVMSG, [fd, va, 0, 0]);
+        }
+
+        /// Returns the data, the control messages, and the flags that `pid` has received.
+        #[allow(clippy::type_complexity)]
+        fn finish_receive(&mut self, pid: u32) -> Option<Result<(Vec<u8>, Vec<u8>, u32), i64>> {
+            let len = match self.finish(pid)? {
+                Ok(len) => len as usize,
+                Err(err) => return Some(Err(err)),
+            };
+            let raw: [u8; 456] = self.load(pid);
+            let control = 200..200 + usize::from(raw[40]);
+            let flags = u32::from_le_bytes(raw[48..52].try_into().unwrap());
+            Some(Ok((
+                raw[72..72 + len].to_vec(),
+                raw[control].to_vec(),
+                flags,
+            )))
+        }
+
+        /// Receives a message and returns its open files.
+        fn receive_files(&mut self, pid: u32, fd: u64) -> Vec<u64> {
+            self.start_receive(pid, fd, 64);
+            let (_, control, _) = self.finish_receive(pid).unwrap().unwrap();
+            let len = control.first().map_or(16, |&len| usize::from(len));
+            let files = control.get(16..len).unwrap_or_default();
+            files.iter().step_by(4).map(|&fd| fd.into()).collect()
         }
 
         /// Runs an ioctl that takes a pointer to a number, and returns that.
@@ -25140,6 +25396,678 @@ mod tests {
         for (mask, expected) in masks.iter().zip(expected) {
             assert_eq!(SigSet::from_le_bytes(*mask), expected);
         }
+    }
+
+    #[test]
+    fn unix_socket_calls_wait_for_each_other() {
+        let mut c = Crowd::boot();
+        let pair = [1, SOCK_STREAM as u64, 0, TEST_SCRATCH_VA];
+        assert_eq!(c.call(1, SYS_SOCKETPAIR, pair), Ok(0));
+        let ends = c.load::<8>(1);
+        let [reader, writer] = [ends[0], ends[4]].map(u64::from);
+        let child = c.fork(1);
+        let mut action = script_sigaction();
+        action[8..16].copy_from_slice(&(SA_RESTORER | SA_RESTART).to_le_bytes());
+        let action = c.store(child, &action);
+        let args = [SIGUSR1.into(), action, 0, 8];
+        assert_eq!(c.call(child, SYS_RT_SIGACTION, args), Ok(0));
+        c.start_read(child, reader, 256);
+        assert_eq!(c.finish(child), None);
+        let kill = [child.into(), SIGUSR1.into(), 0, 0];
+        assert_eq!(c.call(1, SYS_KILL, kill), Ok(0));
+        assert_eq!(c.finish(child), None);
+        assert_eq!(c.handled(child), [u64::from(SIGUSR1)]);
+        assert_eq!(c.write(1, writer, b"hello"), Ok(5));
+        assert_eq!(c.finish_read(child), Some(Ok(b"hello".to_vec())));
+
+        // The first part of a long message wakes the reader, and the reader the writer.
+        const LEN: u64 = 0x5_0000;
+        let map = [TEST_SCRATCH_VA + 0x10_0000, LEN, 3, MAP_PRIVATE_ANON_FIXED];
+        for pid in [1, child] {
+            assert_eq!(c.call(pid, SYS_MMAP, map), Ok(map[0]));
+        }
+        c.start(child, SYS_READ, [reader, map[0], LEN, 0]);
+        assert_eq!(c.finish(child), None);
+        c.start(1, SYS_WRITE, [writer, map[0], LEN, 0]);
+        let first = c.finish(child).unwrap().unwrap();
+        assert!(first < LEN);
+        let rest = [reader, map[0], LEN - first, 0x100];
+        assert_eq!(c.call(child, SYS_RECVFROM, rest), Ok(LEN - first));
+        assert_eq!(c.finish(1), Some(Ok(LEN)));
+    }
+
+    #[test]
+    fn unix_sockets_have_names() {
+        let mut c = Crowd::boot();
+        let socket = |c: &mut Crowd, pid, kind| c.call(pid, SYS_SOCKET, [1, kind, 0, 0]).unwrap();
+        let [stream, datagram] = [SOCK_STREAM, SOCK_DGRAM].map(|kind| kind as u64);
+        let refused = Err(Errno::ECONNREFUSED as i64);
+        let server = socket(&mut c, 1, stream);
+        assert_eq!(c.name(1, SYS_GETSOCKNAME, server), Ok(std::vec![]));
+        assert_eq!(c.call_with_name(1, SYS_BIND, server, b"/s\0"), Ok(0));
+        assert_eq!(c.name(1, SYS_GETSOCKNAME, server), Ok(b"/s\0".to_vec()));
+        let client = socket(&mut c, 1, stream);
+        let in_use = Err(Errno::EADDRINUSE as i64);
+        assert_eq!(c.call_with_name(1, SYS_BIND, client, b"/s\0"), in_use);
+        assert_eq!(c.open(1, "/s", 0), Err(Errno::ENXIO as i64));
+        assert_eq!(c.call_with_name(1, SYS_CONNECT, client, b"/s\0"), refused);
+        assert_eq!(c.call(1, SYS_LISTEN, [server, 1, 0, 0]), Ok(0));
+        let other = socket(&mut c, 1, datagram);
+        let wrong = Err(Errno::EPROTOTYPE as i64);
+        assert_eq!(c.call_with_name(1, SYS_CONNECT, other, b"/s\0"), wrong);
+
+        // Listings tell it from a file.
+        let root = c.store(1, b"/\0");
+        let dir = c.call(1, SYS_OPEN, [root, 0, 0, 0]).unwrap();
+        let args = [dir, TEST_SCRATCH_VA, 1024, 0];
+        let len = c.call(1, SYS_GETDENTS64, args).unwrap() as usize;
+        let entries: [u8; 1024] = c.load(1);
+        let at = entries[..len]
+            .windows(4)
+            .position(|name| name == b"\x0cs\0\0");
+        assert!(at.is_some(), "DT_SOCK");
+
+        // It keeps its name when that changes, and the file outlives the socket.
+        let paths = c.store(1, b"/s\0/new\0");
+        assert_eq!(c.call(1, SYS_RENAME, [paths, paths + 3, 0, 0]), Ok(0));
+        let missing = Err(Errno::ENOENT as i64);
+        assert_eq!(c.call_with_name(1, SYS_CONNECT, client, b"/s"), missing);
+        assert_eq!(c.call_with_name(1, SYS_CONNECT, client, b"/new"), Ok(0));
+        assert_eq!(c.name(1, SYS_GETPEERNAME, client), Ok(b"/s\0".to_vec()));
+        let accepted = c.call(1, SYS_ACCEPT, [server, 0, 0, 0]).unwrap();
+        assert_eq!(c.name(1, SYS_GETSOCKNAME, accepted), Ok(b"/s\0".to_vec()));
+        assert_eq!(c.write(1, client, b"to you"), Ok(6));
+        assert_eq!(c.read(1, accepted), Some(Ok(b"to you".to_vec())));
+        assert_eq!(c.write(1, accepted, b"never read"), Ok(10));
+        c.close(1, server);
+        c.close(1, client);
+        let reset = Err(Errno::ECONNRESET as i64);
+        assert_eq!(c.read(1, accepted), Some(reset));
+        assert_eq!(c.read(1, accepted), Some(Ok(std::vec![])));
+        let client = socket(&mut c, 1, stream);
+        assert_eq!(c.call_with_name(1, SYS_CONNECT, client, b"/new"), refused);
+
+        // An abstract name ends with its socket.
+        let server = socket(&mut c, 1, datagram);
+        assert_eq!(c.call_with_name(1, SYS_BIND, server, b"\0a\0b"), Ok(0));
+        assert_eq!(c.call_with_name(1, SYS_BIND, other, b"\0a\0b"), in_use);
+        assert_eq!(c.call_with_name(1, SYS_CONNECT, other, b"\0a"), refused);
+        assert_eq!(c.call_with_name(1, SYS_CONNECT, other, b"\0a\0b"), Ok(0));
+        c.close(1, server);
+        assert_eq!(c.call_with_name(1, SYS_BIND, other, b"\0a\0b"), Ok(0));
+        assert_eq!(c.write(1, other, b"x"), refused);
+    }
+
+    #[test]
+    fn unix_messages_keep_their_files_open() {
+        let mut c = Crowd::boot();
+        let [here, there] = c.socket_pair(1, SOCK_STREAM);
+        let child = c.fork(1);
+        c.close(child, here);
+        c.close(1, there);
+        let unlink = |c: &mut Crowd, pid| {
+            let path = c.store(pid, b"/f\0");
+            assert_eq!(c.call(pid, SYS_UNLINK, [path, 0, 0, 0]), Ok(0));
+        };
+
+        // The child is gone, and the file has no name.
+        let file = c.open(child, "/f", O_CREAT).unwrap();
+        assert_eq!(c.write(child, file, b"content"), Ok(7));
+        assert_eq!(c.send_files(child, there, b"!", &[file, file]), Ok(1));
+        unlink(&mut c, child);
+        c.start(child, SYS_EXIT_GROUP, [0; 4]);
+        assert_eq!(c.finish(1), None);
+        let files = c.receive_files(1, here);
+        assert_eq!(files.len(), 2);
+        assert_eq!(c.call(1, SYS_LSEEK, [files[0], 0, 0, 0]), Ok(0));
+        assert_eq!(c.read(1, files[1]), Some(Ok(b"content".to_vec())));
+        c.close(1, files[0]);
+        assert!(c.kernel.fs.has_unlinked());
+        c.close(1, files[1]);
+        assert!(!c.kernel.fs.has_unlinked());
+
+        // Nobody receives this one.
+        let [a, b] = c.socket_pair(1, SOCK_DGRAM);
+        let file = c.open(1, "/f", O_CREAT).unwrap();
+        assert_eq!(c.send_files(1, a, b"", &[file]), Ok(0));
+        unlink(&mut c, 1);
+        c.close(1, file);
+        assert!(c.kernel.fs.has_unlinked());
+        c.close(1, b);
+        assert!(!c.kernel.fs.has_unlinked());
+
+        // There is no room for the second file.
+        let [reader, writer] = c.pipe(1);
+        let [a, b] = c.socket_pair(1, SOCK_STREAM);
+        assert_eq!(c.send_files(1, a, b"two", &[reader, writer]), Ok(3));
+        c.close(1, writer);
+        c.start_receive(1, b, 20);
+        let (data, control, flags) = c.finish_receive(1).unwrap().unwrap();
+        assert_eq!(
+            (data.as_slice(), control.len(), flags),
+            (&b"two"[..], 20, 8)
+        );
+        assert_eq!(c.read(1, control[16].into()), Some(Ok(std::vec![])));
+    }
+
+    #[test]
+    fn a_message_keeps_its_files_open_while_it_waits() {
+        let mut c = Crowd::boot();
+        let [a, b] = c.socket_pair(1, SOCK_STREAM);
+        // The sender has the same descriptors as init.
+        let flags = crate::process::CLONE_FILES | u64::from(crate::process::SIGCHLD);
+        let sender = c.call(1, SYS_CLONE, [flags, 0, 0, 0]).unwrap() as u32;
+        c.map_scratch(sender);
+        let other = c.fork(1);
+        let kill = |c: &mut Crowd, sig: u32| {
+            let args = [sender.into(), sig.into(), 0, 0];
+            assert_eq!(c.call(other, SYS_KILL, args), Ok(0));
+        };
+
+        // Another file gets the number of the one that the message has, and that has no name.
+        let filled = c.fill(1, a);
+        let file = c.open(1, "/f", O_CREAT).unwrap();
+        assert_eq!(c.write(1, file, b"content"), Ok(7));
+        c.start_send_files(sender, a, b"!", &[file]);
+        assert_eq!(c.finish(sender), None);
+        let path = c.store(1, b"/f\0");
+        assert_eq!(c.call(1, SYS_UNLINK, [path, 0, 0, 0]), Ok(0));
+        c.close(1, file);
+        assert_eq!(c.open(1, "/other", O_CREAT), Ok(file));
+        assert!(c.kernel.fs.has_unlinked());
+        // The wait goes on after a signal without a handler.
+        for sig in [crate::signals::SIGSTOP, SIGCONT] {
+            kill(&mut c, sig);
+            assert_eq!(c.finish(sender), None);
+        }
+        c.drain(1, b, filled);
+        assert_eq!(c.finish(sender), Some(Ok(1)));
+        let files = c.receive_files(1, b);
+        assert_eq!(files.len(), 1);
+        assert_eq!(c.call(1, SYS_LSEEK, [files[0], 0, 0, 0]), Ok(0));
+        assert_eq!(c.read(1, files[0]), Some(Ok(b"content".to_vec())));
+        c.close(1, files[0]);
+        assert!(!c.kernel.fs.has_unlinked());
+
+        // A signal ends the call, and with it the last use of the pipe.
+        c.fill(1, a);
+        c.handle(sender, &[SIGUSR1]);
+        for sig in [SIGUSR1, crate::SIGKILL] {
+            let [reader, writer] = c.pipe(1);
+            c.start_send_files(sender, a, b"!", &[writer]);
+            assert_eq!(c.finish(sender), None);
+            c.close(1, writer);
+            c.start_read(1, reader, 1);
+            assert_eq!(c.finish(1), None);
+            kill(&mut c, sig);
+            assert_eq!(c.finish_read(1), Some(Ok(std::vec![])));
+            if sig == SIGUSR1 {
+                assert_eq!(c.finish(sender), Some(Err(Errno::EINTR as i64)));
+            }
+            c.close(1, reader);
+        }
+    }
+
+    #[test]
+    fn messages_of_waiting_calls_have_a_limited_number_of_files() {
+        let mut c = Crowd::boot();
+        let [a, b] = c.socket_pair(1, SOCK_STREAM);
+        let file = c.open(1, "/f", O_CREAT).unwrap();
+        let filled = c.fill(1, a);
+        let files = std::vec![file; crate::unix_socket::MAX_MESSAGE_FILES];
+        let senders = [(); 4].map(|()| c.fork(1));
+        for sender in senders {
+            c.start_send_files(sender, a, b"!", &files);
+            assert_eq!(c.finish(sender), None);
+        }
+        // They have 1,012 files, so there is room for 12.
+        let too_many = Err(Errno::ETOOMANYREFS as i64);
+        let [here, _there] = c.socket_pair(1, SOCK_DGRAM);
+        assert_eq!(c.send_files(1, here, b"!", &files[..13]), too_many);
+        assert_eq!(c.send_files(1, here, b"!", &files[..12]), Ok(1));
+        assert_eq!(c.send_files(1, here, b"!", &files[..1]), too_many);
+        assert_eq!(c.write(1, here, b"no files"), Ok(8));
+
+        // The files still count when a message has them, until that is received.
+        c.drain(1, b, filled);
+        for sender in senders {
+            assert_eq!(c.finish(sender), Some(Ok(1)));
+        }
+        assert_eq!(c.send_files(1, here, b"!", &files[..1]), too_many);
+        c.start_receive(1, b, 0);
+        assert_eq!(c.finish_receive(1).unwrap().unwrap().0, b"!");
+        assert_eq!(c.send_files(1, here, b"!", &files), Ok(1));
+        assert_eq!(c.send_files(1, here, b"!", &files[..1]), too_many);
+    }
+
+    #[test]
+    fn senders_go_on_as_soon_as_there_is_room() {
+        // Other sockets have used up the memory for messages, and this one a part of its buffer.
+        let mut c = Crowd::boot();
+        let [a, _b] = c.socket_pair(1, SOCK_STREAM);
+        let page = [a, TEST_SCRATCH_VA, PAGE_SIZE, 0];
+        for _ in 0..15 {
+            assert_eq!(c.call(1, SYS_WRITE, page), Ok(PAGE_SIZE));
+        }
+        let others = [(); 5].map(|()| c.socket_pair(1, SOCK_STREAM));
+        let filled = others.map(|[other, _]| c.fill(1, other));
+        assert!(filled[4] < filled[0]);
+        let sender = c.fork(1);
+        c.start(sender, SYS_WRITE, [a, TEST_SCRATCH_VA, 1, 0]);
+        assert_eq!(c.finish(sender), None);
+        c.drain(1, others[0][1], PAGE_SIZE);
+        assert_eq!(c.finish(sender), Some(Ok(1)));
+
+        // The peer of a socket is full, but its messages go to another one.
+        let mut c = Crowd::boot();
+        let new = [1, SOCK_DGRAM as u64, 0, 0];
+        let [a, full, to, other] = [(); 4].map(|()| c.call(1, SYS_SOCKET, new).unwrap());
+        assert_eq!(c.call_with_name(1, SYS_BIND, full, b"\0full"), Ok(0));
+        assert_eq!(c.call_with_name(1, SYS_BIND, to, b"\0to"), Ok(0));
+        for fd in [a, other] {
+            assert_eq!(c.call_with_name(1, SYS_CONNECT, fd, b"\0full"), Ok(0));
+        }
+        for _ in 0..11 {
+            assert_eq!(c.write(1, other, b"x"), Ok(1));
+        }
+        c.set_option(1, a, 7, &0u32.to_le_bytes());
+        let send_to = |c: &mut Crowd, pid| {
+            let at = |offset: u64| TEST_SCRATCH_VA + offset;
+            let words = [at(72), 5, at(56), 1, 0, 0, 0, at(0), 2000];
+            let mut message = words.map(u64::to_le_bytes).concat();
+            message.extend(b"\x01\0\0to");
+            c.store(pid, &message);
+            c.start(pid, SYS_SENDMSG, [a, TEST_SCRATCH_VA, 0, 0]);
+            c.finish(pid)
+        };
+        let sender = c.fork(1);
+        for _ in 0..2 {
+            assert_eq!(send_to(&mut c, sender), Some(Ok(2000)));
+        }
+        assert_eq!(send_to(&mut c, sender), None);
+        c.drain(1, to, 2000);
+        assert_eq!(c.finish(sender), Some(Ok(2000)));
+    }
+
+    #[test]
+    fn senders_hear_of_the_end_of_a_socket() {
+        let mut c = Crowd::boot();
+        let flags = crate::process::CLONE_FILES | u64::from(crate::process::SIGCHLD);
+        let sender = c.call(1, SYS_CLONE, [flags, 0, 0, 0]).unwrap() as u32;
+        c.map_scratch(sender);
+        c.handle(sender, &[13]);
+        let start = |c: &mut Crowd| {
+            let [a, b] = c.socket_pair(1, SOCK_STREAM);
+            c.fill(1, a);
+            c.start(sender, SYS_WRITE, [a, TEST_SCRATCH_VA, 1, 0]);
+            assert_eq!(c.finish(sender), None);
+            [a, b]
+        };
+        let [_, b] = start(&mut c);
+        c.close(1, b);
+        assert_eq!(c.finish(sender), Some(Err(Errno::ECONNRESET as i64)));
+        let [a, _] = start(&mut c);
+        assert_eq!(c.call(1, SYS_SHUTDOWN, [a, 1, 0, 0]), Ok(0));
+        assert_eq!(c.finish(sender), Some(Err(Errno::EPIPE as i64)));
+        let [a, _] = start(&mut c);
+        c.close(1, a);
+        assert_eq!(c.finish(sender), Some(Err(Errno::EBADF as i64)));
+    }
+
+    #[test]
+    fn a_waiting_sender_hears_of_an_error_of_its_socket() {
+        let mut c = Crowd::boot();
+        let [a, b, to] = [b"\0a", b"\0b", b"\0t"].map(|name| {
+            let args = [1, SOCK_DGRAM as u64, 0, 0];
+            let socket = c.call(1, SYS_SOCKET, args).unwrap();
+            assert_eq!(c.call_with_name(1, SYS_BIND, socket, name), Ok(0));
+            socket
+        });
+        assert_eq!(c.call_with_name(1, SYS_CONNECT, a, b"\0b"), Ok(0));
+        assert_eq!(c.call_with_name(1, SYS_CONNECT, b, b"\0a"), Ok(0));
+        assert_eq!(c.write(1, a, b"lost"), Ok(4));
+        c.set_option(1, a, 7, &0u32.to_le_bytes());
+        // The other messages are for a third socket.
+        let sender = c.fork(1);
+        let at = |offset: u64| TEST_SCRATCH_VA + offset;
+        let words = [at(72), 4, at(56), 1, 0, 0, 0, at(0), 2000];
+        let mut message = words.map(u64::to_le_bytes).concat();
+        message.extend(b"\x01\0\0t");
+        let send = [a, c.store(sender, &message), 0, 0];
+        for _ in 0..2 {
+            assert_eq!(c.call(sender, SYS_SENDMSG, send), Ok(2000));
+        }
+        c.start(sender, SYS_SENDMSG, send);
+        assert_eq!(c.finish(sender), None);
+        // This one drops the message of its old peer, which is an error for that one.
+        assert_eq!(c.call_with_name(1, SYS_CONNECT, b, b"\0t"), Ok(0));
+        let reset = Err(Errno::ECONNRESET as i64);
+        assert_eq!(c.finish(sender), Some(reset));
+        c.start(sender, SYS_SENDMSG, send);
+        assert_eq!(c.finish(sender), None);
+        c.drain(1, to, 2000);
+        assert_eq!(c.finish(sender), Some(Ok(2000)));
+    }
+
+    /// Stores a `msghdr` with these buffers, addresses and sizes, and returns the address of the
+    /// array. The first bytes of the page are for data.
+    fn store_buffers(c: &mut Crowd, pid: u32, data: &[u8], buffers: &[(u64, u64)]) -> u64 {
+        let header = TEST_SCRATCH_VA + PAGE_SIZE - 64;
+        let array = header - 16 * buffers.len() as u64;
+        let mut page = data.to_vec();
+        page.resize((array - TEST_SCRATCH_VA) as usize, 0);
+        for &(va, len) in buffers {
+            page.extend([va, len].map(u64::to_le_bytes).concat());
+        }
+        let words = [0, 0, array, buffers.len() as u64, 0, 0, 0];
+        page.extend(words.map(u64::to_le_bytes).concat());
+        c.store(pid, &page);
+        array
+    }
+
+    #[test]
+    fn waiting_calls_keep_few_buffers() {
+        for (nr, is_terminal) in [
+            (SYS_READV, false),
+            (SYS_WRITEV, false),
+            (SYS_RECVMSG, false),
+            (SYS_SENDMSG, false),
+            (SYS_READV, true),
+            (SYS_WRITEV, true),
+        ] {
+            for (count, most) in [(8, 8), (200, 0)] {
+                let mut c = Crowd::boot();
+                let (here, there, pid) = if is_terminal {
+                    let (master, shell) = c.open_shell();
+                    (master, 4, shell)
+                } else {
+                    let [here, there] = c.socket_pair(1, SOCK_STREAM);
+                    (here, there, c.fork(1))
+                };
+                let is_read = matches!(nr, SYS_READV | SYS_RECVMSG);
+                let full = match is_terminal {
+                    _ if is_read => 0,
+                    true => c.fill_terminal(pid, there),
+                    false => c.fill(pid, there),
+                };
+
+                // The buffers have a byte each, from the last one to the first one.
+                let mut line: Vec<u8> = (0..count).map(|n| b'A' + n % 16).collect();
+                line[usize::from(count) - 1] = b'\n';
+                let mut data = line.clone();
+                data.reverse();
+                let vas = (0..u64::from(count))
+                    .rev()
+                    .map(|n| (TEST_SCRATCH_VA + n, 1));
+                let own = if is_read { &[][..] } else { &data };
+                let array = store_buffers(&mut c, pid, own, &vas.collect::<Vec<_>>());
+                let args = match nr {
+                    SYS_READV | SYS_WRITEV => [there, array, count.into(), 0],
+                    _ => [there, TEST_SCRATCH_VA + PAGE_SIZE - 64, 0, 0],
+                };
+                c.start(pid, nr, args);
+                assert_eq!(c.finish(pid), None);
+                let kept = match &c.kernel.pending_syscall[&TaskId::new(pid).unwrap()] {
+                    PendingSyscall::UnixIo(io) => io.kept_buffers(),
+                    PendingSyscall::TerminalIo(io) => io.buffers.kept(),
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(kept, most);
+
+                if is_read {
+                    assert_eq!(c.write(1, here, &line), Ok(count.into()));
+                    assert_eq!(c.finish(pid), Some(Ok(count.into())));
+                    let page = c.load::<200>(pid);
+                    assert_eq!(page[..usize::from(count)], data);
+                    continue;
+                }
+                let mut got = Vec::new();
+                while !got.ends_with(b"\n") {
+                    got.extend(c.read(1, here).unwrap().unwrap());
+                }
+                assert_eq!(c.finish(pid), Some(Ok(count.into())));
+                if is_terminal {
+                    line.insert(line.len() - 1, b'\r');
+                }
+                assert_eq!(got[full as usize..], line);
+            }
+        }
+    }
+
+    #[test]
+    fn the_buffers_of_a_waiting_call_keep_their_size() {
+        let mut c = Crowd::boot();
+        let fault = Some(Err(Errno::EFAULT as i64));
+        let start = |c: &mut Crowd, pid, nr, fd, len| {
+            let array = store_buffers(c, pid, b"", &[(TEST_SCRATCH_VA, len); 100]);
+            c.start(pid, nr, [fd, array, 100, 0]);
+            assert_eq!(c.finish(pid), None);
+            store_buffers(c, pid, b"", &[(TEST_SCRATCH_VA, len - 1); 100]);
+        };
+        let [here, there] = c.socket_pair(1, SOCK_STREAM);
+        let pid = c.fork(1);
+        start(&mut c, pid, SYS_READV, there, 2);
+        assert_eq!(c.write(1, here, b"data"), Ok(4));
+        assert_eq!(c.finish(pid), fault);
+        assert_eq!(c.read(pid, there), Some(Ok(b"data".to_vec())));
+
+        let full = c.fill(pid, there);
+        start(&mut c, pid, SYS_WRITEV, there, 2);
+        c.drain(1, here, full);
+        assert_eq!(c.finish(pid), fault);
+        // If it has sent something before, the call returns how much.
+        start(&mut c, pid, SYS_WRITEV, there, PAGE_SIZE);
+        c.drain(1, here, 100 * PAGE_SIZE / 2);
+        let sent = c.finish(pid).unwrap().unwrap();
+        assert!((100 * PAGE_SIZE / 2..100 * PAGE_SIZE).contains(&sent));
+
+        store_buffers(&mut c, pid, b"", &[(TEST_SCRATCH_VA, 1 << 63)]);
+        let header = TEST_SCRATCH_VA + PAGE_SIZE - 64;
+        let result = c.call(pid, SYS_SENDMSG, [there, header, 0, 0]);
+        assert_eq!(result, Err(Errno::EINVAL as i64));
+
+        let (master, shell) = c.open_shell();
+        start(&mut c, shell, SYS_READV, 4, 2);
+        assert_eq!(c.write(1, master, b"x\n"), Ok(2));
+        assert_eq!(c.finish(shell), fault);
+        assert_eq!(c.read(1, master), Some(Ok(b"x\r\n".to_vec())));
+        start(&mut c, shell, SYS_WRITEV, 4, PAGE_SIZE);
+        assert_eq!(c.read(1, master).unwrap().unwrap().len(), 256);
+        let sent = c.finish(shell).unwrap().unwrap();
+        assert!((PAGE_SIZE..100 * PAGE_SIZE).contains(&sent));
+    }
+
+    #[test]
+    fn unix_messages_with_bad_memory_or_no_data() {
+        let mut c = Crowd::boot();
+        let fault = Err(Errno::EFAULT as i64);
+        for kind in [SOCK_DGRAM, SOCK_SEQPACKET] {
+            // A message that can't be stored is lost, but not with `MSG_PEEK`.
+            let [a, b] = c.socket_pair(1, kind);
+            for data in [b"one", b"two"] {
+                assert_eq!(c.write(1, a, data), Ok(3));
+            }
+            assert_eq!(c.call(1, SYS_RECVFROM, [b, 8, 3, 2]), fault);
+            assert_eq!(c.call(1, SYS_RECVFROM, [b, 8, 3, 0]), fault);
+            assert_eq!(c.read(1, b), Some(Ok(b"two".to_vec())));
+        }
+        let socket = c.call(1, SYS_SOCKET, [1, SOCK_DGRAM as u64, 0, 0]).unwrap();
+        assert_eq!(c.call(1, SYS_WRITE, [socket, 8, 1, 0]), fault);
+        let unconnected = Err(Errno::ENOTCONN as i64);
+        assert_eq!(c.write(1, socket, b"x"), unconnected);
+
+        // The peer hears of lost data, but not of an empty message at the front.
+        let cases: [(&[&[u8]], bool); 4] = [
+            (&[b""], false),
+            (&[b"", b""], true),
+            (&[b"", b"x"], true),
+            (&[b"x"], true),
+        ];
+        for (messages, is_reset) in cases {
+            let [a, b] = c.socket_pair(1, SOCK_SEQPACKET);
+            for message in messages {
+                assert_eq!(c.write(1, a, message), Ok(message.len() as u64));
+            }
+            c.close(1, b);
+            let error = if is_reset {
+                Errno::ECONNRESET as i32
+            } else {
+                0
+            };
+            assert_eq!(c.option(1, a, 4, 4), error.to_le_bytes());
+        }
+
+        assert_eq!(c.call_with_name(1, SYS_BIND, socket, b"/s\0"), Ok(0));
+        let path = c.store(1, b"/s\0");
+        let invalid = Err(Errno::EINVAL as i64);
+        assert_eq!(c.call(1, SYS_TRUNCATE, [path, 0, 0, 0]), invalid);
+    }
+
+    #[test]
+    fn a_terminal_hangs_up_if_only_a_message_had_it() {
+        for is_sent in [true, false] {
+            let mut c = Crowd::boot();
+            let master = c.open(1, "/dev/ptmx", O_NOCTTY).unwrap();
+            assert_eq!(c.ioctl(1, master, TIOCSPTLCK, 0), Ok(0));
+            let slave = c.open(1, "/dev/pts/0", O_NOCTTY).unwrap();
+            let [a, b] = c.socket_pair(1, SOCK_STREAM);
+            let child = c.fork(1);
+            for (pid, fd) in [(1, a), (1, b), (child, slave)] {
+                c.close(pid, fd);
+            }
+            if is_sent {
+                assert_eq!(c.send_files(child, a, b"!", &[master]), Ok(1));
+                c.close(child, master);
+            } else {
+                // The message waits for room, until a signal ends the child.
+                let no_wait = u64::from(crate::socket_syscalls::MSG_DONTWAIT);
+                let args = [a, TEST_SCRATCH_VA, PAGE_SIZE, no_wait];
+                while c.call(child, SYS_SENDTO, args).is_ok() {}
+                assert_eq!(c.call(child, SYS_ALARM, [1, 0, 0, 0]), Ok(0));
+                c.start_send_files(child, a, b"!", &[master]);
+            }
+            c.close(1, master);
+            c.start_read(1, slave, 1);
+            if is_sent {
+                assert_eq!(c.finish(1), None);
+                c.start(child, SYS_EXIT_GROUP, [0; 4]);
+            }
+            // Nothing else runs that could wake init.
+            assert_eq!(c.finish_read(1), Some(Ok(std::vec![])), "{is_sent}");
+            let gone = Err(Errno::ENOENT as i64);
+            assert_eq!(c.open(1, "/dev/pts/0", O_NOCTTY), gone);
+        }
+    }
+
+    #[test]
+    fn unix_sockets_that_only_hold_each_other_are_closed() {
+        let mut c = Crowd::boot();
+        let [reader, writer] = c.pipe(1);
+        let [a, b] = c.socket_pair(1, SOCK_STREAM);
+        let [d, e] = c.socket_pair(1, SOCK_SEQPACKET);
+        let [f, g] = c.socket_pair(1, SOCK_STREAM);
+        assert_eq!(c.send_files(1, a, b"1", &[writer, d, f]), Ok(1));
+        assert_eq!(c.send_files(1, e, b"2", &[b, a]), Ok(1));
+        for fd in [e, g] {
+            assert_eq!(c.write(1, fd, b"never read"), Ok(10));
+        }
+        for fd in [writer, a, b, f] {
+            c.close(1, fd);
+        }
+        // A program could still receive `b` from `d`, and the pipe from `b`.
+        let readable = [reader as u32, 1].map(u32::to_le_bytes).concat();
+        let poll = [c.store(1, &readable), 1, 0, 0];
+        assert_eq!(c.call(1, SYS_POLL, poll), Ok(0));
+        c.close(1, d);
+        assert_eq!(c.read(1, reader), Some(Ok(std::vec![])));
+        // As on Linux, only `g` hears of the lost data, because nothing held `b` and `d` but they.
+        assert_eq!(c.read(1, e), Some(Ok(std::vec![])));
+        assert_eq!(c.read(1, g), Some(Err(Errno::ECONNRESET as i64)));
+    }
+
+    #[test]
+    fn unix_sockets_tell_who_sent_a_message() {
+        let mut c = Crowd::boot();
+        let [here, there] = c.socket_pair(1, SOCK_DGRAM);
+        c.set_option(1, here, SO_PASSCRED, &1u32.to_le_bytes());
+        let child = c.fork(1);
+        assert_eq!(c.write(child, there, b"hello"), Ok(5));
+        c.start_receive(1, here, 64);
+        let (data, control, flags) = c.finish_receive(1).unwrap().unwrap();
+        assert_eq!((data.as_slice(), flags), (&b"hello"[..], 0));
+        let words = [28, 0, 1, 2, child, 0, 0, 0];
+        assert_eq!(control, words.map(u32::to_le_bytes).concat());
+        // With that option, a socket that sends gets a name.
+        assert_eq!(c.name(1, SYS_GETSOCKNAME, here), Ok(std::vec![]));
+        assert_eq!(c.write(1, here, b"x"), Ok(1));
+        let name = c.name(1, SYS_GETSOCKNAME, here).unwrap();
+        assert_eq!((name[0], name.len()), (0, 6));
+
+        // The caller of `connect` finds who called `listen`, and the other way round.
+        let new = [1, SOCK_STREAM as u64, 0, 0];
+        let server = c.call(1, SYS_SOCKET, new).unwrap();
+        assert_eq!(c.call_with_name(1, SYS_BIND, server, b"\0s"), Ok(0));
+        let child = c.fork(1);
+        assert_eq!(c.call(child, SYS_LISTEN, [server, 1, 0, 0]), Ok(0));
+        let client = c.call(1, SYS_SOCKET, new).unwrap();
+        assert_eq!(c.call_with_name(1, SYS_CONNECT, client, b"\0s"), Ok(0));
+        let accepted = c.call(child, SYS_ACCEPT, [server, 0, 0, 0]).unwrap();
+        for (pid, fd, peer) in [(1, client, child), (child, accepted, 1)] {
+            let cred = c.option(pid, fd, SO_PEERCRED, 12);
+            assert_eq!(cred[..4], peer.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn unix_socket_waits_end() {
+        let mut c = Crowd::boot();
+        let new = [1, SOCK_DGRAM as u64, 0, 0];
+        let [here, there, other] = [(); 3].map(|()| c.call(1, SYS_SOCKET, new).unwrap());
+        assert_eq!(c.call_with_name(1, SYS_BIND, here, b"\0here"), Ok(0));
+        for fd in [there, other] {
+            assert_eq!(c.call_with_name(1, SYS_CONNECT, fd, b"\0here"), Ok(0));
+        }
+        let child = c.fork(1);
+        c.close(1, here);
+        let mut action = script_sigaction();
+        action[8..16].copy_from_slice(&(SA_RESTORER | SA_RESTART).to_le_bytes());
+        let action = c.store(child, &action);
+        let args = [SIGUSR1.into(), action, 0, 8];
+        assert_eq!(c.call(child, SYS_RT_SIGACTION, args), Ok(0));
+
+        // A call with a time limit doesn't start over after a signal.
+        let limit = [0u64, 5_000].map(u64::to_le_bytes).concat();
+        c.set_option(child, here, SO_RCVTIMEO, &limit);
+        c.start_read(child, here, 1);
+        assert_eq!(c.finish(child), None);
+        let kill = [child.into(), SIGUSR1.into(), 0, 0];
+        assert_eq!(c.call(1, SYS_KILL, kill), Ok(0));
+        assert_eq!(c.finish(child), Some(Err(Errno::EINTR as i64)));
+        c.start_read(child, here, 1);
+        assert_eq!(c.finish(child), None);
+        c.kernel.frame_mut().inner.advance_ns(5_000_000);
+        assert_eq!(c.finish(child), Some(Err(Errno::EAGAIN as i64)));
+
+        // A queue takes eleven datagrams.
+        for n in 0..11 {
+            assert_eq!(c.write(1, there, &[n]), Ok(1));
+        }
+        c.start(1, SYS_WRITE, [there, TEST_SCRATCH_VA, 1, 0]);
+        assert_eq!(c.finish(1), None);
+        assert_eq!(c.read(child, here), Some(Ok(std::vec![0])));
+        assert_eq!(c.finish(1), Some(Ok(1)));
+        // There is room again for another socket too.
+        let writable = [other as u32, 4].map(u32::to_le_bytes).concat();
+        let poll = [c.store(1, &writable), 1, u64::MAX, 0];
+        c.start(1, SYS_POLL, poll);
+        assert_eq!(c.finish(1), None);
+        assert_eq!(c.read(child, here), Some(Ok(std::vec![1])));
+        assert_eq!(c.finish(1), Some(Ok(1)));
+        assert_eq!(c.write(1, other, b"x"), Ok(1));
+        c.start(1, SYS_WRITE, [there, TEST_SCRATCH_VA, 1, 0]);
+        assert_eq!(c.finish(1), None);
+        c.start(child, SYS_EXIT_GROUP, [0; 4]);
+        assert_eq!(c.finish(1), Some(Err(Errno::ECONNREFUSED as i64)));
     }
 
     #[test]

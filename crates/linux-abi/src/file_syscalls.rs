@@ -50,6 +50,8 @@ pub const DT_UNKNOWN: u8 = 0;
 pub const DT_DIR: u8 = 4;
 /// `linux_dirent64::d_type`: regular file.
 pub const DT_REG: u8 = 8;
+/// Directory entry type: Unix socket.
+pub const DT_SOCK: u8 = 12;
 /// `linux_dirent64::d_type`: symbolic link.
 pub const DT_LNK: u8 = 10;
 
@@ -64,6 +66,8 @@ pub const RENAME_WHITEOUT: u32 = 4;
 pub const S_IFMT: u32 = 0o170_000;
 /// POSIX file-type bit: regular file.
 pub const S_IFREG: u32 = 0o100_000;
+/// POSIX socket file type bits.
+pub const S_IFSOCK: u32 = 0o140_000;
 /// POSIX file-type bit: directory.
 pub const S_IFDIR: u32 = 0o040_000;
 /// POSIX file-type bit: symbolic link.
@@ -373,9 +377,16 @@ pub const fn dir_entry_kind_to_dt(kind: DirEntryKind) -> u8 {
     }
 }
 
+/// Returns `true` if `mode` is that of a file that a Unix socket was bound to. On disk, that is a
+/// [`ObjectType::FileData`] without data.
+pub const fn is_socket_file(obj_type: ObjectType, mode: u32) -> bool {
+    matches!(obj_type, ObjectType::FileData) && mode & S_IFMT == S_IFSOCK
+}
+
 /// Combines the canonical POSIX file-type bits for `obj_type` with permission bits from `mode`.
 pub const fn compose_posix_mode(obj_type: ObjectType, mode: u32) -> u32 {
     let ftype = match obj_type {
+        _ if is_socket_file(obj_type, mode) => S_IFSOCK,
         ObjectType::FileData => S_IFREG,
         ObjectType::Directory => S_IFDIR,
         ObjectType::Symlink => S_IFLNK,
@@ -664,6 +675,10 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
                 DirEntryKind::FileData => {
                     if has_dir {
                         return Err(Errno::ENOTDIR);
+                    }
+                    let attr = fs.getattr(entry.handle).map_err(Errno::from)?;
+                    if is_socket_file(attr.obj_type, attr.mode) {
+                        return Err(Errno::ENXIO);
                     }
                     if fds.len() >= fds.max_fds() {
                         return Err(Errno::EMFILE);
@@ -1746,7 +1761,13 @@ pub fn sys_getdents64<F: VerifiedFrame, S: FsOps>(
                     if entry_next > i64::MAX as u64 {
                         return Err(Errno::EOVERFLOW);
                     }
-                    let d_type = dir_entry_kind_to_dt(entry.kind);
+                    let mut d_type = dir_entry_kind_to_dt(entry.kind);
+                    if d_type == DT_REG {
+                        let attr = fs.getattr(entry.handle).map_err(Errno::from)?;
+                        if is_socket_file(attr.obj_type, attr.mode) {
+                            d_type = DT_SOCK;
+                        }
+                    }
                     if !try_push(
                         &mut out,
                         entry.handle.id.get(),
@@ -1873,8 +1894,17 @@ fn resolve_new_link<'p, S: FsOps>(
     dirfd: i32,
     path: &'p [u8],
 ) -> Result<(ObjHandle, &'p [u8]), Errno> {
-    let split = split_parent_and_leaf(path)?;
     let base = resolve_base_dir(fs, fds, ctx, dirfd, path)?;
+    resolve_new_name(fs, base, path)
+}
+
+/// Finds the directory and the last name of `path`, from the directory `base`.
+fn resolve_new_name<'p, S: FsOps>(
+    fs: &mut S,
+    base: ObjHandle,
+    path: &'p [u8],
+) -> Result<(ObjHandle, &'p [u8]), Errno> {
+    let split = split_parent_and_leaf(path)?;
     let leaf = split.leaf.ok_or(Errno::EEXIST)?;
     if leaf == b"." || leaf == b".." {
         return Err(Errno::EEXIST);
@@ -1914,6 +1944,53 @@ pub fn sys_symlinkat<S: FsOps>(
     fs.symlink(parent, leaf, target, attrs)
         .map_err(Errno::from)?;
     Ok(0)
+}
+
+/// Creates the file `path` for a Unix socket. `is_bound` is set if the socket has a name already.
+/// That is an error, but one that is less important than others.
+pub(crate) fn create_socket_file<S: FsOps>(
+    fs: &mut S,
+    ctx: &FsContext,
+    path: &[u8],
+    mode: u32,
+    is_bound: bool,
+    now_ns: u64,
+) -> Result<ObjHandle, Errno> {
+    let in_use = |err| match err {
+        Errno::EEXIST => Errno::EADDRINUSE,
+        err => err,
+    };
+    let base = if path.starts_with(b"/") {
+        fs.root()
+    } else {
+        ctx.cwd()
+    };
+    let (parent, leaf) = resolve_new_name(fs, base, path).map_err(in_use)?;
+    match fs.lookup_at(parent, leaf) {
+        Ok(_) => return Err(Errno::EADDRINUSE),
+        Err(FsError::NotFound) if is_bound => return Err(Errno::EINVAL),
+        Err(FsError::NotFound) => {}
+        Err(err) => return Err(Errno::from(err)),
+    }
+    let mode = S_IFSOCK | (mode & 0o7777 & !ctx.umask());
+    let attrs = CreateAttrs::new(mode, ctx.uid(), ctx.gid(), now_ns);
+    fs.create(parent, leaf, attrs).map_err(Errno::from)
+}
+
+/// Finds the socket file `path`. Returns `None` if that is another kind of file.
+pub(crate) fn find_socket_file<S: FsOps>(
+    fs: &mut S,
+    ctx: &FsContext,
+    path: &[u8],
+) -> Result<Option<ObjHandle>, Errno> {
+    let base = if path.starts_with(b"/") {
+        fs.root()
+    } else {
+        ctx.cwd()
+    };
+    let entry = fs.lookup_path_at(base, path).map_err(Errno::from)?;
+    let attr = fs.getattr(entry.handle).map_err(Errno::from)?;
+    Ok(is_socket_file(attr.obj_type, attr.mode).then_some(entry.handle))
 }
 
 /// Handles Linux `linkat(olddirfd, oldpath, newdirfd, newpath, flags)` over
@@ -2169,6 +2246,10 @@ pub fn sys_truncate<F: VerifiedFrame, S: FsOps>(
     let entry = fs.lookup_path_at(ctx.cwd(), &path).map_err(Errno::from)?;
     if entry.kind == DirEntryKind::Directory {
         return Err(Errno::EISDIR);
+    }
+    let attr = fs.getattr(entry.handle).map_err(Errno::from)?;
+    if is_socket_file(attr.obj_type, attr.mode) {
+        return Err(Errno::EINVAL);
     }
     fs.truncate(entry.handle, length as u64, frame.wall_clock_ns())
         .map_err(Errno::from)?;

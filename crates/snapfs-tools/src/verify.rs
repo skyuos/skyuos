@@ -46,6 +46,7 @@ const MODE_FILE_TYPE_MASK: u32 = 0o170_000;
 const MODE_S_IFREG: u32 = 0o100_000;
 const MODE_S_IFDIR: u32 = 0o040_000;
 const MODE_S_IFLNK: u32 = 0o120_000;
+const MODE_S_IFSOCK: u32 = 0o140_000;
 
 /// Configuration options for [`verify_image`] and [`compare_image_to_dir`].
 #[derive(Clone, Debug)]
@@ -417,6 +418,8 @@ fn validate_dnode_mode(id: ObjectId, dnode: &Dnode) -> Result<(), ToolsError> {
         });
     }
     let expected_type = match dnode.obj_type {
+        // An `AF_UNIX` socket was bound to its name.
+        ObjectType::FileData if dnode.mode & MODE_FILE_TYPE_MASK == MODE_S_IFSOCK => MODE_S_IFSOCK,
         ObjectType::FileData => MODE_S_IFREG,
         ObjectType::Directory => MODE_S_IFDIR,
         ObjectType::Symlink => MODE_S_IFLNK,

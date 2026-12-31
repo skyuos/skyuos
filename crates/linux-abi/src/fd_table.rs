@@ -384,6 +384,8 @@ pub enum OfdKind {
     Inotify(ObjectId),
     /// One end of a pseudo-terminal managed by [`crate::pty::PtyTable`].
     Pty(PtyEnd),
+    /// `AF_UNIX` socket managed by [`crate::unix_socket::UnixTable`].
+    Unix(ObjectId),
     /// Linux `epoll` instance managed by [`crate::epoll::EpollTable`].
     Epoll(ObjectId),
     /// Network socket managed by [`crate::socket_syscalls::SocketTable`].

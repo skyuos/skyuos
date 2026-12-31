@@ -3,7 +3,7 @@
 //!   `rename("../dev/sub/y")` from `/dev`, `statx("../w7/nodir/../f")` from `/proc`,
 //!   and `mkdir("/dev")` when `/dev` already exists (`EEXIST`).
 //! - `SYS_CLOCK_NANOSLEEP` (`230`) relative, `TIMER_ABSTIME`, and `EINTR` remaining time.
-//! - `SYS_SOCKETPAIR` (`53`) `AF_UNIX` stream/dgram and in-kernel `127.0.0.1` loopback TCP/UDP
+//! - `SYS_SOCKETPAIR` (`53`) `AF_UNIX` stream and in-kernel `127.0.0.1` loopback TCP/UDP
 //!   without an external NIC.
 //! - `MAP_SHARED` read-only file-backed (`ld.so` / `gconv` cache pattern) and
 //!   `MAP_SHARED | MAP_ANONYMOUS` shared writes across `fork`.
@@ -29,7 +29,6 @@ use linux_abi::execve::{
 };
 use linux_abi::fd_table::O_DIRECTORY;
 use linux_abi::file_syscalls::AT_NO_AUTOMOUNT;
-use linux_abi::local_socket::AF_UNIX;
 use linux_abi::scheduler::{CLOCK_MONOTONIC, CLOCK_REALTIME};
 use linux_abi::socket_syscalls::{
     SockAddrIn, AF_INET, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM,
@@ -46,6 +45,7 @@ use linux_abi::syscall::{
     SYS_SETRESGID, SYS_SETREUID, SYS_SETUID, SYS_SETXATTR, SYS_SOCKET, SYS_SOCKETPAIR, SYS_STATX,
     SYS_SYMLINK, SYS_SYMLINKAT, SYS_UMASK, SYS_UNLINK, SYS_WAIT4,
 };
+use linux_abi::unix_socket::AF_UNIX;
 use linux_abi::{EntropyError, EntropyMode, EntropySource};
 use net_core::SocketAddrV4;
 use snapfs_core::{BlockId, BlockIo, BlockIoError, CreateAttrs, FsOps, PoolLayout, SnapFs};
@@ -1874,7 +1874,7 @@ fn lx31b_fable_dgram_caps_tcp_dup_bind_nofollow_dotdot_root_fault_ptrs_and_share
     use linux_abi::syscall::{SYS_MADVISE, SYS_MPROTECT, SYS_WRITE, SYS_WRITEV};
     use net_core::{RecvFlags, SendFlags, SocketError, SocketOption, SocketOptionValue};
 
-    // 1. P1-3: zero-length datagram count cap (64) + global memory cap (2 MiB) across sockets.
+    // 1. P1-3: zero-length datagram count cap (64) + global memory cap (1 MiB) across sockets.
     let mut ls = LocalSocketState::new();
     let rx = ls.create_inet(SOCK_DGRAM).unwrap();
     ls.bind(rx, SocketAddrV4::new([127, 0, 0, 1], 7001))
@@ -1924,7 +1924,7 @@ fn lx31b_fable_dgram_caps_tcp_dup_bind_nofollow_dotdot_root_fault_ptrs_and_share
     let _ = ls.close(rx);
     let _ = ls.close(tx);
 
-    // Fill global 2 MiB datagram budget across multiple sockets (each holds <= 64 KiB).
+    // Fill global 1 MiB datagram budget across multiple sockets (each holds <= 64 KiB).
     let mut receivers = Vec::new();
     let chunk = vec![0x5Au8; 64 * 1024];
     let sender = ls.create_inet(SOCK_DGRAM).unwrap();
@@ -2470,10 +2470,34 @@ fn lx31b_fable_dgram_caps_tcp_dup_bind_nofollow_dotdot_root_fault_ptrs_and_share
     );
 }
 
+/// Returns two connected loopback sockets. For `SOCK_DGRAM`, only the first is connected.
+fn local_pair(
+    ls: &mut linux_abi::local_socket::LocalSocketState,
+    sock_type: i32,
+) -> (net_core::SocketHandleId, net_core::SocketHandleId) {
+    let server = ls.create_inet(sock_type).unwrap();
+    ls.bind(server, SocketAddrV4::new([127, 0, 0, 1], 0))
+        .unwrap();
+    if sock_type == SOCK_STREAM {
+        ls.listen(server, 1).unwrap();
+    }
+    let client = ls.create_inet(sock_type).unwrap();
+    let addr = ls.getsockname(server).unwrap();
+    ls.connect(client, addr).unwrap();
+    if sock_type == SOCK_DGRAM {
+        return (client, server);
+    }
+    let (accepted, _) = ls.accept(server).unwrap();
+    let _ = ls.close(server);
+    (client, accepted)
+}
+
 #[test]
 fn lx31b_round6_astra_and_fable_regressions() {
     use linux_abi::fd_table::FDTable;
-    use linux_abi::local_socket::{LocalSocketState, LOCAL_MAX_DGRAMS, LOCAL_TOTAL_MEM_CAP};
+    use linux_abi::local_socket::{
+        LocalSocketState, LOCAL_BUF_CAP, LOCAL_MAX_DGRAMS, LOCAL_TOTAL_MEM_CAP,
+    };
     use linux_abi::socket_syscalls::{
         BoxedSocketStack, SocketOpOutcome, SocketPollOps, SocketTable,
     };
@@ -2487,7 +2511,7 @@ fn lx31b_round6_astra_and_fable_regressions() {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    // 1. Fable P1-2: AF_UNIX stream bytes charged against LOCAL_TOTAL_MEM_CAP and reclaimed on close.
+    // 1. Fable P1-2: stream bytes charged against LOCAL_TOTAL_MEM_CAP and reclaimed on close.
     {
         let mut ls = LocalSocketState::new();
         let mut pairs = Vec::new();
@@ -2498,7 +2522,7 @@ fn lx31b_round6_astra_and_fable_regressions() {
         };
         let mut hit_cap = false;
         for _ in 0..40 {
-            let (a, b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+            let (a, b) = local_pair(&mut ls, SOCK_STREAM);
             pairs.push((a, b));
             match ls.sendto(a, &chunk, no_send, None) {
                 Ok(n) if n == chunk.len() => {}
@@ -2517,7 +2541,7 @@ fn lx31b_round6_astra_and_fable_regressions() {
             let _ = ls.close(a);
             let _ = ls.close(b);
         }
-        let (a2, b2) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+        let (a2, b2) = local_pair(&mut ls, SOCK_STREAM);
         assert_eq!(ls.sendto(a2, b"ok", no_send, None), Ok(2));
         let _ = ls.close(a2);
         let _ = ls.close(b2);
@@ -3048,7 +3072,7 @@ fn lx31b_round6_astra_and_fable_regressions() {
         }),
     );
 
-    // 7. Astra PRRT_kwDOWXqvDs7JPmvh: fill 32 socketpairs with 64 KiB each, verify an empty pair
+    // 7. Astra PRRT_kwDOWXqvDs7JPmvh: fill 16 socket pairs with 64 KiB each, verify an empty pair
     //    returns WouldBlock AND is NOT WRITABLE, then reading 1 byte from another pair puts the
     //    empty pair's writer in take_dirty(), restores WRITABLE, and lets its retry succeed.
     {
@@ -3064,12 +3088,12 @@ fn lx31b_round6_astra_and_fable_regressions() {
             trunc: false,
         };
         let mut full_pairs = Vec::new();
-        for _ in 0..32 {
-            let (a, b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+        for _ in 0..LOCAL_TOTAL_MEM_CAP / LOCAL_BUF_CAP {
+            let (a, b) = local_pair(&mut ls, SOCK_STREAM);
             assert_eq!(ls.sendto(a, &chunk, sf, None), Ok(chunk.len()));
             full_pairs.push((a, b));
         }
-        let (empty_w, empty_r) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+        let (empty_w, empty_r) = local_pair(&mut ls, SOCK_STREAM);
         let _ = ls.take_dirty();
         assert_eq!(
             ls.sendto(empty_w, b"z", sf, None),
@@ -3082,7 +3106,10 @@ fn lx31b_round6_astra_and_fable_regressions() {
             "empty pair writer must NOT report WRITABLE when global budget is full"
         );
         let mut one = [0u8; 1];
-        assert_eq!(ls.recvfrom(full_pairs[0].1, &mut one, rf), Ok((1, None)));
+        assert_eq!(
+            ls.recvfrom(full_pairs[0].1, &mut one, rf).map(|got| got.0),
+            Ok(1)
+        );
         // Reading 1 byte leaves the 4096-byte chunk allocated (heap_capacity still charged),
         // so global budget is still full until the chunk is completely drained.
         assert!(!ls
@@ -3091,8 +3118,9 @@ fn lx31b_round6_astra_and_fable_regressions() {
             .contains(SocketReadiness::WRITABLE));
         let mut rest_of_chunk = vec![0u8; 4095];
         assert_eq!(
-            ls.recvfrom(full_pairs[0].1, &mut rest_of_chunk, rf),
-            Ok((4095, None))
+            ls.recvfrom(full_pairs[0].1, &mut rest_of_chunk, rf)
+                .map(|got| got.0),
+            Ok(4095)
         );
         let dirty = ls.take_dirty();
         assert!(
@@ -3104,7 +3132,7 @@ fn lx31b_round6_astra_and_fable_regressions() {
             .unwrap()
             .contains(SocketReadiness::WRITABLE));
         assert_eq!(ls.sendto(empty_w, b"z", sf, None), Ok(1));
-        assert_eq!(ls.recvfrom(empty_r, &mut one, rf), Ok((1, None)));
+        assert_eq!(ls.recvfrom(empty_r, &mut one, rf).map(|got| got.0), Ok(1));
         assert_eq!(one[0], b'z');
     }
 
@@ -3248,7 +3276,7 @@ fn lx31b_round6_astra_and_fable_regressions() {
         }
     }
 
-    // 9. Fable #1038 P1-1: fill & drain 64 open AF_UNIX stream pairs and verify capacity() == 0 when empty.
+    // 9. Fable #1038 P1-1: fill & drain 64 open stream pairs and verify capacity() == 0 when empty.
     {
         let mut ls = LocalSocketState::new();
         let chunk = vec![0x5Au8; 64 * 1024];
@@ -3264,9 +3292,12 @@ fn lx31b_round6_astra_and_fable_regressions() {
         };
         let mut pairs = Vec::new();
         for _ in 0..64 {
-            let (a, b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+            let (a, b) = local_pair(&mut ls, SOCK_STREAM);
             assert_eq!(ls.sendto(a, &chunk, sf, None), Ok(chunk.len()));
-            assert_eq!(ls.recvfrom(b, &mut drain_buf, rf), Ok((chunk.len(), None)));
+            assert_eq!(
+                ls.recvfrom(b, &mut drain_buf, rf).map(|got| got.0),
+                Ok(chunk.len())
+            );
             assert_eq!(
                 ls.stream_rx_capacity(b),
                 0,
@@ -3341,7 +3372,7 @@ fn lx31b_round6_astra_and_fable_regressions() {
     }
 
     // 12. Astra PRRT_kwDOWXqvDs7JP1-0: fill streams to LOCAL_TOTAL_MEM_CAP - 32, attempt 1-byte
-    //     AF_UNIX datagram (needs 65 bytes), verify WouldBlock & !WRITABLE, drain 64 bytes from a
+    //     datagram (needs 65 bytes), verify WouldBlock & !WRITABLE, drain 64 bytes from a
     //     stream, verify sender is woken via take_dirty() and retry succeeds.
     {
         let mut ls = LocalSocketState::new();
@@ -3356,17 +3387,17 @@ fn lx31b_round6_astra_and_fable_regressions() {
         };
         let full_chunk = vec![0x33u8; 64 * 1024];
         let mut streams = Vec::new();
-        for _ in 0..31 {
-            let (a, b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+        for _ in 1..LOCAL_TOTAL_MEM_CAP / LOCAL_BUF_CAP {
+            let (a, b) = local_pair(&mut ls, SOCK_STREAM);
             assert_eq!(ls.sendto(a, &full_chunk, sf, None), Ok(full_chunk.len()));
             streams.push((a, b));
         }
-        let (last_a, last_b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+        let (last_a, last_b) = local_pair(&mut ls, SOCK_STREAM);
         let tail = vec![0x44u8; 64 * 1024 - 32];
         assert_eq!(ls.sendto(last_a, &tail, sf, None), Ok(tail.len()));
         streams.push((last_a, last_b));
 
-        let (dg_tx, dg_rx) = ls.create_unix_pair(SOCK_DGRAM).unwrap();
+        let (dg_tx, dg_rx) = local_pair(&mut ls, SOCK_DGRAM);
         let _ = ls.take_dirty();
         assert_eq!(
             ls.sendto(dg_tx, b"a", sf, None),
@@ -3376,10 +3407,13 @@ fn lx31b_round6_astra_and_fable_regressions() {
             !ls.poll_readiness(dg_tx)
                 .unwrap()
                 .contains(SocketReadiness::WRITABLE),
-            "AF_UNIX dgram sender must clear WRITABLE when its 65-byte charge exceeds remaining 32 bytes"
+            "dgram sender must clear WRITABLE when its 65-byte charge exceeds remaining 32 bytes"
         );
         let mut drain64 = [0u8; 64];
-        assert_eq!(ls.recvfrom(streams[0].1, &mut drain64, rf), Ok((64, None)));
+        assert_eq!(
+            ls.recvfrom(streams[0].1, &mut drain64, rf).map(|got| got.0),
+            Ok(64)
+        );
         // 64 bytes leaves the 4096-byte chunk allocated (heap_capacity still charged).
         assert!(!ls
             .poll_readiness(dg_tx)
@@ -3387,13 +3421,14 @@ fn lx31b_round6_astra_and_fable_regressions() {
             .contains(SocketReadiness::WRITABLE));
         let mut drain_rest = vec![0u8; 4096 - 64];
         assert_eq!(
-            ls.recvfrom(streams[0].1, &mut drain_rest, rf),
-            Ok((4096 - 64, None))
+            ls.recvfrom(streams[0].1, &mut drain_rest, rf)
+                .map(|got| got.0),
+            Ok(4096 - 64)
         );
         let dirty = ls.take_dirty();
         assert!(
             dirty.contains(&dg_tx),
-            "AF_UNIX dgram waiter must wake via take_dirty() after stream drains a full 4 KiB chunk"
+            "dgram waiter must wake via take_dirty() after stream drains a full 4 KiB chunk"
         );
         assert!(ls
             .poll_readiness(dg_tx)
@@ -3401,7 +3436,7 @@ fn lx31b_round6_astra_and_fable_regressions() {
             .contains(SocketReadiness::WRITABLE));
         assert_eq!(ls.sendto(dg_tx, b"a", sf, None), Ok(1));
         let mut out = [0u8; 4];
-        assert_eq!(ls.recvfrom(dg_rx, &mut out, rf), Ok((1, None)));
+        assert_eq!(ls.recvfrom(dg_rx, &mut out, rf).map(|got| got.0), Ok(1));
         assert_eq!(out[0], b'a');
     }
 
@@ -3580,13 +3615,13 @@ fn lx31b_round6_astra_and_fable_regressions() {
         };
         let full_chunk = vec![0x33u8; 64 * 1024];
         let mut streams = Vec::new();
-        for _ in 0..31 {
-            let (a, b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+        for _ in 1..LOCAL_TOTAL_MEM_CAP / LOCAL_BUF_CAP {
+            let (a, b) = local_pair(&mut ls, SOCK_STREAM);
             assert_eq!(ls.sendto(a, &full_chunk, sf, None), Ok(full_chunk.len()));
             streams.push((a, b));
         }
-        let (last_a, last_b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
-        let (pad_tx, pad_rx) = ls.create_unix_pair(SOCK_DGRAM).unwrap();
+        let (last_a, last_b) = local_pair(&mut ls, SOCK_STREAM);
+        let (pad_tx, pad_rx) = local_pair(&mut ls, SOCK_DGRAM);
         let tail = vec![0x44u8; 64 * 1024 - 1248]; // 1248 B free
         assert_eq!(ls.sendto(last_a, &tail, sf, None), Ok(tail.len()));
         streams.push((last_a, last_b));
@@ -3596,7 +3631,7 @@ fn lx31b_round6_astra_and_fable_regressions() {
         let pad_big = vec![0x77u8; 1024];
         assert_eq!(ls.sendto(pad_tx, &pad_big, sf, None), Ok(1024));
 
-        let (dg_tx, dg_rx) = ls.create_unix_pair(SOCK_DGRAM).unwrap();
+        let (dg_tx, dg_rx) = local_pair(&mut ls, SOCK_DGRAM);
         let _ = ls.take_dirty();
         // Writer A needs 65 B; writer B needs 1088 B on the same socket.
         assert_eq!(
@@ -3614,7 +3649,10 @@ fn lx31b_round6_astra_and_fable_regressions() {
             .contains(SocketReadiness::WRITABLE));
         // Drain one 0-byte dgram (frees 64 B -> 96 B free: enough for writer A's 65 B, NOT B's 1088 B).
         let mut drain_buf = [0u8; 1024];
-        assert_eq!(ls.recvfrom(pad_rx, &mut drain_buf, rf), Ok((0, None)));
+        assert_eq!(
+            ls.recvfrom(pad_rx, &mut drain_buf, rf).map(|got| got.0),
+            Ok(0)
+        );
         let dirty = ls.take_dirty();
         assert!(
             dirty.contains(&dg_tx),
@@ -3626,21 +3664,27 @@ fn lx31b_round6_astra_and_fable_regressions() {
             .contains(SocketReadiness::WRITABLE));
         assert_eq!(ls.sendto(dg_tx, b"a", sf, None), Ok(1));
         let mut out = [0u8; 4];
-        assert_eq!(ls.recvfrom(dg_rx, &mut out, rf), Ok((1, None)));
+        assert_eq!(ls.recvfrom(dg_rx, &mut out, rf).map(|got| got.0), Ok(1));
         // Tighten (PRRT_kwDOWXqvDs7JQgJO): start with 160 B free, block a 1024 B send (1088 B
         // charge), succeed a 1 B send (65 B charge -> 95 B free, >= LOCAL_DGRAM_OVERHEAD so
         // crossed_dgram_min does not fire), drain 1088 B, and assert only the waiter wakes (not an
-        // unrelated fresh AF_UNIX dgram pair).
-        let (dg2_tx, _dg2_rx) = ls.create_unix_pair(SOCK_DGRAM).unwrap();
-        let (unrelated_tx, _unrelated_rx) = ls.create_unix_pair(SOCK_DGRAM).unwrap();
-        assert_eq!(ls.recvfrom(pad_rx, &mut drain_buf, rf), Ok((0, None))); // 160 B free
+        // unrelated fresh dgram pair).
+        let (dg2_tx, _dg2_rx) = local_pair(&mut ls, SOCK_DGRAM);
+        let (unrelated_tx, _unrelated_rx) = local_pair(&mut ls, SOCK_DGRAM);
+        assert_eq!(
+            ls.recvfrom(pad_rx, &mut drain_buf, rf).map(|got| got.0),
+            Ok(0)
+        ); // 160 B free
         assert_eq!(
             ls.sendto(dg2_tx, &big, sf, None),
             Err(SocketError::WouldBlock)
         );
         assert_eq!(ls.sendto(dg2_tx, b"x", sf, None), Ok(1)); // 95 B free
         let _ = ls.take_dirty();
-        assert_eq!(ls.recvfrom(pad_rx, &mut drain_buf, rf), Ok((1024, None)));
+        assert_eq!(
+            ls.recvfrom(pad_rx, &mut drain_buf, rf).map(|got| got.0),
+            Ok(1024)
+        );
         let dirty2 = ls.take_dirty();
         assert!(
             dirty2.contains(&dg2_tx),
@@ -3667,18 +3711,18 @@ fn lx31b_round6_astra_and_fable_regressions() {
         };
         let full_chunk = vec![0x66u8; 64 * 1024];
         let mut streams = Vec::new();
-        for _ in 0..31 {
-            let (a, b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+        for _ in 1..LOCAL_TOTAL_MEM_CAP / LOCAL_BUF_CAP {
+            let (a, b) = local_pair(&mut ls, SOCK_STREAM);
             assert_eq!(ls.sendto(a, &full_chunk, sf, None), Ok(full_chunk.len()));
             streams.push((a, b));
         }
-        let (last_a, last_b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+        let (last_a, last_b) = local_pair(&mut ls, SOCK_STREAM);
         let tail = vec![0x77u8; 64 * 1024 - 32]; // 32 B free (< LOCAL_DGRAM_OVERHEAD = 64)
         assert_eq!(ls.sendto(last_a, &tail, sf, None), Ok(tail.len()));
         streams.push((last_a, last_b));
 
-        // Fresh AF_UNIX dgram socket with ZERO prior sends.
-        let (dg_tx, _dg_rx) = ls.create_unix_pair(SOCK_DGRAM).unwrap();
+        // Fresh dgram socket with ZERO prior sends.
+        let (dg_tx, _dg_rx) = local_pair(&mut ls, SOCK_DGRAM);
         let _ = ls.take_dirty();
         assert!(
             !ls.poll_readiness(dg_tx)
@@ -3687,15 +3731,19 @@ fn lx31b_round6_astra_and_fable_regressions() {
             "fresh dgram socket must not be WRITABLE with only 32 B free"
         );
         let mut drain64 = [0u8; 64];
-        assert_eq!(ls.recvfrom(streams[0].1, &mut drain64, rf), Ok((64, None)));
+        assert_eq!(
+            ls.recvfrom(streams[0].1, &mut drain64, rf).map(|got| got.0),
+            Ok(64)
+        );
         assert!(!ls
             .poll_readiness(dg_tx)
             .unwrap()
             .contains(SocketReadiness::WRITABLE));
         let mut drain_rest = vec![0u8; 4096 - 64];
         assert_eq!(
-            ls.recvfrom(streams[0].1, &mut drain_rest, rf),
-            Ok((4096 - 64, None))
+            ls.recvfrom(streams[0].1, &mut drain_rest, rf)
+                .map(|got| got.0),
+            Ok(4096 - 64)
         );
         let dirty = ls.take_dirty();
         assert!(
@@ -3891,167 +3939,8 @@ fn lx31b_round6_astra_and_fable_regressions() {
         }
     }
 
-    // 17. Astra PRRT_kwDOWXqvDs7JQQCr: full AF_UNIX dgram pair -> block 2nd sender -> close receiver
-    //     with hook + poll_and_wake -> blocked sender wakes and retry observes ECONNRESET.
-    {
-        use linux_abi::local_socket::NoNicSocketOps;
-        use linux_abi::task::{Task, TaskId};
-        use linux_abi::wait_queue::NoopReadinessHook;
-        use linux_abi::Scheduler;
-        let mut frame = MockFrame::new(MockConfig::default());
-        let mut sched = Scheduler::new(10_000_000);
-        let tid = TaskId::new(1).unwrap();
-        let t = Task::new(tid, tid, 1, Default::default()).unwrap();
-        sched.spawn(t).unwrap();
-        let _ = sched.pick_next(&mut frame);
-
-        let mut fds = FDTable::new(16);
-        let mut tbl = SocketTable::new(BoxedSocketStack::new(NoNicSocketOps));
-        let (tx, rx) = tbl
-            .sys_socketpair(&mut fds, AF_UNIX, SOCK_DGRAM, 0)
-            .unwrap();
-        let full = vec![0x5Au8; 64 * 1024];
-        assert!(matches!(
-            tbl.sys_sendto_for_task(&fds, tx, &full, 0, None, Some(&mut sched))
-                .unwrap(),
-            SocketOpOutcome::Ready(65536)
-        ));
-        assert!(matches!(
-            tbl.sys_sendto_for_task(&fds, tx, b"z", 0, None, Some(&mut sched))
-                .unwrap(),
-            SocketOpOutcome::Blocked
-        ));
-        let mut hook = NoopReadinessHook;
-        tbl.close_fd_with_hook(&mut fds, rx, Some(&mut sched), &mut hook)
-            .unwrap();
-        let _ = tbl.poll_and_wake(1_000, &mut sched, &mut hook);
-        assert_eq!(
-            sched.pick_next(&mut frame),
-            Some(tid),
-            "blocked AF_UNIX dgram sender must wake on peer close"
-        );
-        assert_eq!(
-            tbl.sys_sendto_for_task(&fds, tx, b"z", 0, None, None),
-            Err(Errno::ECONNRESET)
-        );
-    }
-
-    // 18. Astra PRRT_kwDOWXqvDs7JQQCv: peer SHUT_RD / SHUT_RDWR wakes blocked AF_UNIX stream & dgram
-    //     writers (-> EPIPE) and rejects fresh sends on empty pairs (-> EPIPE, receiver reads EOF).
-    for (sock_type, shut_how) in [
-        (SOCK_STREAM, 0 /* SHUT_RD */),
-        (SOCK_STREAM, 2 /* SHUT_RDWR */),
-        (SOCK_DGRAM, 0 /* SHUT_RD */),
-        (SOCK_DGRAM, 2 /* SHUT_RDWR */),
-    ] {
-        use linux_abi::local_socket::NoNicSocketOps;
-        use linux_abi::task::{Task, TaskId};
-        use linux_abi::wait_queue::NoopReadinessHook;
-        use linux_abi::Scheduler;
-        let mut frame = MockFrame::new(MockConfig::default());
-        let mut sched = Scheduler::new(10_000_000);
-        let tid = TaskId::new(1).unwrap();
-        let t = Task::new(tid, tid, 1, Default::default()).unwrap();
-        sched.spawn(t).unwrap();
-        let _ = sched.pick_next(&mut frame);
-
-        let mut fds = FDTable::new(16);
-        let mut tbl = SocketTable::new(BoxedSocketStack::new(NoNicSocketOps));
-        let (tx, rx) = tbl.sys_socketpair(&mut fds, AF_UNIX, sock_type, 0).unwrap();
-        let full = vec![0x6Bu8; 64 * 1024];
-        assert!(matches!(
-            tbl.sys_sendto_for_task(&fds, tx, &full, 0, None, Some(&mut sched))
-                .unwrap(),
-            SocketOpOutcome::Ready(65536)
-        ));
-        assert!(matches!(
-            tbl.sys_sendto_for_task(&fds, tx, b"z", 0, None, Some(&mut sched))
-                .unwrap(),
-            SocketOpOutcome::Blocked
-        ));
-        let mut hook = NoopReadinessHook;
-        tbl.sys_shutdown_with_hook(&fds, rx, shut_how, Some(&mut sched), &mut hook)
-            .unwrap();
-        let _ = tbl.poll_and_wake(2_000, &mut sched, &mut hook);
-        assert_eq!(
-            sched.pick_next(&mut frame),
-            Some(tid),
-            "blocked AF_UNIX writer ({sock_type}) must wake on peer {shut_how:?}"
-        );
-        assert_eq!(
-            tbl.sys_sendto_for_task(&fds, tx, b"z", 0, None, None),
-            Err(Errno::EPIPE)
-        );
-
-        // Fresh empty pair: SHUT_RD immediately makes send return EPIPE and receiver read EOF.
-        let (tx2, rx2) = tbl.sys_socketpair(&mut fds, AF_UNIX, sock_type, 0).unwrap();
-        tbl.sys_shutdown_with_hook(&fds, rx2, shut_how, None, &mut hook)
-            .unwrap();
-        assert_eq!(
-            tbl.sys_sendto_for_task(&fds, tx2, b"nope", 0, None, None),
-            Err(Errno::EPIPE)
-        );
-        let mut eof_buf = [0u8; 8];
-        assert!(matches!(
-            tbl.sys_recvfrom_for_task(&fds, rx2, &mut eof_buf, 0, None)
-                .unwrap(),
-            SocketOpOutcome::Ready((0, None))
-        ));
-    }
-
-    // 19. Astra PRRT_kwDOWXqvDs7JQgJL: EPOLLIN-only watchers stay idle on peer SHUT_RD (both
-    //     AF_UNIX SOCK_STREAM and SOCK_DGRAM), still receive data from B -> A, and stay idle on
-    //     empty AF_UNIX dgram pair after close(B).
-    for sock_type in [SOCK_STREAM, SOCK_DGRAM] {
-        use linux_abi::local_socket::NoNicSocketOps;
-        use linux_abi::wait_queue::NoopReadinessHook;
-        let mut fds = FDTable::new(16);
-        let mut tbl = SocketTable::new(BoxedSocketStack::new(NoNicSocketOps));
-        let (a, b) = tbl.sys_socketpair(&mut fds, AF_UNIX, sock_type, 0).unwrap();
-        let mut hook = NoopReadinessHook;
-        tbl.sys_shutdown_with_hook(&fds, b, 0 /* SHUT_RD */, None, &mut hook)
-            .unwrap();
-        for _ in 0..2 {
-            let ev = tbl.readiness_for_fd(&fds, a).unwrap();
-            assert!(
-                !ev.contains(PollEvents::READABLE)
-                    && !ev.contains(PollEvents::ERR)
-                    && !ev.contains(PollEvents::HUP),
-                "EPOLLIN-only watcher ({sock_type}) must not wake on peer SHUT_RD, got {ev:?}"
-            );
-        }
-        assert!(matches!(
-            tbl.sys_sendto_for_task(&fds, b, b"k", 0, None, None)
-                .unwrap(),
-            SocketOpOutcome::Ready(1)
-        ));
-        assert!(tbl
-            .readiness_for_fd(&fds, a)
-            .unwrap()
-            .contains(PollEvents::READABLE));
-        let mut ch = [0u8; 4];
-        match tbl
-            .sys_recvfrom_for_task(&fds, a, &mut ch, 0, None)
-            .unwrap()
-        {
-            SocketOpOutcome::Ready((1, None)) => assert_eq!(ch[0], b'k'),
-            other => panic!("expected 1 byte from B->A, got {other:?}"),
-        }
-        if sock_type == SOCK_DGRAM {
-            tbl.close_fd_with_hook(&mut fds, b, None, &mut hook)
-                .unwrap();
-            let ev = tbl.readiness_for_fd(&fds, a).unwrap();
-            assert!(
-                !ev.contains(PollEvents::READABLE)
-                    && !ev.contains(PollEvents::ERR)
-                    && !ev.contains(PollEvents::HUP),
-                "empty AF_UNIX dgram EPOLLIN-only watcher must stay idle after close(B), got {ev:?}"
-            );
-        }
-    }
-
     // 20. Fable #1048 P1-2: chunked StreamBuf never doubles 64 KiB -> 128 KiB on 65535 + 1 writes;
-    //     total heap capacity across 32+ pairs stays <= LOCAL_TOTAL_MEM_CAP and drops to 0 on drain.
+    //     total heap capacity across all pairs stays <= LOCAL_TOTAL_MEM_CAP and drops to 0 on drain.
     {
         let mut ls = LocalSocketState::new();
         let sf = SendFlags {
@@ -4066,8 +3955,8 @@ fn lx31b_round6_astra_and_fable_regressions() {
         let big = vec![0xABu8; 65535];
         let mut pairs = Vec::new();
         let mut total_cap = 0usize;
-        for _ in 0..32 {
-            let (a, b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+        for _ in 0..LOCAL_TOTAL_MEM_CAP / LOCAL_BUF_CAP {
+            let (a, b) = local_pair(&mut ls, SOCK_STREAM);
             assert_eq!(ls.sendto(a, &big, sf, None), Ok(65535));
             assert_eq!(ls.sendto(a, b"!", sf, None), Ok(1));
             total_cap += ls.stream_rx_capacity(b);
@@ -4079,7 +3968,7 @@ fn lx31b_round6_astra_and_fable_regressions() {
         );
         let mut drain = vec![0u8; 65536];
         for (a, b) in pairs {
-            assert_eq!(ls.recvfrom(b, &mut drain, rf), Ok((65536, None)));
+            assert_eq!(ls.recvfrom(b, &mut drain, rf).map(|got| got.0), Ok(65536));
             assert_eq!(drain[65535], b'!');
             assert_eq!(ls.stream_rx_capacity(b), 0);
             let _ = ls.close(a);
@@ -4103,8 +3992,8 @@ fn lx31b_round6_astra_and_fable_regressions() {
         let chunk = vec![0xCDu8; 64 * 1024];
         // Fill streams almost to cap, then queue a datagram on u_rx and promote u_rx.
         let mut streams = Vec::new();
-        for _ in 0..31 {
-            let (a, b) = ls.create_unix_pair(SOCK_STREAM).unwrap();
+        for _ in 1..LOCAL_TOTAL_MEM_CAP / LOCAL_BUF_CAP {
+            let (a, b) = local_pair(&mut ls, SOCK_STREAM);
             assert_eq!(ls.sendto(a, &chunk, sf, None), Ok(chunk.len()));
             streams.push((a, b));
         }
@@ -4118,7 +4007,7 @@ fn lx31b_round6_astra_and_fable_regressions() {
             ),
             Ok(4096)
         );
-        let (waiter_a, _waiter_b) = ls.create_unix_pair(SOCK_DGRAM).unwrap();
+        let (waiter_a, _waiter_b) = local_pair(&mut ls, SOCK_DGRAM);
         let full_dgram = vec![0x11u8; 64 * 1024 - 1024];
         assert_eq!(
             ls.sendto(waiter_a, &full_dgram, sf, None),
@@ -4137,7 +4026,7 @@ fn lx31b_round6_astra_and_fable_regressions() {
     }
 
     // 22. Astra PRRT_kwDOWXqvDs7JQ8Nv: loopback TCP peer SHUT_RD keeps normal enqueue, delivery,
-    //     capacity accounting, backpressure, and wakeups (AF_UNIX keeps EPIPE per check #18).
+    //     capacity accounting, backpressure, and wakeups.
     {
         let mut ls = LocalSocketState::new();
         let srv = ls.create_inet(SOCK_STREAM).unwrap();
@@ -4160,7 +4049,7 @@ fn lx31b_round6_astra_and_fable_regressions() {
         };
         let mut buf = [0u8; 16];
         // Empty read right after SHUT_RD returns EOF (0).
-        assert_eq!(ls.recvfrom(acc, &mut buf, rf), Ok((0, None)));
+        assert_eq!(ls.recvfrom(acc, &mut buf, rf).map(|got| got.0), Ok(0));
         // Subsequent send enqueues normally and recv delivers all 9 bytes.
         assert_eq!(ls.sendto(cli, b"delivered", sf, None), Ok(9));
         let (n, _) = ls.recvfrom(acc, &mut buf, rf).unwrap();
