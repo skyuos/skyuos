@@ -168,7 +168,7 @@ use crate::unix_socket::AF_UNIX;
 use crate::user_copy::{
     copy_cstr_from_user, copy_from_user_chunked, copy_to_user_chunked, validate_user_range,
 };
-use crate::vm_mappings::{MmapFlags, VmMapSet};
+use crate::vm_mappings::{MmapFlags, Program, VmMapSet};
 use crate::wait_queue::{
     IoResult, PollEvents, WaitQueueId, WatcherId, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT,
 };
@@ -901,11 +901,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             if !path.starts_with(b"/") {
                 return Err(Errno::EINVAL);
             }
-            let (entry, exe_path) = (fs.lookup_real_path(root_handle, b"/", path))?;
+            let (entry, place) = fs.lookup_place_at(root_handle, path, true)?;
             let head = read_script_head(&mut fs, entry.handle)?;
-            Ok(((entry.handle, exe_path), head))
+            Ok(((entry.handle, place), head))
         });
-        let (init_handle, init_exe_path) = init_file.map_err(AgentKernelError::InitLoad)?;
+        let (init_handle, init_place) = init_file.map_err(AgentKernelError::InitLoad)?;
 
         let mut frame_alloc =
             FrameAllocator::from_vm_space(frame.user_space()).map_err(AgentKernelError::Frame)?;
@@ -964,7 +964,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
         let mut procs = ProcessTable::new();
         let init_asid: u16 = 1;
-        let (init_vmas, image) = load_elf_image(
+        let (mut init_vmas, image) = load_elf_image(
             frame.user_space_mut(),
             &mut frame_alloc,
             &mut file_cache,
@@ -974,6 +974,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             &exec_params,
         )
         .map_err(AgentKernelError::InitLoad)?;
+        init_vmas.set_program(Program {
+            file: init_handle,
+            place: init_place,
+        });
 
         let mut fds = FDTable::new(DEFAULT_MAX_FDS);
         init_stdio_fds(&mut fds).map_err(AgentKernelError::InitLoad)?;
@@ -1003,7 +1007,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let mut task_runtime = BTreeMap::new();
         let mut init_rt = TaskRuntimeState::new(b"init", init_fs_info);
         init_rt.xsave_ctx_id = 1;
-        init_rt.exe_path = Some(init_exe_path);
         task_runtime.insert(init_tid, init_rt);
         // `handle_syscall` takes care of them.
         fs.report_exits(true);
@@ -4913,7 +4916,7 @@ fn guard_pseudo_mut_path<S: FsOps>(
     match classify_at_path(
         fs, fds, pseudo, dirfd, cwd, cwd_path, pseudo_cwd, raw, false,
     )? {
-        ResolvedPathKind::Descriptor(_) => Err(pseudo_err),
+        ResolvedPathKind::Descriptor(_) | ResolvedPathKind::Program(_) => Err(pseudo_err),
         ResolvedPathKind::Pseudo(node, _) => {
             if allow_mkdir_missing_dev
                 && node == PseudoNode::DevDir
@@ -8784,9 +8787,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             &raw,
                             false,
                         )? {
-                            ResolvedPathKind::Pseudo(_, _) | ResolvedPathKind::Descriptor(_) => {
-                                Err(Errno::EROFS)
-                            }
+                            ResolvedPathKind::Pseudo(_, _)
+                            | ResolvedPathKind::Descriptor(_)
+                            | ResolvedPathKind::Program(_) => Err(Errno::EROFS),
                             ResolvedPathKind::MissingInPseudo => Err(Errno::ENOENT),
                             ResolvedPathKind::SnapFs(norm) => {
                                 // Reject trailing `.` or `..` leaf components before normalization.
@@ -10194,7 +10197,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     self.copy_cstr_faulting(frame, as_id, asid, args.args[0], MAX_EXEC_PATH_LEN)?;
                 let mut argv = self.copy_str_vec(frame, as_id, asid, args.args[1], MAX_ARGS)?;
                 let envp = self.copy_str_vec(frame, as_id, asid, args.args[2], MAX_ARGS)?;
-                let (file, exe_path) = self.find_program(&caller, &raw_path, &mut argv)?;
+                let program = self.find_program(&caller, &raw_path, &mut argv)?;
                 let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
                 let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
                 let mut random16 = [0u8; 16];
@@ -10239,11 +10242,14 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             &mut old_vmas,
                             fds,
                             exec_asid,
-                            file,
+                            program.file,
                             &params,
                         );
                         (inner, cloexec_files)
                     };
+                    if inner.is_ok() {
+                        old_vmas.set_program(program);
+                    }
                     if let Some((_, vmas, _)) = self.procs.addr_space_mut(exec_as_id) {
                         *vmas = old_vmas;
                     }
@@ -10341,7 +10347,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let wake_parent = if let Some(rt) = self.task_runtime.get_mut(&tid) {
                     rt.alt_stack = disabled_sigstack();
                     rt.pending_sigmask_restore = None;
-                    rt.exe_path = Some(exe_path);
                     // A script gives the process its own name, not that of the interpreter.
                     let name = raw_path.rsplit(|&byte| byte == b'/').next();
                     rt.set_comm(name.unwrap_or(&raw_path));
@@ -22969,6 +22974,90 @@ mod tests {
         k.kernel.fs.sync(2000).unwrap();
         let k = Stepped::boot_with(disk, b"/init\0");
         assert_eq!(k.first_argv, ["/bin/sh", "-e", "/init"]);
+    }
+
+    /// Checks where `/proc/self/exe` leads: to `file`, which has the contents `want`, and by the
+    /// path `path`.
+    fn check_program(k: &mut Stepped, path: &str, file: ObjHandle, want: &[u8]) {
+        let exe = k.path(0, "/proc/self/exe");
+        let out = TEST_SCRATCH_VA + 1024;
+        let len = k.call(SYS_READLINK, &[exe, out, 256]).unwrap();
+        assert_eq!(k.load(out, len as usize).unwrap(), path.as_bytes());
+        assert_eq!(k.call(SYS_STAT, &[exe, out]), Ok(0));
+        assert_eq!(k.load(out + 8, 8).unwrap(), file.id.0.to_le_bytes());
+        let fd = k.call(SYS_OPEN, &[exe, 0]).unwrap();
+        let mut got = Vec::new();
+        while let len @ 1.. = k.call(SYS_READ, &[fd, out, 1024]).unwrap() {
+            got.extend(k.load(out, len as usize).unwrap());
+        }
+        assert!(got == want, "{path}");
+        assert_eq!(k.call(SYS_CLOSE, &[fd]), Ok(0));
+    }
+
+    #[test]
+    fn proc_self_exe_stays_the_file_that_was_started() {
+        let elf = |text| make_static_elf64(b"\x0f\x05\xc3", text, 0);
+        let (init, old, new) = (elf(b"x"), elf(b"old"), elf(b"new"));
+        let mut k = Stepped::boot(&[("/bin/app", &old), ("/bin/next", &new)]);
+        let find = |k: &mut Stepped, path: &str| {
+            let found = k.kernel.fs.lookup_path(path.as_bytes());
+            found.unwrap().handle
+        };
+        let rename = |k: &mut Stepped, from: &str, to: &str| {
+            let args = [k.path(0, from), k.path(1, to)];
+            assert_eq!(k.call(SYS_RENAME, &args), Ok(0));
+        };
+        let exec = |k: &mut Stepped, path: &str| {
+            let path = k.path(0, path);
+            assert_eq!(k.call(SYS_EXECVE, &[path, 0, 0]), Ok(0));
+            let map = [TEST_SCRATCH_VA, PAGE_SIZE, 3, MAP_PRIVATE_ANON_FIXED, 0];
+            assert_eq!(k.call(SYS_MMAP, &map), Ok(TEST_SCRATCH_VA));
+        };
+
+        let init_file = find(&mut k, "/bin/init");
+        check_program(&mut k, "/bin/init", init_file, &init);
+        rename(&mut k, "/bin/init", "/bin/first");
+        check_program(&mut k, "/bin/first", init_file, &init);
+
+        // Another program gets the name.
+        exec(&mut k, "/bin/app");
+        let old_file = find(&mut k, "/bin/app");
+        rename(&mut k, "/bin/app", "/bin/app.old");
+        rename(&mut k, "/bin/next", "/bin/app");
+        check_program(&mut k, "/bin/app.old", old_file, &old);
+        let missing = k.path(0, "/bin/next");
+        let failed = k.call(SYS_EXECVE, &[missing, 0, 0]);
+        assert_eq!(failed, Err(Errno::ENOENT as i64));
+        check_program(&mut k, "/bin/app.old", old_file, &old);
+
+        // A child runs the same program. It stays when it has no name and isn't mapped any more.
+        let mut child = k.fork();
+        let path = k.path(0, "/bin/app.old");
+        assert_eq!(k.call(SYS_UNLINK, &[path]), Ok(0));
+        let gone = "/bin/app.old (deleted)";
+        check_program(&mut k, gone, old_file, &old);
+        k.switch(&mut child);
+        let space = k.kernel.procs.process(k.task.tid).unwrap().addr_space;
+        let (_, vmas, _) = k.kernel.procs.addr_space(space).unwrap();
+        let of_file = vmas.iter().filter(|vma| vma.file_backing.is_some());
+        let ranges: Vec<_> = of_file.map(|vma| (vma.start, vma.end)).collect();
+        for (start, end) in ranges {
+            assert_eq!(k.call(SYS_MUNMAP, &[start, end - start]), Ok(0));
+        }
+        k.switch(&mut child);
+
+        // The program can start itself again, until no process runs it.
+        exec(&mut k, "/proc/self/exe");
+        check_program(&mut k, gone, old_file, &old);
+        exec(&mut k, "/bin/app");
+        let new_file = find(&mut k, "/bin/app");
+        check_program(&mut k, "/bin/app", new_file, &new);
+        k.switch(&mut child);
+        check_program(&mut k, gone, old_file, &old);
+        assert!(k.kernel.fs.has_unlinked());
+        exec(&mut k, "/bin/first");
+        check_program(&mut k, "/bin/first", init_file, &init);
+        assert!(!k.kernel.fs.has_unlinked());
     }
 
     #[test]
