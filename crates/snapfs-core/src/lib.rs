@@ -80,9 +80,9 @@ pub use dnode::{
     Dnode, DnodeError, DNODES_PER_BLOCK, DNODE_LEN, LOGICAL_DNODE_PROJECTION_LEN, MAX_NLEVELS,
 };
 pub use fs::{
-    CreateAttrs, FileAttr, FsError, FsOps, SetAttr, SnapFs, DEFAULT_ROOT_MODE, MAX_FILE_SIZE,
-    MAX_PATH_LEN, MAX_PENDING_LOG_BYTES, MAX_SYMLINK_DEPTH, MAX_UNCOMMITTED_TXG_BYTES,
-    RECLAIM_STEP_BLOCKS,
+    CreateAttrs, FileAttr, FilePlace, FsError, FsOps, NameChange, SetAttr, SnapFs,
+    DEFAULT_ROOT_MODE, MAX_FILE_SIZE, MAX_PATH_LEN, MAX_PENDING_LOG_BYTES, MAX_SYMLINK_DEPTH,
+    MAX_UNCOMMITTED_TXG_BYTES, RECLAIM_STEP_BLOCKS,
 };
 pub use fsync::{
     coalesce_intent_ops, decode_intent_op, effective_coalesce_max_bytes, encode_intent_op,

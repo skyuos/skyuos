@@ -18,7 +18,7 @@ use core::mem::{offset_of, size_of};
 
 use frame_api::{VerifiedFrame, VmSpaceOps};
 use hv_abi::{MAX_USER_ASIDS, PAGE_SIZE, USER_VA_LIMIT};
-use snapfs_core::ObjHandle;
+use snapfs_core::{FilePlace, ObjHandle};
 
 use crate::console::{mask_exit_status, ConsoleRingWriter};
 use crate::errno::Errno;
@@ -1356,6 +1356,24 @@ impl ProcessTable {
         let mapped = self.addr_spaces.iter().flatten();
         let mapped = mapped.flat_map(|e| e.vmas.iter());
         open.chain(mapped.filter_map(|vma| Some(vma.file_backing.as_ref()?.handle)))
+    }
+
+    /// Returns the [`OpenFileDesc::lock_id`] of every open file that was open for writing when a
+    /// process mapped it. An ID can come more than once.
+    pub fn mapped_writers(&self) -> impl Iterator<Item = u64> + '_ {
+        let mapped = self.addr_spaces.iter().flatten();
+        let mapped = mapped.flat_map(|e| e.vmas.iter());
+        mapped.filter_map(|vma| Some(vma.file_backing.as_ref()?.writer))
+    }
+
+    /// Makes open files that `file` was opened as `from` by know its new name `to`.
+    pub fn follow_rename(&self, file: ObjHandle, from: &FilePlace, to: &FilePlace) {
+        let open = self.fd_tables.iter().flatten();
+        for ofd in open.flat_map(|entry| entry.fds.unique_ofds()) {
+            if matches!(ofd.kind, OfdKind::File(handle) | OfdKind::Dir(handle) if handle == file) {
+                ofd.follow_rename(from, to);
+            }
+        }
     }
 
     /// Returns `(&mut FDTable, refcount)` for `id`.

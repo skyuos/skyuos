@@ -42,7 +42,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt;
+use core::{fmt, mem};
 
 use crate::alloc_tree::AllocError;
 use crate::blkptr::BlkPtr;
@@ -579,10 +579,61 @@ fn split_parent_and_leaf(path: &[u8]) -> Result<SplitPath<'_>, FsError> {
     }
 }
 
+/// A name in a directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilePlace {
+    pub dir: ObjHandle,
+    pub name: Vec<u8>,
+}
+
+impl FilePlace {
+    fn new(dir: ObjHandle, name: &[u8]) -> Self {
+        Self {
+            dir,
+            name: name.to_vec(),
+        }
+    }
+}
+
+/// A change to the names of a file or directory. [`FsOps::take_name_changes`] returns them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NameChange {
+    /// The new file `file` got its first name.
+    Created {
+        place: FilePlace,
+        file: ObjHandle,
+        kind: DirEntryKind,
+    },
+    /// The file `file` got a further name.
+    Linked {
+        place: FilePlace,
+        file: ObjHandle,
+        kind: DirEntryKind,
+    },
+    /// The name was deleted. A directory is gone then, and other files are if they have no other
+    /// name and [`SnapFs::keep_unlinked`] is off.
+    Removed {
+        place: FilePlace,
+        file: ObjHandle,
+        kind: DirEntryKind,
+    },
+    /// The file has the name `to` instead of `from`. The file `replaced` had that name before,
+    /// and lost it as in [`Self::Removed`].
+    Moved {
+        from: FilePlace,
+        to: FilePlace,
+        file: ObjHandle,
+        kind: DirEntryKind,
+        replaced: Option<ObjHandle>,
+    },
+}
+
 /// The end of a path walk.
 struct Walk {
     /// The object the path names. Its name is empty if it is `start`.
     target: DirEntry,
+    /// The directory that has `target`, unless that is `start`.
+    dir: Option<ObjHandle>,
     /// Names of the directories between `start` and `target`.
     parents: Vec<Vec<u8>>,
     start: WalkStart,
@@ -726,6 +777,7 @@ fn walk_path<F: FsOps + ?Sized>(
     }
     Ok(Walk {
         target,
+        dir: stack.last().map(|e| e.handle),
         parents: stack.into_iter().skip(1).map(|e| e.name).collect(),
         start: if start_is_root {
             WalkStart::Root
@@ -778,6 +830,22 @@ pub trait FsOps {
         Ok(walk_path(self, base, path, false)?.target)
     }
 
+    /// Like [`Self::lookup_path_at`], or [`Self::lookup_path_at_nofollow`] if not
+    /// `follow_final`, and also returns the directory that has the name of the result.
+    ///
+    /// That is `None` if the path has no name for the result, such as `.` and `/`. Only a
+    /// directory can be found that way, and [`Self::dir_place`] finds its name.
+    fn lookup_place_at(
+        &mut self,
+        base: ObjHandle,
+        path: &[u8],
+        follow_final: bool,
+    ) -> Result<(DirEntry, Option<FilePlace>), FsError> {
+        let walk = walk_path(self, base, path, follow_final)?;
+        let place = walk.dir.map(|dir| FilePlace::new(dir, &walk.target.name));
+        Ok((walk.target, place))
+    }
+
     /// Like [`Self::lookup_path_at`], and also returns the absolute path of the
     /// result, without `.`, `..` or symbolic links. `base_path` is that path for
     /// `base`.
@@ -815,6 +883,29 @@ pub trait FsOps {
     /// means there. The parent of the root directory is the root itself.
     fn parent_dir(&mut self, dir: ObjHandle) -> Result<ObjHandle, FsError>;
 
+    /// Returns the name of directory `dir` and the directory it is in, or `None` for the root
+    /// directory. Reads the directory it is in up to that name.
+    fn dir_place(&mut self, dir: ObjHandle) -> Result<Option<FilePlace>, FsError> {
+        let parent = self.parent_dir(dir)?;
+        if parent == dir {
+            return Ok(None);
+        }
+        let mut cursor: Option<Vec<u8>> = None;
+        loop {
+            let page = self.readdir(parent, cursor.as_deref(), DIR_PATH_PAGE)?;
+            if let Some(entry) = page.entries.into_iter().find(|e| e.handle == dir) {
+                return Ok(Some(FilePlace {
+                    dir: parent,
+                    name: entry.name,
+                }));
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                return Err(FsError::NotFound);
+            }
+        }
+    }
+
     /// Returns the absolute path of directory `dir`.
     ///
     /// Reads each directory above `dir` up to its name, so this is for the case
@@ -824,28 +915,13 @@ pub trait FsOps {
         let mut names: Vec<Vec<u8>> = Vec::new();
         let mut len = 0;
         let mut child = dir;
-        loop {
-            let parent = self.parent_dir(child)?;
-            if parent == child {
-                break;
-            }
-            let mut cursor: Option<Vec<u8>> = None;
-            let name = loop {
-                let page = self.readdir(parent, cursor.as_deref(), DIR_PATH_PAGE)?;
-                if let Some(entry) = page.entries.into_iter().find(|e| e.handle == child) {
-                    break entry.name;
-                }
-                cursor = page.next_cursor;
-                if cursor.is_none() {
-                    return Err(FsError::NotFound);
-                }
-            };
-            len += 1 + name.len();
+        while let Some(place) = self.dir_place(child)? {
+            len += 1 + place.name.len();
             if len > MAX_PATH_LEN {
                 return Err(FsError::NameTooLong);
             }
-            names.push(name);
-            child = parent;
+            names.push(place.name);
+            child = place.dir;
         }
         if names.is_empty() {
             return Ok(vec![b'/']);
@@ -943,6 +1019,15 @@ pub trait FsOps {
         dst_name: &[u8],
         now_ns: u64,
     ) -> Result<(), FsError>;
+
+    /// Starts or stops collecting changes for [`Self::take_name_changes`].
+    fn collect_name_changes(&mut self, _on: bool) {}
+
+    /// Returns the changes to names since the last time, in order. Someone who collects them has
+    /// to call this often enough that there are never many.
+    fn take_name_changes(&mut self) -> Vec<NameChange> {
+        Vec::new()
+    }
 
     /// Returns up to `max_entries` sorted directory entries strictly after
     /// `cursor` (pass `None` to start from the first entry).
@@ -1139,6 +1224,8 @@ pub struct SnapFs<D: BlockIo> {
     /// Blocks that only the caller of [`FsOps::hold_space`] may use up.
     held_blocks: u64,
     dir_parents: DirParents,
+    /// See [`FsOps::take_name_changes`]. `None` while no one wants them.
+    name_changes: Option<Vec<NameChange>>,
     #[cfg(test)]
     inject_post_dir_fault: Option<(PostDirStep, FsError)>,
 }
@@ -1210,6 +1297,7 @@ impl<D: BlockIo> SnapFs<D> {
             keep_unlinked: false,
             held_blocks: 0,
             dir_parents: DirParents::default(),
+            name_changes: None,
             #[cfg(test)]
             inject_post_dir_fault: None,
         })
@@ -1279,6 +1367,7 @@ impl<D: BlockIo> SnapFs<D> {
             keep_unlinked: false,
             held_blocks: 0,
             dir_parents: DirParents::default(),
+            name_changes: None,
             #[cfg(test)]
             inject_post_dir_fault: None,
         };
@@ -2015,6 +2104,11 @@ impl<D: BlockIo> SnapFs<D> {
             meta,
             expected_handle: target,
         });
+        self.note_name_change(|| NameChange::Created {
+            place: FilePlace::new(parent, name),
+            file: target,
+            kind,
+        });
         Ok(target)
     }
 
@@ -2044,7 +2138,7 @@ impl<D: BlockIo> SnapFs<D> {
         parent: ObjHandle,
         name: &[u8],
         now_ns: u64,
-    ) -> Result<(), FsError> {
+    ) -> Result<DirEntryKind, FsError> {
         validate_component(name)?;
         let mut dnode = self.read_checked_mut(handle)?;
         let kind =
@@ -2079,7 +2173,8 @@ impl<D: BlockIo> SnapFs<D> {
         dnode.ctime_ns = now_ns;
         self.pool
             .update_dnode(&mut self.io, handle, dnode)
-            .map_err(|e| self.latch_if_io(FsError::from(e)))
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        Ok(kind)
     }
 
     fn setattr_inner(&mut self, handle: ObjHandle, attr: SetAttr) -> Result<FileAttr, FsError> {
@@ -2259,7 +2354,20 @@ impl<D: BlockIo> SnapFs<D> {
         Ok(())
     }
 
-    fn unlink_inner(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
+    /// Notes a change to names for the caller of [`FsOps::collect_name_changes`].
+    fn note_name_change(&mut self, change: impl FnOnce() -> NameChange) {
+        if let Some(changes) = &mut self.name_changes {
+            changes.push(change());
+        }
+    }
+
+    /// Returns the entry that it removed.
+    fn unlink_inner(
+        &mut self,
+        parent: ObjHandle,
+        name: &[u8],
+        now_ns: u64,
+    ) -> Result<DirEntry, FsError> {
         validate_component(name)?;
         let res = {
             let try_lz4 = self.try_lz4;
@@ -2273,10 +2381,17 @@ impl<D: BlockIo> SnapFs<D> {
         self.commit_dir_deltas(commit.allocated, commit.freed)?;
         self.check_post_dir_fault(PostDirStep::TouchParent)?;
         self.touch_dir_timestamps(parent, 0, now_ns)?;
-        self.drop_link(commit.removed.handle, now_ns)
+        self.drop_link(commit.removed.handle, now_ns)?;
+        Ok(commit.removed)
     }
 
-    fn rmdir_inner(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
+    /// Returns the entry that it removed.
+    fn rmdir_inner(
+        &mut self,
+        parent: ObjHandle,
+        name: &[u8],
+        now_ns: u64,
+    ) -> Result<DirEntry, FsError> {
         validate_component(name)?;
         let res = {
             let try_lz4 = self.try_lz4;
@@ -2293,10 +2408,12 @@ impl<D: BlockIo> SnapFs<D> {
         self.check_post_dir_fault(PostDirStep::FreeRemoved)?;
         self.pool
             .free_object(&mut self.io, commit.removed.handle)
-            .map_err(|e| self.latch_if_io(FsError::from(e)))
+            .map_err(|e| self.latch_if_io(FsError::from(e)))?;
+        Ok(commit.removed)
     }
 
-    /// Returns the entry that moved, or `None` if the rename changed nothing.
+    /// Returns the entry that moved and the one it replaced, or `None` if the rename changed
+    /// nothing.
     fn rename_inner(
         &mut self,
         src_dir: ObjHandle,
@@ -2304,7 +2421,7 @@ impl<D: BlockIo> SnapFs<D> {
         dst_dir: ObjHandle,
         dst_name: &[u8],
         now_ns: u64,
-    ) -> Result<Option<DirEntry>, FsError> {
+    ) -> Result<Option<(DirEntry, Option<DirEntry>)>, FsError> {
         validate_component(src_name)?;
         validate_component(dst_name)?;
 
@@ -2357,10 +2474,10 @@ impl<D: BlockIo> SnapFs<D> {
             self.touch_dir_timestamps(dst_dir, dst_delta, now_ns)?;
         }
 
-        if let Some(old) = commit.replaced {
+        if let Some(old) = &commit.replaced {
             self.drop_link(old.handle, now_ns)?;
         }
-        Ok(Some(src_entry))
+        Ok(Some((src_entry, commit.replaced)))
     }
 
     /// Searches for the directory that `dir` is in, and remembers it.
@@ -2765,6 +2882,17 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         Ok(())
     }
 
+    fn collect_name_changes(&mut self, on: bool) {
+        self.name_changes = on.then(Vec::new);
+    }
+
+    fn take_name_changes(&mut self) -> Vec<NameChange> {
+        self.name_changes
+            .as_mut()
+            .map(mem::take)
+            .unwrap_or_default()
+    }
+
     fn set_held_space(&mut self, blocks: u64) {
         self.held_blocks = blocks;
     }
@@ -2962,6 +3090,11 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
             meta,
             expected_handle: handle,
         });
+        self.note_name_change(|| NameChange::Created {
+            place: FilePlace::new(parent, name),
+            file: handle,
+            kind: DirEntryKind::Symlink,
+        });
         Ok(handle)
     }
 
@@ -2972,7 +3105,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         name: &[u8],
         now_ns: u64,
     ) -> Result<(), FsError> {
-        self.run_atomic(now_ns, RESERVED_BLOCKS, |this| {
+        let kind = self.run_atomic(now_ns, RESERVED_BLOCKS, |this| {
             this.link_inner(handle, parent, name, now_ns)
         })?;
         self.record_intent_op(0, || IntentOp::Link {
@@ -2981,27 +3114,42 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
             name: name.to_vec(),
             now_ns,
         });
+        self.note_name_change(|| NameChange::Linked {
+            place: FilePlace::new(parent, name),
+            file: handle,
+            kind,
+        });
         Ok(())
     }
 
     fn unlink(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
-        self.run_atomic(now_ns, 0, |this| this.unlink_inner(parent, name, now_ns))?;
+        let removed = self.run_atomic(now_ns, 0, |this| this.unlink_inner(parent, name, now_ns))?;
         self.record_intent_op(0, || IntentOp::Unlink {
             parent,
             name: name.to_vec(),
             is_rmdir: false,
             now_ns,
         });
+        self.note_name_change(|| NameChange::Removed {
+            place: FilePlace::new(parent, name),
+            file: removed.handle,
+            kind: removed.kind,
+        });
         self.reap_unless_kept(now_ns)
     }
 
     fn rmdir(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
-        self.run_atomic(now_ns, 0, |this| this.rmdir_inner(parent, name, now_ns))?;
+        let removed = self.run_atomic(now_ns, 0, |this| this.rmdir_inner(parent, name, now_ns))?;
         self.record_intent_op(0, || IntentOp::Unlink {
             parent,
             name: name.to_vec(),
             is_rmdir: true,
             now_ns,
+        });
+        self.note_name_change(|| NameChange::Removed {
+            place: FilePlace::new(parent, name),
+            file: removed.handle,
+            kind: removed.kind,
         });
         Ok(())
     }
@@ -3017,7 +3165,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         let moved = self.run_atomic(now_ns, RESERVED_BLOCKS, |this| {
             this.rename_inner(src_dir, src_name, dst_dir, dst_name, now_ns)
         })?;
-        if let Some(moved) = moved {
+        if let Some((moved, replaced)) = moved {
             if moved.kind == DirEntryKind::Directory {
                 self.dir_parents.record(moved.handle, dst_dir);
             }
@@ -3027,6 +3175,13 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
                 dst_dir,
                 dst_name: dst_name.to_vec(),
                 now_ns,
+            });
+            self.note_name_change(|| NameChange::Moved {
+                from: FilePlace::new(src_dir, src_name),
+                to: FilePlace::new(dst_dir, dst_name),
+                file: moved.handle,
+                kind: moved.kind,
+                replaced: replaced.map(|old| old.handle),
             });
         }
         self.reap_unless_kept(now_ns)
@@ -3257,6 +3412,105 @@ mod tests {
         assert_eq!(fs.lookup_path(&path).unwrap().handle, dir);
         let below = fs.mkdir(dir, b"d", dir_meta(1)).unwrap();
         assert_eq!(fs.dir_path(below), Err(FsError::NameTooLong));
+    }
+
+    #[test]
+    fn name_changes_are_collected_on_request() {
+        let mut fs = mount_fresh(false);
+        let root = fs.root();
+        fs.mkdir_path(b"/before", dir_meta(1)).unwrap();
+        assert_eq!(fs.take_name_changes(), []);
+
+        fs.collect_name_changes(true);
+        let at = |dir, name: &[u8]| FilePlace::new(dir, name);
+        let dir = fs.mkdir_path(b"/dir", dir_meta(2)).unwrap();
+        let file = fs.create_path(b"/dir/f", file_meta(3)).unwrap();
+        let link = fs.symlink(dir, b"l", b"f", file_meta(4)).unwrap();
+        fs.link(file, root, b"g", 5).unwrap();
+        // These fail or change nothing.
+        assert!(fs.create_path(b"/dir/f", file_meta(6)).is_err());
+        assert!(fs.rmdir_path(b"/dir", 6).is_err());
+        assert!(fs.unlink_path(b"/none", 6).is_err());
+        fs.rename_path(b"/g", b"/g", 6).unwrap();
+        fs.rename_path(b"/g", b"/dir/f", 6).unwrap();
+        let (file_kind, dir_kind) = (DirEntryKind::FileData, DirEntryKind::Directory);
+        let want = [
+            NameChange::Created {
+                place: at(root, b"dir"),
+                file: dir,
+                kind: dir_kind,
+            },
+            NameChange::Created {
+                place: at(dir, b"f"),
+                file,
+                kind: file_kind,
+            },
+            NameChange::Created {
+                place: at(dir, b"l"),
+                file: link,
+                kind: DirEntryKind::Symlink,
+            },
+            NameChange::Linked {
+                place: at(root, b"g"),
+                file,
+                kind: file_kind,
+            },
+        ];
+        assert_eq!(fs.take_name_changes(), want);
+        assert_eq!(fs.take_name_changes(), []);
+
+        fs.rename_path(b"/dir/f", b"/dir/l", 7).unwrap();
+        fs.unlink_path(b"/dir/l", 8).unwrap();
+        fs.rmdir_path(b"/dir", 9).unwrap();
+        let want = [
+            NameChange::Moved {
+                from: at(dir, b"f"),
+                to: at(dir, b"l"),
+                file,
+                kind: file_kind,
+                replaced: Some(link),
+            },
+            NameChange::Removed {
+                place: at(dir, b"l"),
+                file,
+                kind: file_kind,
+            },
+            NameChange::Removed {
+                place: at(root, b"dir"),
+                file: dir,
+                kind: dir_kind,
+            },
+        ];
+        assert_eq!(fs.take_name_changes(), want);
+        fs.collect_name_changes(false);
+        fs.unlink_path(b"/g", 10).unwrap();
+        assert_eq!(fs.take_name_changes(), []);
+    }
+
+    #[test]
+    fn lookups_tell_where_the_result_is() {
+        let mut fs = mount_fresh(false);
+        let root = fs.root();
+        let a = fs.mkdir_path(b"/a", dir_meta(1)).unwrap();
+        let b = fs.mkdir_path(b"/a/b", dir_meta(2)).unwrap();
+        fs.create_path(b"/a/b/f", file_meta(3)).unwrap();
+        fs.symlink(root, b"link", b"a/b/f", file_meta(4)).unwrap();
+        let mut place = |base, path: &[u8], follow| {
+            let place = fs.lookup_place_at(base, path, follow).unwrap().1?;
+            Some((place.dir, place.name))
+        };
+        let f = Some((b, b"f".to_vec()));
+        assert_eq!(place(root, b"/a/b/f", true), f);
+        assert_eq!(place(b, b"../b/./f", true), f);
+        assert_eq!(place(root, b"link", true), f);
+        assert_eq!(place(root, b"link", false), Some((root, b"link".to_vec())));
+        assert_eq!(place(root, b"a/b/.", true), Some((a, b"b".to_vec())));
+        for path in [&b"."[..], b"..", b"/", b"../../a/.."] {
+            assert_eq!(place(b, path, true), None);
+        }
+        let named = |dir, name: &[u8]| Ok(Some(FilePlace::new(dir, name)));
+        assert_eq!(fs.dir_place(b), named(a, b"b"));
+        assert_eq!(fs.dir_place(root), Ok(None));
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod agent_kernel;
 pub mod console;
 pub mod epoll;
 pub mod errno;
+mod event_objects;
 pub mod eventfd;
 pub mod execve;
 pub mod fd_table;
@@ -17,6 +18,7 @@ pub mod file_mmap;
 pub mod file_syscalls;
 pub mod frame_alloc;
 pub mod futex_rseq;
+pub mod inotify;
 pub mod local_socket;
 pub mod misc_syscalls;
 pub mod page_fault;
@@ -118,6 +120,13 @@ pub use futex_rseq::{
     RSEQ_CS_FLAG_NO_RESTART_ON_MIGRATE, RSEQ_CS_FLAG_NO_RESTART_ON_PREEMPT,
     RSEQ_CS_FLAG_NO_RESTART_ON_SIGNAL, RSEQ_FLAG_UNREGISTER, SYS_GET_ROBUST_LIST,
     SYS_SET_ROBUST_LIST,
+};
+pub use inotify::{
+    FileEvent, InotifyTable, INOTIFY_EVENT_SIZE, IN_ACCESS, IN_ALL_EVENTS, IN_ATTRIB, IN_CLOEXEC,
+    IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_DONT_FOLLOW,
+    IN_EXCL_UNLINK, IN_IGNORED, IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_MOVED_FROM,
+    IN_MOVED_TO, IN_MOVE_SELF, IN_NONBLOCK, IN_ONESHOT, IN_ONLYDIR, IN_OPEN, IN_Q_OVERFLOW,
+    MAX_INOTIFY_EVENTS, MAX_INOTIFY_INSTANCES, MAX_INOTIFY_WATCHES,
 };
 pub use misc_syscalls::{
     copy_uts_field, fstat_for_pseudo_node, generate_boot_id, getrandom_entropy_mode, makedev,

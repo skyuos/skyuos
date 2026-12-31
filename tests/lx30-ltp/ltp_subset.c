@@ -102,6 +102,8 @@ typedef i64 ssize_t;
 #define SYS_EPOLL_WAIT     232
 #define SYS_EPOLL_CTL      233
 #define SYS_TGKILL         234
+#define SYS_INOTIFY_ADD_WATCH 254
+#define SYS_INOTIFY_RM_WATCH  255
 #define SYS_OPENAT         257
 #define SYS_MKDIRAT        258
 #define SYS_UNLINKAT       263
@@ -114,6 +116,7 @@ typedef i64 ssize_t;
 #define SYS_EPOLL_CREATE1  291
 #define SYS_DUP3           292
 #define SYS_PIPE2          293
+#define SYS_INOTIFY_INIT1  294
 #define SYS_PRLIMIT64      302
 #define SYS_RENAMEAT2      316
 #define SYS_GETRANDOM      318
@@ -187,6 +190,18 @@ typedef i64 ssize_t;
 #define EPOLLOUT      0x004u
 #define EPOLLERR      0x008u
 #define EPOLLHUP      0x010u
+
+/* ---- inotify ---- */
+#define IN_MODIFY      0x002u
+#define IN_CLOSE_WRITE 0x008u
+#define IN_OPEN        0x020u
+#define IN_MOVED_FROM  0x040u
+#define IN_MOVED_TO    0x080u
+#define IN_CREATE      0x100u
+#define IN_DELETE      0x200u
+#define IN_ALL_EVENTS  0xfffu
+#define IN_IGNORED     0x8000u
+#define IN_NONBLOCK    O_NONBLOCK
 
 /* ---- Process / clone3 / futex / signals ---- */
 #define WNOHANG 1
@@ -304,6 +319,13 @@ struct linux_dirent64_hdr {
 
 #define DIRENT64_NAME_OFF 19u
 _Static_assert(sizeof(struct linux_dirent64_hdr) == DIRENT64_NAME_OFF, "dirent64 header size");
+
+struct inotify_event {
+    i32 wd;
+    u32 mask;
+    u32 cookie;
+    u32 len;
+};
 
 struct epoll_event {
     u32 events;
@@ -1166,6 +1188,112 @@ static int case_fs_open_deleted_file(void) {
     (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_del2", 0);
     long gone = sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_del", 0);
     if (rc == 0 && gone != 0) return fail_val("last unlinkat", gone);
+    return rc;
+}
+
+struct wanted_event {
+    u32 mask;
+    const char *name;
+};
+
+/* Reads events from `fd` until it has the `count` in `want`, all of watch `wd`. Blocks if it has
+ * to wait for them. */
+static int read_events(long fd, i32 wd, const struct wanted_event *want, size_t count) {
+    char buf[512];
+    u32 cookie = 0;
+    size_t seen = 0;
+    while (seen < count) {
+        long n = sc3(SYS_READ, fd, (long)buf, sizeof(buf));
+        if (n <= 0) return fail_val("read events", n);
+        for (long off = 0; off < n; seen++) {
+            struct inotify_event ev;
+            memcpy(&ev, buf + off, sizeof(ev));
+            if (seen >= count) return fail_val("unexpected event", ev.mask);
+            if (ev.wd != wd || ev.mask != want[seen].mask) return fail_val("event", ev.mask);
+            const char *name = ev.len ? buf + off + sizeof(ev) : "";
+            if (!c_streq(name, want[seen].name)) return fail(name);
+            /* Both events of a rename have the same number, and others have none. */
+            if (ev.mask == IN_MOVED_FROM) cookie = ev.cookie;
+            if ((ev.cookie != 0) != ((ev.mask & (IN_MOVED_FROM | IN_MOVED_TO)) != 0)
+                || (ev.mask == IN_MOVED_TO && ev.cookie != cookie)) {
+                return fail_val("cookie", ev.cookie);
+            }
+            off += (long)sizeof(ev) + ev.len;
+        }
+    }
+    return 0;
+}
+
+/* Saves a file as editors do: writes a new one and gives it the old name. */
+static long save_like_an_editor(void) {
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/ltp_ino/new", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) return fd;
+    long r = sc3(SYS_WRITE, fd, (long)"new", 3);
+    if (r != 3) return r;
+    sc1(SYS_CLOSE, fd);
+    return sc5(SYS_RENAMEAT2, AT_FDCWD, (long)"/ltp_ino/new", AT_FDCWD, (long)"/ltp_ino/f", 0);
+}
+
+static int inotify_checks(long ino) {
+    long wd = sc3(SYS_INOTIFY_ADD_WATCH, ino, (long)"/ltp_ino", IN_ALL_EVENTS);
+    if (wd != 1) return fail_val("inotify_add_watch", wd);
+
+    /* The parent blocks in `read` until the child has done something. */
+    long pid = sc0(SYS_FORK);
+    if (pid < 0) return fail_val("fork", pid);
+    if (pid == 0) {
+        struct { i64 sec, nsec; } nap = { 0, 20000000 };
+        sc2(SYS_NANOSLEEP, (long)&nap, 0);
+        sc1(SYS_EXIT_GROUP, save_like_an_editor() == 0 ? 0 : 1);
+        __builtin_unreachable();
+    }
+    static const struct wanted_event saved[] = {
+        { IN_CREATE, "new" }, { IN_OPEN, "new" }, { IN_MODIFY, "new" },
+        { IN_CLOSE_WRITE, "new" }, { IN_MOVED_FROM, "new" }, { IN_MOVED_TO, "f" },
+    };
+    if (read_events(ino, 1, saved, 6) != 0) return 1;
+    int status = 0;
+    long r = sc4(SYS_WAIT4, pid, (long)&status, 0, 0);
+    if (r != pid || status != 0) return fail_val("child", status);
+
+    /* `epoll` as Node.js uses it. */
+    long ep = sc1(SYS_EPOLL_CREATE1, EPOLL_CLOEXEC);
+    if (ep < 0) return fail_val("epoll_create1", ep);
+    struct epoll_event ev = { EPOLLIN, 5 };
+    r = sc4(SYS_EPOLL_CTL, ep, EPOLL_CTL_ADD, ino, (long)&ev);
+    if (r == 0) r = sc4(SYS_EPOLL_WAIT, ep, (long)&ev, 1, 0);
+    if (r != 0) return fail_val("epoll_wait before", r);
+    r = sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_ino/f", 0);
+    if (r != 0) return fail_val("unlinkat", r);
+    ev.events = 0;
+    r = sc4(SYS_EPOLL_WAIT, ep, (long)&ev, 1, 0);
+    sc1(SYS_CLOSE, ep);
+    if (r != 1 || ev.events != EPOLLIN) return fail_val("epoll_wait after", r);
+
+    r = sc2(SYS_INOTIFY_RM_WATCH, ino, wd);
+    if (r != 0) return fail_val("inotify_rm_watch", r);
+    static const struct wanted_event last[] = { { IN_DELETE, "f" }, { IN_IGNORED, "" } };
+    if (read_events(ino, 1, last, 2) != 0) return 1;
+
+    r = sc3(SYS_FCNTL, ino, F_SETFL, IN_NONBLOCK);
+    if (r != 0) return fail_val("fcntl", r);
+    char buf[64];
+    r = sc3(SYS_READ, ino, (long)buf, sizeof(buf));
+    if (r != -EAGAIN) return fail_val("read without events", r);
+    return 0;
+}
+
+static int case_fs_inotify(void) {
+    long r = sc3(SYS_MKDIRAT, AT_FDCWD, (long)"/ltp_ino", 0700);
+    if (r != 0) return fail_val("mkdirat", r);
+    long ino = sc1(SYS_INOTIFY_INIT1, O_CLOEXEC);
+    if (ino < 0) return fail_val("inotify_init1", ino);
+    int rc = inotify_checks(ino);
+    sc1(SYS_CLOSE, ino);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_ino/new", 0);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_ino/f", 0);
+    r = sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_ino", AT_REMOVEDIR);
+    if (rc == 0 && r != 0) return fail_val("rmdir", r);
     return rc;
 }
 
@@ -2495,6 +2623,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("fs_fchdir", case_fs_fchdir);
     run_case("fs_links_and_xattr", case_fs_links_and_xattr);
     run_case("fs_open_deleted_file", case_fs_open_deleted_file);
+    run_case("fs_inotify", case_fs_inotify);
     run_case("fs_fsync_fdatasync", case_fs_fsync_fdatasync);
     run_case("fs_truncate_unlink_large", case_fs_truncate_unlink_large);
     run_case("fs_negative_errnos", case_fs_negative_errnos);

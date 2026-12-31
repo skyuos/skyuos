@@ -33,6 +33,8 @@ use crate::user_copy::{copy_cstr_from_user, validate_user_range};
 pub const TCGETS: u64 = 0x5401;
 /// Query terminal window size (`TIOCGWINSZ`).
 pub const TIOCGWINSZ: u64 = 0x5413;
+/// Number of bytes that can be read (`FIONREAD`).
+pub const FIONREAD: u64 = 0x541b;
 /// Enable/disable non-blocking I/O (`FIONBIO`).
 pub const FIONBIO: u64 = 0x5421;
 /// Clear close-on-exec flag (`FIONCLEX`).
