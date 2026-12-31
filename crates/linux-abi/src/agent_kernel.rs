@@ -1912,6 +1912,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         rewind_to_syscall(&mut task.regs, nr);
                     }
                 }
+            } else {
+                // The call is over, and with it the hold on the files that it was to send.
+                drop(interrupted);
+                if self.settle_unix_sockets() {
+                    self.release_unused_files();
+                }
             }
             if let Some(delivery) = delivery {
                 match delivery {
@@ -22360,6 +22366,18 @@ mod tests {
             self.store(pid, &raw)
         }
 
+        /// Starts to send `data` with open files.
+        fn start_send_files(&mut self, pid: u32, fd: u64, data: &[u8], files: &[u64]) {
+            let mut control = (16 + 4 * files.len() as u64).to_le_bytes().to_vec();
+            control.extend([1i32, 1].map(i32::to_le_bytes).concat());
+            for &file in files {
+                control.extend((file as i32).to_le_bytes());
+            }
+            control.resize(control.len().next_multiple_of(8), 0);
+            let va = self.store_message(pid, data, data.len() as u64, &control);
+            self.start(pid, SYS_SENDMSG, [fd, va, 0, 0]);
+        }
+
         /// Sends `data` with open files.
         fn send_files(
             &mut self,
@@ -22368,14 +22386,8 @@ mod tests {
             data: &[u8],
             files: &[u64],
         ) -> Result<u64, i64> {
-            let mut control = (16 + 4 * files.len() as u64).to_le_bytes().to_vec();
-            control.extend([1i32, 1].map(i32::to_le_bytes).concat());
-            for &file in files {
-                control.extend((file as i32).to_le_bytes());
-            }
-            control.resize(control.len().next_multiple_of(8), 0);
-            let va = self.store_message(pid, data, data.len() as u64, &control);
-            self.call(pid, SYS_SENDMSG, [fd, va, 0, 0])
+            self.start_send_files(pid, fd, data, files);
+            self.finish(pid).unwrap()
         }
 
         /// Starts to receive up to 128 bytes, with room for `control` bytes of control messages.
@@ -23425,6 +23437,82 @@ mod tests {
             (&b"two"[..], 20, 8)
         );
         assert_eq!(c.read(1, control[16].into()), Some(Ok(std::vec![])));
+    }
+
+    #[test]
+    fn a_message_keeps_its_files_open_while_it_waits() {
+        let mut c = Crowd::boot();
+        let [a, b] = c.socket_pair(1, SOCK_STREAM);
+        // The sender has the same descriptors as init.
+        let flags = crate::process::CLONE_FILES | u64::from(crate::process::SIGCHLD);
+        let sender = c.call(1, SYS_CLONE, [flags, 0, 0, 0]).unwrap() as u32;
+        c.map_scratch(sender);
+        let other = c.fork(1);
+        let kill = |c: &mut Crowd, sig: u32| {
+            let args = [sender.into(), sig.into(), 0, 0];
+            assert_eq!(c.call(other, SYS_KILL, args), Ok(0));
+        };
+        // Sends until there is no more room.
+        let fill = |c: &mut Crowd| {
+            let mut sent = 0;
+            let no_wait = u64::from(crate::socket_syscalls::MSG_DONTWAIT);
+            let args = [a, TEST_SCRATCH_VA, PAGE_SIZE, no_wait];
+            loop {
+                match c.call(1, SYS_SENDTO, args) {
+                    Ok(len) => sent += len,
+                    Err(errno) => {
+                        assert_eq!(errno, Errno::EAGAIN as i64);
+                        return sent;
+                    }
+                }
+            }
+        };
+
+        // Another file gets the number of the one that the message has, and that has no name.
+        let mut left = fill(&mut c);
+        let file = c.open(1, "/f", O_CREAT).unwrap();
+        assert_eq!(c.write(1, file, b"content"), Ok(7));
+        c.start_send_files(sender, a, b"!", &[file]);
+        assert_eq!(c.finish(sender), None);
+        let path = c.store(1, b"/f\0");
+        assert_eq!(c.call(1, SYS_UNLINK, [path, 0, 0, 0]), Ok(0));
+        c.close(1, file);
+        assert_eq!(c.open(1, "/other", O_CREAT), Ok(file));
+        assert!(c.kernel.fs.has_unlinked());
+        // The wait goes on after a signal without a handler.
+        for sig in [crate::signals::SIGSTOP, SIGCONT] {
+            kill(&mut c, sig);
+            assert_eq!(c.finish(sender), None);
+        }
+        while left > 0 {
+            let args = [b, TEST_SCRATCH_VA, left.min(PAGE_SIZE), 0];
+            left -= c.call(1, SYS_RECVFROM, args).unwrap();
+        }
+        assert_eq!(c.finish(sender), Some(Ok(1)));
+        let files = c.receive_files(1, b);
+        assert_eq!(files.len(), 1);
+        assert_eq!(c.call(1, SYS_LSEEK, [files[0], 0, 0, 0]), Ok(0));
+        assert_eq!(c.read(1, files[0]), Some(Ok(b"content".to_vec())));
+        c.close(1, files[0]);
+        assert!(!c.kernel.fs.has_unlinked());
+
+        // A signal ends the call, and with it the last use of the pipe.
+        fill(&mut c);
+        c.handle(sender, &[SIGUSR1]);
+        for sig in [SIGUSR1, crate::SIGKILL] {
+            let [reader, writer] = c.pipe(1);
+            c.start_send_files(sender, a, b"!", &[writer]);
+            assert_eq!(c.finish(sender), None);
+            c.close(1, writer);
+            c.start_read(1, reader, 1);
+            assert_eq!(c.finish(1), None);
+            kill(&mut c, sig);
+            assert_eq!(c.finish_read(1), Some(Ok(std::vec![])));
+            if sig == SIGUSR1 {
+                assert_eq!(c.finish(sender), Some(Err(Errno::EINTR as i64)));
+            }
+            c.close(1, reader);
+        }
     }
 
     #[test]

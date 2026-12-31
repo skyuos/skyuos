@@ -471,6 +471,10 @@ pub struct UnixReceive {
     pub nonblock: bool,
 }
 
+/// Files that a call sends and that no message has yet. They stay open until the call is gone, with
+/// all its copies.
+pub type HeldFiles = Rc<Vec<OpenFileDesc>>;
+
 /// What a call has received.
 #[derive(Clone, Debug, Default)]
 pub struct UnixReceived {
@@ -505,6 +509,8 @@ pub struct UnixTable {
     changed: Vec<ObjectId>,
     /// Queues of closed sockets, for [`Self::wake`].
     closed_queues: Vec<WaitQueue>,
+    /// Files of the calls that send, until messages have them.
+    held_files: Vec<HeldFiles>,
     dropped_files: Vec<OpenFileDesc>,
 }
 
@@ -528,6 +534,7 @@ impl UnixTable {
             queued_files: 0,
             changed: Vec::new(),
             closed_queues: Vec::new(),
+            held_files: Vec::new(),
             dropped_files: Vec::new(),
         }
     }
@@ -760,16 +767,37 @@ impl UnixTable {
         }
     }
 
-    /// Takes files of messages that nobody has received. The caller releases them, which can lead
-    /// to more.
+    /// Takes files of messages that nobody has received, and of calls that ended without sending
+    /// them. The caller releases them, which can lead to more.
     pub fn take_dropped_files(&mut self) -> Vec<OpenFileDesc> {
-        core::mem::take(&mut self.dropped_files)
+        let mut dropped = core::mem::take(&mut self.dropped_files);
+        self.held_files.retain(|files| {
+            let is_used = has_call(files);
+            if !is_used {
+                dropped.extend_from_slice(files);
+            }
+            is_used
+        });
+        dropped
     }
 
-    /// Returns the open files in messages.
+    /// Returns the open files in messages, and those that a call waits to send.
     pub fn files_in_messages(&self) -> impl Iterator<Item = &OpenFileDesc> {
         let messages = self.sockets.values().flat_map(|socket| &socket.messages);
-        messages.flat_map(|message| &message.files)
+        let held = self.held_files.iter().flat_map(|files| files.iter());
+        messages.flat_map(|message| &message.files).chain(held)
+    }
+
+    /// Keeps `files`, which the caller has counted, for a call that sends them.
+    pub fn hold_files(&mut self, files: Vec<OpenFileDesc>) -> HeldFiles {
+        let held = Rc::new(files);
+        self.held_files.push(Rc::clone(&held));
+        held
+    }
+
+    /// Forgets `files`, because a message has them now.
+    pub fn hand_over_files(&mut self, files: &HeldFiles) {
+        self.held_files.retain(|held| !Rc::ptr_eq(held, files));
     }
 
     // --- Names ---
@@ -1528,7 +1556,10 @@ impl UnixTable {
     /// Returns `true` if there is nothing for [`Self::wake`] and [`Self::take_dropped_files`] to
     /// do.
     pub fn is_settled(&self) -> bool {
-        self.changed.is_empty() && self.closed_queues.is_empty() && self.dropped_files.is_empty()
+        self.changed.is_empty()
+            && self.closed_queues.is_empty()
+            && self.dropped_files.is_empty()
+            && self.held_files.iter().all(has_call)
     }
 
     /// Wakes the tasks that can go on after the last calls.
@@ -1553,6 +1584,11 @@ impl UnixTable {
             }
         }
     }
+}
+
+/// Returns `true` if the call that sends `files` goes on. The table has one reference itself.
+fn has_call(files: &HeldFiles) -> bool {
+    Rc::strong_count(files) > 1
 }
 
 /// Adds `ids` to `reached`, and everything that `next` leads to from there.

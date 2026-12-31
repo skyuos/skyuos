@@ -8,9 +8,9 @@ use crate::socket_syscalls::{
     parse_accept4_flags, parse_socket_type_flags, MSG_DONTWAIT, MSG_PEEK,
 };
 use crate::unix_socket::{
-    control_messages, ControlMessage, UnixAddress, UnixCred, UnixKind, UnixReceive, UnixReceived,
-    UnixSend, UnixTable, UnixTarget, UnixWait, AF_UNSPEC, CMSG_HEADER_SIZE, MAX_MESSAGE_FILES,
-    SCM_CREDENTIALS, SCM_RIGHTS,
+    control_messages, ControlMessage, HeldFiles, UnixAddress, UnixCred, UnixKind, UnixReceive,
+    UnixReceived, UnixSend, UnixTable, UnixTarget, UnixWait, AF_UNSPEC, CMSG_HEADER_SIZE,
+    MAX_MESSAGE_FILES, SCM_CREDENTIALS, SCM_RIGHTS,
 };
 
 const MSG_OOB: u32 = 0x1;
@@ -80,8 +80,12 @@ struct SendIo {
     iovs: Vec<(u64, usize)>,
     /// The error is for after the checks that come first.
     target: Option<Result<UnixTarget, Errno>>,
-    /// Address and size of the control messages.
-    control: (u64, usize),
+    /// Address and size of the control messages, until the call reads them.
+    control: Option<(u64, usize)>,
+    /// Who the message claims to be from, if it does.
+    cred: Option<UnixCred>,
+    /// The files to pass, until the message has them.
+    files: Option<HeldFiles>,
     done: usize,
     has_waited: bool,
 }
@@ -373,26 +377,23 @@ impl<B: BlockIo> UnixKernel<'_, B> {
     ) -> Result<Progress, Errno> {
         self.table().start_send(id)?;
         let caller = real_cred(self.procs, task.tid)?;
-        let (mut files, cred) = self.read_control(frame, task, io.control)?;
+        if let Some(control) = io.control.take() {
+            // Only once, because another thread may use the descriptors for other files during a
+            // wait.
+            let (files, cred) = self.read_control(frame, task, control)?;
+            io.cred = cred;
+            io.files = self.hold_files(files)?;
+        }
         if !self.table().is_stream(id) {
             self.table().name_sender(id)?;
         }
-        if io.done > 0 {
-            // They went with the first part.
-            files.clear();
-        }
-        for (count, file) in files.iter().enumerate() {
-            if let Err(err) = self.hook.retain_ofd(file) {
-                self.release_files(&files[..count]);
-                return Err(err);
-            }
-        }
+        let mut files = io.files.as_deref().cloned().unwrap_or_default();
         let mut send = UnixSend {
             len: total_size(&mut io.iovs),
             has_address: io.target.is_some(),
             target: None,
             caller,
-            cred,
+            cred: io.cred,
             files: &mut files,
             done: io.done,
             has_waited: io.has_waited,
@@ -400,8 +401,11 @@ impl<B: BlockIo> UnixKernel<'_, B> {
         let sent = self.send_message(frame, task, id, io, &mut send);
         io.done = send.done;
         io.has_waited = true;
-        // Those that the message did not take.
-        self.release_files(&files);
+        if files.is_empty() {
+            if let Some(held) = io.files.take() {
+                self.table().hand_over_files(&held);
+            }
+        }
         match sent {
             Ok(Some(wait)) => Ok(Progress::Wait(wait)),
             Err(err) if io.done == 0 => Err(err),
@@ -493,6 +497,17 @@ impl<B: BlockIo> UnixKernel<'_, B> {
         let pid = u32::try_from(claimed.pid).ok().and_then(TaskId::new);
         let exists = pid.is_some_and(|pid| self.procs.process(pid).is_some());
         exists.then_some(()).ok_or(Errno::ESRCH)
+    }
+
+    /// Keeps `files` open for a call that sends them.
+    fn hold_files(&mut self, files: Vec<OpenFileDesc>) -> Result<Option<HeldFiles>, Errno> {
+        for (count, file) in files.iter().enumerate() {
+            if let Err(err) = self.hook.retain_ofd(file) {
+                self.release_files(&files[..count]);
+                return Err(err);
+            }
+        }
+        Ok((!files.is_empty()).then(|| self.table().hold_files(files)))
     }
 
     fn release_files(&mut self, files: &[OpenFileDesc]) {
@@ -1126,7 +1141,9 @@ fn send_op(
     UnixOp::Send(SendIo {
         iovs,
         target,
-        control,
+        control: Some(control),
+        cred: None,
+        files: None,
         done: 0,
         has_waited: false,
     })
