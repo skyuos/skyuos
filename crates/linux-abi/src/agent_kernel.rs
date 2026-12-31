@@ -8286,6 +8286,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     for iov in &iovs {
                         let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
                         let l = match kind {
+                            // This loads the buffers when it gets to them.
+                            OfdKind::Pty(_) => break,
                             OfdKind::Pipe(_) => l.min(MAX_IO_CHUNK),
                             OfdKind::Socket(_) => l.min(MAX_SOCKET_IO_BYTES),
                             _ => l,
@@ -15401,6 +15403,28 @@ mod tests {
             .take(24)
         {
             assert_eq!(page[8..16], 24u64.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn a_terminal_loads_no_more_than_it_takes() {
+        const PAGES: u64 = 60;
+        let mut p = Stepped::boot(&[("/data", &[b'a'; PAGES as usize * BLOCK_SIZE])]);
+        let fd = p.open("/data", 0);
+        let map = p.call(SYS_MMAP, &map_shared(PAGES, fd)).unwrap();
+        let limits = &mut p.kernel.file_cache.shared.limits;
+        (limits.loaded, limits.most) = (20, 40);
+        let len = PAGES * PAGE_SIZE;
+        for nr in [SYS_WRITE, SYS_WRITEV] {
+            let master = p.open("/dev/ptmx", crate::inotify::IN_NONBLOCK);
+            let parts = [map, 100, map + 100, len - 100].map(u64::to_le_bytes);
+            p.store(TEST_SCRATCH_VA, &parts.concat()).unwrap();
+            let args = match nr {
+                SYS_WRITEV => [master, TEST_SCRATCH_VA, 2],
+                _ => [master, map, len],
+            };
+            assert!((101..len).contains(&p.call(nr, &args).unwrap()));
+            assert!(p.kernel.file_cache.shared.len() <= 40);
         }
     }
 
