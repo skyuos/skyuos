@@ -399,7 +399,53 @@ struct OfdState {
     /// Set while an [`OffsetGuard`] exists.
     offset_held: Cell<bool>,
     /// See [`OpenFileDesc::place`].
-    place: RefCell<Option<FilePlace>>,
+    place: RefCell<Option<HeldPlace>>,
+    /// See [`OpenFileDesc::set_mapped`].
+    mapped: Cell<bool>,
+}
+
+/// Counts the bytes of the names that open files keep, for [`OpenFileDesc::place`].
+///
+/// All clones count together. At [`Self::MAX_BYTES`], further files are open without a name.
+#[derive(Clone, Debug, Default)]
+pub struct NameMemory(Rc<Cell<usize>>);
+
+impl NameMemory {
+    /// Most bytes that the names of all open files take together.
+    pub const MAX_BYTES: usize = 256 * 1024;
+
+    fn hold(&self, place: FilePlace) -> Option<HeldPlace> {
+        let bytes = self.0.get() + place.name.capacity();
+        (bytes <= Self::MAX_BYTES).then(|| {
+            self.0.set(bytes);
+            HeldPlace {
+                place,
+                memory: self.clone(),
+            }
+        })
+    }
+}
+
+/// A name whose bytes are counted in `memory` as long as this exists.
+#[derive(Debug)]
+struct HeldPlace {
+    place: FilePlace,
+    memory: NameMemory,
+}
+
+impl PartialEq for HeldPlace {
+    fn eq(&self, other: &Self) -> bool {
+        self.place == other.place
+    }
+}
+
+impl Eq for HeldPlace {}
+
+impl Drop for HeldPlace {
+    fn drop(&mut self) {
+        let bytes = self.memory.0.get() - self.place.name.capacity();
+        self.memory.0.set(bytes);
+    }
 }
 
 /// Exclusive use of an open file description's offset, like `f_pos_lock` in Linux.
@@ -464,29 +510,46 @@ impl<H> OpenFileDesc<H> {
                 offset: Cell::new(offset),
                 offset_held: Cell::new(false),
                 place: RefCell::new(None),
+                mapped: Cell::new(false),
             }),
             lock_id: 0,
         }
     }
 
     /// Sets the name that the file was opened by, for [`Self::place`].
-    pub fn opened_at(self, place: Option<FilePlace>) -> Self {
-        self.state.place.replace(place);
+    pub fn opened_at(self, place: Option<FilePlace>, memory: &NameMemory) -> Self {
+        let held = place.and_then(|place| memory.hold(place));
+        self.state.place.replace(held);
         self
     }
 
     /// Returns the name that the file was opened by. It follows renames, and stays the same if
-    /// that name is deleted. Directories opened by a path such as `.` have none.
+    /// that name is deleted. Directories opened by a path such as `.` have none, and neither do
+    /// files for whose name there was no [`NameMemory`] left.
     pub fn place(&self) -> Option<FilePlace> {
-        self.state.place.borrow().clone()
+        let held = self.state.place.borrow();
+        held.as_ref().map(|held| held.place.clone())
     }
 
     /// Changes [`Self::place`] to `to` if it is `from`.
     pub fn follow_rename(&self, from: &FilePlace, to: &FilePlace) {
-        let mut place = self.state.place.borrow_mut();
-        if place.as_ref() == Some(from) {
-            *place = Some(to.clone());
+        let mut held = self.state.place.borrow_mut();
+        if let Some(old) = held.take_if(|held| held.place == *from) {
+            let memory = old.memory.clone();
+            drop(old);
+            *held = memory.hold(to.clone());
         }
+    }
+
+    /// Remembers that a program mapped the file, so that a mapping may still use the open file
+    /// after its last descriptor is closed.
+    pub fn set_mapped(&self) {
+        self.state.mapped.set(true);
+    }
+
+    /// Returns `true` if [`Self::set_mapped`] was called.
+    pub fn was_mapped(&self) -> bool {
+        self.state.mapped.get()
     }
 
     /// Returns the access mode and file status flags (`O_CLOEXEC` and creation flags are stripped
@@ -1468,6 +1531,42 @@ mod tests {
 
         // Unknown command returns EINVAL.
         assert_eq!(table.fcntl(fd0, 9999, 0), Err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn names_of_open_files_take_limited_memory() {
+        let dir = snapfs_core::ObjHandle::new(snapfs_core::ObjectId::new(1), 1);
+        let place = |name: &[u8]| FilePlace {
+            dir,
+            name: name.to_vec(),
+        };
+        let memory = NameMemory::default();
+        let open = |place: &FilePlace| {
+            let ofd = OpenFileDesc::new(OfdKind::File(dir), OpenFlags::RDWR);
+            ofd.opened_at(Some(place.clone()), &memory)
+        };
+        let (short, long) = (place(b"a"), place(&[b'a'; 255]));
+        let mut files: Vec<_> = (0..2 * NameMemory::MAX_BYTES / 255)
+            .map(|_| open(&short))
+            .collect();
+        assert_eq!(memory.0.get(), files.len());
+        // A rename can make names longer. Files for whose name there is no room lose it.
+        for file in &files {
+            file.follow_rename(&short, &long);
+        }
+        let named = files.iter().filter(|file| file.place().is_some()).count();
+        assert_eq!(memory.0.get(), named * 255);
+        assert!((NameMemory::MAX_BYTES - 255..=NameMemory::MAX_BYTES).contains(&(named * 255)));
+        assert_eq!(open(&long).place(), None);
+        // A second descriptor of the same open file takes nothing.
+        let copy = files[0].clone();
+        files.remove(0);
+        assert_eq!(copy.place(), Some(long.clone()));
+        drop(files);
+        assert_eq!(memory.0.get(), 255);
+        drop(copy);
+        assert_eq!(memory.0.get(), 0);
+        assert_eq!(open(&long).place(), Some(long));
     }
 
     #[test]
