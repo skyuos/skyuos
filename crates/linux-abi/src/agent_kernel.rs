@@ -21,6 +21,7 @@ use hv_abi::arena::{
 use hv_abi::snap_ctrl::{SnapAck, SnapAckStatus, SNAP_LINEAGE_ID_LEN};
 use hv_abi::{
     ArenaRegion, BootInfo, BootInfoError, ProtFlags, UserRegs, INIT_CMDLINE_MAX, PAGE_SIZE,
+    USER_VA_LIMIT,
 };
 use snapfs_core::{
     boot_hold_id_seed_with_nonce, encode_g2p_revoke_slot, read_p2g_slot, BlockId, BlockIo,
@@ -56,7 +57,7 @@ use crate::file_syscalls::{
     sys_fdatasync, sys_fstat, sys_fsync, sys_ftruncate, sys_getdents64, sys_linkat, sys_lseek,
     sys_mkdirat, sys_openat, sys_pread64, sys_pwrite64, sys_read_file, sys_readv_file, sys_statx,
     sys_symlinkat, sys_truncate, sys_unlinkat, sys_write_file, sys_writev_file, FsContext,
-    AT_FDCWD, AT_REMOVEDIR,
+    AT_FDCWD, AT_REMOVEDIR, MAX_IO_CHUNK,
 };
 use crate::frame_alloc::FrameAllocator;
 use crate::futex_rseq::{
@@ -64,8 +65,9 @@ use crate::futex_rseq::{
     sys_arch_prctl_with_cow, sys_futex_with_key_resolver, sys_get_robust_list_with_cow,
     sys_rseq_with_cow, sys_set_robust_list, sys_set_tid_address,
     wake_cleared_child_tids_with_key_resolver, walk_robust_list_on_exit_with_cow_key_resolver,
-    FutexKey, FutexTable, RseqTable, FUTEX_CMD_MASK, FUTEX_WAIT, FUTEX_WAIT_BITSET,
-    SYS_GET_ROBUST_LIST, SYS_SET_ROBUST_LIST,
+    FutexKey, FutexTable, RobustListHead, RseqAbi, RseqCs, RseqTable, FUTEX_CMD_MASK, FUTEX_WAIT,
+    FUTEX_WAIT_BITSET, ROBUST_LIST_HEAD_SIZE, ROBUST_LIST_LIMIT, SYS_GET_ROBUST_LIST,
+    SYS_SET_ROBUST_LIST,
 };
 use crate::inotify::{
     FileEvent, IN_ACCESS, IN_ATTRIB, IN_CREATE, IN_DELETE, IN_DONT_FOLLOW, IN_EXCL_UNLINK,
@@ -77,7 +79,7 @@ use crate::misc_syscalls::{
     sys_getpid, sys_getppid, sys_getrandom, sys_getresgid, sys_getresuid, sys_getrlimit,
     sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_setpgid, sys_setrlimit, sys_setsid,
     sys_sysinfo, sys_umask, sys_uname, EntropyError, EntropyIoOutcome, EntropyMode, EntropySource,
-    MiscProcessState, ProcSnapshot, PseudoFs, PseudoNode, UtsName,
+    MiscProcessState, ProcSnapshot, PseudoFs, PseudoNode, UtsName, RLIMIT_SIZE,
 };
 use crate::page_fault::{resolve_page_fault, resolve_page_fault_with_rip, PageFaultOutcome};
 use crate::pipe::{PipeTable, MAX_TOTAL_PIPE_BYTES};
@@ -108,8 +110,8 @@ use crate::signals::{
     deliver_pending_signal_with_xsave_and_hook, discard_ignored_signals, discard_timer_signals,
     has_signal_to_take, kill_with_outcome, rewind_to_syscall, sys_rt_sigaction, sys_rt_sigprocmask,
     sys_rt_sigreturn_with_xsave, take_waited_signal, tgkill_with_outcome, tkill_with_outcome,
-    SigInfo, SigSet, SignalDelivery, SignalSendOutcome, SignalTable, SigreturnError, SIGBUS,
-    SIGSET_SIZE,
+    SigInfo, SigSet, SigStack, SignalDelivery, SignalSendOutcome, SignalTable, SigreturnError,
+    SIGBUS, SIGSET_SIZE,
 };
 use crate::socket_syscalls::{
     BoxedSocketStack, MsgHdr, SockAddrIn, SocketOpOutcome, SocketPollOps, SocketTable, MAX_MSG_IOV,
@@ -152,7 +154,7 @@ use crate::timerfd::{ITimerSpec, TimerFdTable, ITIMERSPEC_SIZE};
 use crate::user_copy::{
     copy_cstr_from_user, copy_from_user_chunked, copy_to_user_chunked, validate_user_range,
 };
-use crate::vm_mappings::{MmapFlags, VmMapSet};
+use crate::vm_mappings::{MmapFlags, VmMapSet, VmMapping};
 use crate::wait_queue::{
     IoResult, PollEvents, WaitQueueId, WatcherId, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT,
 };
@@ -2078,6 +2080,77 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         Ok(code)
     }
 
+    /// Copies memory of the program for a call that goes on after a wait. Its pages may have been
+    /// unloaded since the call began.
+    fn read_again(
+        &mut self,
+        as_id: AddrSpaceId,
+        asid: u16,
+        va: u64,
+        buf: &mut [u8],
+    ) -> Result<(), Errno> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        ensure_user_readable_any(
+            &mut self.frame,
+            &mut self.procs,
+            &mut self.frame_alloc,
+            &mut self.file_cache,
+            &mut self.fs,
+            as_id,
+            asid,
+            va,
+            buf.len(),
+        )?;
+        let mut latch = EventLatchingFrame {
+            inner: &mut self.frame,
+            deferred_events: &mut self.deferred_events,
+        };
+        copy_from_user_chunked(&mut latch, asid, va, buf, |_, _| Ok(()))
+    }
+
+    /// Like [`Self::read_again`], for an array of `struct iovec`.
+    fn read_iovecs_again(
+        &mut self,
+        as_id: AddrSpaceId,
+        asid: u16,
+        va: u64,
+        count: u64,
+    ) -> Result<Vec<IoVec>, Errno> {
+        let count = usize::try_from(count).map_err(|_| Errno::EINVAL)?;
+        if count > MAX_MSG_IOV {
+            return Err(Errno::EINVAL);
+        }
+        let mut raw = vec![0; count * 16];
+        self.read_again(as_id, asid, va, &mut raw)?;
+        let word = |raw: &[u8]| u64::from_le_bytes(*raw.first_chunk().unwrap_or(&[0; 8]));
+        let parts = raw.as_chunks::<16>().0.iter().map(|raw| IoVec {
+            iov_base: word(raw),
+            iov_len: word(&raw[8..]),
+        });
+        Ok(parts.collect())
+    }
+
+    /// Like [`Self::read_again`], for the data of a message in several parts.
+    fn gather_again(
+        &mut self,
+        as_id: AddrSpaceId,
+        asid: u16,
+        iov_va: u64,
+        iovcnt: u64,
+    ) -> Result<Vec<u8>, Errno> {
+        let mut payload = Vec::new();
+        for iov in self.read_iovecs_again(as_id, asid, iov_va, iovcnt)? {
+            let start = payload.len();
+            let len = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
+            let len = len.min(MAX_SOCKET_IO_BYTES - start);
+            payload.resize(start + len, 0);
+            self.read_again(as_id, asid, iov.iov_base, &mut payload[start..])?;
+        }
+        Ok(payload)
+    }
+
     fn resume_pending_syscall(
         &mut self,
         task: &mut Task,
@@ -2091,6 +2164,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         };
         // Only unmasked deliverable signals may interrupt a still-blocked syscall.
         let has_signal = (self.signals.pending_mask(tid, task.tgid).bits() & !blocked_mask) != 0;
+        // They may have been unloaded while the call waited.
+        for va in SyscallArgs::from_user_regs(&task.regs).args {
+            if va >= PAGE_SIZE {
+                self.load_file_pages(tid, va, ARGUMENT_LEN);
+            }
+        }
         match pending {
             PendingSyscall::Interrupted { .. } => Err(Errno::EINTR),
             PendingSyscall::EpollWait(wait) => {
@@ -2153,13 +2232,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             }
             PendingSyscall::PipeWrite { fd, buf_va, len } => {
                 let mut kbuf = vec![0u8; len];
-                {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    copy_from_user_chunked(&mut latch, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
-                }
+                self.read_again(as_id, asid, buf_va, &mut kbuf)?;
                 let res = {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                     self.pipes
@@ -2576,19 +2649,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         return Err(Errno::EFAULT);
                     }
                     let mut len_bytes = [0u8; 4];
-                    {
-                        let mut latch = EventLatchingFrame {
-                            inner: &mut self.frame,
-                            deferred_events: &mut self.deferred_events,
-                        };
-                        copy_from_user_chunked(
-                            &mut latch,
-                            asid,
-                            addrlen_va,
-                            &mut len_bytes,
-                            |_, _| Ok(()),
-                        )?;
-                    }
+                    self.read_again(as_id, asid, addrlen_va, &mut len_bytes)?;
                     let user_cap = i32::from_le_bytes(len_bytes);
                     if user_cap < 0 {
                         return Err(Errno::EINVAL);
@@ -2697,13 +2758,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 dest,
             } => {
                 let mut kbuf = vec![0u8; len];
-                {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    copy_from_user_chunked(&mut latch, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
-                }
+                self.read_again(as_id, asid, buf_va, &mut kbuf)?;
                 // P1-2: Poll before attempting/parking; never poll AFTER parking.
                 let _ = self.poll_network();
                 let res = {
@@ -2769,19 +2824,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         return Err(Errno::EFAULT);
                     }
                     let mut len_bytes = [0u8; 4];
-                    {
-                        let mut latch = EventLatchingFrame {
-                            inner: &mut self.frame,
-                            deferred_events: &mut self.deferred_events,
-                        };
-                        copy_from_user_chunked(
-                            &mut latch,
-                            asid,
-                            srclen_va,
-                            &mut len_bytes,
-                            |_, _| Ok(()),
-                        )?;
-                    }
+                    self.read_again(as_id, asid, srclen_va, &mut len_bytes)?;
                     let user_cap = i32::from_le_bytes(len_bytes);
                     if user_cap < 0 {
                         return Err(Errno::EINVAL);
@@ -2871,14 +2914,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 msg_flags,
             } => {
                 let mut raw_msg = [0u8; MSGHDR_SIZE];
-                {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    copy_from_user_chunked(&mut latch, asid, msg_va, &mut raw_msg, |_, _| Ok(()))?;
-                }
+                self.read_again(as_id, asid, msg_va, &mut raw_msg)?;
                 let hdr = MsgHdr::from_le_bytes(raw_msg);
+                for (va, len) in message_parts(&hdr) {
+                    self.load_file_pages(tid, va, len as u64);
+                }
                 {
                     let mut latch = EventLatchingFrame {
                         inner: &mut self.frame,
@@ -2900,41 +2940,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 } else {
                     None
                 };
-                let iovs = {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    read_msg_iovecs(&mut latch, asid, hdr.msg_iov, hdr.msg_iovlen)?
-                };
-                let mut payload = Vec::new();
-                {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    for iov in &iovs {
-                        let avail = MAX_SOCKET_IO_BYTES.saturating_sub(payload.len());
-                        if avail == 0 {
-                            break;
-                        }
-                        let l = usize::try_from(iov.iov_len)
-                            .map_err(|_| Errno::EINVAL)?
-                            .min(avail);
-                        if l == 0 {
-                            continue;
-                        }
-                        let start = payload.len();
-                        payload.resize(start + l, 0);
-                        copy_from_user_chunked(
-                            &mut latch,
-                            asid,
-                            iov.iov_base,
-                            &mut payload[start..],
-                            |_, _| Ok(()),
-                        )?;
-                    }
-                }
+                let payload = self.gather_again(as_id, asid, hdr.msg_iov, hdr.msg_iovlen)?;
                 // P1-2: Poll before attempting/parking; never poll AFTER parking.
                 let _ = self.poll_network();
                 let res = {
@@ -2989,13 +2995,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     MSGHDR_SIZE,
                 )?;
                 let mut raw_msg = [0u8; MSGHDR_SIZE];
-                {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    copy_from_user_chunked(&mut latch, asid, msg_va, &mut raw_msg, |_, _| Ok(()))?;
-                }
+                self.read_again(as_id, asid, msg_va, &mut raw_msg)?;
                 let mut hdr = MsgHdr::from_le_bytes(raw_msg);
                 if hdr.msg_name != 0 {
                     let name_cap = (hdr.msg_namelen as usize).min(SOCKADDR_IN_SIZE);
@@ -3013,13 +3013,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         )?;
                     }
                 }
-                let iovs = {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    read_msg_iovecs(&mut latch, asid, hdr.msg_iov, hdr.msg_iovlen)?
-                };
+                let iovs = self.read_iovecs_again(as_id, asid, hdr.msg_iov, hdr.msg_iovlen)?;
                 // P2-9: Cap faulted/validated iovec bytes at MAX_SOCKET_IO_BYTES.
                 let mut total_cap = 0usize;
                 for iov in &iovs {
@@ -3125,13 +3119,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 }
             }
             PendingSyscall::SocketReadV { fd, iov_va, iovcnt } => {
-                let iovs = {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    read_msg_iovecs(&mut latch, asid, iov_va, iovcnt.max(0) as u64)?
-                };
+                let iovs = self.read_iovecs_again(as_id, asid, iov_va, iovcnt.max(0) as u64)?;
                 let mut total_cap = 0usize;
                 for iov in &iovs {
                     let avail = MAX_SOCKET_IO_BYTES.saturating_sub(total_cap);
@@ -3210,41 +3198,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 }
             }
             PendingSyscall::SocketWriteV { fd, iov_va, iovcnt } => {
-                let iovs = {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    read_msg_iovecs(&mut latch, asid, iov_va, iovcnt.max(0) as u64)?
-                };
-                let mut payload = Vec::new();
-                {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    for iov in &iovs {
-                        let avail = MAX_SOCKET_IO_BYTES.saturating_sub(payload.len());
-                        if avail == 0 {
-                            break;
-                        }
-                        let l = usize::try_from(iov.iov_len)
-                            .map_err(|_| Errno::EINVAL)?
-                            .min(avail);
-                        if l == 0 {
-                            continue;
-                        }
-                        let start = payload.len();
-                        payload.resize(start + l, 0);
-                        copy_from_user_chunked(
-                            &mut latch,
-                            asid,
-                            iov.iov_base,
-                            &mut payload[start..],
-                            |_, _| Ok(()),
-                        )?;
-                    }
-                }
+                let payload = self.gather_again(as_id, asid, iov_va, iovcnt.max(0) as u64)?;
                 if payload.is_empty() {
                     return Ok(Some(0));
                 }
@@ -3365,7 +3319,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 if left == Some(0) {
                     return Err(Errno::EAGAIN);
                 }
-                if has_signal {
+                discard_ignored_signals(&mut self.procs, &mut self.signals, tid);
+                if has_signal_to_take(&self.procs, &self.signals, tid) {
                     return Err(Errno::EINTR);
                 }
                 self.signals.set_waited(tid, set);
@@ -3571,6 +3526,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             &mut self.futexes,
             &mut self.frame,
             &mut self.frame_alloc,
+            &mut self.file_cache,
+            &mut self.fs,
             &mut self.sched,
             tid,
             is_group,
@@ -3852,6 +3809,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         // The call that led here has done its work, so there is no one to give an
         // error to. After an I/O error, SnapFS fails every later call.
         let _ = self.fs.reap_unlinked(self.frame.wall_clock_ns(), &in_use);
+        self.file_cache.shared.forget_deleted(
+            self.frame.user_space_mut(),
+            &mut self.frame_alloc,
+            &mut self.fs,
+        );
     }
 
     fn terminate_task_by_signal(&mut self, tid: TaskId, sig: u32) {
@@ -3864,6 +3826,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             &mut self.futexes,
             &mut self.frame,
             &mut self.frame_alloc,
+            &mut self.file_cache,
+            &mut self.fs,
             &mut self.sched,
             tid,
             true,
@@ -4089,6 +4053,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             .map(|r| r.fd_table)
             .ok_or(Errno::EBADF)?;
         let total = wait.nfds.checked_mul(POLLFD_SIZE).ok_or(Errno::EINVAL)?;
+        self.load_file_pages(tid, wait.fds_va, total as u64);
         if self.sockets.is_some() {
             let _ = self.poll_network();
         }
@@ -4181,7 +4146,32 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         Ok(None)
     }
 
+    /// Loads the pages of files with the `struct rseq` of a thread and what it leads to.
+    fn load_pages_for_rseq(&mut self, tid: TaskId) {
+        let Some(asid) = self.procs.process(tid).map(|rec| rec.task.asid()) else {
+            return;
+        };
+        let Some(reg) = self.rseqs.get(tid) else {
+            return;
+        };
+        self.load_file_pages(tid, reg.rseq_addr, u64::from(reg.rseq_len));
+        let cs_va = reg.rseq_addr + offset_of!(RseqAbi, rseq_cs) as u64;
+        let Ok(cs) = read_user_u64(self.frame.user_space(), asid, cs_va) else {
+            return;
+        };
+        if cs != 0 {
+            self.load_file_pages(tid, cs, size_of::<RseqCs>() as u64);
+            // The signature is in front of the code that the thread goes on with.
+            let abort_ip_va = cs.wrapping_add(offset_of!(RseqCs, abort_ip) as u64);
+            let abort_ip = read_user_u64(self.frame.user_space(), asid, abort_ip_va);
+            if let Ok(abort_ip) = abort_ip {
+                self.load_file_pages(tid, abort_ip.wrapping_sub(4), 4);
+            }
+        }
+    }
+
     fn check_rseq_abort(&mut self, tid: TaskId) -> Result<(), Errno> {
+        self.load_pages_for_rseq(tid);
         let (as_id, mut task_copy) = match self.procs.process(tid) {
             Some(r) => (r.addr_space, r.task.clone()),
             None => return Ok(()),
@@ -4214,6 +4204,30 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         res.map(|_| ())
     }
 
+    /// Loads the pages of files that thread `tid` has mapped at `va..va + len`.
+    fn load_file_pages(&mut self, tid: TaskId, va: u64, len: u64) {
+        load_file_pages(
+            &mut self.frame,
+            &mut self.procs,
+            &mut self.frame_alloc,
+            &mut self.file_cache,
+            &mut self.fs,
+            tid,
+            va,
+            len,
+        );
+    }
+
+    /// Loads the pages of files that a signal frame may be written to.
+    fn load_pages_for_signal(&mut self, tid: TaskId, alt_stack: Option<SigStack>) {
+        let rsp = self.procs.process(tid).map(|rec| rec.task.regs.rsp);
+        let alt_top = alt_stack.map(|ss| ss.ss_sp.saturating_add(ss.ss_size));
+        for top in [rsp, alt_top].into_iter().flatten() {
+            let start = top.saturating_sub(SIGNAL_FRAME_LEN);
+            self.load_file_pages(tid, start, top - start);
+        }
+    }
+
     fn try_deliver_pending_signal(&mut self, tid: TaskId) -> Option<SignalDelivery> {
         let (tgid, sigmask) = self.procs.process(tid).map(|r| (r.task.tgid, r.sigmask))?;
         let pending = self.signals.pending_mask(tid, tgid).bits();
@@ -4224,12 +4238,18 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             .and_then(|rt| rt.pending_sigmask_restore.take());
         let alt_stack = self.task_runtime.get(&tid).map(|rt| rt.alt_stack);
         let xsave_ctx_id = self.task_runtime.get(&tid).map_or(0, |rt| rt.xsave_ctx_id);
-        if (pending & (!sigmask | uncatchable)) != 0 && self.check_rseq_abort(tid).is_err() {
+        let is_deliverable = (pending & (!sigmask | uncatchable)) != 0;
+        if is_deliverable {
+            self.load_pages_for_signal(tid, alt_stack);
+        }
+        if is_deliverable && self.check_rseq_abort(tid).is_err() {
             walk_robust_lists_for_exit(
                 &mut self.procs,
                 &mut self.futexes,
                 &mut self.frame,
                 &mut self.frame_alloc,
+                &mut self.file_cache,
+                &mut self.fs,
                 &mut self.sched,
                 tid,
                 true,
@@ -4258,7 +4278,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 });
             }
         }
-        let futexes_ref = &mut self.futexes;
+        let (futexes, file_cache, fs) = (&mut self.futexes, &mut self.file_cache, &mut self.fs);
         let mut hook = KernelOfdHook {
             pseudo_fs: &mut self.pseudo_fs,
             pipes: &mut self.pipes,
@@ -4279,7 +4299,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             saved_override,
             xsave_ctx_id,
             |procs, frame, alloc, h, tgid| {
-                walk_robust_lists_for_exit(procs, futexes_ref, frame, alloc, h.sched, tgid, true);
+                walk_robust_lists_for_exit(
+                    procs, futexes, frame, alloc, file_cache, fs, h.sched, tgid, true,
+                );
             },
         )
         .ok();
@@ -5311,6 +5333,17 @@ fn read_msg_iovecs<F: VerifiedFrame>(
     Ok(out)
 }
 
+/// Returns address and length of what a `msghdr` points to: the control messages, the name, and the
+/// array of buffers. They are as long as a call accepts them at most.
+fn message_parts(hdr: &MsgHdr) -> [(u64, usize); 3] {
+    [
+        (hdr.msg_control, hdr.msg_controllen),
+        (hdr.msg_name, hdr.msg_namelen.into()),
+        (hdr.msg_iov, hdr.msg_iovlen.saturating_mul(16)),
+    ]
+    .map(|(va, len)| (va, len.min(MAX_SOCKET_IO_BYTES as u64) as usize))
+}
+
 /// Validates `msghdr.msg_control` readability when `msg_controllen > 0` (`EFAULT` on bad
 /// pointer, `EINVAL` on oversized control buffer).
 fn validate_msg_control<F: VerifiedFrame>(
@@ -5526,13 +5559,120 @@ fn copy_cstr_from_user_faulting<F: VerifiedFrame, B: BlockIo>(
     Err(Errno::ENAMETOOLONG)
 }
 
+/// How much is loaded before a system call at each address in its arguments. Calls that use more
+/// load the rest themselves.
+const ARGUMENT_LEN: u64 = PAGE_SIZE;
+
+/// Most bytes of the stack that a signal frame takes.
+const SIGNAL_FRAME_LEN: u64 = 2 * PAGE_SIZE;
+
+/// Loads the pages of files that thread `tid` has mapped at `va..va + len`, as far as it may read
+/// them, where the kernel is about to use this memory without another way to load it.
+///
+/// It isn't enough that the thread has used the pages before, since [`SharedFilePages::unload`]
+/// may have unmapped them.
+///
+/// [`SharedFilePages::unload`]: crate::shared_files::SharedFilePages::unload
+#[allow(clippy::too_many_arguments)]
+fn load_file_pages<F: VerifiedFrame, B: BlockIo>(
+    frame: &mut F,
+    procs: &mut ProcessTable,
+    frame_alloc: &mut FrameAllocator,
+    file_cache: &mut FilePageCache,
+    fs: &mut SnapFs<B>,
+    tid: TaskId,
+    va: u64,
+    len: u64,
+) {
+    let Some((as_id, asid)) = procs.process(tid).map(|r| (r.addr_space, r.task.asid())) else {
+        return;
+    };
+    let end = va.saturating_add(len).min(USER_VA_LIMIT);
+    for page_va in (va & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
+        let Some((_, vmas, _)) = procs.addr_space(as_id) else {
+            return;
+        };
+        let is_file = |vma: &VmMapping| vma.file_backing.is_some();
+        let is_loaded = |va| {
+            vmas.page_slot(va)
+                .is_none_or(|(_, _, slot)| slot.is_present())
+        };
+        if vmas.find(page_va).is_some_and(is_file) && !is_loaded(page_va) {
+            // Whoever uses the page gets the error.
+            let _ = ensure_user_readable_any(
+                frame,
+                procs,
+                frame_alloc,
+                file_cache,
+                fs,
+                as_id,
+                asid,
+                page_va,
+                1,
+            );
+        }
+    }
+}
+
+/// Loads the pages of files that the kernel uses when a thread exits: those with its robust futexes
+/// and its `clear_child_tid`.
+fn load_pages_for_exit<F: VerifiedFrame, B: BlockIo>(
+    frame: &mut F,
+    procs: &mut ProcessTable,
+    frame_alloc: &mut FrameAllocator,
+    file_cache: &mut FilePageCache,
+    fs: &mut SnapFs<B>,
+    tid: TaskId,
+) {
+    let Some(task) = procs.process(tid).map(|r| &r.task) else {
+        return;
+    };
+    let (asid, head_va, clear_va) = (task.asid(), task.robust_list_head, task.clear_child_tid);
+    let mut load = |frame: &mut F, va, len| {
+        load_file_pages(frame, procs, frame_alloc, file_cache, fs, tid, va, len);
+    };
+    if clear_va != 0 {
+        load(frame, clear_va, 4);
+    }
+    if head_va == 0 {
+        return;
+    }
+    let mut raw = [0; ROBUST_LIST_HEAD_SIZE];
+    load(frame, head_va, raw.len() as u64);
+    let read = frame.user_space().copy_from_user(asid, head_va, &mut raw);
+    if read.is_err() {
+        return;
+    }
+    let head = RobustListHead::from_le_bytes(raw);
+    // The lowest bit of a pointer is a flag.
+    let futex_of = |entry: u64| (entry & !1).wrapping_add_signed(head.futex_offset);
+    if head.list_op_pending != 0 {
+        load(frame, futex_of(head.list_op_pending), 4);
+    }
+    let mut entry = head.list.next;
+    for _ in 0..ROBUST_LIST_LIMIT {
+        if entry & !1 == 0 || entry & !1 == head_va {
+            break;
+        }
+        load(frame, entry & !1, 8);
+        load(frame, futex_of(entry), 4);
+        match read_user_u64(frame.user_space(), asid, entry & !1) {
+            Ok(next) => entry = next,
+            Err(_) => break,
+        }
+    }
+}
+
 /// Walks every dying thread's registered robust futex list using the live `VmMapSet` key
 /// resolver (preserving `FutexKey::SharedAnon`) strictly before group teardown unmaps memory.
-fn walk_robust_lists_for_exit<F: VerifiedFrame>(
+#[allow(clippy::too_many_arguments)]
+fn walk_robust_lists_for_exit<F: VerifiedFrame, B: BlockIo>(
     procs: &mut ProcessTable,
     futexes: &mut FutexTable,
     frame: &mut F,
     frame_alloc: &mut FrameAllocator,
+    file_cache: &mut FilePageCache,
+    fs: &mut SnapFs<B>,
     sched: &mut Scheduler,
     tid: TaskId,
     is_group: bool,
@@ -5555,6 +5695,7 @@ fn walk_robust_lists_for_exit<F: VerifiedFrame>(
             .unwrap_or_default()
     };
     for (rtid, ras_id) in robust_tids {
+        load_pages_for_exit(frame, procs, frame_alloc, file_cache, fs, rtid);
         let Some(mut task_copy) = procs
             .process(rtid)
             .filter(|r| r.task.robust_list_head != 0)
@@ -5861,6 +6002,148 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         )
     }
 
+    /// Loads as much of a buffer as [`Self::ensure_readable`] can at a time. Returns how many bytes
+    /// that is. It is less than `len` only if too many pages of files are in memory.
+    fn ensure_part_readable<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        as_id: AddrSpaceId,
+        asid: u16,
+        user_va: u64,
+        len: usize,
+    ) -> Result<usize, Errno> {
+        validate_user_range(user_va, len)?;
+        let mut done = 0;
+        while done < len {
+            let chunk = (len - done).min(MAX_IO_CHUNK);
+            match self.ensure_readable(frame, as_id, asid, user_va + done as u64, chunk) {
+                Ok(()) => done += chunk,
+                Err(Errno::ENOMEM) if done > 0 => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(done)
+    }
+
+    /// Like [`Self::ensure_part_readable`], for memory that the call writes to. Fails only if
+    /// nothing can be loaded.
+    fn ensure_part_writable<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        as_id: AddrSpaceId,
+        asid: u16,
+        user_va: u64,
+        len: usize,
+    ) -> Result<usize, Errno> {
+        validate_user_range(user_va, len)?;
+        let mut done = 0;
+        while done < len {
+            let chunk = (len - done).min(MAX_IO_CHUNK);
+            match self.ensure_writable(frame, as_id, asid, user_va + done as u64, chunk) {
+                Ok(()) => done += chunk,
+                Err(_) if done > 0 => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(done)
+    }
+
+    /// Loads the buffers `iovs` as far as a call can fill them with up to `len` bytes.
+    ///
+    /// Fails only if there is no memory for the first of them. The call finds other errors itself
+    /// when it gets there.
+    fn ensure_parts_writable<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        as_id: AddrSpaceId,
+        asid: u16,
+        iovs: &[IoVec],
+        len: u64,
+    ) -> Result<(), Errno> {
+        let mut left = len;
+        for iov in iovs {
+            let part = iov.iov_len.min(left);
+            match self.ensure_part_writable(frame, as_id, asid, iov.iov_base, part as usize) {
+                Ok(loaded) if loaded as u64 == part => left -= part,
+                Err(Errno::ENOMEM) if left == len => return Err(Errno::ENOMEM),
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs [`Self::ensure_parts_writable`] for a read of `fd`, which is a file in `/dev` or
+    /// `/proc`.
+    fn ensure_pseudo_writable<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        (as_id, asid): (AddrSpaceId, u16),
+        fd_id: FdTableId,
+        fd: i32,
+        iovs: &[IoVec],
+    ) -> Result<(), Errno> {
+        let ofd = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
+        if !ofd.flags().is_readable() {
+            return Err(Errno::EBADF);
+        }
+        let node = self.pseudo_fs.node_for_ofd(ofd);
+        let len = node.map_or(0, PseudoNode::most_to_read);
+        self.ensure_parts_writable(frame, as_id, asid, iovs, len)
+    }
+
+    /// Runs [`load_file_pages`].
+    fn load_file_pages<F: VerifiedFrame>(&mut self, frame: &mut F, tid: TaskId, va: u64, len: u64) {
+        load_file_pages(
+            frame,
+            self.procs,
+            self.frame_alloc,
+            self.file_cache,
+            self.fs,
+            tid,
+            va,
+            len,
+        );
+    }
+
+    /// Loads the pages of files to which the arguments of a call may point. An argument that is a
+    /// number does no harm.
+    fn load_arguments<F: VerifiedFrame>(&mut self, frame: &mut F, task: &Task, call: &SyscallArgs) {
+        match call.nr {
+            // These don't access the memory.
+            SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_MADVISE | SYS_MSYNC | SYS_BRK => {}
+            SYS_RT_SIGRETURN => {
+                let va = task.regs.rsp.saturating_sub(8);
+                self.load_file_pages(frame, task.tid, va, SIGNAL_FRAME_LEN);
+            }
+            _ => {
+                for va in call.args.into_iter().filter(|&va| va >= PAGE_SIZE) {
+                    self.load_file_pages(frame, task.tid, va, ARGUMENT_LEN);
+                }
+            }
+        }
+    }
+
+    /// Runs [`Self::ensure_writable`] for calls that write their results without it. They find errors
+    /// themselves.
+    fn ensure_results_writable<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        as_id: AddrSpaceId,
+        asid: u16,
+        call: &SyscallArgs,
+    ) {
+        let (results, len) = match call.nr {
+            SYS_GETRESUID | SYS_GETRESGID => (&call.args[..3], 4),
+            SYS_GETCPU => (&call.args[..2], 4),
+            SYS_GETRLIMIT => (&call.args[1..2], RLIMIT_SIZE),
+            SYS_PRLIMIT64 => (&call.args[3..4], RLIMIT_SIZE),
+            _ => return,
+        };
+        for &va in results.iter().filter(|&&va| va != 0) {
+            let _ = self.ensure_writable(frame, as_id, asid, va, len);
+        }
+    }
+
     /// Runs [`classify_at_path`] with the descriptors in table `fd_id`.
     fn classify_path(
         &mut self,
@@ -6005,7 +6288,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     fn wait_for_signal(
         &mut self,
         task: &mut Task,
-        fs_info_id: FsInfoId,
         mask: Option<SigSet>,
     ) -> Result<SyscallOutcome, Errno> {
         let tid = task.tid;
@@ -6018,17 +6300,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             None => None,
         };
         discard_ignored_signals(self.procs, self.signals, tid);
-        if self.is_signal_deliverable(tid) {
-            self.task_runtime
-                .entry(tid)
-                .or_insert_with(|| TaskRuntimeState::new(b"init", fs_info_id))
-                .pending_sigmask_restore = saved_sigmask;
-            return Err(Errno::EINTR);
+        // A signal that is already pending ends the wait like one that comes later.
+        if !self.is_signal_deliverable(tid) {
+            self.sched.block_task(tid)?;
+            task.state = TaskState::Blocked;
         }
-        self.sched.block_task(tid)?;
         self.pending_syscall
             .insert(tid, PendingSyscall::SigSuspend { saved_sigmask });
-        task.state = TaskState::Blocked;
         Ok(SyscallOutcome::Yield(0))
     }
 
@@ -6401,6 +6679,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     ) -> Result<(), Errno> {
         let now_ns = frame.wall_clock_ns();
         let shared = &mut self.file_cache.shared;
+        let file = file.map(|file| (file, u64::MAX));
         shared.save(self.procs, frame.user_space_mut(), self.fs, now_ns, file)
     }
 
@@ -6411,6 +6690,21 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         file: ObjHandle,
     ) -> Result<u64, Errno> {
         self.save_shared_pages(frame, Some(file))?;
+        Ok(self.fs.getattr(file).map_err(Errno::from)?.size)
+    }
+
+    /// Prepares to set the size of `file` to `size`. Returns the old size for
+    /// [`Self::finish_file_resize`]. What is cut off isn't saved, because there may be no space.
+    fn prepare_file_resize<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        file: ObjHandle,
+        size: u64,
+    ) -> Result<u64, Errno> {
+        let now_ns = frame.wall_clock_ns();
+        let shared = &mut self.file_cache.shared;
+        let pages = Some((file, size.div_ceil(PAGE_SIZE)));
+        shared.save(self.procs, frame.user_space_mut(), self.fs, now_ns, pages)?;
         Ok(self.fs.getattr(file).map_err(Errno::from)?.size)
     }
 
@@ -6615,6 +6909,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             }
         };
         self.fs_ctx.set_credentials(creds.euid, creds.egid);
+        self.load_arguments(frame, task, args);
+        self.ensure_results_writable(frame, as_id, asid, args);
 
         match args.nr {
             // --- Exit / Process termination ---
@@ -6694,8 +6990,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                                 if avail == 0 {
                                     break;
                                 }
-                                let chunk =
-                                    rem_len.min(avail).min(crate::file_syscalls::MAX_IO_CHUNK);
+                                let chunk = rem_len.min(avail).min(MAX_IO_CHUNK);
                                 if let Err(err) =
                                     self.ensure_writable(frame, as_id, asid, cur_va, chunk)
                                 {
@@ -6837,6 +7132,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         }
                     }
                     OfdKind::Custom(_) => {
+                        let iov = IoVec {
+                            iov_base: buf_va,
+                            iov_len: len as u64,
+                        };
+                        self.ensure_pseudo_writable(frame, (as_id, asid), fd_id, fd, &[iov])?;
                         let now = frame.monotonic_ns();
                         let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
                         let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
@@ -6942,7 +7242,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     .kind;
                 let n = match kind {
                     OfdKind::Stdout | OfdKind::Stderr => {
-                        self.ensure_readable(frame, as_id, asid, buf_va, len)?;
+                        let len = self.ensure_part_readable(frame, as_id, asid, buf_va, len)?;
                         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                         sys_write_stdio(frame, task, fds, self.console, fd, buf_va, len)?
                     }
@@ -6965,8 +7265,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             let mut off = 0usize;
                             let mut valid_len = 0usize;
                             while off < to_stage {
-                                let chunk =
-                                    (to_stage - off).min(crate::file_syscalls::MAX_IO_CHUNK);
+                                let chunk = (to_stage - off).min(MAX_IO_CHUNK);
                                 if let Err(err) = self.ensure_readable(
                                     frame,
                                     as_id,
@@ -6995,7 +7294,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             let mut rem = len;
                             let mut cur_va = buf_va;
                             while rem > 0 {
-                                let chunk = rem.min(crate::file_syscalls::MAX_IO_CHUNK);
+                                let chunk = rem.min(MAX_IO_CHUNK);
                                 if let Err(err) =
                                     self.ensure_readable(frame, as_id, asid, cur_va, chunk)
                                 {
@@ -7140,6 +7439,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     .0
                     .get(fd)?
                     .kind;
+                if !(0..=UIO_MAXIOV as i32).contains(&iovcnt) {
+                    return Err(Errno::EINVAL);
+                }
+                if iovcnt > 0 {
+                    let iovs_len = iovcnt as usize * IOVEC_SIZE;
+                    self.ensure_readable(frame, as_id, asid, iov_va, iovs_len)?;
+                }
                 let n = match kind {
                     OfdKind::Stdin => {
                         let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
@@ -7151,7 +7457,15 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         0
                     }
                     OfdKind::File(handle) => {
+                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                        if !fds.get(fd)?.flags().is_readable() {
+                            return Err(Errno::EBADF);
+                        }
                         self.save_shared_pages(frame, Some(handle))?;
+                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                        let size = self.fs.getattr(handle).map_err(Errno::from)?.size;
+                        let left = size.saturating_sub(self.file_offset(fd_id, fd));
+                        self.ensure_parts_writable(frame, as_id, asid, &iovs, left)?;
                         let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
                         sys_readv_file(frame, task, fds, self.fs, fd, iov_va, iovcnt)?
                     }
@@ -7159,6 +7473,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
                         for iov in &iovs {
                             let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
+                            let l = l.min(MAX_IO_CHUNK);
                             self.ensure_writable(frame, as_id, asid, iov.iov_base, l)?;
                         }
                         let mut total = 0u64;
@@ -7276,6 +7591,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     }
                     OfdKind::Custom(_) => {
                         let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                        self.ensure_pseudo_writable(frame, (as_id, asid), fd_id, fd, &iovs)?;
                         let now = frame.monotonic_ns();
                         let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
                         let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
@@ -7310,19 +7626,19 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             if l == 0 {
                                 continue;
                             }
-                            let outcome = self
-                                .pseudo_fs
-                                .try_read_fd(
-                                    frame,
-                                    asid,
-                                    fds,
-                                    fd,
-                                    iov.iov_base,
-                                    l,
-                                    &snap,
-                                    self.entropy,
-                                )?
-                                .ok_or(Errno::EBADF)?;
+                            let outcome = match self.pseudo_fs.try_read_fd(
+                                frame,
+                                asid,
+                                fds,
+                                fd,
+                                iov.iov_base,
+                                l,
+                                &snap,
+                                self.entropy,
+                            ) {
+                                Err(_) if total > 0 => break,
+                                outcome => outcome?.ok_or(Errno::EBADF)?,
+                            };
                             match outcome {
                                 EntropyIoOutcome::Copied(got) => {
                                     total = total.saturating_add(got);
@@ -7426,11 +7742,24 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     let iov_bytes = (iovcnt as usize).saturating_mul(16);
                     self.ensure_readable(frame, as_id, asid, iov_va, iov_bytes)?;
                     let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                    let mut is_first = true;
                     for iov in &iovs {
                         let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
-                        if l > 0 {
-                            self.ensure_readable(frame, as_id, asid, iov.iov_base, l)?;
+                        let l = match kind {
+                            OfdKind::Pipe(_) => l.min(MAX_IO_CHUNK),
+                            OfdKind::Socket(_) => l.min(MAX_SOCKET_IO_BYTES),
+                            _ => l,
+                        };
+                        let is_file = matches!(kind, OfdKind::File(_));
+                        match self.ensure_part_readable(frame, as_id, asid, iov.iov_base, l) {
+                            Ok(loaded) if loaded == l => {}
+                            // A file gets what is loaded.
+                            Ok(_) if is_file => break,
+                            Err(Errno::ENOMEM) if is_file && !is_first => break,
+                            Ok(_) => return Err(Errno::ENOMEM),
+                            Err(err) => return Err(err),
                         }
+                        is_first &= l == 0;
                     }
                 }
                 let n = match kind {
@@ -7605,7 +7934,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     if avail == 0 {
                         break;
                     }
-                    let chunk = rem_len.min(avail).min(crate::file_syscalls::MAX_IO_CHUNK);
+                    let chunk = rem_len.min(avail).min(MAX_IO_CHUNK);
                     if let Err(err) = self.ensure_writable(frame, as_id, asid, cur_va, chunk) {
                         if total > 0 {
                             break;
@@ -7672,7 +8001,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let mut cur_va = buf_va;
                 let mut cur_off = offset as u64;
                 while rem > 0 {
-                    let chunk = rem.min(crate::file_syscalls::MAX_IO_CHUNK);
+                    let chunk = rem.min(MAX_IO_CHUNK);
                     if let Err(err) = self.ensure_readable(frame, as_id, asid, cur_va, chunk) {
                         if total > 0 {
                             break;
@@ -8172,7 +8501,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     copy_cstr_from_user(frame.user_space(), asid, args.args[0], MAX_EXEC_PATH_LEN)?;
                 let found = self.fs.lookup_place_at(self.fs_ctx.cwd(), &path, true).ok();
                 let file = found.as_ref().map(|(entry, _)| entry.handle);
-                let old_size = file.map(|file| self.prepare_file_write(frame, file));
+                let size = args.args[1];
+                let old_size = file.map(|file| self.prepare_file_resize(frame, file, size));
                 let old_size = old_size.transpose()?;
                 let n = sys_truncate(
                     frame,
@@ -8193,7 +8523,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 self.check_rw()?;
                 let fd = args.args[0] as i32;
                 let file = self.regular_file(fd_id, fd);
-                let old_size = file.map(|file| self.prepare_file_write(frame, file));
+                let size = args.args[1];
+                let old_size = file.map(|file| self.prepare_file_resize(frame, file, size));
                 let old_size = old_size.transpose()?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let n = sys_ftruncate(frame, fds, self.fs, fd, args.args[1] as i64)?;
@@ -9471,6 +9802,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let mut raw_msg = [0u8; MSGHDR_SIZE];
                 copy_from_user_chunked(frame, asid, msg_va, &mut raw_msg, |_, _| Ok(()))?;
                 let hdr = MsgHdr::from_le_bytes(raw_msg);
+                for (va, len) in message_parts(&hdr) {
+                    // Whoever reads the memory gets the error.
+                    let _ = self.ensure_readable(frame, as_id, asid, va, len);
+                }
                 validate_msg_control(frame, asid, hdr.msg_control, hdr.msg_controllen)?;
                 let dest = if hdr.msg_name != 0 {
                     Some(read_sockaddr_from_user(
@@ -9495,6 +9830,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     if l == 0 {
                         continue;
                     }
+                    self.ensure_readable(frame, as_id, asid, iov.iov_base, l)?;
                     let start = payload.len();
                     payload.resize(start + l, 0);
                     copy_from_user_chunked(
@@ -9559,6 +9895,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         self.ensure_writable(frame, as_id, asid, hdr.msg_name, name_cap)?;
                     }
                 }
+                let (iov_va, iov_len) = message_parts(&hdr)[2];
+                let _ = self.ensure_readable(frame, as_id, asid, iov_va, iov_len);
                 let iovs = read_msg_iovecs(frame, asid, hdr.msg_iov, hdr.msg_iovlen)?;
                 // P2-9: Cap faulted/validated iovec bytes at MAX_SOCKET_IO_BYTES.
                 let mut total_cap = 0usize;
@@ -9917,6 +10255,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     copy_clone_args_from_user(frame, asid, args.args[0], args.args[1], |_, _| {
                         Ok(())
                     })?;
+                // Plain `clone` has these addresses in its arguments.
+                for va in [clone_args.parent_tid, clone_args.child_tid] {
+                    self.load_file_pages(frame, tid, va, 4);
+                }
                 let mut hook = KernelOfdHook {
                     pseudo_fs: self.pseudo_fs,
                     pipes: self.pipes,
@@ -10148,7 +10490,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 }
                 self.signals.reset_on_exec(sighand_id);
                 self.process_timers.delete_on_exec(task.tgid);
-                discard_timer_signals(self.procs, self.signals, task.tgid);
+                discard_timer_signals(self.procs, self.signals, task.tgid, None);
                 if let Some(tg) = self.procs.thread_group_mut(task.tgid) {
                     tg.has_execed = true;
                 }
@@ -10362,13 +10704,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 self.write_user(frame, as_id, asid, args.args[0], &raw[..len])?;
                 Ok(SyscallOutcome::Return(0))
             }
-            SYS_PAUSE => self.wait_for_signal(task, fs_info_id, None),
+            SYS_PAUSE => self.wait_for_signal(task, None),
             SYS_RT_SIGSUSPEND => {
                 if args.args[1] != SIGSET_SIZE as u64 {
                     return Err(Errno::EINVAL);
                 }
                 let mask = self.read_user(frame, as_id, asid, args.args[0])?;
-                self.wait_for_signal(task, fs_info_id, Some(SigSet::from_le_bytes(mask)))
+                self.wait_for_signal(task, Some(SigSet::from_le_bytes(mask)))
             }
             SYS_RT_SIGTIMEDWAIT => {
                 let [set_va, info_va, timeout_va, set_len, ..] = args.args;
@@ -10402,6 +10744,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 if timeout.is_some_and(TimeSpec::is_zero) {
                     return Err(Errno::EAGAIN);
                 }
+                discard_ignored_signals(self.procs, self.signals, tid);
                 if self.is_signal_deliverable(tid) {
                     return Err(Errno::EINTR);
                 }
@@ -10444,6 +10787,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             self.futexes,
                             frame,
                             self.frame_alloc,
+                            self.file_cache,
+                            self.fs,
                             self.sched,
                             tid,
                             true,
@@ -10585,6 +10930,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     now_ns,
                     wall_clock_offset_ns(frame, now_ns)?,
                 )?;
+                discard_timer_signals(self.procs, self.signals, task.tgid, Some(id as i32));
                 self.sync_extra_timer_deadline();
                 if old_va != 0 {
                     self.write_user(frame, as_id, asid, old_va, &old.to_le_bytes())?;
@@ -10604,7 +10950,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 Ok(SyscallOutcome::Return(count as u64))
             }
             SYS_TIMER_DELETE => {
-                self.process_timers.delete(task.tgid, args.args[0] as i32)?;
+                let id = args.args[0] as i32;
+                self.process_timers.delete(task.tgid, id)?;
+                discard_timer_signals(self.procs, self.signals, task.tgid, Some(id));
                 self.sync_extra_timer_deadline();
                 Ok(SyscallOutcome::Return(0))
             }
@@ -11756,7 +12104,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let total = nfds.checked_mul(POLLFD_SIZE).ok_or(Errno::EINVAL)?;
                 let mut raw = alloc::vec![0u8; total];
                 if total > 0 {
-                    validate_user_range(fds_va, total)?;
+                    self.ensure_readable(frame, as_id, asid, fds_va, total)?;
                     frame
                         .user_space()
                         .copy_from_user(asid, fds_va, &mut raw)
@@ -11915,7 +12263,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             if ss_len != SIGSET_SIZE as u64 {
                                 return Err(Errno::EINVAL);
                             }
-                            Some(read_user_u64(frame.user_space(), asid, ss_va)?)
+                            let mask = self.read_user(frame, as_id, asid, ss_va)?;
+                            Some(u64::from_le_bytes(mask))
                         } else {
                             None
                         }
@@ -13166,10 +13515,13 @@ mod tests {
 
         /// Opens `path` for reading and writing, with more `flags`.
         fn open(&mut self, path: &str, flags: u32) -> u64 {
+            self.open_as(path, O_RDWR | flags)
+        }
+
+        fn open_as(&mut self, path: &str, flags: u32) -> u64 {
             let path = [path.as_bytes(), b"\0"].concat();
             self.store(TEST_SCRATCH_VA, &path).unwrap();
-            let flags = u64::from(O_RDWR | flags);
-            self.call(SYS_OPEN, &[TEST_SCRATCH_VA, flags, 0o600])
+            self.call(SYS_OPEN, &[TEST_SCRATCH_VA, flags.into(), 0o600])
                 .unwrap()
         }
 
@@ -13188,6 +13540,28 @@ mod tests {
                 self.kernel.fs.sync(1).unwrap();
             }
             fd
+        }
+
+        /// Unmaps all pages of shared file maps, as if there were too many.
+        fn unload(&mut self) {
+            let limit = &mut self.kernel.file_cache.shared.limits.loaded;
+            let loaded = core::mem::replace(limit, 0);
+            assert!(self.call(SYS_GETPID, &[]).is_ok());
+            self.kernel.file_cache.shared.limits.loaded = loaded;
+            assert_eq!(self.kernel.file_cache.shared.len(), 0);
+        }
+
+        /// Fills the disk, and makes the kernel write to `pages` pages at `map`, which are in
+        /// memory. It does so without asking SnapFS for space.
+        fn change_pages_without_space(&mut self, map: u64, pages: u64) -> u64 {
+            for va in (map..).step_by(PAGE_SIZE as usize).take(pages as usize) {
+                self.load(va, 1).unwrap();
+            }
+            let fill = self.fill_disk();
+            for va in (map..).step_by(PAGE_SIZE as usize).take(pages as usize) {
+                assert_eq!(self.call(SYS_GET_ROBUST_LIST, &[0, va, va + 8]), Ok(0));
+            }
+            fill
         }
 
         fn fault(&mut self, va: u64, error_code: u64) -> Result<(), Errno> {
@@ -14359,6 +14733,791 @@ mod tests {
         for (i, page) in saved.as_chunks::<BLOCK_SIZE>().0.iter().enumerate() {
             assert_eq!(page[..2], [i as u8, 7]);
         }
+    }
+
+    #[test]
+    fn a_program_goes_on_while_many_pages_cannot_be_saved() {
+        const PAGES: u64 = 40;
+        let mut p = Stepped::boot(&[("/one", &[1; 2 * BLOCK_SIZE]), ("/many", &[7; 160_000])]);
+        let (one, many) = (p.open("/one", 0), p.open("/many", 0));
+        let one = p.call(SYS_MMAP, &map_shared(2, one)).unwrap();
+        let many = p.call(SYS_MMAP, &map_shared(PAGES, many)).unwrap();
+        let fill = p.change_pages_without_space(many, 24);
+        for i in 0..PAGES {
+            p.load(many + i * PAGE_SIZE, 1).unwrap();
+        }
+        let limits = &mut p.kernel.file_cache.shared.limits;
+        (limits.loaded, limits.step) = (10, 12);
+        // This is for pages that no process maps.
+        limits.unsaved = 4;
+        // Only those that can't be saved stay.
+        assert_eq!(p.call(SYS_GETPID, &[]), Ok(1));
+        assert_eq!(p.kernel.file_cache.shared.len(), 24);
+        // An instruction needs two others at once.
+        let vas = [one, many + 39 * PAGE_SIZE];
+        for _ in 0..4 {
+            for va in vas {
+                p.load(va, 1).unwrap();
+                assert_eq!(p.call(SYS_GETPID, &[]), Ok(1));
+            }
+        }
+        let us = p.kernel.frame.user_space();
+        assert!(vas
+            .iter()
+            .all(|&va| us.copy_from_user(1, va, &mut [0]).is_ok()));
+        // Without one of them, there still is no reason to try again.
+        assert_eq!(p.call(SYS_MUNMAP, &[vas[1], PAGE_SIZE]), Ok(0));
+        assert_eq!(p.call(SYS_GETPID, &[]), Ok(1));
+        let us = p.kernel.frame.user_space();
+        assert!(us.copy_from_user(1, one, &mut [0]).is_ok());
+        // As long as there are too many, a page is loaded without those around it.
+        p.kernel.file_cache.shared.limits.step = 0;
+        let before = p.kernel.file_cache.shared.len();
+        p.load(many + 30 * PAGE_SIZE, 1).unwrap();
+        assert_eq!(p.kernel.file_cache.shared.len(), before + 1);
+        // There can't be more than this, also if none of them can be freed.
+        p.kernel.file_cache.shared.limits.most = p.kernel.file_cache.shared.len();
+        assert_eq!(p.load(many + 28 * PAGE_SIZE, 1), Err(Errno::ENOMEM));
+
+        // The kernel gives up changes only if no process maps the pages.
+        assert_eq!(p.call(SYS_MUNMAP, &[one, 2 * PAGE_SIZE]), Ok(0));
+
+        // With free space, all of them can go.
+        assert_eq!(p.call(SYS_FTRUNCATE, &[fill, 0]), Ok(0));
+        assert_eq!(p.call(SYS_MSYNC, &[many, PAGE_SIZE, 4]), Ok(0));
+        assert_eq!(p.kernel.file_cache.shared.len(), 0);
+        for page in p
+            .contents("/many")
+            .as_chunks::<BLOCK_SIZE>()
+            .0
+            .iter()
+            .take(24)
+        {
+            assert_eq!(page[8..16], 24u64.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn one_call_cannot_load_too_many_pages() {
+        const LEN: usize = 60 * BLOCK_SIZE;
+        let data: Vec<u8> = (0..LEN).map(|i| (i / 100) as u8).collect();
+        let mut p = Stepped::boot(&[("/data", &data)]);
+        let limits = &mut p.kernel.file_cache.shared.limits;
+        (limits.loaded, limits.most) = (20, 40);
+        let (from, to) = (p.open("/data", 0), p.open("/copy", O_CREAT));
+        let map = p.call(SYS_MMAP, &map_shared(60, from)).unwrap();
+        let iovs = TEST_SCRATCH_VA + 512;
+        for nr in [SYS_WRITE, SYS_PWRITE64, SYS_WRITEV] {
+            assert_eq!(p.call(SYS_FTRUNCATE, &[to, 0]), Ok(0));
+            assert_eq!(p.call(SYS_LSEEK, &[to, 0, 0]), Ok(0));
+            let mut done = 0;
+            while done < LEN as u64 {
+                let left = LEN as u64 - done;
+                // The first of these buffers is small.
+                let parts = [
+                    map + done,
+                    100.min(left),
+                    map + done + 100,
+                    left.saturating_sub(100),
+                ];
+                p.store(iovs, &parts.map(u64::to_le_bytes).concat())
+                    .unwrap();
+                let args = match nr {
+                    SYS_WRITEV => [to, iovs, 2, 0],
+                    _ => [to, map + done, left, done],
+                };
+                let n = p.call(nr, &args).unwrap();
+                assert!((1..=40 * PAGE_SIZE).contains(&n));
+                assert!(p.kernel.file_cache.shared.len() <= 40);
+                done += n;
+            }
+            assert!(p.contents("/copy") == data);
+        }
+        assert_eq!(p.call(SYS_FTRUNCATE, &[to, 0]), Ok(0));
+        // There is room for the pages of the first buffer, and for some of the second.
+        assert_eq!(p.call(SYS_LSEEK, &[to, 0, 0]), Ok(0));
+        let half = 30 * PAGE_SIZE;
+        let parts = [map, half, map + half, half];
+        p.store(iovs, &parts.map(u64::to_le_bytes).concat())
+            .unwrap();
+        assert_eq!(p.call(SYS_WRITEV, &[to, iovs, 2]), Ok(half));
+        assert!(p.contents("/copy") == data[..half as usize]);
+        assert_eq!(p.call(SYS_FTRUNCATE, &[to, 0]), Ok(0));
+        // A pipe takes no more than it has room for.
+        assert_eq!(p.call(SYS_PIPE, &[TEST_SCRATCH_VA]), Ok(0));
+        let pipe = p.load(TEST_SCRATCH_VA, 8).unwrap();
+        let [reader, writer] = [pipe[0], pipe[4]].map(u64::from);
+        p.store(iovs, &[map, LEN as u64].map(u64::to_le_bytes).concat())
+            .unwrap();
+        assert_eq!(p.call(SYS_WRITEV, &[writer, iovs, 1]), Ok(16 * PAGE_SIZE));
+        assert_eq!(p.call(SYS_READV, &[reader, iovs, 1]), Ok(16 * PAGE_SIZE));
+        assert!(p.kernel.file_cache.shared.len() <= 40);
+    }
+
+    #[test]
+    fn pages_are_unloaded_again_when_unsaved_ones_are_gone() {
+        const PAGES: u64 = 24;
+        let data = [7; PAGES as usize * BLOCK_SIZE];
+        for nr in [SYS_FTRUNCATE, SYS_MUNMAP] {
+            let mut p = Stepped::boot(&[("/unsaved", &data), ("/clean", &data)]);
+            let (unsaved, clean) = (p.open("/unsaved", 0), p.open("/clean", 0));
+            let map = p.call(SYS_MMAP, &map_shared(PAGES, unsaved)).unwrap();
+            let clean = p.call(SYS_MMAP, &map_shared(PAGES, clean)).unwrap();
+            p.change_pages_without_space(map, PAGES);
+            let limits = &mut p.kernel.file_cache.shared.limits;
+            (limits.loaded, limits.step, limits.unsaved) = (10, 12, 0);
+            assert_eq!(p.call(SYS_GETPID, &[]), Ok(1));
+            assert_eq!(p.kernel.file_cache.shared.len() as u64, PAGES);
+            let ret = match nr {
+                SYS_FTRUNCATE => p.call(nr, &[unsaved, 0]),
+                _ => p.call(nr, &[map, PAGES * PAGE_SIZE]),
+            };
+            assert_eq!(ret, Ok(0));
+            for va in (clean..).step_by(PAGE_SIZE as usize).take(11) {
+                p.load(va, 1).unwrap();
+            }
+            assert!(p.kernel.file_cache.shared.len() > 10);
+            assert_eq!(p.call(SYS_GETPID, &[]), Ok(1));
+            assert_eq!(p.kernel.file_cache.shared.len(), 0, "call {nr}");
+        }
+    }
+
+    #[test]
+    fn unsaved_pages_of_a_deleted_file_are_dropped() {
+        let mut p = Stepped::boot(&[("/one", b"old"), ("/many", &[7; 8 * BLOCK_SIZE])]);
+        let (one, many) = (p.open("/one", 0), p.open("/many", 0));
+        let one = p.call(SYS_MMAP, &map_shared(1, one)).unwrap();
+        let map = p.call(SYS_MMAP, &map_shared(8, many)).unwrap();
+        p.store(one, b"new").unwrap();
+        p.change_pages_without_space(map, 8);
+        let path = p.store(TEST_SCRATCH_VA, b"/many\0");
+        assert_eq!(path, Ok(()));
+        assert_eq!(p.call(SYS_MUNMAP, &[map, 8 * PAGE_SIZE]), Ok(0));
+        assert_eq!(p.kernel.file_cache.shared.len(), 1 + 8);
+        assert_eq!(p.call(SYS_UNLINK, &[TEST_SCRATCH_VA]), Ok(0));
+        assert_eq!(p.kernel.file_cache.shared.len(), 1 + 8);
+        assert_eq!(p.call(SYS_CLOSE, &[many]), Ok(0));
+        assert_eq!(p.kernel.file_cache.shared.len(), 1);
+        // `execve` saves the pages of all files.
+        p.store(TEST_SCRATCH_VA, b"/bin/init\0").unwrap();
+        p.call(SYS_EXECVE, &[TEST_SCRATCH_VA, 0, 0]).unwrap();
+        assert_eq!(p.contents("/one"), b"new");
+    }
+
+    #[test]
+    fn a_file_can_be_cut_off_when_its_pages_cannot_be_saved() {
+        const PAGES: u64 = 40;
+        for left in [0, 3 * PAGE_SIZE + 12] {
+            let mut p = Stepped::boot(&[("/one", b"old"), ("/many", &[7; 40 * BLOCK_SIZE])]);
+            let (one, many) = (p.open("/one", 0), p.open("/many", 0));
+            let one = p.call(SYS_MMAP, &map_shared(1, one)).unwrap();
+            let map = p.call(SYS_MMAP, &map_shared(PAGES, many)).unwrap();
+            p.store(one, b"new").unwrap();
+            // Those that stay have space, but the others don't.
+            let kept = left.div_ceil(PAGE_SIZE);
+            for i in 0..kept {
+                p.store(map + i * PAGE_SIZE, &[9; 16]).unwrap();
+            }
+            let gone = map + kept * PAGE_SIZE;
+            p.change_pages_without_space(gone, PAGES - kept);
+            assert_eq!(p.call(SYS_FSYNC, &[many]), Err(28));
+            assert_eq!(p.call(SYS_FTRUNCATE, &[many, left]), Ok(0));
+            assert_eq!(p.call(SYS_FSYNC, &[many]), Ok(0));
+            let saved = p.contents("/many");
+            assert_eq!(saved.len() as u64, left);
+            assert!(saved.iter().step_by(BLOCK_SIZE).all(|&byte| byte == 9));
+            assert_eq!(p.load(gone, 1), Err(Errno::EIO));
+        }
+    }
+
+    #[test]
+    fn a_child_shares_pages_that_are_saved() {
+        let mut p = Stepped::boot(&[("/data", &[7; 2 * BLOCK_SIZE])]);
+        let fd = p.open("/data", 0);
+        let map = p.call(SYS_MMAP, &map_shared(2, fd)).unwrap();
+        p.store(map, b"a").unwrap();
+        assert_eq!(p.call(SYS_MSYNC, &[map, PAGE_SIZE, 4]), Ok(0));
+        let mut other = p.fork();
+        for (i, byte) in (0..4).zip(b"bcde") {
+            p.switch(&mut other);
+            p.store(map + i, &[*byte]).unwrap();
+            assert_eq!(p.call(SYS_FSYNC, &[fd]), Ok(0));
+            assert_eq!(p.contents("/data")[i as usize], *byte);
+        }
+        assert_eq!(p.load(map, 5).unwrap(), b"bcde\x07");
+    }
+
+    /// Maps a file of 160 pages, and returns the address of each 16th page. A page is loaded with
+    /// those around it, but not with another one of these.
+    fn map_far_pages(p: &mut Stepped) -> [u64; 10] {
+        let fd = p.open("/far", O_CREAT);
+        assert_eq!(p.call(SYS_FTRUNCATE, &[fd, 160 * PAGE_SIZE]), Ok(0));
+        let map = p.call(SYS_MMAP, &map_shared(160, fd)).unwrap();
+        core::array::from_fn(|i| map + 16 * i as u64 * PAGE_SIZE)
+    }
+
+    #[test]
+    fn robust_locks_in_unloaded_pages_are_released() {
+        const DIED: u32 = 0x4000_0000;
+        const WAITERS: u32 = 0x8000_0000;
+        for signal in [None, Some(9)] {
+            let mut p = Stepped::boot(&[]);
+            let pages = map_far_pages(&mut p);
+            let [head, entry, lock, pending, pending_lock, tid_va, ..] = pages;
+            let offset = lock - entry;
+            assert_eq!(pending + offset, pending_lock);
+            let mut child = p.fork();
+            p.switch(&mut child);
+            let tid = p.task.tid;
+            let list = [entry, offset, pending].map(u64::to_le_bytes).concat();
+            p.store(head, &list).unwrap();
+            p.store(entry, &head.to_le_bytes()).unwrap();
+            p.store(lock, &(tid.get() | WAITERS).to_le_bytes()).unwrap();
+            p.store(pending_lock, &tid.get().to_le_bytes()).unwrap();
+            p.store(tid_va, &tid.get().to_le_bytes()).unwrap();
+            assert_eq!(p.call(SYS_SET_ROBUST_LIST, &[head, 24]), Ok(0));
+            let ret = p.call(SYS_SET_TID_ADDRESS, &[tid_va]);
+            assert_eq!(ret, Ok(u64::from(tid.get())));
+            p.unload();
+            p.switch(&mut child);
+            match signal {
+                Some(sig) => p.kernel.terminate_task_by_signal(tid, sig),
+                None => p.kernel.handle_task_exit(tid, 0, true),
+            }
+            let word = |p: &mut Stepped, va| {
+                let bytes = p.load(va, 4).unwrap();
+                u32::from_le_bytes(bytes.try_into().unwrap())
+            };
+            assert_eq!(word(&mut p, lock), DIED | WAITERS);
+            assert_eq!(word(&mut p, pending_lock), DIED);
+            assert_eq!(word(&mut p, tid_va), 0);
+        }
+    }
+
+    #[test]
+    fn calls_can_use_pages_that_were_unloaded() {
+        let mut p = Stepped::boot(&[]);
+        let [word, time, set, old, action, stack, first_polls, last_polls, ..] =
+            map_far_pages(&mut p);
+        // The array for `poll` has two pages, which aren't loaded together.
+        let polls = last_polls - PAGE_SIZE;
+        assert_eq!(polls, first_polls + 15 * PAGE_SIZE);
+        p.store(word, &5u32.to_le_bytes()).unwrap();
+        p.store(set, &(1u64 << 9).to_le_bytes()).unwrap();
+        // The last of 1,024 entries has a descriptor that isn't open.
+        p.store(polls + 1023 * 8, &99u64.to_le_bytes()).unwrap();
+        let sigaction = [0x1234, 0x0400_0000, 0x5678, 0u64].map(u64::to_le_bytes);
+        p.store(action, &sigaction.concat()).unwrap();
+        let sigstack = [set, 0, 0x4000].map(u64::to_le_bytes);
+        p.store(stack, &sigstack.concat()).unwrap();
+        for (nr, args, want) in [
+            (SYS_FUTEX, [word, 0, 4, time, 0], Err(11)),
+            (SYS_FUTEX, [word, 1, 1, 0, 0], Ok(0)),
+            (SYS_NANOSLEEP, [time, old, 0, 0, 0], Ok(0)),
+            (SYS_RT_SIGPROCMASK, [0, set, old, 8, 0], Ok(0)),
+            (SYS_RT_SIGACTION, [10, action, old, 8, 0], Ok(0)),
+            (SYS_SIGALTSTACK, [stack, old, 0, 0, 0], Ok(0)),
+            (SYS_POLL, [polls, 1024, 0, 0, 0], Ok(1)),
+            (SYS_WAIT4, [u64::MAX, old, 1, 0, 0], Err(10)),
+        ] {
+            p.unload();
+            assert_eq!(p.call(nr, &args), want, "call {nr}");
+        }
+        assert_eq!(p.kernel.procs.sigmask(p.task.tid), Ok(1 << 9));
+        // The arguments of `pselect6` have a pointer to the mask.
+        p.store(word, &[set, 8].map(u64::to_le_bytes).concat())
+            .unwrap();
+        p.unload();
+        p.task.regs.r9 = word;
+        assert_eq!(p.call(SYS_PSELECT6, &[0, 0, 0, 0, time]), Ok(0));
+        p.task.regs.r9 = 0;
+    }
+
+    #[test]
+    fn a_new_thread_can_have_its_number_in_an_unloaded_page() {
+        const FLAGS: u64 = 0x0100_0000 | 0x0010_0000; // CLONE_CHILD_SETTID | CLONE_PARENT_SETTID
+        for args_are_loaded in [false, true] {
+            let mut p = Stepped::boot(&[]);
+            let [clone_args, child_tid, parent_tid, ..] = map_far_pages(&mut p);
+            let args = [FLAGS, 0, child_tid, parent_tid, 17, 0, 0, 0].map(u64::to_le_bytes);
+            p.store(clone_args, &args.concat()).unwrap();
+            p.unload();
+            if args_are_loaded {
+                p.load(clone_args, 64).unwrap();
+            }
+            let child = p.call(SYS_CLONE3, &[clone_args, 64]).unwrap();
+            let number = (child as u32).to_le_bytes();
+            assert_eq!(p.load(parent_tid, 4).unwrap(), number);
+            assert_eq!(p.load(child_tid, 4).unwrap(), number);
+        }
+    }
+
+    /// What memory can be like when a call is about to write to it.
+    #[derive(Clone, Copy, Debug)]
+    enum Memory {
+        /// Not used yet.
+        New,
+        /// Shared with a process that `fork` made.
+        CopyOnWrite,
+        /// Pages of a file that were unloaded after the program wrote to them.
+        Unloaded,
+        /// Pages of a file that the program has only read.
+        Clean,
+    }
+
+    #[test]
+    fn reads_can_fill_any_memory() {
+        const PAGES: u64 = 20;
+        const LEN: u64 = PAGES * PAGE_SIZE;
+        let data: Vec<u8> = (0..LEN).map(|i| (i / 97) as u8 | 1).collect();
+        let memory = [
+            Memory::New,
+            Memory::CopyOnWrite,
+            Memory::Unloaded,
+            Memory::Clean,
+        ];
+        let calls = [SYS_READ, SYS_PREAD64, SYS_READV];
+        let files = ["/data", "/dev/zero", "/dev/urandom", "/proc/self/status"];
+        let cases = files.iter().flat_map(|file| calls.map(|nr| (*file, nr)));
+        for (file, nr) in cases.filter(|&(file, nr)| file == "/data" || nr != SYS_PREAD64) {
+            for memory in memory {
+                let what = std::format!("call {nr} of {file} into {memory:?} memory");
+                let mut p = Stepped::boot(&[("/data", &data), ("/map", &[7; LEN as usize])]);
+                let map = match memory {
+                    Memory::New | Memory::CopyOnWrite => {
+                        let map = [0, LEN, 3, 0x22, u64::MAX];
+                        p.call(SYS_MMAP, &map).unwrap()
+                    }
+                    Memory::Unloaded | Memory::Clean => {
+                        let fd = p.open("/map", 0);
+                        p.call(SYS_MMAP, &map_shared(PAGES, fd)).unwrap()
+                    }
+                };
+                for va in (map..map + LEN).step_by(PAGE_SIZE as usize) {
+                    match memory {
+                        Memory::New => {}
+                        Memory::CopyOnWrite | Memory::Unloaded => p.store(va, &[7]).unwrap(),
+                        Memory::Clean => assert_eq!(p.load(va, 1).unwrap(), [7]),
+                    }
+                }
+                let path = [file.as_bytes(), b"\0"].concat();
+                p.store(TEST_SCRATCH_VA, &path).unwrap();
+                let fd = p.call(SYS_OPEN, &[TEST_SCRATCH_VA, 0, 0]).unwrap();
+                // One buffer ends in the middle of the page in which the next one starts.
+                let first = 17 * PAGE_SIZE + 100;
+                let iovs = [map, first, map + first, 0, map + first, LEN - first];
+                let iovs = iovs.map(u64::to_le_bytes).concat();
+                p.store(TEST_SCRATCH_VA, &iovs).unwrap();
+                match memory {
+                    Memory::CopyOnWrite => drop(p.fork()),
+                    Memory::Unloaded => p.unload(),
+                    Memory::New | Memory::Clean => {}
+                }
+                let got = match nr {
+                    SYS_READV => p.call(nr, &[fd, TEST_SCRATCH_VA, 3]),
+                    _ => p.call(nr, &[fd, map, LEN, 0]),
+                };
+                let mut bytes = Vec::new();
+                for va in (map..map + LEN).step_by(PAGE_SIZE as usize) {
+                    bytes.extend(p.load(va, PAGE_SIZE as usize).unwrap());
+                }
+                if file.starts_with("/proc") {
+                    let len = got.expect(&what) as usize;
+                    assert!(bytes[..len].starts_with(b"Name:"), "{what}");
+                    assert!(bytes[..len].ends_with(b"\n"), "{what}");
+                    continue;
+                }
+                assert_eq!(got, Ok(LEN), "{what}");
+                match file {
+                    "/data" => assert!(bytes == data, "{what}"),
+                    "/dev/zero" => assert!(bytes.iter().all(|&byte| byte == 0), "{what}"),
+                    _ => {
+                        let random = |page: &[u8]| page.iter().any(|&byte| byte != page[0]);
+                        assert!(bytes.chunks(PAGE_SIZE as usize).all(random), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn calls_can_write_their_results_to_any_memory() {
+        // Stands for an address in a page that no other call uses.
+        const OUT: u64 = 0xdead_0000;
+        const CWD: u64 = -100i64 as u64;
+        const PAGES: u64 = 80;
+        let (path, link, cap, time) = (
+            TEST_SCRATCH_VA,
+            TEST_SCRATCH_VA + 100,
+            TEST_SCRATCH_VA + 200,
+            TEST_SCRATCH_VA + 300,
+        );
+        for memory in [
+            Memory::New,
+            Memory::CopyOnWrite,
+            Memory::Unloaded,
+            Memory::Clean,
+        ] {
+            let mut p = Stepped::boot(&[]);
+            let fd = p.open("/map", O_CREAT);
+            assert_eq!(p.call(SYS_FTRUNCATE, &[fd, PAGES * PAGE_SIZE]), Ok(0));
+            let map = match memory {
+                Memory::New | Memory::CopyOnWrite => {
+                    let map = [0, PAGES * PAGE_SIZE, 3, 0x22, u64::MAX];
+                    p.call(SYS_MMAP, &map).unwrap()
+                }
+                _ => p.call(SYS_MMAP, &map_shared(PAGES, fd)).unwrap(),
+            };
+            for (va, bytes) in [
+                (path, &b"/\0"[..]),
+                (link, b"/proc/self/exe\0"),
+                (cap, &0x2008_0522_u32.to_le_bytes()),
+                (time, &[0; 32]),
+            ] {
+                p.store(va, bytes).unwrap();
+            }
+            let dir = p.call(SYS_OPEN, &[path, 0, 0]).unwrap();
+            let timer = p.call(SYS_TIMERFD_CREATE, &[1, 0]).unwrap();
+            for va in (map..map + PAGES * PAGE_SIZE).step_by(PAGE_SIZE as usize) {
+                match memory {
+                    Memory::New => {}
+                    Memory::CopyOnWrite | Memory::Unloaded => p.store(va, &[0]).unwrap(),
+                    Memory::Clean => assert_eq!(p.load(va, 1).unwrap(), [0]),
+                }
+            }
+            let child = p.fork();
+            p.kernel.handle_task_exit(child.tid, 0, true);
+            match memory {
+                Memory::CopyOnWrite => drop(p.fork()),
+                Memory::Unloaded => p.unload(),
+                Memory::New | Memory::Clean => {}
+            }
+            let calls: &[(u64, &[u64])] = &[
+                (SYS_WAIT4, &[u64::MAX, OUT, 0, OUT + 64]),
+                (SYS_FSTAT, &[fd, OUT]),
+                (SYS_FSTAT, &[1, OUT]),
+                (SYS_STAT, &[path, OUT]),
+                (SYS_STAT, &[link, OUT]),
+                (SYS_STATX, &[CWD, path, 0, 0x7ff, OUT]),
+                (SYS_STATX, &[CWD, link, 0, 0x7ff, OUT]),
+                (SYS_READLINK, &[link, OUT, 100]),
+                (SYS_GETCWD, &[OUT, 100]),
+                (SYS_GETDENTS64, &[dir, OUT, 8192]),
+                (SYS_UNAME, &[OUT]),
+                (SYS_SYSINFO, &[OUT]),
+                (SYS_CLOCK_GETTIME, &[1, OUT]),
+                (SYS_GETTIMEOFDAY, &[OUT, 0]),
+                (SYS_GETRLIMIT, &[7, OUT]),
+                (SYS_PRLIMIT64, &[0, 7, 0, OUT]),
+                (SYS_GETRUSAGE, &[0, OUT]),
+                (SYS_GETITIMER, &[0, OUT]),
+                (SYS_TIMER_CREATE, &[1, 0, OUT]),
+                (SYS_TIMERFD_SETTIME, &[timer, 0, time, OUT]),
+                (SYS_PIPE, &[OUT]),
+                (SYS_SCHED_GETAFFINITY, &[0, 128, OUT]),
+                (SYS_GETCPU, &[OUT, OUT + 4]),
+                (SYS_GETRANDOM, &[OUT, 9000, 0]),
+                (SYS_GETRESUID, &[OUT, OUT + 4, OUT + 8]),
+                (SYS_GETRESGID, &[OUT, OUT + 4, OUT + 8]),
+                (SYS_CAPGET, &[cap, OUT]),
+                (SYS_SIGALTSTACK, &[0, OUT]),
+                (SYS_RT_SIGPROCMASK, &[0, 0, OUT, 8]),
+                (SYS_RT_SIGPENDING, &[OUT, 8]),
+                (SYS_RT_SIGACTION, &[10, 0, OUT, 8]),
+                (SYS_GET_ROBUST_LIST, &[0, OUT, OUT + 8]),
+                (SYS_ARCH_PRCTL, &[0x1003, OUT]),
+                (SYS_PRCTL, &[16, OUT]),
+                (SYS_NANOSLEEP, &[time, OUT]),
+                (SYS_POLL, &[OUT, 3, 0]),
+                (SYS_SELECT, &[64, OUT, OUT + 8, OUT + 16, time]),
+            ];
+            // Each call needs two pages, and its results start 8 bytes before the second.
+            for (&(nr, args), page) in calls.iter().zip((map..).step_by(2 * PAGE_SIZE as usize)) {
+                let args: Vec<u64> = args
+                    .iter()
+                    .map(|&arg| match arg.checked_sub(OUT) {
+                        Some(offset @ ..100) => page + PAGE_SIZE - 8 + offset,
+                        _ => arg,
+                    })
+                    .collect();
+                let ret = p.call(nr, &args);
+                assert!(ret.is_ok(), "call {nr} with {memory:?} memory: {ret:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn vectored_reads_load_only_what_they_need() {
+        const FILE_LEN: u64 = 3 * PAGE_SIZE;
+        let mut p = Stepped::boot(&[("/data", &[5; FILE_LEN as usize])]);
+        let [array, _, first, second, .., last] = map_far_pages(&mut p);
+        // The array of 1,024 buffers is in pages that aren't loaded together.
+        let iovs = array + 14 * PAGE_SIZE;
+        for page in 0..4 {
+            let empty = [0; PAGE_SIZE as usize];
+            p.store(iovs + page * PAGE_SIZE, &empty).unwrap();
+        }
+        // The last buffer ends far behind the map.
+        for (i, va, len) in [
+            (700, first, 16),
+            (900, second, 32),
+            (1000, last, 1000 * PAGE_SIZE),
+        ] {
+            let entry = [va, len].map(u64::to_le_bytes).concat();
+            p.store(iovs + i * 16, &entry).unwrap();
+        }
+        let fd = p.open("/data", 0);
+        assert_eq!(p.call(SYS_PIPE, &[TEST_SCRATCH_VA]), Ok(0));
+        let pipe = p.load(TEST_SCRATCH_VA, 8).unwrap();
+        let [reader, writer] = [pipe[0], pipe[4]].map(u64::from);
+        p.store(TEST_SCRATCH_VA, &[6; 40]).unwrap();
+        assert_eq!(p.call(SYS_WRITE, &[writer, TEST_SCRATCH_VA, 40]), Ok(40));
+        for (fd, count, want, byte) in [(reader, 1000, 40, 6), (fd, 1024, FILE_LEN, 5)] {
+            p.unload();
+            assert_eq!(p.call(SYS_READV, &[fd, iovs, count]), Ok(want));
+            assert_eq!(p.load(first, 17).unwrap(), [&[byte; 16][..], &[0]].concat());
+            assert_eq!(p.load(second, 24).unwrap(), [byte; 24]);
+        }
+        assert_eq!(p.load(last + FILE_LEN - 49, 2).unwrap(), [5, 0]);
+        // Then the file is at its end, and the address of the buffers doesn't matter.
+        p.unload();
+        assert_eq!(p.call(SYS_READV, &[fd, iovs, 1024]), Ok(0));
+        let bad = p.call(SYS_READV, &[fd, iovs, 1025]);
+        assert_eq!(bad, Err(22));
+        // The pages behind the end of the file aren't loaded.
+        let entry = [first, 100 * PAGE_SIZE].map(u64::to_le_bytes).concat();
+        p.store(iovs, &entry).unwrap();
+        p.unload();
+        assert_eq!(p.call(SYS_LSEEK, &[fd, 0, 0]), Ok(0));
+        assert_eq!(p.call(SYS_READV, &[fd, iovs, 1]), Ok(FILE_LEN));
+        assert!(p.kernel.file_cache.shared.len() <= 2 * 16);
+        assert_eq!(p.call(SYS_READV, &[fd, 0, 0]), Ok(0));
+    }
+
+    #[test]
+    fn vectored_reads_stop_at_a_bad_buffer() {
+        let text: Vec<u8> = (0..40).collect();
+        let mut p = Stepped::boot(&[("/data", &text)]);
+        let [good, ..] = map_far_pages(&mut p);
+        let bad = PAGE_SIZE;
+        for path in ["/data", "/dev/zero", "/dev/urandom", "/proc/self/stat"] {
+            let fd = p.open_as(path, 0);
+            let mut read = |vas: [u64; 2]| -> Result<Vec<u8>, i64> {
+                let entries = vas.map(|va| [va, 16].map(u64::to_le_bytes).concat());
+                p.store(TEST_SCRATCH_VA, &entries.concat()).unwrap();
+                p.unload();
+                let read = p.call(SYS_READV, &[fd, TEST_SCRATCH_VA, 2])?;
+                Ok(p.load(good, read as usize).unwrap())
+            };
+            assert_eq!(read([bad, good]), Err(14), "{path}");
+            let first = read([good, bad]).unwrap();
+            assert_eq!(first.len(), 16, "{path}");
+            // The next call goes on behind these bytes.
+            let next = read([good, bad]).unwrap();
+            let fd = p.open_as(path, 0);
+            assert_eq!(p.call(SYS_READ, &[fd, good, 32]), Ok(32), "{path}");
+            if path != "/dev/urandom" {
+                assert_eq!([first, next].concat(), p.load(good, 32).unwrap(), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn reads_check_the_descriptor_before_they_load_a_buffer() {
+        let mut p = Stepped::boot(&[("/data", &[5; 40])]);
+        let [buffer, iovs, ..] = map_far_pages(&mut p);
+        let len = 40 * PAGE_SIZE;
+        let entry = [buffer, len].map(u64::to_le_bytes).concat();
+        p.store(iovs, &entry).unwrap();
+        for path in ["/data", "/dev/zero"] {
+            let fd = p.open_as(path, O_WRONLY);
+            for (nr, args) in [(SYS_READ, [fd, buffer, len]), (SYS_READV, [fd, iovs, 1])] {
+                p.unload();
+                assert_eq!(p.call(nr, &args), Err(9), "{path}");
+                // Only the argument itself.
+                assert_eq!(p.kernel.file_cache.shared.len(), 16, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn waiting_calls_can_use_pages_that_were_unloaded() {
+        for nr in [SYS_READ, SYS_WRITE, SYS_POLL, SYS_NANOSLEEP] {
+            let mut p = Stepped::boot(&[]);
+            let [ends, data, _, next, time, left, ..] = map_far_pages(&mut p);
+            assert_eq!(p.call(SYS_PIPE, &[ends]), Ok(0));
+            let pipe = p.load(ends, 8).unwrap();
+            let (reader, writer) = (u64::from(pipe[0]), u64::from(pipe[4]));
+            // These buffers are in pages that aren't loaded together.
+            let entries = next - PAGE_SIZE;
+            p.store(next, &[&pipe[..4], &[1, 0, 0, 0]].concat())
+                .unwrap();
+            for page in 0..16 {
+                let entry = (-1i64).to_le_bytes();
+                p.store(entries, &entry.repeat(512)).unwrap();
+                p.store(data + page * PAGE_SIZE, &[page as u8; PAGE_SIZE as usize])
+                    .unwrap();
+            }
+            p.store(time, &1u64.to_le_bytes()).unwrap();
+            let (args, want) = match nr {
+                SYS_READ => ([reader, data, 5], Ok(Some(5))),
+                SYS_WRITE => (
+                    [writer, data + 14 * PAGE_SIZE, 3 * PAGE_SIZE],
+                    Ok(Some(3 * PAGE_SIZE)),
+                ),
+                SYS_POLL => ([entries, 513, u64::MAX], Ok(Some(1))),
+                _ => ([time, left, 0], Err(Errno::EINTR)),
+            };
+            if nr == SYS_WRITE {
+                let fill = [writer, data, 16 * PAGE_SIZE];
+                assert_eq!(p.call(SYS_WRITE, &fill), Ok(16 * PAGE_SIZE));
+            }
+            let action = [0x1234, 0x0400_0000, 0x5678, 0u64].map(u64::to_le_bytes);
+            p.store(left, &action.concat()).unwrap();
+            assert_eq!(p.call(SYS_RT_SIGACTION, &[10, left, 0, 8]), Ok(0));
+
+            let mut child = p.fork();
+            let tid = p.task.tid;
+            // Only the task that the scheduler has picked can wait.
+            assert_eq!(p.kernel.sched.pick_next(&mut p.kernel.frame), Some(tid));
+            p.call(nr, &args).unwrap();
+            let wait = p.kernel.pending_syscall.remove(&tid).unwrap();
+            let mut task = p.task.clone();
+            p.switch(&mut child);
+            let read_page = |p: &mut Stepped| {
+                let args = [reader, TEST_SCRATCH_VA, PAGE_SIZE];
+                assert_eq!(p.call(SYS_READ, &args), Ok(PAGE_SIZE));
+                let page = p.load(TEST_SCRATCH_VA, PAGE_SIZE as usize).unwrap();
+                assert!(page.iter().all(|&byte| byte == page[0]));
+                page[0]
+            };
+            match nr {
+                SYS_READ | SYS_POLL => {
+                    p.store(TEST_SCRATCH_VA, b"hello").unwrap();
+                    assert_eq!(p.call(SYS_WRITE, &[writer, TEST_SCRATCH_VA, 5]), Ok(5));
+                }
+                SYS_WRITE => {
+                    for page in 0..16 {
+                        assert_eq!(read_page(&mut p), page);
+                    }
+                }
+                _ => assert_eq!(p.call(SYS_KILL, &[1, 10]), Ok(0)),
+            }
+            p.unload();
+            let ret = p.kernel.resume_pending_syscall(&mut task, wait);
+            assert_eq!(ret, want, "call {nr}");
+            match nr {
+                SYS_READ => assert_eq!(p.load(data, 5).unwrap(), b"hello"),
+                SYS_POLL => assert_eq!(p.load(next + 4, 4).unwrap(), [1, 0, 1, 0]),
+                SYS_WRITE => {
+                    let pages = [(); 3].map(|()| read_page(&mut p));
+                    assert_eq!(pages, [14, 15, 0]);
+                }
+                _ => assert_ne!(p.load(left, 16).unwrap(), action.concat()[..16]),
+            }
+        }
+    }
+
+    #[test]
+    fn messages_can_be_in_pages_that_were_unloaded() {
+        let mut p = Stepped::boot(&[]);
+        let [msg, name, control, iovs, data, ..] = map_far_pages(&mut p);
+        // The array of buffers is in two pages that aren't loaded together, and so is the second
+        // buffer.
+        let iovs = iovs - 16;
+        let header = [name, 16, iovs, 3, control, 16, 0].map(u64::to_le_bytes);
+        p.store(msg, &header.concat()).unwrap();
+        let address = [2u16.to_le_bytes(), 53u16.to_be_bytes(), [127, 0], [0, 1]];
+        p.store(name, &address.concat()).unwrap();
+        // The address of an empty buffer can be anything.
+        let second = data + 15 * PAGE_SIZE;
+        let buffers = [data, 5, second, 2 * PAGE_SIZE, 1 << 63, 0].map(u64::to_le_bytes);
+        p.store(iovs, &buffers[..2].concat()).unwrap();
+        p.store(iovs + 16, &buffers[2..].concat()).unwrap();
+        // A file is no socket. The calls find that out after they have read everything.
+        let file = p.open("/far", 0);
+        for nr in [SYS_SENDMSG, SYS_RECVMSG] {
+            p.unload();
+            assert_eq!(p.call(nr, &[file, msg, 0]), Err(88), "call {nr}");
+        }
+        let (fd, msg_va, msg_flags, iov_va, iovcnt) = (file as i32, msg, 0, iovs, 3);
+        for wait in [
+            PendingSyscall::SocketSendMsg {
+                fd,
+                msg_va,
+                msg_flags,
+            },
+            PendingSyscall::SocketRecvMsg {
+                fd,
+                msg_va,
+                msg_flags,
+            },
+            PendingSyscall::SocketReadV { fd, iov_va, iovcnt },
+            PendingSyscall::SocketWriteV { fd, iov_va, iovcnt },
+        ] {
+            p.unload();
+            let mut task = p.task.clone();
+            let ret = p.kernel.resume_pending_syscall(&mut task, wait);
+            assert_eq!(ret, Err(Errno::ENOTSOCK));
+        }
+    }
+
+    #[test]
+    fn signals_can_use_stacks_that_were_unloaded() {
+        const SIGNAL: u64 = 10;
+        let mut p = Stepped::boot(&[]);
+        let [stack, alt_stack, scratch, ..] = map_far_pages(&mut p);
+        let tid = p.task.tid;
+        for (flags, top) in [
+            (0, stack + 4 * PAGE_SIZE),
+            (0x0800_0000, alt_stack + 0x4000),
+        ] {
+            let action = [0x1234, 0x0400_0000 | flags, 0x5678, 0u64].map(u64::to_le_bytes);
+            p.store(scratch, &action.concat()).unwrap();
+            assert_eq!(p.call(SYS_RT_SIGACTION, &[SIGNAL, scratch, 0, 8]), Ok(0));
+            p.store(
+                scratch,
+                &[alt_stack, 0, 0x4000].map(u64::to_le_bytes).concat(),
+            )
+            .unwrap();
+            assert_eq!(p.call(SYS_SIGALTSTACK, &[scratch, 0]), Ok(0));
+            p.task.regs.rsp = stack + 4 * PAGE_SIZE;
+            assert_eq!(p.call(SYS_KILL, &[1, SIGNAL]), Ok(0));
+            let before = p.task.regs;
+            p.unload();
+            p.kernel.procs.process_mut(tid).unwrap().task.regs = before;
+            let delivery = p.kernel.try_deliver_pending_signal(tid);
+            assert!(matches!(
+                delivery,
+                Some(SignalDelivery::HandlerInvoked { .. })
+            ));
+            let regs = p.kernel.procs.process(tid).unwrap().task.regs;
+            assert_eq!(regs.rip, 0x1234);
+            assert!((top - 2 * PAGE_SIZE..top).contains(&regs.rsp));
+            p.unload();
+            p.task.regs.rsp = regs.rsp + 8;
+            let _ = p.call(SYS_RT_SIGRETURN, &[]);
+            assert_eq!(p.task.regs, before);
+        }
+    }
+
+    #[test]
+    fn restartable_sequences_can_be_in_unloaded_pages() {
+        let mut p = Stepped::boot(&[]);
+        let [area, descriptor, code, ..] = map_far_pages(&mut p);
+        let tid = p.task.tid;
+        let (start, abort) = (code + 64, code + 16 * PAGE_SIZE);
+        p.store(abort - 4, &0xabcd_u32.to_le_bytes()).unwrap();
+        let sequence = [0, start, 32, abort].map(u64::to_le_bytes);
+        p.store(descriptor, &sequence.concat()).unwrap();
+        assert_eq!(p.call(SYS_RSEQ, &[area, 32, 0, 0xabcd]), Ok(0));
+        p.store(area + 8, &descriptor.to_le_bytes()).unwrap();
+        p.unload();
+        p.kernel.procs.process_mut(tid).unwrap().task.regs.rip = start + 1;
+        assert_eq!(p.kernel.check_rseq_abort(tid), Ok(()));
+        let rip = p.kernel.procs.process(tid).unwrap().task.regs.rip;
+        assert_eq!(rip, abort);
+        assert_eq!(p.load(area + 8, 8).unwrap(), [0; 8]);
     }
 
     #[test]
@@ -22076,6 +23235,39 @@ mod tests {
     }
 
     #[test]
+    fn a_signal_that_does_nothing_leaves_rt_sigtimedwait_alone() {
+        let elf = make_static_elf64(&[0x90; 16], b"", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &elf)]);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+        let entropy = DeterministicEntropySource::from_u64(4);
+        let config = test_config(TEST_LOG_BLOCKS, false);
+        let mut kernel = AgentKernel::boot(frame, blk, config, entropy).unwrap();
+        let tid = init_pid();
+        let wait = || PendingSyscall::SigTimedWait {
+            set: SigSet::from_signal(10),
+            info_va: 0,
+            deadline_ns: None,
+        };
+        // `SIGCONT` has no handler. `SIGUSR2` would end the process.
+        for (sig, expected) in [(18, Ok(None)), (12, Err(Errno::EINTR)), (10, Ok(Some(10)))] {
+            let info = SigInfo::for_kernel(sig);
+            assert_eq!(kernel.signals.enqueue_group(tid, sig, info), Ok(true));
+            let act = crate::SigAction {
+                sa_handler: if sig == 12 { SCRIPT_HANDLER_VA } else { 0 },
+                ..crate::SigAction::DEFAULT
+            };
+            let sighand = kernel.procs.process(tid).unwrap().sighand;
+            kernel.signals.set_action(sighand, sig, act).unwrap();
+            let mut task = kernel.procs.task(tid).unwrap().clone();
+            assert_eq!(kernel.resume_pending_syscall(&mut task, wait()), expected);
+            let goes_on = expected == Ok(None);
+            assert_eq!(kernel.pending_syscall.remove(&tid).is_some(), goes_on);
+            assert_eq!(kernel.signals.waited(tid).is_empty(), !goes_on);
+        }
+    }
+
+    #[test]
     fn posix_timers_queue_signals_with_their_value_and_overruns() {
         let mut event = [0u8; SIGEVENT_SIZE];
         event[..8].copy_from_slice(&0x1234_5678_9ABCu64.to_le_bytes());
@@ -22134,6 +23326,80 @@ mod tests {
             let raw: [u8; 128] = end.read(va, 128).try_into().unwrap();
             let expected = SigInfo::for_timer(34, 0, overrun, 0x1234_5678_9ABC);
             assert_eq!(raw, expected.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn timers_with_the_same_signal_each_send_it() {
+        let events = [7u64, 8].map(|value| {
+            let mut event = [0u8; SIGEVENT_SIZE];
+            event[..8].copy_from_slice(&value.to_le_bytes());
+            event[8..12].copy_from_slice(&10i32.to_le_bytes());
+            event
+        });
+        // The interval is more than a `u64` of nanoseconds.
+        let once = ITimerSpec {
+            it_interval: TimeSpec {
+                tv_sec: i64::MAX,
+                tv_nsec: 0,
+            },
+            it_value: TimeSpec::from_ns(1_000_000),
+        };
+        let set = SigSet::from_signal(10);
+        let (data, [event7, event8, once, never, set, nap, id, info, left]) = script_data([
+            &events[0],
+            &events[1],
+            &once.to_le_bytes(),
+            &[0; 32],
+            &set.to_le_bytes(),
+            &TimeSpec::from_ns(1_000_000).to_le_bytes(),
+            &[0xAA; 4],
+            &[0; 512],
+            &[0; 32],
+        ]);
+        let wait = |info| (SYS_RT_SIGTIMEDWAIT, [set, info, never, 8], Ok(10));
+        let none = (SYS_RT_SIGTIMEDWAIT, [set, 0, never, 8], Err(Errno::EAGAIN));
+        let end = run_script(
+            &data,
+            vec![
+                (SYS_RT_SIGPROCMASK, [0, set, 0, 8], Ok(0)),
+                (SYS_TIMER_CREATE, [1, event7, id, 0], Ok(0)),
+                (SYS_TIMER_CREATE, [1, event8, id, 0], Ok(0)),
+                (SYS_TIMER_SETTIME, [0, 0, once, 0], Ok(0)),
+                (SYS_TIMER_SETTIME, [1, 0, once, 0], Ok(0)),
+                (SYS_TIMER_GETTIME, [1, left, 0, 0], Ok(0)),
+                (SYS_NANOSLEEP, [nap, 0, 0, 0], Ok(0)),
+                wait(info),
+                wait(info + 128),
+                none,
+                // One comes after a signal of `kill`, but another `kill` adds nothing.
+                (SYS_TIMER_SETTIME, [0, 0, once, 0], Ok(0)),
+                (SYS_KILL, [1, 10, 0, 0], Ok(0)),
+                (SYS_NANOSLEEP, [nap, 0, 0, 0], Ok(0)),
+                (SYS_KILL, [1, 10, 0, 0], Ok(0)),
+                wait(info + 256),
+                wait(info + 384),
+                none,
+                // Setting or deleting a timer takes its signal back.
+                (SYS_TIMER_SETTIME, [0, 0, once, 0], Ok(0)),
+                (SYS_TIMER_SETTIME, [1, 0, once, 0], Ok(0)),
+                (SYS_NANOSLEEP, [nap, 0, 0, 0], Ok(0)),
+                (SYS_TIMER_SETTIME, [0, 0, never, 0], Ok(0)),
+                (SYS_TIMER_DELETE, [1, 0, 0, 0], Ok(0)),
+                none,
+            ],
+        );
+        assert!(end.handled.is_empty());
+        let spec: [u8; 32] = end.read(left, 32).try_into().unwrap();
+        let interval = ITimerSpec::from_le_bytes(&spec).it_interval;
+        assert_eq!(interval, TimeSpec::from_ns(i64::MAX as u64));
+        for (at, expected) in [
+            (info, SigInfo::for_timer(10, 0, 0, 7)),
+            (info + 128, SigInfo::for_timer(10, 1, 0, 8)),
+            (info + 256, SigInfo::for_kill(10, init_pid(), 0)),
+            (info + 384, SigInfo::for_timer(10, 0, 0, 7)),
+        ] {
+            assert_eq!(end.read(at, 128), expected.to_le_bytes());
         }
     }
 

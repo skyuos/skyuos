@@ -14,6 +14,9 @@
 //! mapped, unless there are too many ([`SharedFilePages::unload`]). Those that no process maps any
 //! more are saved and freed after the call that unmapped them
 //! ([`SharedFilePages::release_unmapped`]).
+//!
+//! So a page that a process has used before may be gone when the kernel accesses it for the process.
+//! Everything in [`crate::agent_kernel`] that does so loads it first.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -47,12 +50,17 @@ const SAVE_SLACK_BLOCKS: u64 = 32;
 /// Most files for which a failed save is remembered.
 const MAX_SAVE_ERRORS: usize = 64;
 
-/// How many pages may be in memory.
+/// How many pages may be in memory. The kernel's heap has up to 200 bytes for each.
 #[derive(Debug)]
 pub(crate) struct Limits {
-    /// With more, [`SharedFilePages::unload`] unmaps all of them. The kernel's heap has up to 200
-    /// bytes for each.
+    /// With more, [`SharedFilePages::unload`] unmaps all that it can after the current step.
     pub(crate) loaded: usize,
+    /// How many more there have to be than [`SharedFilePages::unload`] had to keep, before it is
+    /// worth another try. A program needs that many to go on: an instruction can access several
+    /// pages, and each of them can be loaded with others around it.
+    pub(crate) step: usize,
+    /// There are never more. One system call can load many, but it has to do with these.
+    pub(crate) most: usize,
     /// Those that no process maps, but for which the disk has no space. More are lost.
     pub(crate) unsaved: usize,
 }
@@ -60,7 +68,9 @@ pub(crate) struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            loaded: 8192,
+            loaded: 6144,
+            step: 256,
+            most: 8192,
             unsaved: 256,
         }
     }
@@ -80,6 +90,8 @@ pub struct SharedFilePages {
     without_space: BTreeSet<FileCacheKey>,
     /// Files that lost changes because saving them failed, until a process asks.
     errors: BTreeMap<ObjHandle, Errno>,
+    /// How many pages the last [`Self::unload`] could not unmap, or 0 if that may have changed.
+    kept: usize,
     pub(crate) limits: Limits,
     /// Page index at which the next [`Self::reload`] that gets there fails.
     #[cfg(test)]
@@ -106,6 +118,12 @@ impl SharedFilePages {
     #[cfg(test)]
     pub(crate) fn has_pages_of(&self, file: ObjHandle) -> bool {
         self.frames.range(pages_of(file, 0)).next().is_some()
+    }
+
+    /// Returns how many pages are in memory.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.frames.len()
     }
 
     /// Returns the frame of a page that is in memory.
@@ -182,14 +200,15 @@ impl SharedFilePages {
         }
     }
 
-    /// Saves the changed pages of `file` in SnapFS, or those of all files.
+    /// Saves the changed pages of a file in SnapFS, or those of all files. `file` has the number
+    /// of its pages that matter.
     pub(crate) fn save<S: VmSpaceOps, F: FsOps>(
         &mut self,
         procs: &mut ProcessTable,
         space: &mut S,
         fs: &mut F,
         now_ns: u64,
-        file: Option<ObjHandle>,
+        file: Option<(ObjHandle, u64)>,
     ) -> Result<(), Errno> {
         if self.frames.is_empty() {
             return Ok(());
@@ -215,11 +234,11 @@ impl SharedFilePages {
     }
 
     /// Returns the first changed pages behind `after` that follow each other, of all files or only
-    /// of `file`. `has_space` tells which of the two sets they are in.
+    /// of the first pages of `file`. `has_space` tells which of the two sets they are in.
     fn next_run(
         &self,
         has_space: bool,
-        file: Option<ObjHandle>,
+        file: Option<(ObjHandle, u64)>,
         after: Option<FileCacheKey>,
     ) -> Option<Vec<FileCacheKey>> {
         let set = if has_space {
@@ -229,12 +248,12 @@ impl SharedFilePages {
         };
         let after = match (after, file) {
             (Some(key), _) => Bound::Excluded(key),
-            (None, Some(file)) => Bound::Included(*pages_of(file, 0).start()),
+            (None, Some((file, _))) => Bound::Included(*pages_of(file, 0).start()),
             (None, None) => Bound::Unbounded,
         };
         let mut run: Vec<FileCacheKey> = Vec::new();
         for &key in set.range((after, Bound::Unbounded)) {
-            if file.is_some_and(|file| file != key.handle)
+            if file.is_some_and(|(file, pages)| file != key.handle || key.page_index >= pages)
                 || run.len() == SAVE_RUN_PAGES
                 || !run.last().is_none_or(|last| last.is_before(key))
             {
@@ -282,6 +301,9 @@ impl SharedFilePages {
             fs.set_held_space(self.changed.len() as u64);
         }
         let res = write_all(fs, first.handle, start, &buf[..len], now_ns);
+        if res.is_ok() {
+            self.kept = 0;
+        }
         for &key in run {
             if !has_space && res.is_ok() {
                 self.without_space.remove(&key);
@@ -312,7 +334,7 @@ impl SharedFilePages {
         if start >= end || self.reload(space, fs, file, start, end).is_ok() {
             return Ok(());
         }
-        self.unmap_from(procs, space, alloc, file, start / PAGE_SIZE)
+        self.unmap_from(procs, space, alloc, file, start / PAGE_SIZE, false)
     }
 
     fn reload<S: VmSpaceOps, F: FsOps>(
@@ -347,12 +369,20 @@ impl SharedFilePages {
     }
 
     /// Returns `true` if so many pages are in memory that [`Self::unload`] should free them.
+    ///
+    /// If almost all of [`Limits::most`] can't be saved, that is never the case. Then processes get
+    /// errors for the pages for which there is no room, which is better than to load and unload the
+    /// same pages forever.
     pub(crate) fn are_too_many(&self) -> bool {
-        self.frames.len() > self.limits.loaded
+        let limit = match self.kept {
+            0 => self.limits.loaded,
+            kept => self.limits.loaded.max(kept + self.limits.step),
+        };
+        self.frames.len() > limit
     }
 
-    /// Saves all pages, unmaps and frees them. The next access to one of them loads it. Files with
-    /// changes that can't be saved keep their pages.
+    /// Saves all pages, unmaps and frees them. The next access to one of them loads it. Pages with
+    /// changes that can't be saved stay.
     pub(crate) fn unload<S: VmSpaceOps, F: FsOps>(
         &mut self,
         procs: &mut ProcessTable,
@@ -364,18 +394,17 @@ impl SharedFilePages {
         let saved = self.save(procs, space, fs, now_ns, None);
         let mut next = self.frames.first_key_value().map(|(key, _)| key.handle);
         while let Some(file) = next {
-            let has_changes = |set: &BTreeSet<_>| set.range(pages_of(file, 0)).next().is_some();
-            if !has_changes(&self.changed) && !has_changes(&self.without_space) {
-                self.unmap_from(procs, space, alloc, file, 0)?;
-            }
+            self.unmap_from(procs, space, alloc, file, 0, true)?;
             let behind = (Bound::Excluded(*pages_of(file, 0).end()), Bound::Unbounded);
             next = self.frames.range(behind).next().map(|(key, _)| key.handle);
         }
+        self.kept = self.frames.len();
         saved
     }
 
-    /// Unmaps the pages of `file` from page `first` on, which are saved or not needed any more,
-    /// and frees them.
+    /// Unmaps the pages of `file` from page `first` on and frees them. With `keep_changed`, those
+    /// that are not saved stay.
+    #[allow(clippy::too_many_arguments)]
     fn unmap_from<S: VmSpaceOps>(
         &mut self,
         procs: &mut ProcessTable,
@@ -383,12 +412,22 @@ impl SharedFilePages {
         alloc: &mut FrameAllocator,
         file: ObjHandle,
         first: u64,
+        keep_changed: bool,
     ) -> Result<(), Errno> {
+        let stays = |pages: &Self, page_index| {
+            let handle = file;
+            keep_changed && pages.is_changed(&FileCacheKey { handle, page_index })
+        };
         for (asid, vmas) in procs.addr_spaces_mut() {
-            vmas.unmap_shared_file(space, alloc, asid, file, first)?;
+            let stays = |page_index| stays(self, page_index);
+            vmas.unmap_shared_file(space, alloc, asid, file, first, stays)?;
         }
-        while let Some((&key, _)) = self.frames.range(pages_of(file, first)).next() {
-            self.remove(space, alloc, key)?;
+        let mut from = first;
+        while let Some((&key, _)) = self.frames.range(pages_of(file, from)).next() {
+            if !stays(self, key.page_index) {
+                self.remove(space, alloc, key)?;
+            }
+            from = key.page_index + 1;
         }
         Ok(())
     }
@@ -408,7 +447,7 @@ impl SharedFilePages {
     ) -> Result<(), Errno> {
         let first = size.div_ceil(PAGE_SIZE);
         if self.frames.range(pages_of(file, first)).next().is_some() {
-            self.unmap_from(procs, space, alloc, file, first)?;
+            self.unmap_from(procs, space, alloc, file, first, false)?;
             fs.set_held_space(self.blocks_to_save());
         }
         // Behind the old or the new end, the last page can have bytes that are not in the file.
@@ -423,6 +462,9 @@ impl SharedFilePages {
         alloc: &mut FrameAllocator,
         key: FileCacheKey,
     ) -> Result<(), Errno> {
+        if self.is_changed(&key) {
+            self.kept = 0;
+        }
         self.remove_changed(key);
         self.without_space.remove(&key);
         if let Some(frame) = self.frames.remove(&key) {
@@ -465,6 +507,29 @@ impl SharedFilePages {
                 }
             }
             self.save_and_free(space, alloc, fs, now_ns, &run);
+        }
+        fs.set_held_space(self.blocks_to_save());
+    }
+
+    /// Frees the pages of files that SnapFS doesn't have any more. No process has them mapped, but
+    /// there was no space to save them.
+    pub(crate) fn forget_deleted<S: VmSpaceOps, F: FsOps>(
+        &mut self,
+        space: &mut S,
+        alloc: &mut FrameAllocator,
+        fs: &mut F,
+    ) {
+        for has_space in [true, false] {
+            let mut from = None;
+            while let Some(run) = self.next_run(has_space, None, from) {
+                from = run.last().copied();
+                let file = run.first().map(|key| key.handle);
+                if file.is_some_and(|file| fs.getattr(file) == Err(FsError::NotFound)) {
+                    for key in run {
+                        let _ = self.remove(space, alloc, key);
+                    }
+                }
+            }
         }
         fs.set_held_space(self.blocks_to_save());
     }
@@ -547,6 +612,9 @@ fn load_page<S: VmSpaceOps, F: FsOps>(
 ) -> Result<PageFrame, Errno> {
     if let Some(frame) = cache.shared.frame(key) {
         return Ok(frame);
+    }
+    if cache.shared.frames.len() >= cache.shared.limits.most {
+        return Err(Errno::ENOMEM);
     }
     loaded.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
     read_file_page_zero_filled(fs, key.handle, key.page_index * PAGE_SIZE, scratch)?;
@@ -690,6 +758,9 @@ fn map_shared_page<S: VmSpaceOps, F: FsOps>(
         }
         let Some(key) = key_of(va) else { break };
         let cached = cache.shared.frame(key).is_some();
+        if !cached && cache.shared.are_too_many() {
+            break;
+        }
         // The process gets an error for one of these pages only if it uses it.
         let Ok(frame) = load_page(space, alloc, cache, fs, key, &mut scratch, loaded) else {
             break;
