@@ -42,6 +42,7 @@ typedef i64 ssize_t;
 #define SYS_PIPE           22
 #define SYS_DUP            32
 #define SYS_DUP2           33
+#define SYS_NANOSLEEP      35
 #define SYS_PAUSE          34
 #define SYS_GETITIMER      36
 #define SYS_ALARM          37
@@ -125,6 +126,7 @@ typedef i64 ssize_t;
 #define EBADF   9
 #define ECHILD  10
 #define EAGAIN  11
+#define ETIMEDOUT 110
 #define EACCES  13
 #define EFAULT  14
 #define EEXIST  17
@@ -199,6 +201,7 @@ typedef i64 ssize_t;
 
 #define FUTEX_WAIT         0
 #define FUTEX_WAKE         1
+#define FUTEX_WAIT_BITSET  9
 #define FUTEX_PRIVATE_FLAG 128
 
 #define SIGUSR1    10
@@ -207,6 +210,8 @@ typedef i64 ssize_t;
 #define SIGALRM    14
 #define SIGTERM    15
 #define SIGCHLD    17
+#define SIGCONT    18
+#define SIGSTOP    19
 #define SIG_BLOCK  0
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
@@ -215,6 +220,7 @@ typedef i64 ssize_t;
 #define ITIMER_REAL 0
 #define SA_SIGINFO  0x00000004UL
 #define SA_RESTORER 0x04000000UL
+#define SA_RESTART  0x10000000UL
 
 #define CLOCK_REALTIME  0
 #define CLOCK_MONOTONIC 1
@@ -2088,6 +2094,113 @@ static int case_proc_timers(void) {
     return 0;
 }
 
+static void sleep_ms(long ms) {
+    struct timespec nap = { ms / 1000, ms % 1000 * 1000000 };
+    (void)sc2(SYS_NANOSLEEP, (long)&nap, 0);
+}
+
+/* A child that is stopped and continued in each of these waits, and must not notice. */
+static int wait_while_stopped(const i32 *pfd) {
+    struct timespec nap = { 0, 40000000 }, rest = { 7, 7 };
+    if (sc2(SYS_NANOSLEEP, (long)&nap, (long)&rest) != 0) return 11;
+    char c = 0;
+    if (sc3(SYS_READ, pfd[0], (long)&c, 1) != 1 || c != 'a') return 12;
+    int word = 0;
+    nap.tv_nsec = 40000000;
+    struct timespec now;
+    if (sc2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (long)&now) != 0) return 13;
+    now.tv_nsec += nap.tv_nsec;
+    if (now.tv_nsec >= 1000000000) {
+        now.tv_nsec -= 1000000000;
+        now.tv_sec++;
+    }
+    const int op = FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG;
+    if (sc6(SYS_FUTEX, (long)&word, op, 0, (long)&now, 0, -1) != -ETIMEDOUT) return 14;
+    /* SIGALRM is blocked except here. */
+    const u64 none = 0;
+    if (sc2(SYS_RT_SIGSUSPEND, (long)&none, 8) != -EINTR) return 15;
+    return g_alarm_count == 1 ? 0 : 16;
+}
+
+/* Signals that end no wait, or that end it only until the handler has run. */
+static int case_proc_restart(void) {
+    struct kernel_sigaction act;
+    memset(&act, 0, sizeof(act));
+    act.sa_handler = (u64)timer_handler;
+    act.sa_flags = SA_RESTORER | SA_SIGINFO | SA_RESTART;
+    act.sa_restorer = (u64)sig_restorer;
+    long r = sc4(SYS_RT_SIGACTION, SIGALRM, (long)&act, 0, 8);
+    if (r != 0) return fail_val("rt_sigaction", r);
+    i32 pfd[2];
+    r = sc2(SYS_PIPE2, (long)pfd, 0);
+    if (r != 0) return fail_val("pipe2", r);
+
+    /* With SA_RESTART, `read` and `wait4` go on after the handler. */
+    struct itimerval soon = { { 0, 0 }, { 0, 5000 } };
+    int status = 0;
+    char c = 0;
+    for (int i = 0; i < 2; i++) {
+        long pid = sc0(SYS_FORK);
+        if (pid < 0) return fail_val("fork", pid);
+        if (pid == 0) {
+            sleep_ms(40);
+            if (i == 0) sc3(SYS_WRITE, pfd[1], (long)"x", 1);
+            sc1(SYS_EXIT_GROUP, 5);
+        }
+        g_alarm_count = 0;
+        r = sc3(SYS_SETITIMER, ITIMER_REAL, (long)&soon, 0);
+        if (r != 0) return fail_val("setitimer", r);
+        if (i == 0) {
+            r = sc3(SYS_READ, pfd[0], (long)&c, 1);
+            if (r != 1 || c != 'x' || g_alarm_count != 1) return fail_val("restarted read", r);
+        }
+        r = sc4(SYS_WAIT4, pid, (long)&status, 0, 0);
+        if (r != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 5 || g_alarm_count != 1)
+            return fail_val("restarted wait4", r);
+    }
+    /* Without it, and in calls with a timeout, they fail. */
+    r = sc3(SYS_SETITIMER, ITIMER_REAL, (long)&soon, 0);
+    struct timespec nap = { 60, 0 };
+    r = sc2(SYS_NANOSLEEP, (long)&nap, (long)&nap);
+    if (r != -EINTR || nap.tv_sec != 59) return fail_val("nanosleep", r);
+    act.sa_flags &= ~SA_RESTART;
+    r = sc4(SYS_RT_SIGACTION, SIGALRM, (long)&act, 0, 8);
+    if (r != 0) return fail_val("rt_sigaction without SA_RESTART", r);
+    r = sc3(SYS_SETITIMER, ITIMER_REAL, (long)&soon, 0);
+    r = sc3(SYS_READ, pfd[0], (long)&c, 1);
+    if (r != -EINTR) return fail_val("interrupted read", r);
+
+    /* A stopped process goes on with its wait. */
+    const u64 set = 1UL << (SIGALRM - 1);
+    r = sc4(SYS_RT_SIGPROCMASK, SIG_BLOCK, (long)&set, 0, 8);
+    if (r != 0) return fail_val("rt_sigprocmask", r);
+    g_alarm_count = 0;
+    long pid = sc0(SYS_FORK);
+    if (pid < 0) return fail_val("fork", pid);
+    if (pid == 0) sc1(SYS_EXIT_GROUP, wait_while_stopped(pfd));
+    for (int i = 0; i < 4; i++) {
+        sleep_ms(15);
+        r = sc2(SYS_KILL, pid, SIGSTOP);
+        if (r != 0) return fail_val("kill SIGSTOP", r);
+        sleep_ms(5);
+        r = sc2(SYS_KILL, pid, SIGCONT);
+        if (r != 0) return fail_val("kill SIGCONT", r);
+        sleep_ms(50);
+        if (i == 1) sc3(SYS_WRITE, pfd[1], (long)"a", 1);
+        if (i == 3) sc2(SYS_KILL, pid, SIGALRM);
+    }
+    r = sc4(SYS_WAIT4, pid, (long)&status, 0, 0);
+    if (r != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        return fail_val("stopped child", status);
+
+    r = sc4(SYS_RT_SIGPROCMASK, SIG_UNBLOCK, (long)&set, 0, 8);
+    act.sa_handler = 0;
+    sc4(SYS_RT_SIGACTION, SIGALRM, (long)&act, 0, 8);
+    sc1(SYS_CLOSE, pfd[0]);
+    sc1(SYS_CLOSE, pfd[1]);
+    return r;
+}
+
 /* ============================================================================
  * 5. Misc & pseudo-fs tests
  * ============================================================================ */
@@ -2277,6 +2390,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("proc_ids_and_umask", case_proc_ids_and_umask);
     run_case("proc_signals", case_proc_signals);
     run_case("proc_timers", case_proc_timers);
+    run_case("proc_restart", case_proc_restart);
 
     /* 5. Misc & pseudo-fs */
     run_case("misc_ids_session_umask", case_misc_ids_session_umask);

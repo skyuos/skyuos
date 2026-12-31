@@ -12,7 +12,7 @@
 >
 > On 100% pass, `/init` prints `LX30_SUITE_OK` alongside `IT02_FIRST_BOOT_MARKER` (retained solely so `cvm-hv`'s existing `It02SerialConsoleSink` detects completion without changing `it02_runner.rs`) and exits via `exit_group(42)`. Any failure exits `1`.
 
-## Included Cases (32 Cases, 5 Categories)
+## Included Cases (33 Cases, 5 Categories)
 
 ### 1. Filesystem & SnapFS (12)
 
@@ -49,7 +49,7 @@
 | `ipc_eventfd2` | `eventfd2_01` | `EFD_NONBLOCK` empty `-EAGAIN`, counter write/drain, `EFD_SEMAPHORE` step-by-step decrement |
 | `ipc_epoll` | `epoll_create1_01`, `epoll_ctl01`, `epoll_wait01`, `epoll_pwait01` | Pipe + eventfd registration (`ADD`/`DEL`), `EPOLLOUT`, `EPOLLIN` via `epoll_pwait`, `EPOLLHUP` on closed pipe write end |
 
-### 4. Processes, Threads, Futex & Signals (8)
+### 4. Processes, Threads, Futex & Signals (9)
 
 | Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
 |---|---|---|
@@ -61,6 +61,7 @@
 | `proc_ids_and_umask` | `setresuid01`, `setresgid01`, `setgroups01`, `getresuid01`, `creat01`, `umask01` | A child gives up root and can't have it back; its new file has its effective IDs and its umask; the parent keeps both |
 | `proc_signals` | `rt_sigaction01`, `rt_sigprocmask01`, `kill01`, `tgkill01` | `SA_RESTORER\|SA_SIGINFO` with pure-asm `sig_restorer`, block/defer/unblock delivery via `rt_sigreturn`, `kill`, `tgkill` |
 | `proc_timers` | `alarm02`, `setitimer01`, `getitimer01`, `pause01`, `timer_create01`, `timer_settime01`, `timer_gettime01`, `timer_getoverrun01`, `timer_delete01`, `rt_sigtimedwait01`, `rt_sigsuspend01`, `sigpending02` | `setitimer` interrupts a program between two system calls; a timer signals one thread, which waits for it as the helper thread of libc does, with value and overruns; a parent limits the run time of a child as `timeout` does |
+| `proc_restart` | `sigaction01`, `kill02`, `nanosleep02`, `waitpid01` | A handler with `SA_RESTART` lets `read` and `wait4` go on, and one without it ends them; `nanosleep` always ends with the time left. A child that is stopped and continued goes on with `nanosleep`, `read`, `FUTEX_WAIT_BITSET` and `rt_sigsuspend` |
 
 ### 5. Misc & Pseudo-FS (4)
 
