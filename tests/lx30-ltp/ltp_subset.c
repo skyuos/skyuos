@@ -237,6 +237,7 @@ typedef i64 ssize_t;
 #define SIGUSR1    10
 #define SIGSEGV    11
 #define SIGUSR2    12
+#define SIGPIPE    13
 #define SIGALRM    14
 #define SIGTERM    15
 #define SIGCHLD    17
@@ -1755,6 +1756,19 @@ static int case_ipc_pipe2(void) {
     long eof = sc3(SYS_READ, pfd[0], (long)buf, sizeof(buf));
     sc1(SYS_CLOSE, pfd[0]);
     if (eof != 0) return fail_val("expected EOF (0) on closed write end", eof);
+
+    /* `yes | head -1`: SIGPIPE ends a program that writes more than anyone reads. */
+    if (sc2(SYS_PIPE2, (long)pfd, O_CLOEXEC) != 0) return fail("pipe2 for SIGPIPE");
+    sc1(SYS_CLOSE, pfd[0]);
+    long pid = sc0(SYS_FORK);
+    if (pid == 0) {
+        sc3(SYS_WRITE, pfd[1], (long)"y\n", 2);
+        sc1(SYS_EXIT_GROUP, 1);
+    }
+    sc1(SYS_CLOSE, pfd[1]);
+    int status = 0;
+    if (sc4(SYS_WAIT4, pid, (long)&status, 0, 0) != pid) return fail("wait4 for the writer");
+    if (status != SIGPIPE) return fail_val("expected SIGPIPE without a reader", status);
     return 0;
 }
 
