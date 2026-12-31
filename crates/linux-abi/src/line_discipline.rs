@@ -3,8 +3,11 @@
 //! It sits between the keyboard of a terminal and the programs that read from it. It echoes what
 //! is typed, lets people correct a line before a program gets it, turns keys such as Ctrl-C into
 //! signals, and converts line ends in the output of programs.
+//!
+//! All buffers have their full size from the start, so that a terminal can't use up the kernel's
+//! memory later.
 
-use alloc::collections::VecDeque;
+use alloc::collections::{TryReserveError, VecDeque};
 use alloc::vec::Vec;
 
 use crate::signals::{SIGINT, SIGQUIT, SIGTSTP};
@@ -17,10 +20,14 @@ pub const TERMIOS2_SIZE: usize = 44;
 
 /// Input that fits between the keyboard and the programs. A longer line loses characters.
 const INPUT_SIZE: usize = 4096;
+/// The most bytes that the input buffer has. The last character may take two.
+const INPUT_CAPACITY: usize = INPUT_SIZE + 2;
 /// The part of the output that is ready for the other side. Discarding the output keeps it.
 pub const OUTPUT_SENT_SIZE: usize = 4095;
 /// Output that fits between the programs and the other side of the terminal.
 const OUTPUT_SIZE: usize = 8192 + OUTPUT_SENT_SIZE;
+/// Most echoes that wait at a time, by [`Echo::size`].
+const ECHO_SIZE: usize = 4096;
 /// Size of the waiting echoes that makes them go out before all typed characters are processed.
 /// See [`Echo::size`].
 const ECHO_BATCH: usize = 256;
@@ -279,9 +286,10 @@ enum Echo {
     LineStart,
     /// The last byte did not move the cursor.
     BackColumn,
-    /// Goes back over a tab. Has the columns in use since the tab before that, or since the
-    /// start of the input if there is none.
-    EraseTab { columns: u8, after_tab: bool },
+    /// Goes back over a tab. Has the columns in use since the tab before that.
+    EraseTab(u8),
+    /// Goes back over the first tab. Has the columns in use since the start of the input.
+    EraseFirstTab(u8),
 }
 
 impl Echo {
@@ -291,7 +299,7 @@ impl Echo {
         match self {
             Self::Byte(_) => 1,
             Self::AllOnes | Self::Control(_) | Self::LineStart | Self::BackColumn => 2,
-            Self::EraseTab { .. } => 3,
+            Self::EraseTab(_) | Self::EraseFirstTab(_) => 3,
         }
     }
 }
@@ -304,8 +312,42 @@ enum Erase {
     Line,
 }
 
+/// Which characters of the input end a line, by their position.
+#[derive(Clone, Copy, Debug)]
+struct LineEnds([u64; Self::WORDS]);
+
+impl LineEnds {
+    const WORDS: usize = INPUT_CAPACITY.div_ceil(64);
+
+    /// Returns the word and the bit for `position`. Positions that are in the input at the same
+    /// time have different ones.
+    const fn place(position: u64) -> (usize, u64) {
+        let bit = position % (64 * Self::WORDS as u64);
+        ((bit / 64) as usize, 1 << (bit % 64))
+    }
+
+    const fn contains(&self, position: u64) -> bool {
+        let (word, bit) = Self::place(position);
+        self.0[word] & bit != 0
+    }
+
+    const fn insert(&mut self, position: u64) {
+        let (word, bit) = Self::place(position);
+        self.0[word] |= bit;
+    }
+
+    const fn remove(&mut self, position: u64) {
+        let (word, bit) = Self::place(position);
+        self.0[word] &= !bit;
+    }
+
+    const fn clear(&mut self) {
+        self.0 = [0; Self::WORDS];
+    }
+}
+
 /// Settings and buffers of a terminal.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct LineDiscipline {
     termios: Termios,
     /// One bit for each character that is more than input.
@@ -317,8 +359,8 @@ pub struct LineDiscipline {
     taken: u64,
     /// Position after the last complete line.
     lines_end: u64,
-    /// Positions of the last characters of complete lines.
-    line_ends: VecDeque<u64>,
+    /// The last characters of complete lines.
+    line_ends: LineEnds,
     /// Set if the next character has no special meaning.
     quoted: bool,
     /// Set after a `\` that starts erased characters. See [`ECHOPRT`].
@@ -340,7 +382,7 @@ pub struct LineDiscipline {
     stopped: bool,
     /// Set if a program and not a key has stopped it.
     stopped_by_call: bool,
-    /// Signals for the foreground process group.
+    /// Signals for the foreground process group, each one once.
     signals: Vec<u32>,
     /// Set if the other side has turned on `TIOCPKT`.
     packet_mode: bool,
@@ -352,21 +394,29 @@ pub struct LineDiscipline {
     pub(crate) wake_other_side: PollEvents,
 }
 
-impl Default for LineDiscipline {
-    fn default() -> Self {
+/// Creates a queue with room for `capacity` elements. More would need more memory.
+pub(crate) fn fixed_queue<T>(capacity: usize) -> Result<VecDeque<T>, TryReserveError> {
+    let mut queue = VecDeque::new();
+    queue.try_reserve_exact(capacity)?;
+    Ok(queue)
+}
+
+impl LineDiscipline {
+    /// Creates the state of a new terminal. Fails if there is not enough memory for its buffers.
+    pub fn new() -> Result<Self, TryReserveError> {
         let mut line = Self {
             termios: Termios::default(),
             special: [0; 4],
-            input: VecDeque::new(),
+            input: fixed_queue(INPUT_CAPACITY)?,
             taken: 0,
             lines_end: 0,
-            line_ends: VecDeque::new(),
+            line_ends: LineEnds([0; LineEnds::WORDS]),
             quoted: false,
             erasing: false,
-            echoes: VecDeque::new(),
+            echoes: fixed_queue(ECHO_SIZE)?,
             echoes_size: 0,
             late_echoes_size: 0,
-            output: VecDeque::new(),
+            output: fixed_queue(OUTPUT_SIZE)?,
             kept_output: 0,
             column: 0,
             line_column: 0,
@@ -379,11 +429,9 @@ impl Default for LineDiscipline {
             wake_other_side: PollEvents::EMPTY,
         };
         line.find_special_characters();
-        line
+        Ok(line)
     }
-}
 
-impl LineDiscipline {
     /// Returns the settings.
     pub const fn termios(&self) -> &Termios {
         &self.termios
@@ -412,7 +460,7 @@ impl LineDiscipline {
             if new.local(ICANON) && !self.input.is_empty() {
                 // What is there already counts as a line.
                 self.lines_end = self.input_end();
-                self.line_ends.push_back(self.lines_end - 1);
+                self.line_ends.insert(self.lines_end - 1);
             }
             self.erasing = false;
             self.quoted = false;
@@ -603,7 +651,9 @@ impl LineDiscipline {
     }
 
     fn receive_signal_key(&mut self, c: u8, sig: u32) {
-        self.signals.push(sig);
+        if !self.signals.contains(&sig) {
+            self.signals.push(sig);
+        }
         if !self.termios.local(NOFLSH) {
             self.echoes.clear();
             self.echoes_size = 0;
@@ -678,7 +728,7 @@ impl LineDiscipline {
 
     /// Completes a line with the character `c`, or with [`DISABLED`] for an end of file.
     fn end_line(&mut self, c: u8) {
-        self.line_ends.push_back(self.input_end());
+        self.line_ends.insert(self.input_end());
         self.input.push_back(c);
         self.lines_end = self.input_end();
         self.wake_programs |= PollEvents::READABLE;
@@ -773,9 +823,11 @@ impl LineDiscipline {
                     columns += 1;
                 }
             }
-            self.add_echo(Echo::EraseTab {
-                columns: (columns & 7) as u8,
-                after_tab,
+            let columns = (columns & 7) as u8;
+            self.add_echo(if after_tab {
+                Echo::EraseTab(columns)
+            } else {
+                Echo::EraseFirstTab(columns)
             });
         } else {
             let columns = match (is_control(c), t.local(ECHOCTL)) {
@@ -832,9 +884,9 @@ impl LineDiscipline {
         if !self.reads_lines() {
             return self.input.len();
         }
-        let is_eof = |&&end: &&u64| self.input[(end - self.taken) as usize] == DISABLED;
-        let eofs = self.line_ends.iter().filter(is_eof).count();
-        (self.lines_end - self.taken) as usize - eofs
+        let ready = (self.taken..self.lines_end).zip(&self.input);
+        let is_eof = |&(at, &c): &(u64, &u8)| c == DISABLED && self.line_ends.contains(at);
+        (self.lines_end - self.taken) as usize - ready.filter(is_eof).count()
     }
 
     /// Takes up to `max` bytes of input for a program, and at most one line. The result is empty
@@ -851,22 +903,22 @@ impl LineDiscipline {
         }
         let ready = (self.lines_end - self.taken) as usize;
         let count = max.min(ready);
-        let line_end = self.line_ends.front().map(|&end| end - self.taken);
-        match line_end {
-            Some(end) if (end as usize) < count => {
-                self.line_ends.pop_front();
-                let mut line = self.take_input(end as usize + 1);
+        let mut positions = self.taken..self.taken + count as u64;
+        match positions.find(|&at| self.line_ends.contains(at)) {
+            Some(end) => {
+                self.line_ends.remove(end);
+                let mut line = self.take_input((end - self.taken) as usize + 1);
                 if line.last() == Some(&DISABLED) {
                     line.pop();
                 }
                 line
             }
-            _ => {
+            None => {
                 let data = self.take_input(count);
                 // An end of file right after what the program has asked for belongs to that.
-                let ends_here = self.line_ends.front() == Some(&self.taken);
+                let ends_here = self.line_ends.contains(self.taken);
                 if ends_here && self.input.front() == Some(&DISABLED) {
-                    self.line_ends.pop_front();
+                    self.line_ends.remove(self.taken);
                     self.take_input(1);
                 }
                 data
@@ -980,6 +1032,10 @@ impl LineDiscipline {
     }
 
     fn add_echo(&mut self, echo: Echo) {
+        if self.echoes_size + echo.size() > ECHO_SIZE {
+            // Only `VREPRINT` keys in a long line get here. Linux overwrites the oldest echoes.
+            self.write_echoes();
+        }
         self.echoes.push_back(echo);
         self.echoes_size += echo.size();
     }
@@ -1046,8 +1102,9 @@ impl LineDiscipline {
             }
             Echo::LineStart => self.line_column = self.column,
             Echo::BackColumn => self.column = self.column.saturating_sub(1),
-            Echo::EraseTab { columns, after_tab } => {
-                let start = if after_tab { 0 } else { self.line_column };
+            Echo::EraseTab(columns) | Echo::EraseFirstTab(columns) => {
+                let is_first = matches!(echo, Echo::EraseFirstTab(_));
+                let start = if is_first { self.line_column } else { 0 };
                 let back = 8 - (start.wrapping_add(u32::from(columns)) & 7);
                 if room < back as usize {
                     return false;
@@ -1239,7 +1296,7 @@ mod tests {
 
     /// A terminal with the usual settings after `change`.
     fn with(change: impl FnOnce(&mut Termios)) -> LineDiscipline {
-        let mut line = LineDiscipline::default();
+        let mut line = LineDiscipline::new().unwrap();
         let mut termios = *line.termios();
         change(&mut termios);
         line.set_termios(termios);
@@ -1276,7 +1333,7 @@ mod tests {
 
     #[test]
     fn programs_get_whole_lines() {
-        let mut line = LineDiscipline::default();
+        let mut line = LineDiscipline::new().unwrap();
         assert_eq!(echo(&mut line, b"one"), b"one");
         assert!(!line.has_input() && !line.is_readable());
         assert_eq!(line.input_len(), 0);
@@ -1291,7 +1348,7 @@ mod tests {
 
     #[test]
     fn an_end_of_file_ends_the_line_without_a_character() {
-        let mut line = LineDiscipline::default();
+        let mut line = LineDiscipline::new().unwrap();
         assert_eq!(echo(&mut line, b"ab\x04\x04c\n"), b"abc\r\n");
         assert_eq!(line.input_len(), 4);
         assert_eq!(line.read(100), b"ab");
@@ -1336,7 +1393,7 @@ mod tests {
                 b"\ta\n",
             ),
         ] {
-            let mut line = LineDiscipline::default();
+            let mut line = LineDiscipline::new().unwrap();
             assert_eq!(
                 echo(&mut line, keys).escape_ascii().to_string(),
                 shown.escape_ascii().to_string()
@@ -1347,7 +1404,7 @@ mod tests {
 
     #[test]
     fn a_tab_is_erased_up_to_where_the_line_starts() {
-        let mut line = LineDiscipline::default();
+        let mut line = LineDiscipline::new().unwrap();
         assert_eq!(shown(&mut line, b"$ "), b"$ ");
         assert_eq!(
             echo(&mut line, b"a\t\x7f"),
@@ -1376,14 +1433,14 @@ mod tests {
             "é€\x08 \x08\x08 \x08x\r\n".as_bytes()
         );
         assert_eq!(line.read(100), b"x\n");
-        let mut line = LineDiscipline::default();
+        let mut line = LineDiscipline::new().unwrap();
         echo(&mut line, "é\x7f\n".as_bytes());
         assert_eq!(line.read(100), b"\xc3\n");
     }
 
     #[test]
     fn keys_send_signals_and_discard_input_and_output() {
-        let mut line = LineDiscipline::default();
+        let mut line = LineDiscipline::new().unwrap();
         assert_eq!(line.write(b"out"), 3);
         assert_eq!(echo(&mut line, b"a\nb\x03"), b"out^C");
         assert_eq!(line.take_signals(), [SIGINT]);
@@ -1429,7 +1486,7 @@ mod tests {
         termios.cc[VTIME] = 1;
         line.set_termios(termios);
         assert!(line.is_readable());
-        assert_eq!(LineDiscipline::default().min_and_time(), None);
+        assert_eq!(LineDiscipline::new().unwrap().min_and_time(), None);
     }
 
     #[test]
@@ -1486,7 +1543,7 @@ mod tests {
 
     #[test]
     fn keys_stop_and_start_the_output() {
-        let mut line = LineDiscipline::default();
+        let mut line = LineDiscipline::new().unwrap();
         assert_eq!(echo(&mut line, b"\x13"), b"");
         assert!(line.is_stopped());
         assert_eq!(line.output_room(), 0);
@@ -1504,7 +1561,7 @@ mod tests {
         line.resume();
         assert_eq!(shown(&mut line, b"a"), b"a");
         // Turning the keys off starts it as well.
-        let mut line = LineDiscipline::default();
+        let mut line = LineDiscipline::new().unwrap();
         echo(&mut line, b"\x13b");
         let mut termios = *line.termios();
         termios.iflag &= !IXON;
@@ -1515,7 +1572,7 @@ mod tests {
 
     #[test]
     fn an_urgent_byte_goes_out_while_a_key_has_stopped_the_output() {
-        let mut line = LineDiscipline::default();
+        let mut line = LineDiscipline::new().unwrap();
         assert_eq!(line.flow_character(false), 0x13);
         assert_eq!(line.flow_character(true), 0x11);
         send(&mut line, b"\x13");
@@ -1601,8 +1658,124 @@ mod tests {
     }
 
     #[test]
+    fn many_lines_arrive_as_they_were_typed() {
+        let mut state = 7u64;
+        let mut next = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as usize % below
+        };
+        let mut line = LineDiscipline::new().unwrap();
+        // What programs have to read, without the lines that they have read in full.
+        let mut lines: VecDeque<Vec<u8>> = VecDeque::new();
+        for _ in 0..20_000 {
+            match next(10) {
+                0..5 if line.input.len() < INPUT_SIZE - 100 => {
+                    let mut text = vec![b'a'; next(40)];
+                    if next(3) == 0 {
+                        // This newline is a part of the line.
+                        text.extend(b"\n");
+                        send(&mut line, &text[..text.len() - 1]);
+                        send(&mut line, b"\x16\n");
+                    } else {
+                        send(&mut line, &text);
+                    }
+                    if next(4) == 0 {
+                        send(&mut line, b"\x04");
+                    } else {
+                        send(&mut line, b"\n");
+                        text.push(b'\n');
+                    }
+                    lines.push_back(text);
+                }
+                5 if next(20) == 0 => {
+                    line.discard_input();
+                    lines.clear();
+                }
+                _ => {
+                    let len = lines.iter().map(Vec::len).sum::<usize>();
+                    assert_eq!(line.input_len(), len);
+                    let Some(mut text) = lines.pop_front() else {
+                        assert!(!line.has_input());
+                        continue;
+                    };
+                    let max = 1 + next(50);
+                    if text.len() > max {
+                        lines.push_front(text.split_off(max));
+                    }
+                    assert_eq!(line.read(max), text);
+                }
+            }
+            line.read_output(usize::MAX);
+        }
+    }
+
+    #[test]
+    fn buffers_never_grow() {
+        let capacities = |line: &LineDiscipline| {
+            [
+                line.input.capacity(),
+                line.output.capacity(),
+                line.echoes.capacity(),
+            ]
+        };
+        let line_with_every_flag = |lflag: u32| {
+            with(|t| {
+                t.iflag |= PARMRK;
+                t.lflag |= lflag;
+            })
+        };
+        let long_line = [b'a'; 3000];
+        let many = 2 * INPUT_SIZE;
+        for lflag in [0, NOFLSH, ECHOPRT] {
+            for keys in [
+                vec![0x03; many],
+                [0x03, 0x1c, 0x1a].repeat(many),
+                [&long_line[..], &[0x12; 2048]].concat(),
+                [&b"\x01".repeat(4000)[..], &[0x12; 64]].concat(),
+                vec![b'\n'; many],
+                vec![0x04; many],
+                [&b"\x16\xff".repeat(many)[..], b"\n"].concat(),
+                vec![0xff; many],
+                [&b"\t".repeat(4000)[..], &[0x7f; 4000]].concat(),
+                [&b"a\tb ".repeat(1000)[..], &[0x17; 1000], &[0x15]].concat(),
+            ] {
+                let mut line = line_with_every_flag(lflag);
+                let old = capacities(&line);
+                for stopped in [false, true] {
+                    if stopped {
+                        line.pause();
+                    }
+                    send(&mut line, &keys);
+                    line.write(&vec![b'\n'; 2 * OUTPUT_SIZE]);
+                    send(&mut line, &keys);
+                    assert_eq!(capacities(&line), old, "{lflag:#o} {:?}", &keys[..3]);
+                    assert!(line.take_signals().len() <= 3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn showing_a_long_line_again_and_again_loses_no_echo_while_there_is_room() {
+        let mut line = LineDiscipline::new().unwrap();
+        let mut long_line = vec![b'a'; 3000];
+        long_line[0] = b'b';
+        assert_eq!(echo(&mut line, &long_line), long_line);
+        // The second and the third need more than there is room for in the waiting echoes.
+        let shown = [b"^R\r\n", &long_line[..]].concat();
+        assert_eq!(echo(&mut line, &[0x12; 3]), shown.repeat(3));
+    }
+
+    #[test]
     fn many_echoes_go_out_before_a_later_ctrl_s_stops_them() {
-        let echoed = |keys: &[u8]| echo(&mut LineDiscipline::default(), &[keys, b"\x13"].concat());
+        let echoed = |keys: &[u8]| {
+            echo(
+                &mut LineDiscipline::new().unwrap(),
+                &[keys, b"\x13"].concat(),
+            )
+        };
         // The start of a line counts as two bytes.
         assert_eq!(echoed(&[b'a'; ECHO_BATCH - 3]), b"");
         assert_eq!(echoed(&[b'a'; ECHO_BATCH - 2]), [b'a'; ECHO_BATCH - 2]);
@@ -1615,7 +1788,7 @@ mod tests {
 
     #[test]
     fn unfinished_input_becomes_a_line_when_programs_stop_reading_lines_and_start_again() {
-        let mut line = LineDiscipline::default();
+        let mut line = LineDiscipline::new().unwrap();
         send(&mut line, b"ab");
         let lines = *line.termios();
         let mut bytes = lines;
@@ -1629,7 +1802,7 @@ mod tests {
 
     #[test]
     fn packet_mode_reports_changes() {
-        let mut line = LineDiscipline::default();
+        let mut line = LineDiscipline::new().unwrap();
         line.discard_output();
         line.set_packet_mode(true);
         assert!(line.packet_mode() && !line.has_packet_status());
@@ -1698,7 +1871,7 @@ mod tests {
 
     #[test]
     fn changes_wake_those_who_wait() {
-        let mut line = LineDiscipline::default();
+        let mut line = LineDiscipline::new().unwrap();
         let mut woken = |change: &mut dyn FnMut(&mut LineDiscipline)| {
             line.wake_programs = PollEvents::EMPTY;
             line.wake_other_side = PollEvents::EMPTY;

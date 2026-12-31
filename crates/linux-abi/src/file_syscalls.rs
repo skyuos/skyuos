@@ -16,8 +16,8 @@ use snapfs_core::{
 use crate::console::{IoVec, IOVEC_SIZE, UIO_MAXIOV};
 use crate::errno::Errno;
 use crate::fd_table::{
-    FDTable, FdFlags, OfdKind, OpenFileDesc, OpenFlags, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL,
-    O_TRUNC,
+    FDTable, FdFlags, NameMemory, OfdKind, OpenFileDesc, OpenFlags, O_CLOEXEC, O_CREAT,
+    O_DIRECTORY, O_EXCL, O_TRUNC,
 };
 use crate::misc_syscalls::{resolve_pseudo_path, PseudoPathMatch};
 use crate::task::Task;
@@ -407,6 +407,8 @@ pub struct FsContext {
     uid: u32,
     gid: u32,
     umask: u32,
+    /// Counts the names of all open files.
+    open_names: NameMemory,
 }
 
 impl FsContext {
@@ -419,6 +421,7 @@ impl FsContext {
             uid: 0,
             gid: 0,
             umask: DEFAULT_UMASK,
+            open_names: NameMemory::default(),
         }
     }
 
@@ -665,10 +668,8 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
                     if ofd_flags.is_writable() || has_trunc {
                         return Err(Errno::EISDIR);
                     }
-                    let fd = fds.alloc(
-                        OpenFileDesc::new(OfdKind::Dir(entry.handle), ofd_flags).opened_at(place),
-                        fd_flags,
-                    )?;
+                    let ofd = OpenFileDesc::new(OfdKind::Dir(entry.handle), ofd_flags);
+                    let fd = fds.alloc(ofd.opened_at(place, &ctx.open_names), fd_flags)?;
                     Ok(fd as u64)
                 }
                 DirEntryKind::FileData => {
@@ -685,10 +686,8 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
                     if has_trunc && ofd_flags.is_writable() {
                         fs.truncate(entry.handle, 0, now_ns).map_err(Errno::from)?;
                     }
-                    let fd = fds.alloc(
-                        OpenFileDesc::new(OfdKind::File(entry.handle), ofd_flags).opened_at(place),
-                        fd_flags,
-                    )?;
+                    let ofd = OpenFileDesc::new(OfdKind::File(entry.handle), ofd_flags);
+                    let fd = fds.alloc(ofd.opened_at(place, &ctx.open_names), fd_flags)?;
                     Ok(fd as u64)
                 }
                 DirEntryKind::Symlink => Err(Errno::EINVAL),
@@ -708,7 +707,8 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
             let attrs = CreateAttrs::new(file_mode, ctx.uid(), ctx.gid(), now_ns);
             let (place, handle) = create_file_at(fs, base, path, attrs)?;
             let ofd = OpenFileDesc::new(OfdKind::File(handle), ofd_flags);
-            match fds.alloc(ofd.opened_at(Some(place.clone())), fd_flags) {
+            let ofd = ofd.opened_at(Some(place.clone()), &ctx.open_names);
+            match fds.alloc(ofd, fd_flags) {
                 Ok(fd) => Ok(fd as u64),
                 Err(err) => {
                     let _ = fs.unlink(place.dir, &place.name, now_ns);

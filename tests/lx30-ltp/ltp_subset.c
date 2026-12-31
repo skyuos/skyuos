@@ -154,6 +154,7 @@ typedef i64 ssize_t;
 #define ENOTDIR 20
 #define EISDIR  21
 #define EINVAL  22
+#define ENOSPC  28
 #define EOPNOTSUPP 95
 #define EADDRINUSE 98
 #define ETOOMANYREFS 109
@@ -289,6 +290,7 @@ typedef i64 ssize_t;
 #define TIOCSWINSZ 0x5414
 #define TIOCGPTN   0x80045430
 #define TIOCSPTLCK 0x40045431
+#define TIOCGPTPEER 0x5441
 
 /* ---- ABI structs ---- */
 struct iovec {
@@ -2028,12 +2030,56 @@ static int pty_checks(long master) {
     return failed ? fail_val(failed, r) : 0;
 }
 
+/* Opens as many terminals as there can be, and fills all of their buffers. The kernel has little
+ * memory, and must not run out of it. */
+static int pty_buffers(void) {
+    static char keys[4096];
+    long masters[64], slaves[64];
+    int count = 0;
+    int rc = 0;
+    const int flags = O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK;
+    for (;;) {
+        long master = sc4(SYS_OPENAT, AT_FDCWD, (long)"/dev/ptmx", flags, 0);
+        if (master < 0 || count == 64) {
+            if (master != -ENOSPC) rc = fail_val("expected -ENOSPC for one more", master);
+            break;
+        }
+        i32 locked = 0;
+        (void)sc3(SYS_IOCTL, master, TIOCSPTLCK, (long)&locked);
+        long slave = sc3(SYS_IOCTL, master, TIOCGPTPEER, flags);
+        masters[count] = master;
+        slaves[count++] = slave;
+        if (slave < 0) {
+            rc = fail_val("TIOCGPTPEER", slave);
+            break;
+        }
+        /* Ctrl-C, a long line that Ctrl-R shows again until its echo has no room left, and many
+         * short lines. */
+        const struct {
+            char key;
+            int times;
+        } typed[] = {
+            { 3, 100 }, { 'a', 3000 }, { 022, 3 }, { 025, 1 }, { '\n', 4096 }, { '\n', 4096 },
+        };
+        for (size_t i = 0; i < sizeof(typed) / sizeof(typed[0]); i++) {
+            memset(keys, typed[i].key, (size_t)typed[i].times);
+            (void)sc3(SYS_WRITE, master, (long)keys, typed[i].times);
+            (void)sc3(SYS_WRITE, slave, (long)keys, typed[i].times);
+        }
+    }
+    while (count-- > 0) {
+        sc1(SYS_CLOSE, slaves[count]);
+        sc1(SYS_CLOSE, masters[count]);
+    }
+    return rc;
+}
+
 static int case_ipc_pty(void) {
     long master = sc4(SYS_OPENAT, AT_FDCWD, (long)"/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC, 0);
     if (master < 0) return fail_val("open /dev/ptmx", master);
     int rc = pty_checks(master);
     sc1(SYS_CLOSE, master);
-    return rc;
+    return rc ? rc : pty_buffers();
 }
 
 /* ============================================================================
