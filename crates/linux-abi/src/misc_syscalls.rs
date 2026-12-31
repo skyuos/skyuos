@@ -23,7 +23,7 @@ use crate::file_syscalls::{
     encode_dirent64, FsContext, Statx, StatxTimestamp, DT_DIR, DT_LNK, DT_REG, SEEK_CUR, SEEK_END,
     SEEK_SET, STATX_BASIC_STATS, S_IFDIR, S_IFLNK, S_IFREG,
 };
-use crate::proc_files::{ProcTask, ProcessFile, TextWindow};
+use crate::proc_files::{MapsPosition, ProcTask, ProcessFile, TextWindow};
 use crate::process::{Credentials, ProcessTable, PID_MAX};
 use crate::pty::{PtyEnd, PtySide, PTS_MAJOR};
 use crate::scheduler::NSEC_PER_SEC;
@@ -2254,9 +2254,20 @@ fn parent_dir(node: PseudoNode) -> PseudoNode {
 #[derive(Clone, Debug)]
 pub struct PseudoFs {
     next_id: u64,
-    open_files: BTreeMap<ObjectId, (PseudoNode, usize)>,
+    open_files: BTreeMap<ObjectId, OpenNode>,
     /// The files in `/dev/pts`, by their numbers.
     terminals: BTreeMap<u32, TerminalNode>,
+}
+
+/// An open file description.
+#[derive(Clone, Copy, Debug)]
+struct OpenNode {
+    node: PseudoNode,
+    refs: usize,
+    /// [`ThreadGroup::serial`](crate::process::ThreadGroup::serial) of the process that `node` is about.
+    process: Option<u64>,
+    /// Where the last `read` of `/proc/<pid>/maps` has ended.
+    maps_position: MapsPosition,
 }
 
 /// Owner and mode of a file in `/dev/pts`.
@@ -2353,11 +2364,58 @@ impl PseudoFs {
     /// Returns the [`PseudoNode`] that `desc` was opened by, or `None` if there is none.
     pub fn node_for_ofd(&self, desc: &OpenFileDesc<OfdKind>) -> Option<PseudoNode> {
         match desc.kind {
-            OfdKind::Custom(id) => self.open_files.get(&id).map(|(node, _)| *node),
+            OfdKind::Custom(id) => self.open_files.get(&id).map(|open| open.node),
             OfdKind::Pty(PtyEnd { index, side }) => Some(match side {
                 PtySide::Master => PseudoNode::DevPtmx,
                 PtySide::Slave => PseudoNode::DevPts(index),
             }),
+            _ => None,
+        }
+    }
+
+    /// Returns `false` if `desc` is a file of a process that `procs` no longer has. That is so, too,
+    /// if another process has got its number.
+    pub fn has_process(&self, procs: &ProcessTable, desc: &OpenFileDesc) -> bool {
+        match self.open_file(desc).map(|open| (open.node, open.process)) {
+            Some((PseudoNode::Process(task, _), Some(serial))) => {
+                let group = procs.thread_group(task.tgid);
+                group.is_some_and(|group| group.serial == serial)
+            }
+            _ => true,
+        }
+    }
+
+    /// Ties `desc` to the process with this
+    /// [`ThreadGroup::serial`](crate::process::ThreadGroup::serial).
+    pub fn set_process(&mut self, desc: &OpenFileDesc, serial: u64) {
+        if let Some(open) = self.open_file_mut(desc) {
+            open.process = Some(serial);
+        }
+    }
+
+    /// Returns where the last `read` of `desc` has ended if that is `/proc/<pid>/maps`.
+    pub fn maps_position(&self, desc: &OpenFileDesc) -> MapsPosition {
+        let open = self.open_file(desc);
+        open.map_or_else(MapsPosition::default, |open| open.maps_position)
+    }
+
+    /// Sets what [`Self::maps_position`] returns.
+    pub fn set_maps_position(&mut self, desc: &OpenFileDesc, position: MapsPosition) {
+        if let Some(open) = self.open_file_mut(desc) {
+            open.maps_position = position;
+        }
+    }
+
+    fn open_file(&self, desc: &OpenFileDesc) -> Option<&OpenNode> {
+        match desc.kind {
+            OfdKind::Custom(id) => self.open_files.get(&id),
+            _ => None,
+        }
+    }
+
+    fn open_file_mut(&mut self, desc: &OpenFileDesc) -> Option<&mut OpenNode> {
+        match desc.kind {
+            OfdKind::Custom(id) => self.open_files.get_mut(&id),
             _ => None,
         }
     }
@@ -2372,10 +2430,8 @@ impl PseudoFs {
 
     /// Increments the reference count for a pseudo-file OFD when duplicating an `FDTable` across `fork`.
     pub fn retain_ofd(&mut self, desc: &OpenFileDesc<OfdKind>) -> Result<(), Errno> {
-        if let OfdKind::Custom(id) = desc.kind {
-            if let Some((_, refcount)) = self.open_files.get_mut(&id) {
-                *refcount = refcount.checked_add(1).ok_or(Errno::EMFILE)?;
-            }
+        if let Some(open) = self.open_file_mut(desc) {
+            open.refs = open.refs.checked_add(1).ok_or(Errno::EMFILE)?;
         }
         Ok(())
     }
@@ -2384,9 +2440,9 @@ impl PseudoFs {
     pub fn release_ofd(&mut self, desc: &OpenFileDesc<OfdKind>) {
         if let OfdKind::Custom(id) = desc.kind {
             let remove = match self.open_files.get_mut(&id) {
-                Some((_, refcount)) => {
-                    *refcount = refcount.saturating_sub(1);
-                    *refcount == 0
+                Some(open) => {
+                    open.refs = open.refs.saturating_sub(1);
+                    open.refs == 0
                 }
                 None => false,
             };
@@ -2462,7 +2518,13 @@ impl PseudoFs {
         };
         let desc = OpenFileDesc::new(OfdKind::Custom(id), open_flags);
         let fd = fds.alloc(desc, fd_flags)?;
-        self.open_files.insert(id, (node, 1));
+        let open = OpenNode {
+            node,
+            refs: 1,
+            process: None,
+            maps_position: MapsPosition::default(),
+        };
+        self.open_files.insert(id, open);
         Ok(fd)
     }
 

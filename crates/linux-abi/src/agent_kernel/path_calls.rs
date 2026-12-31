@@ -469,17 +469,23 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         if node.is_terminal() {
             return self.open_terminal(task, caller.fd_table, node, flags);
         }
+        let mut process = None;
         if let PseudoNode::Process(target, file) = node {
             let writes = OpenFlags::from_bits_truncate(flags).is_writable();
             if (file.is_private() || writes) && !self.processes(caller).may_inspect(target) {
                 return Err(Errno::EACCES);
             }
+            let group = self.procs.thread_group(target.tgid).ok_or(Errno::ENOENT)?;
+            process = Some(group.serial);
         }
         let (fds, _) = self
             .procs
             .fd_table_mut(caller.fd_table)
             .ok_or(Errno::EBADF)?;
         let fd = self.pseudo_fs.open_node(fds, node, flags)?;
+        if let Some(serial) = process {
+            self.pseudo_fs.set_process(fds.get(fd)?, serial);
+        }
         Ok(SyscallOutcome::Return(fd as u64))
     }
 
@@ -520,6 +526,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let read_only = self.check_open_flags(flags);
         let ofd = self.open_file(place)?.clone();
         if let Some(node) = self.pseudo_fs.node_for_ofd(&ofd) {
+            if !self.pseudo_fs.has_process(self.procs, &ofd) {
+                return Err(Errno::ENOENT);
+            }
             return self.open_node(task, caller, node, flags);
         }
         let table = self.procs.fd_table_mut(caller.fd_table);

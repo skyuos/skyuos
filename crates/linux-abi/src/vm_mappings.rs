@@ -558,6 +558,8 @@ pub struct VmMapSet {
     initial_stack: InitialStack,
     /// What [`Self::program`] returns.
     program: Option<Program>,
+    /// What [`Self::is_dumpable`] returns.
+    dumpable: bool,
 }
 
 /// Where `execve` has put the strings for a program on its stack.
@@ -795,6 +797,7 @@ impl VmMapSet {
             changed_file_pages: Vec::new(),
             initial_stack: InitialStack::default(),
             program: None,
+            dumpable: true,
         }
     }
 
@@ -809,6 +812,17 @@ impl VmMapSet {
             self.name_mappings(program.file, place);
         }
         self.program = Some(program);
+    }
+
+    /// Returns `true` if other processes of the same user may look at this memory.
+    /// `PR_SET_DUMPABLE` changes that, and so do calls that change the effective user or group.
+    pub const fn is_dumpable(&self) -> bool {
+        self.dumpable
+    }
+
+    /// Sets what [`Self::is_dumpable`] returns.
+    pub fn set_dumpable(&mut self, dumpable: bool) {
+        self.dumpable = dumpable;
     }
 
     /// Makes the program and the mappings that know `file` as `from` use its new name `to`.
@@ -2273,6 +2287,7 @@ impl VmMapSet {
         dst.brk_cur = self.brk_cur;
         dst.initial_stack = self.initial_stack;
         dst.program.clone_from(&self.program);
+        dst.dumpable = self.dumpable;
         Ok(())
     }
 

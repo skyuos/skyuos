@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::fmt::{self, Write};
 
 use hv_abi::{ProtFlags, PAGE_SIZE};
-use snapfs_core::ObjHandle;
+use snapfs_core::{FilePlace, ObjHandle};
 
 use crate::errno::Errno;
 use crate::fd_table::OpenFileDesc;
@@ -335,23 +335,15 @@ devpts /dev/pts devpts rw,relatime,mode=600,ptmxmode=000 0 0
 ";
 
 impl ProcessView<'_> {
-    /// Writes the text of `file`. That is nothing for files with no text, and for those that the
-    /// kernel has to read from the memory of the process.
-    ///
-    /// `file_path` finds the path of a mapped file, which `maps` shows.
-    pub fn render(
-        &self,
-        file: ProcessFile,
-        out: &mut TextWindow,
-        file_path: impl FnMut(&VmMapping) -> Option<Vec<u8>>,
-    ) {
+    /// Writes the text of `file`. That is nothing for files with no text, for `maps`
+    /// ([`render_maps`]), and for those that the kernel has to read from the memory of the process.
+    pub fn render(&self, file: ProcessFile, out: &mut TextWindow) {
         // Writing to a `TextWindow` can't fail.
         let _ = match file {
             ProcessFile::Comm => {
                 out.push(self.comm);
                 out.write_str("\n")
             }
-            ProcessFile::Maps => self.render_maps(out, file_path),
             ProcessFile::Mounts => out.write_str(MOUNTS),
             ProcessFile::Stat => self.render_stat(out),
             ProcessFile::Statm => self.render_statm(out),
@@ -503,77 +495,112 @@ impl ProcessView<'_> {
         writeln!(out, "Seccomp:\t0")?;
         writeln!(out, "Cpus_allowed:\t1\nCpus_allowed_list:\t0")
     }
+}
 
-    fn render_maps(
-        &self,
-        out: &mut TextWindow,
-        mut file_path: impl FnMut(&VmMapping) -> Option<Vec<u8>>,
-    ) -> fmt::Result {
-        /// Column that the names start at.
-        const NAME_COLUMN: usize = 73;
-        let Some(memory) = self.memory else {
-            return Ok(());
-        };
-        let heap = memory.brk_base()..memory.brk_current();
-        for vma in memory.iter() {
-            if out.is_full() {
-                break;
-            }
-            let bit = |flag, letter| {
-                if vma.prot.contains(flag) {
-                    letter
-                } else {
-                    '-'
-                }
-            };
-            let mut line = TextWindow::all();
-            write!(
-                line,
-                "{:08x}-{:08x} {}{}{}{}",
-                vma.start,
-                vma.end,
-                bit(ProtFlags::READ, 'r'),
-                bit(ProtFlags::WRITE, 'w'),
-                bit(ProtFlags::EXEC, 'x'),
-                if vma.flags.contains(MmapFlags::SHARED) {
-                    's'
-                } else {
-                    'p'
-                }
-            )?;
-            let mut name = Vec::new();
-            if let Some(backing) = vma.file_backing {
-                let (major, minor) = (ROOT_DEV_MAJOR, ROOT_DEV_MINOR);
-                let inode = backing.handle.id.get();
-                write!(
-                    line,
-                    " {:08x} {major:02x}:{minor:02x} {inode} ",
-                    backing.offset
-                )?;
-                for byte in file_path(vma).unwrap_or_default() {
-                    match byte {
-                        b'\n' => name.extend_from_slice(b"\\012"),
-                        byte => name.push(byte),
-                    }
-                }
-            } else {
-                line.write_str(" 00000000 00:00 0 ")?;
-                if (vma.start..vma.end).contains(&memory.initial_stack().pointer) {
-                    name.extend_from_slice(b"[stack]");
-                } else if vma.start < heap.end && heap.start < vma.end {
-                    name.extend_from_slice(b"[heap]");
-                }
-            }
-            let mut line = line.into_text();
-            if !name.is_empty() {
-                line.resize(line.len().max(NAME_COLUMN), b' ');
-            }
-            out.push(&line);
-            out.push(&name);
-            out.push(b"\n");
+/// How far a `read` of `maps` has come. The next one goes on there, and doesn't have to go through
+/// all the lines before that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MapsPosition {
+    /// Where the line of the next mapping starts in the text.
+    offset: u64,
+    /// The next mapping is the one that contains this address, or the first one behind it.
+    va: u64,
+}
+
+/// Returns up to `len` bytes of the text of `maps` from `start` on, and where they end.
+///
+/// `last` is where the last `read` has ended. `file_path` finds the path of a file that was opened
+/// at a place. This has only one of them at a time, since together they could fill the memory.
+pub fn render_maps(
+    memory: &VmMapSet,
+    (start, len): (u64, usize),
+    last: MapsPosition,
+    mut file_path: impl FnMut(ObjHandle, &FilePlace) -> Option<Vec<u8>>,
+) -> (Vec<u8>, MapsPosition) {
+    let mut position = if last.offset <= start {
+        last
+    } else {
+        MapsPosition::default()
+    };
+    let mut out = TextWindow::new(start - position.offset, len);
+    // The parts of a file are mapped next to each other.
+    let mut last_file: Option<(ObjHandle, &FilePlace, Vec<u8>)> = None;
+    let start_va = position.va;
+    for vma in memory.iter().filter(|vma| start_va < vma.end) {
+        if out.is_full() {
+            break;
         }
-        Ok(())
+        let file = vma.file_backing.zip(vma.file_place.as_deref());
+        let file = file.map(|(backing, place)| (backing.handle, place));
+        if file != last_file.as_ref().map(|&(file, place, _)| (file, place)) {
+            last_file = file.map(|(file, place)| {
+                let path = file_path(file, place).unwrap_or_default();
+                (file, place, path)
+            });
+        }
+        let path = last_file.as_ref().map_or(&[][..], |(_, _, path)| path);
+        let line = maps_line(memory, vma, path);
+        out.push(&line);
+        if !out.is_full() {
+            position.offset += line.len() as u64;
+            position.va = vma.end;
+        }
     }
+    (out.into_text(), position)
+}
+
+/// Returns the line of `maps` for `vma`, which maps the file `path`, if any.
+fn maps_line(memory: &VmMapSet, vma: &VmMapping, path: &[u8]) -> Vec<u8> {
+    /// Column that the names start at.
+    const NAME_COLUMN: usize = 73;
+    let bit = |flag, letter| {
+        if vma.prot.contains(flag) {
+            letter
+        } else {
+            '-'
+        }
+    };
+    let mut line = TextWindow::all();
+    // Writing to a `TextWindow` can't fail.
+    let _ = write!(
+        line,
+        "{:08x}-{:08x} {}{}{}{}",
+        vma.start,
+        vma.end,
+        bit(ProtFlags::READ, 'r'),
+        bit(ProtFlags::WRITE, 'w'),
+        bit(ProtFlags::EXEC, 'x'),
+        if vma.flags.contains(MmapFlags::SHARED) {
+            's'
+        } else {
+            'p'
+        }
+    );
+    let heap = memory.brk_base()..memory.brk_current();
+    let (offset, major, minor, inode, name) = match vma.file_backing {
+        Some(file) => {
+            let inode = file.handle.id.get();
+            (file.offset, ROOT_DEV_MAJOR, ROOT_DEV_MINOR, inode, path)
+        }
+        None if (vma.start..vma.end).contains(&memory.initial_stack().pointer) => {
+            (0, 0, 0, 0, &b"[stack]"[..])
+        }
+        None if vma.start < heap.end && heap.start < vma.end => (0, 0, 0, 0, &b"[heap]"[..]),
+        None => (0, 0, 0, 0, &[][..]),
+    };
+    let _ = write!(line, " {offset:08x} {major:02x}:{minor:02x} {inode} ");
+    let mut line = line.into_text();
+    if !name.is_empty() {
+        line.resize(line.len().max(NAME_COLUMN), b' ');
+    }
+    for &byte in name {
+        match byte {
+            b'\n' => line.extend_from_slice(b"\\012"),
+            byte => line.push(byte),
+        }
+    }
+    line.push(b'\n');
+    line
 }
 
 /// A descriptor of any process.
@@ -642,11 +669,16 @@ impl<'a> Processes<'a> {
         let (Some(reader), Some(creds)) = (self.creds_of(self.reader), self.creds_of(task)) else {
             return false;
         };
-        let runtime = self.thread_of(task).and_then(|tid| self.runtimes.get(&tid));
         let same_user = [creds.uid, creds.euid, creds.suid] == [reader.euid; 3]
-            && [creds.gid, creds.egid, creds.sgid] == [reader.egid; 3]
-            && runtime.is_none_or(|runtime| runtime.dumpable);
-        reader.euid == 0 || same_user
+            && [creds.gid, creds.egid, creds.sgid] == [reader.egid; 3];
+        reader.euid == 0 || same_user && self.is_dumpable(task)
+    }
+
+    /// Returns `false` if only root may look at the memory of `task`.
+    pub fn is_dumpable(&self, task: ProcTask) -> bool {
+        let record = self.thread_of(task).and_then(|tid| self.table.process(tid));
+        let space = record.and_then(|record| self.table.addr_space(record.addr_space));
+        space.is_none_or(|(_, memory, _)| memory.is_dumpable())
     }
 
     /// Follows a link of `task`. Fails with [`Errno::ENOENT`] if there is no such process,
@@ -771,7 +803,7 @@ mod tests {
 
     fn text(view: &ProcessView<'_>, file: ProcessFile) -> String {
         let mut out = TextWindow::all();
-        view.render(file, &mut out, |_| None);
+        view.render(file, &mut out);
         String::from_utf8(out.into_text()).unwrap()
     }
 
@@ -900,13 +932,11 @@ mod tests {
         assert!(status.contains("\nState:\tZ (zombie)\n"));
         assert!(!status.contains("Umask:") && !status.contains("\nVm"));
         assert_eq!(text(&ended, ProcessFile::Statm), "0 0 0 0 0 0 0\n");
-        assert_eq!(text(&ended, ProcessFile::Maps), "");
     }
 
     #[test]
     fn maps_shows_where_things_are() {
         let memory = memory();
-        let view = view(&memory);
         let mut stack = String::from("70000000-70001000 rw-p 00000000 00:00 0 ");
         while stack.len() < 73 {
             stack.push(' ');
@@ -916,11 +946,28 @@ mod tests {
             String::from("30000000-30002000 rw-p 00000000 00:00 0 "),
             stack + "[stack]",
         ];
-        let maps = text(&view, ProcessFile::Maps);
-        assert_eq!(maps, lines.join("\n") + "\n");
-        // A `read` in the middle.
-        let mut part = TextWindow::new(30, 60);
-        view.render(ProcessFile::Maps, &mut part, |_| None);
-        assert_eq!(part.into_text(), &maps.as_bytes()[30..90]);
+        let expected = (lines.join("\n") + "\n").into_bytes();
+        let read = |start, len, last| render_maps(&memory, (start, len), last, |_, _| None);
+        let (maps, end) = read(0, usize::MAX, MapsPosition::default());
+        assert_eq!(maps, expected);
+        assert_eq!(end.offset, maps.len() as u64);
+        assert!(read(end.offset, 10, end).0.is_empty());
+        // A `read` in the middle, and reads of all lengths from the start to the end.
+        let part = read(30, 60, MapsPosition::default()).0;
+        assert_eq!(part, expected[30..90]);
+        for len in 1..=expected.len() {
+            let (mut maps, mut last) = (Vec::new(), MapsPosition::default());
+            loop {
+                let (part, end) = read(maps.len() as u64, len, last);
+                if part.is_empty() {
+                    break;
+                }
+                maps.extend(part);
+                last = end;
+            }
+            assert_eq!(maps, expected, "{len} bytes at a time");
+            // Back to the start.
+            assert_eq!(read(3, 7, last).0, expected[3..10]);
+        }
     }
 }
