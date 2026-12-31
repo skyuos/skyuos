@@ -2262,8 +2262,8 @@ struct OpenNode {
     refs: usize,
     /// [`ThreadGroup::serial`](crate::process::ThreadGroup::serial) of the process that `node` is about.
     process: Option<u64>,
-    /// [`VmMapSet::exec_serial`](crate::vm_mappings::VmMapSet::exec_serial) of the memory that
-    /// `node` shows, if only some processes may look at that.
+    /// [`VmMapSet::exec_serial`](crate::vm_mappings::VmMapSet::exec_serial) of the memory that this
+    /// process had when the file was opened, if it had any.
     memory: Option<u64>,
     /// Where the last `read` of `/proc/<pid>/maps` has ended.
     maps_position: MapsPosition,
@@ -2393,8 +2393,8 @@ impl PseudoFs {
         }
     }
 
-    /// Returns the [`VmMapSet::exec_serial`](crate::vm_mappings::VmMapSet::exec_serial) of the only
-    /// memory that `desc` may show, if there is such a limit.
+    /// Returns the [`VmMapSet::exec_serial`](crate::vm_mappings::VmMapSet::exec_serial) of the memory
+    /// that the process of `desc` had when that was opened, if it had any.
     pub fn memory(&self, desc: &OpenFileDesc) -> Option<u64> {
         self.open_file(desc)?.memory
     }
