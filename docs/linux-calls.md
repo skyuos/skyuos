@@ -129,8 +129,11 @@ These fail with `ENOSYS`. Many programs use something else then, as the last col
   pairs. Messages can carry descriptors and credentials. `AF_INET` with TCP and UDP. No IPv6,
   `AF_NETLINK`, raw sockets or packet sockets.
 - **Options:** the common ones of `SOL_SOCKET`, `IP_TTL`, `TCP_NODELAY`, `TCP_MAXSEG` and the
-  keep-alive times. `IP_TOS`, `IP_MTU_DISCOVER` and `IP_RECVERR` are stored but have no effect.
-- **Errors:** no ICMP errors for sockets that talk to other hosts, and no error queue.
+  keep-alive times. `IP_TOS` and `IP_MTU_DISCOVER` are stored but have no effect.
+- **Errors:** a datagram to a loopback port that nobody has open makes the next call of the sender
+  fail with `ECONNREFUSED`. If its socket isn't connected, that needs `IP_RECVERR`, as on Linux.
+  There are no ICMP errors for sockets that talk to other hosts, and there is no error queue, so
+  `MSG_ERRQUEUE` finds nothing.
 - `sendmmsg` and `recvmmsg` wait only for the first message.
 
 ## `/proc`, `/dev` and `/sys`
