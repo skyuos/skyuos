@@ -56,17 +56,18 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         )?;
         Ok(match kind {
             ResolvedPathKind::Pseudo(PseudoNode::ProcSelfExe, _) if follow => {
-                ResolvedPathKind::SnapFs(self.exe_path(caller.tid))
+                ResolvedPathKind::Program(self.program(caller)?)
             }
             kind => kind,
         })
     }
 
-    /// Returns the path that the program of a task had when it was started.
-    fn exe_path(&self, tid: TaskId) -> Vec<u8> {
-        let runtime = self.task_runtime.get(&tid);
-        let path = runtime.and_then(|runtime| runtime.exe_path.clone());
-        path.unwrap_or_else(|| self.init_cmdline.to_vec())
+    /// Returns the program that `caller` runs.
+    fn program(&self, caller: &Caller<'_>) -> Result<Program, Errno> {
+        let process = self.procs.process(caller.tid).ok_or(Errno::ESRCH)?;
+        let space = self.procs.addr_space(process.addr_space);
+        let program = space.and_then(|(_, vmas, _)| vmas.program().cloned());
+        program.ok_or(Errno::ENOENT)
     }
 
     /// Finds the file that `path` leads to, and its name. `None` if it is no file of SnapFS.
@@ -94,6 +95,16 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     .as_ref()
                     .map_or(Vec::new(), |place| place.name.clone());
                 Ok(Some((DirEntry { name, handle, kind }, place)))
+            }
+            ResolvedPathKind::Program(Program { file, place }) => {
+                let entry = DirEntry {
+                    name: place
+                        .as_ref()
+                        .map_or(Vec::new(), |place| place.name.clone()),
+                    handle: file,
+                    kind: DirEntryKind::FileData,
+                };
+                Ok(Some((entry, place)))
             }
             ResolvedPathKind::SnapFs(path) => {
                 let base = resolve_base_dir(self.fs, fds, self.fs_ctx, dirfd, &path)?;
@@ -145,6 +156,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             ResolvedPathKind::Pseudo(node, _) => Ok(FoundFile::Node(node)),
             ResolvedPathKind::MissingInPseudo => Err(Errno::ENOENT),
             ResolvedPathKind::Descriptor(fd) => Ok(FoundFile::Descriptor(fd)),
+            ResolvedPathKind::Program(program) => Ok(FoundFile::SnapFs(program.file)),
             ResolvedPathKind::SnapFs(path) => {
                 let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
                 let base = resolve_base_dir(self.fs, fds, self.fs_ctx, dirfd, &path)?;
@@ -304,6 +316,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             ResolvedPathKind::Descriptor(fd) => {
                 return self.reopen(frame, task, caller.fd_table, fd, flags);
             }
+            ResolvedPathKind::Program(program) => {
+                return self.open_program(frame, caller.fd_table, program, flags);
+            }
             ResolvedPathKind::SnapFs(path) => path,
         };
         self.check_open_flags(flags)?;
@@ -352,6 +367,25 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let (fds, _) = self.procs.fd_table_mut(fd_table).ok_or(Errno::EBADF)?;
         let fd = self.pseudo_fs.open_node(fds, node, flags)?;
         Ok(SyscallOutcome::Return(fd as u64))
+    }
+
+    /// Opens a program, as `open` does for `/proc/self/exe`.
+    fn open_program<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        fd_table: FdTableId,
+        program: Program,
+        flags: u32,
+    ) -> Result<SyscallOutcome, Errno> {
+        let now_ns = frame.wall_clock_ns();
+        if !OpenFlags::from_bits_truncate(flags).is_valid_access_mode() {
+            return Err(Errno::EINVAL);
+        }
+        self.check_open_flags(flags)?;
+        let (fds, _) = self.procs.fd_table_mut(fd_table).ok_or(Errno::EBADF)?;
+        let (Program { file, place }, kind) = (program, DirEntryKind::FileData);
+        let fd = open_found_file(fds, self.fs, file, kind, place, flags, now_ns)?;
+        self.finish_open(frame, fd_table, fd, flags)
     }
 
     /// Opens the file of `fd` again, as `open` does for `/proc/self/fd/<fd>`. The new descriptor
@@ -423,7 +457,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
         let mut target = match kind {
             ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-            ResolvedPathKind::Pseudo(PseudoNode::ProcSelfExe, _) => self.exe_path(caller.tid),
+            ResolvedPathKind::Pseudo(PseudoNode::ProcSelfExe, _) => {
+                let Program { file, place } = self.program(caller)?;
+                let path = place.and_then(|place| self.file_path(file, &place));
+                path.ok_or(Errno::ENOENT)?
+            }
+            ResolvedPathKind::Program(_) => return Err(Errno::EINVAL),
             ResolvedPathKind::Pseudo(PseudoNode::ProcSelfFdLink(fd), _)
             | ResolvedPathKind::Descriptor(fd) => match self.open_file_path(caller.fd_table, fd)? {
                 Some(path) => path,
@@ -467,21 +506,22 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             },
             _ => return Ok(None),
         };
-        let Some(FilePlace { dir, name }) = ofd.place() else {
-            return Ok(None);
-        };
-        let Ok(mut path) = self.fs.dir_path(dir) else {
-            return Ok(None);
-        };
+        let place = ofd.place();
+        Ok(place.and_then(|place| self.file_path(file, &place)))
+    }
+
+    /// Returns the path of `file`, which was found at `place`, as [`Self::open_file_path`] does.
+    fn file_path(&mut self, file: ObjHandle, place: &FilePlace) -> Option<Vec<u8>> {
+        let mut path = self.fs.dir_path(place.dir).ok()?;
         if !path.ends_with(b"/") {
             path.push(b'/');
         }
-        path.extend_from_slice(&name);
-        let found = self.fs.lookup_at(dir, &name);
+        path.extend_from_slice(&place.name);
+        let found = self.fs.lookup_at(place.dir, &place.name);
         if !found.is_ok_and(|entry| entry.handle == file) {
             path.extend_from_slice(b" (deleted)");
         }
-        Ok(Some(path))
+        Some(path)
     }
 
     /// Runs `chdir`.
@@ -506,6 +546,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             ResolvedPathKind::Descriptor(fd) => {
                 return self.change_dir_to_open(caller.fd_table, fs_info_id, fd);
             }
+            ResolvedPathKind::Program(_) => return Err(Errno::ENOTDIR),
             ResolvedPathKind::SnapFs(path) => path,
         };
         let cwd = self.fs_ctx.cwd();

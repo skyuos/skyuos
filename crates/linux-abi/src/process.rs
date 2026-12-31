@@ -1404,8 +1404,8 @@ impl ProcessTable {
             .map(|e| (&e.fds, e.refcount))
     }
 
-    /// Returns the handle of every file that a descriptor or a memory mapping of
-    /// any process refers to. A handle can come more than once.
+    /// Returns the handle of every file that a descriptor or a memory mapping of any process
+    /// refers to, or that is its program. A handle can come more than once.
     pub fn files_in_use(&self) -> impl Iterator<Item = ObjHandle> + '_ {
         let open = self.fd_tables.iter().flatten();
         let open = open.flat_map(|e| e.fds.unique_ofds());
@@ -1413,18 +1413,23 @@ impl ProcessTable {
             OfdKind::File(handle) => Some(handle),
             _ => None,
         });
-        let mapped = self.addr_spaces.iter().flatten();
-        let mapped = mapped.flat_map(|e| e.vmas.iter());
-        open.chain(mapped.filter_map(|vma| Some(vma.file_backing.as_ref()?.handle)))
+        let spaces = self.addr_spaces.iter().flatten();
+        let programs = spaces.clone().filter_map(|e| Some(e.vmas.program()?.file));
+        let mapped = spaces.flat_map(|e| e.vmas.iter());
+        let mapped = mapped.filter_map(|vma| Some(vma.file_backing.as_ref()?.handle));
+        open.chain(programs).chain(mapped)
     }
 
-    /// Makes open files that `file` was opened as `from` by know its new name `to`.
-    pub fn follow_rename(&self, file: ObjHandle, from: &FilePlace, to: &FilePlace) {
+    /// Makes open files and programs that `file` was found as `from` for know its new name `to`.
+    pub fn follow_rename(&mut self, file: ObjHandle, from: &FilePlace, to: &FilePlace) {
         let open = self.fd_tables.iter().flatten();
         for ofd in open.flat_map(|entry| entry.fds.unique_ofds()) {
             if matches!(ofd.kind, OfdKind::File(handle) | OfdKind::Dir(handle) if handle == file) {
                 ofd.follow_rename(from, to);
             }
+        }
+        for (_, vmas) in self.addr_spaces_mut() {
+            vmas.follow_rename(file, from, to);
         }
     }
 

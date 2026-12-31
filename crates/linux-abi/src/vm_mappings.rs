@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use frame_api::{FrameError, VmSpaceOps};
 use hv_abi::{HvStatus, MmuOp, ProtFlags, MMU_WORK_BUDGET, PAGE_SIZE, USER_VA_LIMIT};
-use snapfs_core::ObjHandle;
+use snapfs_core::{FilePlace, ObjHandle};
 
 use crate::errno::Errno;
 use crate::file_mmap::{FileCacheKey, FileMmapBacking};
@@ -551,12 +551,23 @@ pub struct VmMapSet {
     /// Pages of shared file mappings that the kernel has made writable without access to
     /// [`crate::shared_files::SharedFilePages`], which has to know.
     changed_file_pages: Vec<FileCacheKey>,
+    /// What [`Self::program`] returns.
+    program: Option<Program>,
 }
 
 impl Default for VmMapSet {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The program that an address space was made for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    pub file: ObjHandle,
+    /// The name that it was started by. It follows renames, and stays the same if that name is
+    /// deleted. `None` if the file was opened without one.
+    pub place: Option<FilePlace>,
 }
 
 /// Saved per-page state used to roll back failed `MAP_FIXED` or `mprotect` updates.
@@ -764,6 +775,26 @@ impl VmMapSet {
             rwx_modes: BTreeMap::new(),
             last_rwx_fault: None,
             changed_file_pages: Vec::new(),
+            program: None,
+        }
+    }
+
+    /// Returns the program that runs here, which `/proc/self/exe` leads to.
+    pub const fn program(&self) -> Option<&Program> {
+        self.program.as_ref()
+    }
+
+    /// Sets what [`Self::program`] returns.
+    pub fn set_program(&mut self, program: Program) {
+        self.program = Some(program);
+    }
+
+    /// Makes the program know its new name if it is `file`, which was `from` and is `to` now.
+    pub(crate) fn follow_rename(&mut self, file: ObjHandle, from: &FilePlace, to: &FilePlace) {
+        if let Some(program) = &mut self.program {
+            if program.file == file && program.place.as_ref() == Some(from) {
+                program.place = Some(to.clone());
+            }
         }
     }
 
@@ -2178,6 +2209,7 @@ impl VmMapSet {
         dst.mmap_base = self.mmap_base;
         dst.brk_base = self.brk_base;
         dst.brk_cur = self.brk_cur;
+        dst.program.clone_from(&self.program);
         Ok(())
     }
 

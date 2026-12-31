@@ -21,6 +21,7 @@ use crate::scheduler::NSEC_PER_SEC;
 use crate::signals::{SigStack, SS_DISABLE};
 use crate::task::TaskId;
 use crate::user_copy::validate_user_range;
+use crate::vm_mappings::Program;
 
 // --- ioctl constants (Linux x86-64 <asm-generic/ioctls.h>) ---
 
@@ -363,8 +364,6 @@ pub struct TaskRuntimeState {
     pub blocked_syscall: Option<u64>,
     /// Accumulated user-mode execution time in nanoseconds (`getrusage`).
     pub user_cpu_ns: u64,
-    /// Normalized executable path updated by `execve` (falls back to `init_cmdline` when `None`).
-    pub exe_path: Option<Vec<u8>>,
     /// Stable monotonic context ID identifying this task lifetime for per-task XSAVE slots.
     pub xsave_ctx_id: u64,
     /// Calling parent suspended in `CLONE_VFORK` waiting for this child to `execve` or exit.
@@ -392,7 +391,6 @@ impl TaskRuntimeState {
             pending_sigmask_restore: None,
             blocked_syscall: None,
             user_cpu_ns: 0,
-            exe_path: None,
             xsave_ctx_id: 0,
             vfork_parent: None,
         }
@@ -745,6 +743,8 @@ pub enum ResolvedPathKind {
     MissingInPseudo,
     /// The file that the caller has open as this descriptor, by way of a link in `/proc/self/fd`.
     Descriptor(i32),
+    /// The program that the caller runs, by way of the link `/proc/self/exe`.
+    Program(Program),
     /// SnapFS path. It is absolute if a link or a directory of `/proc` or `/dev` is on the way,
     /// and what the caller wrote otherwise.
     SnapFs(Vec<u8>),
@@ -754,7 +754,8 @@ pub enum ResolvedPathKind {
 /// `cwd`, with the path `cwd_path`, or `pseudo_cwd`.
 ///
 /// Follows the links in `/dev` and `/proc`, and the links in SnapFS that lead there. Those at the
-/// end of `path` only if `follow`, and `/proc/self/exe` not at all. If the lookups of `fs` fail at
+/// end of `path` only if `follow`, and `/proc/self/exe` not at all, so this never returns
+/// [`ResolvedPathKind::Program`]. If the lookups of `fs` fail at
 /// such links ([`FsOps::reports_exits`]), this doesn't search for them in SnapFS.
 ///
 /// A `dirfd` that is no directory gives [`ResolvedPathKind::SnapFs`]. Whoever looks up the path
