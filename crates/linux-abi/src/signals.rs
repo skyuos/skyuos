@@ -1499,12 +1499,20 @@ fn is_signal_effectively_ignored(sig: u32, action: SigAction) -> bool {
         || (action.is_default() && matches!(default_action(sig), Some(DefaultAction::Ignore)))
 }
 
-/// Permission check matching Linux `kill(2)` real-UID rules.
-///
-/// Note: [`Credentials`] does not yet track saved set-user-ID (`suid`), so this compares the
-/// caller's real/effective UID strictly against the target's real UID (never `target.euid`).
-fn can_signal(caller: Credentials, target: Credentials) -> bool {
-    caller.euid == 0 || caller.uid == target.uid || caller.euid == target.uid
+/// Permission check of Linux `kill(2)`: the caller's real or effective user ID must be the real or
+/// saved one of the target. The effective user ID of the target does not count. `SIGCONT` can also
+/// go to any process of the caller's session. `caller` and `target` are thread groups.
+fn can_signal(
+    procs: &ProcessTable,
+    (caller, caller_creds): (TaskId, Credentials),
+    (target, target_creds): (TaskId, Credentials),
+    sig: u32,
+) -> bool {
+    caller_creds.euid == 0
+        || [caller_creds.uid, caller_creds.euid]
+            .iter()
+            .any(|&id| id == target_creds.uid || id == target_creds.suid)
+        || (sig == SIGCONT && procs.sid(caller) == procs.sid(target))
 }
 
 /// Synchronizes `ProcessTable`'s cached per-task `pending_signals` bitmask with [`SignalTable`].
@@ -2272,7 +2280,7 @@ pub fn kill_with_outcome(
     }
     let caller = procs.process(caller_tid).ok_or(Errno::ESRCH)?;
     let caller_tgid = caller.task.tgid;
-    let caller_pgid = caller.pgid;
+    let caller_pgid = procs.pgid(caller_tgid).ok_or(Errno::ESRCH)?;
     let caller_creds = caller.creds;
     let init = init_pid();
 
@@ -2333,7 +2341,8 @@ pub fn kill_with_outcome(
     let sig_u32 = sig as u32;
 
     for (tgid, target_creds, sighand) in candidates {
-        if !can_signal(caller_creds, target_creds) {
+        let caller = (caller_tgid, caller_creds);
+        if !can_signal(procs, caller, (tgid, target_creds), sig_u32) {
             continue;
         }
         permitted += 1;
@@ -2417,11 +2426,11 @@ fn send_thread_signal_with_outcome(
         )
     };
 
-    if !can_signal(caller_creds, target_creds) {
+    let sig_u32 = sig as u32;
+    let caller = (caller_tgid, caller_creds);
+    if !can_signal(procs, caller, (target_tgid, target_creds), sig_u32) {
         return Err(Errno::EPERM);
     }
-
-    let sig_u32 = sig as u32;
     let mut outcome = SignalSendOutcome::default();
     if sig_u32 == 0 {
         outcome.delivered = 1;
@@ -4396,14 +4405,18 @@ mod tests {
         let user_a = Credentials {
             uid: 1000,
             euid: 1000,
+            suid: 1000,
             gid: 1000,
             egid: 1000,
+            sgid: 1000,
         };
         let user_b = Credentials {
             uid: 2000,
             euid: 2000,
+            suid: 2000,
             gid: 2000,
             egid: 2000,
+            sgid: 2000,
         };
         let p1 = env.add_process(1, 1, 1, root);
         let p2 = env.add_process(2, 1, 2, user_b);
@@ -4807,12 +4820,16 @@ mod tests {
             gid: 1000,
             euid: 1000,
             egid: 1000,
+            suid: 1000,
+            sgid: 1000,
         };
         let uid2 = Credentials {
             uid: 2000,
             gid: 2000,
             euid: 2000,
             egid: 2000,
+            suid: 2000,
+            sgid: 2000,
         };
         let p1 = env.add_process(1, 1, 1, uid1);
         let p2 = env.add_process(2, 1, 2, uid2);
@@ -5352,12 +5369,16 @@ mod tests {
             gid: 1000,
             euid: 1000,
             egid: 1000,
+            suid: 1000,
+            sgid: 1000,
         };
         let target_creds = Credentials {
             uid: 2000,
             gid: 2000,
             euid: 1000, // temporarily seteuid(1000) must NOT grant caller permission
             egid: 2000,
+            suid: 2000,
+            sgid: 2000,
         };
         let caller = env.add_process(1, 1, 1, caller_creds);
         let target = env.add_process(2, 1, 2, target_creds);
@@ -5382,6 +5403,30 @@ mod tests {
             ),
             Err(Errno::EPERM)
         );
+    }
+
+    #[test]
+    fn sigcont_may_go_to_any_process_of_the_session() {
+        let mut env = TestEnv::new();
+        let creds = |uid| Credentials {
+            uid,
+            euid: uid,
+            suid: uid,
+            ..Credentials::default()
+        };
+        let caller = env.add_process(1, 1, 1, creds(1000));
+        let target = env.add_process(2, 1, 2, creds(2000));
+        let mut send = |sid: TaskId, sig: u32| {
+            env.procs.thread_group_mut(target).unwrap().sid = sid;
+            let pid = target.get() as i32;
+            let by_kill = kill(&mut env.procs, &mut env.signals, caller, pid, sig as i32);
+            let by_tkill = tkill(&mut env.procs, &mut env.signals, caller, pid, sig as i32);
+            assert_eq!(by_kill.is_ok(), by_tkill.is_ok());
+            by_kill.map(|_| ())
+        };
+        assert_eq!(send(caller, SIGCONT), Ok(()));
+        assert_eq!(send(caller, SIGUSR1), Err(Errno::EPERM));
+        assert_eq!(send(target, SIGCONT), Err(Errno::EPERM));
     }
 
     #[test]

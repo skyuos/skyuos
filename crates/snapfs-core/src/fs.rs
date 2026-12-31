@@ -120,6 +120,9 @@ const RECLAIM_STEP_HEADROOM: i64 = 16;
 /// Maximum symbolic link expansion depth during path traversal (Linux `SYMLOOP_MAX`).
 pub const MAX_SYMLINK_DEPTH: usize = 40;
 
+/// Directory entries that [`FsOps::dir_path`] reads at a time to find a name.
+const DIR_PATH_PAGE: usize = 256;
+
 /// Maximum addressable logical file size in bytes (`64 GiB`).
 pub const MAX_FILE_SIZE: u64 = (1u64 << (6 * (MAX_NLEVELS - 1) as u32)) * BLOCK_SIZE as u64;
 
@@ -811,6 +814,49 @@ pub trait FsOps {
     /// Returns the directory that directory `dir` is in, which is what `..`
     /// means there. The parent of the root directory is the root itself.
     fn parent_dir(&mut self, dir: ObjHandle) -> Result<ObjHandle, FsError>;
+
+    /// Returns the absolute path of directory `dir`.
+    ///
+    /// Reads each directory above `dir` up to its name, so this is for the case
+    /// that no path is known or that a directory on it was renamed. A path longer
+    /// than [`MAX_PATH_LEN`] gives [`FsError::NameTooLong`].
+    fn dir_path(&mut self, dir: ObjHandle) -> Result<Vec<u8>, FsError> {
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        let mut len = 0;
+        let mut child = dir;
+        loop {
+            let parent = self.parent_dir(child)?;
+            if parent == child {
+                break;
+            }
+            let mut cursor: Option<Vec<u8>> = None;
+            let name = loop {
+                let page = self.readdir(parent, cursor.as_deref(), DIR_PATH_PAGE)?;
+                if let Some(entry) = page.entries.into_iter().find(|e| e.handle == child) {
+                    break entry.name;
+                }
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    return Err(FsError::NotFound);
+                }
+            };
+            len += 1 + name.len();
+            if len > MAX_PATH_LEN {
+                return Err(FsError::NameTooLong);
+            }
+            names.push(name);
+            child = parent;
+        }
+        if names.is_empty() {
+            return Ok(vec![b'/']);
+        }
+        let mut path = Vec::new();
+        for name in names.iter().rev() {
+            path.push(b'/');
+            path.extend_from_slice(name);
+        }
+        Ok(path)
+    }
 
     /// Reads the raw target bytes of symbolic link `handle`.
     fn readlink(&mut self, handle: ObjHandle) -> Result<Vec<u8>, FsError> {
@@ -3148,6 +3194,22 @@ mod tests {
         fs.rmdir_path(b"/b/sub", 8).unwrap();
         assert_eq!(fs.parent_dir(sub), Err(FsError::NotFound));
         assert_eq!(fs.lookup_path_at(sub, b".."), Err(FsError::NotFound));
+    }
+
+    #[test]
+    fn a_directory_has_a_path_up_to_the_longest_one() {
+        let mut fs = mount_fresh(false);
+        let mut dir = fs.root();
+        // Each level adds 256 bytes.
+        let name = [b'n'; MAX_DIR_NAME_LEN];
+        for _ in 0..MAX_PATH_LEN / (MAX_DIR_NAME_LEN + 1) {
+            dir = fs.mkdir(dir, &name, dir_meta(1)).unwrap();
+        }
+        let path = fs.dir_path(dir).unwrap();
+        assert_eq!(path.len(), MAX_PATH_LEN);
+        assert_eq!(fs.lookup_path(&path).unwrap().handle, dir);
+        let below = fs.mkdir(dir, b"d", dir_meta(1)).unwrap();
+        assert_eq!(fs.dir_path(below), Err(FsError::NameTooLong));
     }
 
     #[test]

@@ -1822,12 +1822,7 @@ fn agent_kernel_pt_interp_dynamic_elf_load() {
     let (base, len) = frame.user_space().untyped_ram_range();
     let mut alloc = FrameAllocator::new(base, len).unwrap();
     let mut cache = FilePageCache::new(16);
-    let creds = Credentials {
-        uid: 0,
-        gid: 0,
-        euid: 0,
-        egid: 0,
-    };
+    let creds = Credentials::default();
     let params = ExecveParams::new(b"/app", &[b"/app"], &[], creds, [0x5A; 16]);
     let (_vmas, info) = load_elf_image(
         frame.user_space_mut(),

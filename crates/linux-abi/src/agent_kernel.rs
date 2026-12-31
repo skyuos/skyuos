@@ -39,7 +39,7 @@ use crate::errno::Errno;
 use crate::eventfd::EventFdTable;
 use crate::execve::{execve_elf_at, load_elf_image, ExecveParams, DEFAULT_RFLAGS, MAX_ARGS};
 use crate::fd_table::{
-    FDTable, OfdKind, OpenFileDesc, DEFAULT_MAX_FDS, O_ACCMODE, O_CREAT, O_TRUNC,
+    FDTable, OfdKind, OpenFileDesc, DEFAULT_MAX_FDS, O_ACCMODE, O_CREAT, O_TRUNC, O_WRONLY,
 };
 use crate::file_locks::{
     flock_from_conflict, FileLockEntry, FileLockTable, FlockArg, FlockError, LockOwner,
@@ -65,28 +65,28 @@ use crate::futex_rseq::{
 };
 use crate::local_socket::NoNicSocketOps;
 use crate::misc_syscalls::{
-    generate_boot_id, resolve_pseudo_path, sys_getcpu, sys_getegid, sys_geteuid, sys_getgid,
-    sys_getpgid, sys_getpgrp, sys_getpid, sys_getppid, sys_getrandom, sys_getresgid, sys_getresuid,
-    sys_getrlimit, sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_setrlimit, sys_setsid,
+    generate_boot_id, sys_getcpu, sys_getegid, sys_geteuid, sys_getgid, sys_getpgid, sys_getpgrp,
+    sys_getpid, sys_getppid, sys_getrandom, sys_getresgid, sys_getresuid, sys_getrlimit,
+    sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_setpgid, sys_setrlimit, sys_setsid,
     sys_sysinfo, sys_umask, sys_uname, EntropyError, EntropyIoOutcome, EntropyMode, EntropySource,
-    MiscProcessState, ProcSnapshot, PseudoFs, PseudoPathMatch, UtsName,
+    MiscProcessState, ProcSnapshot, PseudoFs, PseudoNode, UtsName,
 };
 use crate::page_fault::{resolve_page_fault, resolve_page_fault_with_rip, PageFaultOutcome};
 use crate::pipe::{PipeTable, MAX_TOTAL_PIPE_BYTES};
 use crate::process::{
     copy_clone_args_from_user, ensure_user_writable_with_cow, init_pid, AddrSpaceId, CloneArgs,
-    Credentials, ExitOutcome, ExitStatus, FdTableId, OfdRefHook, ProcessTable, CLONE_CLEAR_SIGHAND,
-    CLONE_FS, CLONE_VFORK, CLONE_VM, SIGSEGV,
+    Credentials, ExitOutcome, ExitStatus, FdTableId, IdSet, OfdRefHook, ProcessTable,
+    CLONE_CLEAR_SIGHAND, CLONE_FS, CLONE_VFORK, CLONE_VM, MAX_GROUPS, SIGSEGV,
 };
 use crate::run_loop::{EventDisposition, EventHandler, KernelLoop, PageFaultHandler, StepOutcome};
 use crate::runtime_syscalls::{
     classify_at_path, classify_madvise, decode_sigstack, disabled_sigstack, encode_sigstack,
-    normalize_posix_path, on_alt_stack, preserve_escape_snapfs_path, sys_capget, sys_faccessat,
-    sys_getrusage, sys_ioctl, sys_newfstatat, sys_readlinkat, sys_sched_getaffinity,
-    validate_new_sigstack, FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState,
-    ThreadGroupRusage, MAX_POLL_FDS, MAX_RUNTIME_PATH_LEN, POLLFD_SIZE, PR_GET_DUMPABLE,
-    PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS,
-    PR_SET_VMA, PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
+    on_alt_stack, preserve_escape_snapfs_path, sys_capget, sys_faccessat, sys_getrusage, sys_ioctl,
+    sys_newfstatat, sys_readlinkat, sys_sched_getaffinity, validate_new_sigstack, FsInfoId,
+    FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage, MAX_POLL_FDS,
+    MAX_RUNTIME_PATH_LEN, POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS,
+    PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA, PR_SET_VMA_ANON_NAME,
+    SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
 };
 use crate::scheduler::{
     clock_gettime, IdleResult, Scheduler, SleepOutcome, TimeSpec, CLOCK_MONOTONIC, CLOCK_REALTIME,
@@ -105,25 +105,27 @@ use crate::socket_syscalls::{
 use crate::syscall::{
     SyscallArgs, SyscallHandler, SyscallOutcome, SYS_ACCEPT, SYS_ACCEPT4, SYS_ACCESS,
     SYS_ARCH_PRCTL, SYS_BIND, SYS_BRK, SYS_CAPGET, SYS_CHDIR, SYS_CHMOD, SYS_CHOWN,
-    SYS_CLOCK_GETTIME, SYS_CLOCK_NANOSLEEP, SYS_CLONE, SYS_CLONE3, SYS_CLOSE, SYS_CONNECT, SYS_DUP,
-    SYS_DUP2, SYS_DUP3, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT, SYS_EPOLL_WAIT,
-    SYS_EVENTFD2, SYS_EXECVE, SYS_EXIT, SYS_EXIT_GROUP, SYS_FACCESSAT, SYS_FACCESSAT2, SYS_FCHMOD,
-    SYS_FCHMODAT, SYS_FCHOWN, SYS_FCHOWNAT, SYS_FCNTL, SYS_FDATASYNC, SYS_FGETXATTR,
-    SYS_FLISTXATTR, SYS_FLOCK, SYS_FORK, SYS_FREMOVEXATTR, SYS_FSETXATTR, SYS_FSTAT, SYS_FSYNC,
-    SYS_FTRUNCATE, SYS_FUTEX, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS64, SYS_GETEGID, SYS_GETEUID,
-    SYS_GETGID, SYS_GETPEERNAME, SYS_GETPGID, SYS_GETPGRP, SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM,
-    SYS_GETRESGID, SYS_GETRESUID, SYS_GETRLIMIT, SYS_GETRUSAGE, SYS_GETSID, SYS_GETSOCKNAME,
-    SYS_GETSOCKOPT, SYS_GETTID, SYS_GETTIMEOFDAY, SYS_GETUID, SYS_GETXATTR, SYS_IOCTL, SYS_KILL,
-    SYS_LCHOWN, SYS_LGETXATTR, SYS_LINK, SYS_LINKAT, SYS_LISTEN, SYS_LISTXATTR, SYS_LLISTXATTR,
-    SYS_LREMOVEXATTR, SYS_LSEEK, SYS_LSETXATTR, SYS_LSTAT, SYS_MADVISE, SYS_MKDIR, SYS_MKDIRAT,
-    SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPEN, SYS_OPENAT,
-    SYS_PIPE2, SYS_POLL, SYS_PPOLL, SYS_PRCTL, SYS_PREAD64, SYS_PRLIMIT64, SYS_PSELECT6,
-    SYS_PWRITE64, SYS_READ, SYS_READLINK, SYS_READLINKAT, SYS_READV, SYS_RECVFROM, SYS_RECVMSG,
-    SYS_REMOVEXATTR, SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ,
-    SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_SCHED_GETAFFINITY, SYS_SCHED_YIELD,
-    SYS_SELECT, SYS_SENDMSG, SYS_SENDTO, SYS_SETRLIMIT, SYS_SETSID, SYS_SETSOCKOPT, SYS_SETXATTR,
-    SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SIGALTSTACK, SYS_SOCKET, SYS_SOCKETPAIR, SYS_STAT,
-    SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT, SYS_SYSINFO, SYS_TGKILL, SYS_TIMERFD_CREATE,
+    SYS_CLOCK_GETTIME, SYS_CLOCK_NANOSLEEP, SYS_CLONE, SYS_CLONE3, SYS_CLOSE, SYS_CONNECT,
+    SYS_CREAT, SYS_DUP, SYS_DUP2, SYS_DUP3, SYS_EPOLL_CREATE, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL,
+    SYS_EPOLL_PWAIT, SYS_EPOLL_WAIT, SYS_EVENTFD2, SYS_EXECVE, SYS_EXIT, SYS_EXIT_GROUP,
+    SYS_FACCESSAT, SYS_FACCESSAT2, SYS_FCHDIR, SYS_FCHMOD, SYS_FCHMODAT, SYS_FCHOWN, SYS_FCHOWNAT,
+    SYS_FCNTL, SYS_FDATASYNC, SYS_FGETXATTR, SYS_FLISTXATTR, SYS_FLOCK, SYS_FORK, SYS_FREMOVEXATTR,
+    SYS_FSETXATTR, SYS_FSTAT, SYS_FSYNC, SYS_FTRUNCATE, SYS_FUTEX, SYS_GETCPU, SYS_GETCWD,
+    SYS_GETDENTS64, SYS_GETEGID, SYS_GETEUID, SYS_GETGID, SYS_GETGROUPS, SYS_GETPEERNAME,
+    SYS_GETPGID, SYS_GETPGRP, SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM, SYS_GETRESGID, SYS_GETRESUID,
+    SYS_GETRLIMIT, SYS_GETRUSAGE, SYS_GETSID, SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_GETTID,
+    SYS_GETTIMEOFDAY, SYS_GETUID, SYS_GETXATTR, SYS_IOCTL, SYS_KILL, SYS_LCHOWN, SYS_LGETXATTR,
+    SYS_LINK, SYS_LINKAT, SYS_LISTEN, SYS_LISTXATTR, SYS_LLISTXATTR, SYS_LREMOVEXATTR, SYS_LSEEK,
+    SYS_LSETXATTR, SYS_LSTAT, SYS_MADVISE, SYS_MKDIR, SYS_MKDIRAT, SYS_MMAP, SYS_MPROTECT,
+    SYS_MUNMAP, SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPEN, SYS_OPENAT, SYS_PIPE, SYS_PIPE2, SYS_POLL,
+    SYS_PPOLL, SYS_PRCTL, SYS_PREAD64, SYS_PRLIMIT64, SYS_PSELECT6, SYS_PWRITE64, SYS_READ,
+    SYS_READLINK, SYS_READLINKAT, SYS_READV, SYS_RECVFROM, SYS_RECVMSG, SYS_REMOVEXATTR,
+    SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ, SYS_RT_SIGACTION,
+    SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_SCHED_GETAFFINITY, SYS_SCHED_YIELD, SYS_SELECT,
+    SYS_SENDMSG, SYS_SENDTO, SYS_SETGID, SYS_SETGROUPS, SYS_SETPGID, SYS_SETREGID, SYS_SETRESGID,
+    SYS_SETRESUID, SYS_SETREUID, SYS_SETRLIMIT, SYS_SETSID, SYS_SETSOCKOPT, SYS_SETUID,
+    SYS_SETXATTR, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SIGALTSTACK, SYS_SOCKET, SYS_SOCKETPAIR,
+    SYS_STAT, SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT, SYS_SYSINFO, SYS_TGKILL, SYS_TIMERFD_CREATE,
     SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TKILL, SYS_TRUNCATE, SYS_UMASK, SYS_UNAME,
     SYS_UNLINK, SYS_UNLINKAT, SYS_UTIMENSAT, SYS_VFORK, SYS_WAIT4, SYS_WRITE, SYS_WRITEV,
 };
@@ -4286,7 +4288,7 @@ fn guard_pseudo_mut_path<S: FsOps>(
     pseudo: &PseudoFs,
     dirfd: i32,
     cwd_path: &[u8],
-    pseudo_cwd: Option<crate::misc_syscalls::PseudoNode>,
+    pseudo_cwd: Option<PseudoNode>,
     raw: &[u8],
     pseudo_err: Errno,
     missing_err: Errno,
@@ -4296,7 +4298,7 @@ fn guard_pseudo_mut_path<S: FsOps>(
     match classify_at_path(fs, fds, pseudo, dirfd, cwd, cwd_path, pseudo_cwd, raw)? {
         ResolvedPathKind::Pseudo(node, _) => {
             if allow_mkdir_missing_dev
-                && node == crate::misc_syscalls::PseudoNode::DevDir
+                && node == PseudoNode::DevDir
                 && fs.lookup_path_at(fs_ctx.root(), b"/dev").is_err()
             {
                 return Ok(());
@@ -4306,7 +4308,7 @@ fn guard_pseudo_mut_path<S: FsOps>(
         ResolvedPathKind::MissingInPseudo => Err(missing_err),
         ResolvedPathKind::SnapFs(norm) => {
             if pseudo_cwd.is_some() && dirfd == AT_FDCWD && !raw.starts_with(b"/") {
-                if pseudo_cwd == Some(crate::misc_syscalls::PseudoNode::DevDir)
+                if pseudo_cwd == Some(PseudoNode::DevDir)
                     && norm.starts_with(b"/dev/")
                     && fs_ctx.cwd() == fs_ctx.root()
                 {
@@ -5268,7 +5270,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         fd_id: FdTableId,
         dirfd: i32,
         cwd_path: &[u8],
-        pseudo_cwd: Option<crate::misc_syscalls::PseudoNode>,
+        pseudo_cwd: Option<PseudoNode>,
         path: &[u8],
     ) -> Result<ResolvedPathKind, Errno> {
         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -5296,6 +5298,58 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             user_va,
             max_len,
         )
+    }
+
+    /// Makes `dir` the current directory. `path` is its path as far as it is known: see
+    /// [`FsInfo::cwd_path`](crate::runtime_syscalls::FsInfo::cwd_path).
+    fn set_cwd(&mut self, fs_info_id: FsInfoId, dir: ObjHandle, path: Vec<u8>) {
+        self.fs_ctx.set_cwd(dir);
+        if let Some(fi) = self.fs_infos.get_mut(fs_info_id) {
+            fi.cwd_handle = dir;
+            fi.cwd_path = path;
+            fi.pseudo_cwd = None;
+        }
+    }
+
+    /// Makes a directory of `/dev` or `/proc` the current one.
+    fn set_pseudo_cwd(&mut self, fs_info_id: FsInfoId, node: PseudoNode, path: Vec<u8>) {
+        let root = self.fs_ctx.root();
+        let dir = if node == PseudoNode::DevDir {
+            self.fs
+                .lookup_path(b"/dev")
+                .ok()
+                .filter(|e| e.kind == snapfs_core::DirEntryKind::Directory)
+                .map_or(root, |e| e.handle)
+        } else {
+            root
+        };
+        self.set_cwd(fs_info_id, dir, path);
+        if let Some(fi) = self.fs_infos.get_mut(fs_info_id) {
+            fi.pseudo_cwd = Some(node);
+        }
+    }
+
+    /// Returns the path of the current directory, given the stored one, which can be out of date.
+    fn current_cwd_path(
+        &mut self,
+        stored: Vec<u8>,
+        pseudo_cwd: Option<PseudoNode>,
+        fs_info_id: FsInfoId,
+    ) -> Result<Vec<u8>, Errno> {
+        if pseudo_cwd.is_some() {
+            return Ok(stored);
+        }
+        let (root, cwd) = (self.fs_ctx.root(), self.fs_ctx.cwd());
+        if let Ok((entry, real)) = self.fs.lookup_real_path(root, b"/", &stored) {
+            if entry.handle == cwd {
+                return Ok(real);
+            }
+        }
+        let path = self.fs.dir_path(cwd).map_err(Errno::from)?;
+        if let Some(fi) = self.fs_infos.get_mut(fs_info_id) {
+            fi.cwd_path.clone_from(&path);
+        }
+        Ok(path)
     }
 
     fn is_signal_deliverable(&self, tid: TaskId) -> bool {
@@ -5627,14 +5681,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     }
 
     fn proc_snapshot_scalars(&self, task: &Task) -> (TaskId, TaskId, usize, u64, u64) {
-        let pgid = self
-            .misc
-            .effective_pgid(self.procs, task.tgid)
-            .unwrap_or(task.tgid);
-        let sid = self
-            .misc
-            .effective_sid(self.procs, task.tgid)
-            .unwrap_or(task.tgid);
+        let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
+        let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
         let thread_count = self
             .procs
             .thread_group(task.tgid)
@@ -5727,11 +5775,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 .map_or(crate::runtime_syscalls::FsInfoId(1), |rt| rt.fs_info);
             if let Some(fi) = self.fs_infos.get(fi_id) {
                 self.fs_ctx.set_cwd(fi.cwd_handle);
+                self.fs_ctx.set_umask(fi.umask);
                 (fi.cwd_path.clone(), fi.pseudo_cwd, fi_id)
             } else {
                 (alloc::vec![b'/'], None, fi_id)
             }
         };
+        self.fs_ctx.set_credentials(creds.euid, creds.egid);
 
         match args.nr {
             // --- Exit / Process termination ---
@@ -5958,14 +6008,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     }
                     OfdKind::Custom(_) => {
                         let now = frame.monotonic_ns();
-                        let pgid = self
-                            .misc
-                            .effective_pgid(self.procs, task.tgid)
-                            .unwrap_or(task.tgid);
-                        let sid = self
-                            .misc
-                            .effective_sid(self.procs, task.tgid)
-                            .unwrap_or(task.tgid);
+                        let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
+                        let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
                         let thread_count = self
                             .procs
                             .thread_group(task.tgid)
@@ -6387,14 +6431,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     OfdKind::Custom(_) => {
                         let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
                         let now = frame.monotonic_ns();
-                        let pgid = self
-                            .misc
-                            .effective_pgid(self.procs, task.tgid)
-                            .unwrap_or(task.tgid);
-                        let sid = self
-                            .misc
-                            .effective_sid(self.procs, task.tgid)
-                            .unwrap_or(task.tgid);
+                        let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
+                        let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
                         let thread_count = self
                             .procs
                             .thread_group(task.tgid)
@@ -6824,21 +6862,26 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
 
             // --- File / Directory operations ---
-            SYS_OPEN | SYS_OPENAT => {
-                let (dirfd, path_va, flags, mode) = if args.nr == SYS_OPEN {
-                    (
+            SYS_OPEN | SYS_OPENAT | SYS_CREAT => {
+                let (dirfd, path_va, flags, mode) = match args.nr {
+                    SYS_OPEN => (
                         AT_FDCWD,
                         args.args[0],
                         args.args[1] as u32,
                         args.args[2] as u32,
-                    )
-                } else {
-                    (
+                    ),
+                    SYS_CREAT => (
+                        AT_FDCWD,
+                        args.args[0],
+                        O_CREAT | O_WRONLY | O_TRUNC,
+                        args.args[1] as u32,
+                    ),
+                    _ => (
                         args.args[0] as i32,
                         args.args[1],
                         args.args[2] as u32,
                         args.args[3] as u32,
-                    )
+                    ),
                 };
                 let path =
                     self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
@@ -6846,14 +6889,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
                     ResolvedPathKind::Pseudo(_node, pseudo_lookup_path) => {
                         let now = frame.monotonic_ns();
-                        let pgid = self
-                            .misc
-                            .effective_pgid(self.procs, task.tgid)
-                            .unwrap_or(task.tgid);
-                        let sid = self
-                            .misc
-                            .effective_sid(self.procs, task.tgid)
-                            .unwrap_or(task.tgid);
+                        let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
+                        let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
                         let thread_count = self
                             .procs
                             .thread_group(task.tgid)
@@ -6887,7 +6924,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     }
                     ResolvedPathKind::SnapFs(norm) => {
                         if pseudo_cwd.is_some() && dirfd == AT_FDCWD && !path.starts_with(b"/") {
-                            if pseudo_cwd == Some(crate::misc_syscalls::PseudoNode::DevDir)
+                            if pseudo_cwd == Some(PseudoNode::DevDir)
                                 && norm.starts_with(b"/dev/")
                                 && self.fs_ctx.cwd() == self.fs_ctx.root()
                             {
@@ -6942,14 +6979,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let pos = match kind {
                     OfdKind::Custom(_) => {
                         let now = frame.monotonic_ns();
-                        let pgid = self
-                            .misc
-                            .effective_pgid(self.procs, task.tgid)
-                            .unwrap_or(task.tgid);
-                        let sid = self
-                            .misc
-                            .effective_sid(self.procs, task.tgid)
-                            .unwrap_or(task.tgid);
+                        let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
+                        let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
                         let thread_count = self
                             .procs
                             .thread_group(task.tgid)
@@ -7084,14 +7115,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                                     && stx_dirfd == AT_FDCWD
                                     && !raw.starts_with(b"/")
                                 {
-                                    if pseudo_cwd == Some(crate::misc_syscalls::PseudoNode::DevDir)
+                                    if pseudo_cwd == Some(PseudoNode::DevDir)
                                         && norm.starts_with(b"/dev/")
                                         && self.fs_ctx.cwd() == self.fs_ctx.root()
                                     {
                                         return Err(Errno::ENOENT);
                                     }
-                                    if pseudo_cwd != Some(crate::misc_syscalls::PseudoNode::DevDir)
-                                    {
+                                    if pseudo_cwd != Some(PseudoNode::DevDir) {
                                         // Escaped `/proc` via `..` (e.g. `../dev/shm/x` or
                                         // `../w7/nodir/../f`): preserve un-collapsed tail so
                                         // missing intermediate components fail with ENOENT.
@@ -7190,14 +7220,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             self.ensure_writable(frame, as_id, asid, buf_va, buf_len)?;
                         }
                         let now = frame.monotonic_ns();
-                        let pgid = self
-                            .misc
-                            .effective_pgid(self.procs, task.tgid)
-                            .unwrap_or(task.tgid);
-                        let sid = self
-                            .misc
-                            .effective_sid(self.procs, task.tgid)
-                            .unwrap_or(task.tgid);
+                        let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
+                        let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
                         let thread_count = self
                             .procs
                             .thread_group(task.tgid)
@@ -7688,7 +7712,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                                 if pseudo_cwd.is_some() && dfd == AT_FDCWD && !raw.starts_with(b"/")
                                 {
                                     let escaped = preserve_escape_snapfs_path(&cwd_path, &raw)?;
-                                    if pseudo_cwd == Some(crate::misc_syscalls::PseudoNode::DevDir)
+                                    if pseudo_cwd == Some(PseudoNode::DevDir)
                                         && norm.starts_with(b"/dev/")
                                         && cwd_h == root_h
                                     {
@@ -7971,9 +7995,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
 
             // --- IPC: pipe2 / eventfd2 / epoll ---
-            SYS_PIPE2 => {
+            SYS_PIPE | SYS_PIPE2 => {
                 let pair_va = args.args[0];
-                let flags = args.args[1] as u32;
+                let flags = if args.nr == SYS_PIPE {
+                    0
+                } else {
+                    args.args[1] as u32
+                };
                 self.ensure_writable(frame, as_id, asid, pair_va, 8)?;
                 let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
                 let pair = self.pipes.pipe2(fds, flags)?;
@@ -8058,9 +8086,17 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 copy_to_user_chunked(frame, asid, cur_va, &cur_spec.to_le_bytes(), |_, _| Ok(()))?;
                 Ok(SyscallOutcome::Return(0))
             }
-            SYS_EPOLL_CREATE1 => {
+            SYS_EPOLL_CREATE | SYS_EPOLL_CREATE1 => {
+                let flags = if args.nr == SYS_EPOLL_CREATE1 {
+                    args.args[0] as u32
+                } else if args.args[0] as i32 > 0 {
+                    // The size hint has had no effect since Linux 2.6.8.
+                    0
+                } else {
+                    return Err(Errno::EINVAL);
+                };
                 let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                let fd = self.epolls.epoll_create1(fds, args.args[0] as u32)?;
+                let fd = self.epolls.epoll_create1(fds, flags)?;
                 Ok(SyscallOutcome::Return(fd as u64))
             }
             SYS_EPOLL_CTL => {
@@ -8822,7 +8858,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     let child_tgid = child_rec.task.tgid;
                     let child_sighand = child_rec.sighand;
                     let child_task = child_rec.task.clone();
-                    self.misc.inherit_on_fork(self.procs, task.tgid, child_tgid);
+                    self.misc.inherit_on_fork(task.tgid, child_tgid);
                     if !is_vfork {
                         self.rseqs.inherit(tid, child_tid);
                     } else {
@@ -8908,7 +8944,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     let child_sighand = child_rec.sighand;
                     let child_task = child_rec.task.clone();
                     if (flags & CLONE_VM) == 0 {
-                        self.misc.inherit_on_fork(self.procs, task.tgid, child_tgid);
+                        self.misc.inherit_on_fork(task.tgid, child_tgid);
                         self.rseqs.inherit(tid, child_tid);
                     } else {
                         self.rseqs.remove_task(child_tid);
@@ -8986,7 +9022,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     let child_sighand = child_rec.sighand;
                     let child_task = child_rec.task.clone();
                     if (clone_args.flags & CLONE_VM) == 0 {
-                        self.misc.inherit_on_fork(self.procs, task.tgid, child_tgid);
+                        self.misc.inherit_on_fork(task.tgid, child_tgid);
                         self.rseqs.inherit(tid, child_tid);
                     } else {
                         self.rseqs.remove_task(child_tid);
@@ -9190,16 +9226,25 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     self.release_ofd(closed_ofd);
                 }
                 self.signals.reset_on_exec(sighand_id);
+                if let Some(tg) = self.procs.thread_group_mut(task.tgid) {
+                    tg.has_execed = true;
+                }
+                if let Some(rec) = self.procs.process_mut(tid) {
+                    rec.creds.suid = rec.creds.euid;
+                    rec.creds.sgid = rec.creds.egid;
+                }
                 self.rseqs.remove_task(tid);
                 // `/proc/self/exe` leads to the file itself, not to a symbolic link to it.
                 let base_path = if base_dir == self.fs_ctx.root() {
-                    b"/"
+                    Ok(b"/".to_vec())
                 } else {
-                    cwd_path.as_slice()
+                    self.current_cwd_path(cwd_path, pseudo_cwd, fs_info_id)
                 };
-                let exe_path = self
-                    .fs
-                    .lookup_real_path(base_dir, base_path, &path)
+                let exe_path = base_path
+                    .and_then(|base_path| {
+                        let found = self.fs.lookup_real_path(base_dir, &base_path, &path);
+                        found.map_err(Errno::from)
+                    })
                     .map_or_else(|_| path.clone(), |(_, real)| real);
                 let wake_parent = if let Some(rt) = self.task_runtime.get_mut(&tid) {
                     rt.alt_stack = disabled_sigstack();
@@ -9576,28 +9621,92 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 args.args[1],
                 args.args[2],
             )?)),
-            SYS_GETPGRP => Ok(SyscallOutcome::Return(sys_getpgrp(
-                self.procs, self.misc, tid,
-            )?)),
+            SYS_GETPGRP => Ok(SyscallOutcome::Return(sys_getpgrp(self.procs, tid)?)),
             SYS_GETPGID => Ok(SyscallOutcome::Return(sys_getpgid(
                 self.procs,
-                self.misc,
                 tid,
                 args.args[0] as i32,
+            )?)),
+            SYS_SETPGID => Ok(SyscallOutcome::Return(sys_setpgid(
+                self.procs,
+                tid,
+                args.args[0] as i32,
+                args.args[1] as i32,
             )?)),
             SYS_GETSID => Ok(SyscallOutcome::Return(sys_getsid(
                 self.procs,
-                self.misc,
                 tid,
                 args.args[0] as i32,
             )?)),
-            SYS_SETSID => Ok(SyscallOutcome::Return(sys_setsid(
-                self.procs, self.misc, tid,
-            )?)),
-            SYS_UMASK => Ok(SyscallOutcome::Return(sys_umask(
-                self.fs_ctx,
-                args.args[0] as u32,
-            ))),
+            SYS_SETSID => Ok(SyscallOutcome::Return(sys_setsid(self.procs, tid)?)),
+            SYS_SETUID | SYS_SETREUID | SYS_SETRESUID | SYS_SETGID | SYS_SETREGID
+            | SYS_SETRESGID => {
+                let [a, b, c] = [args.args[0], args.args[1], args.args[2]].map(|id| id as u32);
+                let privileged = creds.euid == 0;
+                let is_user = matches!(args.nr, SYS_SETUID | SYS_SETREUID | SYS_SETRESUID);
+                let ids = if is_user {
+                    creds.user_ids()
+                } else {
+                    creds.group_ids()
+                };
+                let ids = match args.nr {
+                    SYS_SETUID | SYS_SETGID => ids.set(a, privileged)?,
+                    SYS_SETREUID | SYS_SETREGID => ids.set_real_effective(a, b, privileged)?,
+                    _ => ids.set_all(a, b, c, privileged)?,
+                };
+                self.procs.process_mut(tid).ok_or(Errno::ESRCH)?.creds = if is_user {
+                    creds.with_user_ids(ids)
+                } else {
+                    creds.with_group_ids(ids)
+                };
+                Ok(SyscallOutcome::Return(0))
+            }
+            SYS_GETGROUPS => {
+                let groups = self.procs.process(tid).ok_or(Errno::ESRCH)?.groups.clone();
+                let size = args.args[0] as i32;
+                if size < 0 || (size > 0 && (size as usize) < groups.len()) {
+                    return Err(Errno::EINVAL);
+                }
+                if size > 0 && !groups.is_empty() {
+                    let raw: Vec<u8> = groups.iter().flat_map(|gid| gid.to_le_bytes()).collect();
+                    self.ensure_writable(frame, as_id, asid, args.args[1], raw.len())?;
+                    copy_to_user_chunked(frame, asid, args.args[1], &raw, |_, _| Ok(()))?;
+                }
+                Ok(SyscallOutcome::Return(groups.len() as u64))
+            }
+            SYS_SETGROUPS => {
+                if creds.euid != 0 {
+                    return Err(Errno::EPERM);
+                }
+                let count = args.args[0] as u32 as usize;
+                if count > MAX_GROUPS {
+                    return Err(Errno::EINVAL);
+                }
+                let mut raw = vec![0u8; count * 4];
+                if count > 0 {
+                    self.ensure_readable(frame, as_id, asid, args.args[1], raw.len())?;
+                    copy_from_user_chunked(frame, asid, args.args[1], &mut raw, |_, _| Ok(()))?;
+                }
+                let mut groups: Vec<u32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|gid| u32::from_le_bytes(*gid))
+                    .collect();
+                if groups.contains(&IdSet::KEEP) {
+                    return Err(Errno::EINVAL);
+                }
+                groups.sort_unstable();
+                self.procs.process_mut(tid).ok_or(Errno::ESRCH)?.groups = groups.into();
+                Ok(SyscallOutcome::Return(0))
+            }
+            SYS_UMASK => {
+                let old = sys_umask(self.fs_ctx, args.args[0] as u32);
+                if let Some(fi) = self.fs_infos.get_mut(fs_info_id) {
+                    fi.umask = self.fs_ctx.umask();
+                }
+                Ok(SyscallOutcome::Return(old))
+            }
             SYS_FCHMOD => {
                 self.check_rw()?;
                 let fd = args.args[0] as i32;
@@ -9930,6 +10039,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 if size == 0 {
                     return Err(Errno::ERANGE);
                 }
+                let cwd_path = self.current_cwd_path(cwd_path, pseudo_cwd, fs_info_id)?;
                 let needed = cwd_path.len().checked_add(1).ok_or(Errno::ERANGE)?;
                 if needed > size {
                     return Err(Errno::ERANGE);
@@ -9952,52 +10062,45 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     args.args[0],
                     MAX_RUNTIME_PATH_LEN,
                 )?;
-                let normalized = normalize_posix_path(&cwd_path, &raw)?;
-                if let PseudoPathMatch::Node(node) = resolve_pseudo_path(&normalized)? {
-                    if !node.is_dir() {
-                        return Err(Errno::ENOTDIR);
+                let path = match self.classify_path(fd_id, AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
+                    ResolvedPathKind::Pseudo(node, path) => {
+                        if !node.is_dir() {
+                            return Err(Errno::ENOTDIR);
+                        }
+                        self.set_pseudo_cwd(fs_info_id, node, path);
+                        return Ok(SyscallOutcome::Return(0));
                     }
-                    let root_h = self.fs_ctx.root();
-                    let target_h = if node == crate::misc_syscalls::PseudoNode::DevDir {
-                        self.fs
-                            .lookup_path_at(root_h, b"/dev")
-                            .ok()
-                            .and_then(|e| {
-                                self.fs
-                                    .getattr(e.handle)
-                                    .ok()
-                                    .filter(|a| a.obj_type == snapfs_core::ObjectType::Directory)
-                                    .map(|_| e.handle)
-                            })
-                            .unwrap_or(root_h)
-                    } else {
-                        root_h
-                    };
-                    self.fs_ctx.set_cwd(target_h);
-                    if let Some(fi) = self.fs_infos.get_mut(fs_info_id) {
-                        fi.cwd_handle = target_h;
-                        fi.cwd_path = normalized;
-                        fi.pseudo_cwd = Some(node);
+                    ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
+                    ResolvedPathKind::SnapFs(path) => path,
+                };
+                let cwd = self.fs_ctx.cwd();
+                let (entry, real_path) = match self.fs.lookup_real_path(cwd, &cwd_path, &path) {
+                    // The directory may be fine, and only its path too long to keep.
+                    Err(FsError::NameTooLong) => {
+                        let entry = self.fs.lookup_path_at(cwd, &path);
+                        entry.map(|entry| (entry, Vec::new()))
                     }
-                    return Ok(SyscallOutcome::Return(0));
-                }
-                // `getcwd` returns the path without the symbolic links in `raw`.
-                let (entry, real_path) = if pseudo_cwd.is_some() {
-                    let root = self.fs_ctx.root();
-                    self.fs.lookup_real_path(root, b"/", &normalized)
-                } else {
-                    let cwd = self.fs_ctx.cwd();
-                    self.fs.lookup_real_path(cwd, &cwd_path, &raw)
+                    found => found,
                 }
                 .map_err(Errno::from)?;
                 if entry.kind != snapfs_core::DirEntryKind::Directory {
                     return Err(Errno::ENOTDIR);
                 }
-                self.fs_ctx.set_cwd(entry.handle);
-                if let Some(fi) = self.fs_infos.get_mut(fs_info_id) {
-                    fi.cwd_handle = entry.handle;
-                    fi.cwd_path = real_path;
-                    fi.pseudo_cwd = None;
+                self.set_cwd(fs_info_id, entry.handle, real_path);
+                Ok(SyscallOutcome::Return(0))
+            }
+            SYS_FCHDIR => {
+                let (dir, pseudo) = {
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    let desc = fds.get(args.args[0] as i32)?;
+                    (desc.kind, self.pseudo_fs.node_for_ofd(desc))
+                };
+                if let OfdKind::Dir(handle) = dir {
+                    self.set_cwd(fs_info_id, handle, Vec::new());
+                } else {
+                    let node = pseudo.ok_or(Errno::ENOTDIR)?;
+                    let path = node.dir_path().ok_or(Errno::ENOTDIR)?;
+                    self.set_pseudo_cwd(fs_info_id, node, path.to_vec());
                 }
                 Ok(SyscallOutcome::Return(0))
             }
@@ -10015,14 +10118,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     )
                 };
                 let now = frame.monotonic_ns();
-                let pgid = self
-                    .misc
-                    .effective_pgid(self.procs, task.tgid)
-                    .unwrap_or(task.tgid);
-                let sid = self
-                    .misc
-                    .effective_sid(self.procs, task.tgid)
-                    .unwrap_or(task.tgid);
+                let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
+                let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
                 let thread_count = self
                     .procs
                     .thread_group(task.tgid)
@@ -10100,6 +10197,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     pseudo_cwd,
                     self.pseudo_fs,
                     creds,
+                    &self.procs.process(tid).ok_or(Errno::ESRCH)?.groups,
                     asid,
                     AT_FDCWD,
                     args.args[0],
@@ -10127,6 +10225,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     pseudo_cwd,
                     self.pseudo_fs,
                     creds,
+                    &self.procs.process(tid).ok_or(Errno::ESRCH)?.groups,
                     asid,
                     args.args[0] as i32,
                     args.args[1],
@@ -10154,6 +10253,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     pseudo_cwd,
                     self.pseudo_fs,
                     creds,
+                    &self.procs.process(tid).ok_or(Errno::ESRCH)?.groups,
                     asid,
                     args.args[0] as i32,
                     args.args[1],
@@ -10179,14 +10279,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     return Err(Errno::EINVAL);
                 }
                 let now = frame.monotonic_ns();
-                let pgid = self
-                    .misc
-                    .effective_pgid(self.procs, task.tgid)
-                    .unwrap_or(task.tgid);
-                let sid = self
-                    .misc
-                    .effective_sid(self.procs, task.tgid)
-                    .unwrap_or(task.tgid);
+                let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
+                let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
                 let thread_count = self
                     .procs
                     .thread_group(task.tgid)

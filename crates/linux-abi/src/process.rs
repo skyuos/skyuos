@@ -12,6 +12,7 @@
 //! - Complete rollback of ASIDs, PIDs, refcounts, and external OFD retains on error.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::{offset_of, size_of};
 
@@ -540,6 +541,136 @@ pub struct Credentials {
     pub euid: u32,
     /// Effective group ID.
     pub egid: u32,
+    /// Saved user ID, which an unprivileged process may switch back to.
+    pub suid: u32,
+    /// Saved group ID.
+    pub sgid: u32,
+}
+
+/// Most supplementary groups of a task. Linux allows 65,536, which would take a quarter of a megabyte
+/// of kernel heap per task.
+pub const MAX_GROUPS: usize = 1024;
+
+impl Credentials {
+    /// Returns the user IDs.
+    pub const fn user_ids(self) -> IdSet {
+        IdSet {
+            real: self.uid,
+            effective: self.euid,
+            saved: self.suid,
+        }
+    }
+
+    /// Returns the group IDs.
+    pub const fn group_ids(self) -> IdSet {
+        IdSet {
+            real: self.gid,
+            effective: self.egid,
+            saved: self.sgid,
+        }
+    }
+
+    /// Returns `self` with other user IDs.
+    pub const fn with_user_ids(mut self, ids: IdSet) -> Self {
+        (self.uid, self.euid, self.suid) = (ids.real, ids.effective, ids.saved);
+        self
+    }
+
+    /// Returns `self` with other group IDs.
+    pub const fn with_group_ids(mut self, ids: IdSet) -> Self {
+        (self.gid, self.egid, self.sgid) = (ids.real, ids.effective, ids.saved);
+        self
+    }
+}
+
+/// The real, effective and saved user IDs of a task, or its group IDs.
+///
+/// The methods follow the rules of the Linux calls that change them. `privileged` tells whether
+/// the caller may take any ID, which here means an effective user ID of 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdSet {
+    pub real: u32,
+    pub effective: u32,
+    pub saved: u32,
+}
+
+impl IdSet {
+    /// In the calls that set several IDs, `-1` leaves an ID as it is.
+    pub const KEEP: u32 = u32::MAX;
+
+    /// `setuid` and `setgid`.
+    pub fn set(self, id: u32, privileged: bool) -> Result<Self, Errno> {
+        if id == Self::KEEP {
+            Err(Errno::EINVAL)
+        } else if privileged {
+            Ok(Self {
+                real: id,
+                effective: id,
+                saved: id,
+            })
+        } else if id == self.real || id == self.saved {
+            Ok(Self {
+                effective: id,
+                ..self
+            })
+        } else {
+            Err(Errno::EPERM)
+        }
+    }
+
+    /// `setreuid` and `setregid`.
+    pub fn set_real_effective(
+        self,
+        real: u32,
+        effective: u32,
+        privileged: bool,
+    ) -> Result<Self, Errno> {
+        let mut new = self;
+        if real != Self::KEEP {
+            if !privileged && real != self.real && real != self.effective {
+                return Err(Errno::EPERM);
+            }
+            new.real = real;
+        }
+        if effective != Self::KEEP {
+            if !privileged && !self.contains(effective) {
+                return Err(Errno::EPERM);
+            }
+            new.effective = effective;
+        }
+        if real != Self::KEEP || (effective != Self::KEEP && effective != self.real) {
+            new.saved = new.effective;
+        }
+        Ok(new)
+    }
+
+    /// `setresuid` and `setresgid`.
+    pub fn set_all(
+        self,
+        real: u32,
+        effective: u32,
+        saved: u32,
+        privileged: bool,
+    ) -> Result<Self, Errno> {
+        let pick = |new: u32, old: u32| {
+            if new == Self::KEEP {
+                Ok(old)
+            } else if privileged || self.contains(new) {
+                Ok(new)
+            } else {
+                Err(Errno::EPERM)
+            }
+        };
+        Ok(Self {
+            real: pick(real, self.real)?,
+            effective: pick(effective, self.effective)?,
+            saved: pick(saved, self.saved)?,
+        })
+    }
+
+    const fn contains(self, id: u32) -> bool {
+        id == self.real || id == self.effective || id == self.saved
+    }
 }
 
 /// Slab identifier for a refcounted user address space (`asid` + [`VmMapSet`]).
@@ -606,8 +737,6 @@ pub struct ProcessRecord {
     pub task: Task,
     /// Parent process TGID (`init` has `ppid == INIT_PID`).
     pub ppid: TaskId,
-    /// Process group ID (used by `wait4(0, ...)` and `wait4(-pgid, ...)`).
-    pub pgid: TaskId,
     /// Signal delivered to parent upon thread-group termination (`0` for non-leader threads).
     pub exit_signal: u32,
     /// Shared address-space handle (`CLONE_VM`).
@@ -618,6 +747,8 @@ pub struct ProcessRecord {
     pub sighand: SighandId,
     /// Process credentials inherited from parent.
     pub creds: Credentials,
+    /// Supplementary group IDs inherited from parent.
+    pub groups: Arc<[u32]>,
     /// Per-thread blocked signal mask (`LX11-signals`).
     pub sigmask: u64,
     /// Per-thread pending signal bitmask (`LX11-signals`; cleared on `fork`/`clone3`).
@@ -633,6 +764,11 @@ pub struct ThreadGroup {
     pub ppid: TaskId,
     /// Process group ID.
     pub pgid: TaskId,
+    /// Session ID.
+    pub sid: TaskId,
+    /// `true` once the process has run `execve`. Its parent can no longer move it to another
+    /// process group then.
+    pub has_execed: bool,
     /// Original thread-group leader TID.
     pub leader_tid: TaskId,
     /// Signal to notify `ppid` when this thread group becomes a zombie (`0` suppresses).
@@ -1013,6 +1149,21 @@ impl ProcessTable {
         self.thread_groups.iter()
     }
 
+    /// Returns the process group of `tgid`, also when that is a zombie.
+    pub fn pgid(&self, tgid: TaskId) -> Option<TaskId> {
+        self.thread_groups.get(&tgid).map(|tg| tg.pgid)
+    }
+
+    /// Returns the session of `tgid`, also when that is a zombie.
+    pub fn sid(&self, tgid: TaskId) -> Option<TaskId> {
+        self.thread_groups.get(&tgid).map(|tg| tg.sid)
+    }
+
+    /// Mutably borrows a live or unreaped zombie thread group.
+    pub(crate) fn thread_group_mut(&mut self, tgid: TaskId) -> Option<&mut ThreadGroup> {
+        self.thread_groups.get_mut(&tgid)
+    }
+
     /// Returns `(asid, &VmMapSet, refcount)` for `id`.
     pub fn addr_space(&self, id: AddrSpaceId) -> Option<(u16, &VmMapSet, usize)> {
         self.addr_spaces
@@ -1245,12 +1396,12 @@ impl ProcessTable {
         let rec = ProcessRecord {
             task,
             ppid,
-            pgid: pid,
             exit_signal: SIGCHLD,
             addr_space,
             fd_table,
             sighand,
             creds,
+            groups: Arc::default(),
             sigmask: 0,
             pending_signals: 0,
         };
@@ -1261,6 +1412,8 @@ impl ProcessTable {
                 tgid: pid,
                 ppid,
                 pgid: pid,
+                sid: pid,
+                has_execed: false,
                 leader_tid: pid,
                 exit_signal: SIGCHLD,
                 threads: BTreeSet::from([pid]),
@@ -1399,16 +1552,17 @@ impl ProcessTable {
 
         let parent = self.tasks.get(&parent_tid).ok_or(Errno::ESRCH)?;
         let parent_tgid = parent.task.tgid;
-        let parent_pgid = parent.pgid;
         let parent_ppid = parent.ppid;
         let parent_as_id = parent.addr_space;
         let parent_fd_id = parent.fd_table;
         let parent_sh_id = parent.sighand;
         let parent_creds = parent.creds;
+        let parent_groups = parent.groups.clone();
         let parent_sigmask = parent.sigmask;
         let mut child_regs = parent.task.regs;
 
         let parent_tg = self.thread_groups.get(&parent_tgid).ok_or(Errno::ESRCH)?;
+        let (parent_pgid, parent_sid) = (parent_tg.pgid, parent_tg.sid);
         if parent_tg.exiting || parent_tg.zombie {
             return Err(Errno::EAGAIN);
         }
@@ -1691,12 +1845,12 @@ impl ProcessTable {
         let child_rec = ProcessRecord {
             task: child_task,
             ppid: child_ppid,
-            pgid: parent_pgid,
             exit_signal: child_exit_signal,
             addr_space: child_as_id,
             fd_table: child_fd_id,
             sighand: child_sh_id,
             creds: parent_creds,
+            groups: parent_groups,
             sigmask: parent_sigmask,
             pending_signals: 0,
         };
@@ -1713,6 +1867,8 @@ impl ProcessTable {
                     tgid: child_tgid,
                     ppid: parent_tgid,
                     pgid: parent_pgid,
+                    sid: parent_sid,
+                    has_execed: false,
                     leader_tid: child_tid,
                     exit_signal: child_exit_signal,
                     threads: BTreeSet::from([child_tid]),
@@ -2077,16 +2233,9 @@ impl ProcessTable {
         }
         let waiter = self.tasks.get(&waiter_tid).ok_or(Errno::ESRCH)?;
         let waiter_tgid = waiter.task.tgid;
-        let waiter_pgid = waiter.pgid;
-
-        let children: Vec<TaskId> = self
-            .thread_groups
-            .get(&waiter_tgid)
-            .ok_or(Errno::ESRCH)?
-            .children
-            .iter()
-            .copied()
-            .collect();
+        let waiter_tg = self.thread_groups.get(&waiter_tgid).ok_or(Errno::ESRCH)?;
+        let waiter_pgid = waiter_tg.pgid;
+        let children: Vec<TaskId> = waiter_tg.children.iter().copied().collect();
 
         let mut matched_any = false;
         let mut zombie: Option<(TaskId, ExitStatus)> = None;
@@ -2764,6 +2913,39 @@ mod tests {
             .register_init(1, vmas, fds, UserRegs::default())
             .unwrap();
         (alloc, procs, init)
+    }
+
+    #[test]
+    fn id_changes_follow_the_linux_rules() {
+        const KEEP: u32 = IdSet::KEEP;
+        let ids = |real, effective, saved| IdSet {
+            real,
+            effective,
+            saved,
+        };
+        let eperm = Err(Errno::EPERM);
+
+        // Root takes any ID, and `setuid` then drops all three for good.
+        let root = ids(0, 0, 0);
+        assert_eq!(root.set(7, true), Ok(ids(7, 7, 7)));
+        assert_eq!(root.set(KEEP, true), Err(Errno::EINVAL));
+        assert_eq!(root.set_all(1, 2, 3, true), Ok(ids(1, 2, 3)));
+        assert_eq!(root.set_all(KEEP, 2, KEEP, true), Ok(ids(0, 2, 0)));
+        assert_eq!(root.set_real_effective(KEEP, 5, true), Ok(ids(0, 5, 5)));
+        assert_eq!(root.set_real_effective(KEEP, 0, true), Ok(root));
+
+        // Others move between the IDs that they have.
+        let user = ids(1, 2, 3);
+        assert_eq!(user.set(1, false), Ok(ids(1, 1, 3)));
+        assert_eq!(user.set(3, false), Ok(ids(1, 3, 3)));
+        assert_eq!(user.set(2, false), eperm);
+        assert_eq!(user.set_all(3, 1, 2, false), Ok(ids(3, 1, 2)));
+        assert_eq!(user.set_all(KEEP, KEEP, 4, false), eperm);
+        assert_eq!(user.set_real_effective(2, 3, false), Ok(ids(2, 3, 3)));
+        assert_eq!(user.set_real_effective(3, KEEP, false), eperm);
+        assert_eq!(user.set_real_effective(KEEP, 4, false), eperm);
+        assert_eq!(user.set_real_effective(KEEP, 1, false), Ok(ids(1, 1, 3)));
+        assert_eq!(user.set_real_effective(KEEP, KEEP, false), Ok(user));
     }
 
     #[test]

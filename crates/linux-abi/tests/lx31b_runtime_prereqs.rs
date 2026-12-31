@@ -27,6 +27,7 @@ use linux_abi::execve::{
     ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_X86_64, ET_EXEC,
     EV_CURRENT, PF_R, PF_X, PT_LOAD,
 };
+use linux_abi::fd_table::O_DIRECTORY;
 use linux_abi::file_syscalls::AT_NO_AUTOMOUNT;
 use linux_abi::local_socket::AF_UNIX;
 use linux_abi::scheduler::{CLOCK_MONOTONIC, CLOCK_REALTIME};
@@ -34,13 +35,16 @@ use linux_abi::socket_syscalls::{
     SockAddrIn, AF_INET, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM,
 };
 use linux_abi::syscall::{
-    SYS_ACCEPT4, SYS_BIND, SYS_CHDIR, SYS_CLOCK_GETTIME, SYS_CLOCK_NANOSLEEP, SYS_CONNECT,
-    SYS_EXECVE, SYS_EXIT_GROUP, SYS_FGETXATTR, SYS_FLISTXATTR, SYS_FORK, SYS_FREMOVEXATTR,
-    SYS_FSETXATTR, SYS_GETCWD, SYS_GETSOCKNAME, SYS_GETXATTR, SYS_LGETXATTR, SYS_LINK, SYS_LINKAT,
-    SYS_LISTEN, SYS_LISTXATTR, SYS_LLISTXATTR, SYS_LREMOVEXATTR, SYS_LSETXATTR, SYS_MKDIR,
-    SYS_MMAP, SYS_NEWFSTATAT, SYS_OPENAT, SYS_READLINK, SYS_RECVFROM, SYS_REMOVEXATTR, SYS_RENAME,
-    SYS_SENDTO, SYS_SETXATTR, SYS_SOCKET, SYS_SOCKETPAIR, SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT,
-    SYS_UNLINK, SYS_WAIT4,
+    SYS_ACCEPT4, SYS_ACCESS, SYS_BIND, SYS_CHDIR, SYS_CHMOD, SYS_CHOWN, SYS_CLOCK_GETTIME,
+    SYS_CLOCK_NANOSLEEP, SYS_CLOSE, SYS_CONNECT, SYS_CREAT, SYS_EPOLL_CREATE, SYS_EXECVE,
+    SYS_EXIT_GROUP, SYS_FCHDIR, SYS_FGETXATTR, SYS_FLISTXATTR, SYS_FORK, SYS_FREMOVEXATTR,
+    SYS_FSETXATTR, SYS_FSTAT, SYS_GETCWD, SYS_GETGROUPS, SYS_GETPID, SYS_GETRESGID, SYS_GETRESUID,
+    SYS_GETSOCKNAME, SYS_GETXATTR, SYS_LGETXATTR, SYS_LINK, SYS_LINKAT, SYS_LISTEN, SYS_LISTXATTR,
+    SYS_LLISTXATTR, SYS_LREMOVEXATTR, SYS_LSEEK, SYS_LSETXATTR, SYS_MKDIR, SYS_MMAP,
+    SYS_NEWFSTATAT, SYS_OPEN, SYS_OPENAT, SYS_PIPE, SYS_READ, SYS_READLINK, SYS_RECVFROM,
+    SYS_REMOVEXATTR, SYS_RENAME, SYS_RMDIR, SYS_SENDTO, SYS_SETGID, SYS_SETGROUPS, SYS_SETPGID,
+    SYS_SETRESGID, SYS_SETREUID, SYS_SETUID, SYS_SETXATTR, SYS_SOCKET, SYS_SOCKETPAIR, SYS_STATX,
+    SYS_SYMLINK, SYS_SYMLINKAT, SYS_UMASK, SYS_UNLINK, SYS_WAIT4,
 };
 use linux_abi::{EntropyError, EntropyMode, EntropySource};
 use net_core::SocketAddrV4;
@@ -482,6 +486,187 @@ fn run_calls(files: &[(&str, &[u8])], calls: Vec<Call>) {
         }),
     );
     assert_eq!(*count.borrow(), total);
+}
+
+#[test]
+fn small_calls_through_the_dispatcher() {
+    use Arg::{Num, Str};
+    let keep = u64::from(u32::MAX);
+    let eperm = Err(Errno::EPERM);
+    let cwd_is = |path: &'static [u8]| Call {
+        out: path,
+        ..call(SYS_GETCWD, &[Num(OUT_VA), Num(64)], Ok(path.len() as u64))
+    };
+    let ids_are = |nr, ids: &'static [u8]| Call {
+        out: ids,
+        ..call(nr, &[0, 4, 8].map(|i| Num(OUT_VA + i)), Ok(0))
+    };
+    let args = [SCRATCH_VA, PAGE_SIZE, PROT_RW, MAP_PRIV_ANON_FIXED].map(Num);
+    let dir = u64::from(O_DIRECTORY);
+    let group = u64::from(u32::from_le_bytes(*b"aaaa"));
+    run_calls(
+        &[("/a/b/c/f", b"data"), ("/shared", b"")],
+        vec![
+            call(SYS_MMAP, &args, Ok(SCRATCH_VA)),
+            // `creat` makes an empty file that can only be written.
+            call(SYS_UMASK, &[Num(0o077)], Ok(0o022)),
+            call(SYS_CREAT, &[Str("/a/b/c/f"), Num(0o666)], Ok(3)),
+            call(SYS_READ, &[Num(3), Num(OUT_VA), Num(4)], Err(Errno::EBADF)),
+            call(SYS_LSEEK, &[Num(3), Num(0), Num(2)], Ok(0)),
+            call(SYS_FCHDIR, &[Num(3)], Err(Errno::ENOTDIR)),
+            call(SYS_FCHDIR, &[Num(9)], Err(Errno::EBADF)),
+            call(SYS_CLOSE, &[Num(3)], Ok(0)),
+            call(SYS_UMASK, &[Num(0o022)], Ok(0o077)),
+            // The current directory keeps its real path, also when a directory above it moves.
+            call(SYS_OPEN, &[Str("/a/b/c"), Num(dir)], Ok(3)),
+            call(SYS_FCHDIR, &[Num(3)], Ok(0)),
+            cwd_is(b"/a/b/c\0"),
+            call(SYS_RENAME, &[Str("/a/b"), Str("/a/new")], Ok(0)),
+            cwd_is(b"/a/new/c\0"),
+            call(SYS_RENAME, &[Str("/a/new"), Str("/top")], Ok(0)),
+            call(SYS_CHDIR, &[Str(".")], Ok(0)),
+            cwd_is(b"/top/c\0"),
+            // `..` is the parent that the directory has now.
+            call(SYS_RENAME, &[Str("/top/c"), Str("/a/c")], Ok(0)),
+            call(SYS_CHDIR, &[Str("..")], Ok(0)),
+            cwd_is(b"/a\0"),
+            call(SYS_RENAME, &[Str("c"), Str("/top/c")], Ok(0)),
+            call(SYS_CHDIR, &[Str("/")], Ok(0)),
+            call(SYS_RENAME, &[Str("/top"), Str("/b")], Ok(0)),
+            call(SYS_FCHDIR, &[Num(3)], Ok(0)),
+            cwd_is(b"/b/c\0"),
+            call(SYS_UNLINK, &[Str("f")], Ok(0)),
+            call(SYS_RMDIR, &[Str("/b/c")], Ok(0)),
+            call(SYS_GETCWD, &[Num(OUT_VA), Num(64)], Err(Errno::ENOENT)),
+            // Without a path, a process can still go elsewhere or come back.
+            call(SYS_CHDIR, &[Str("/a")], Ok(0)),
+            cwd_is(b"/a\0"),
+            call(SYS_FCHDIR, &[Num(3)], Ok(0)),
+            call(SYS_GETCWD, &[Num(OUT_VA), Num(64)], Err(Errno::ENOENT)),
+            call(SYS_CHDIR, &[Str("..")], Err(Errno::ENOENT)),
+            call(SYS_CLOSE, &[Num(3)], Ok(0)),
+            call(SYS_OPEN, &[Str("/proc/self/fd"), Num(dir)], Ok(3)),
+            call(SYS_FCHDIR, &[Num(3)], Ok(0)),
+            cwd_is(b"/proc/self/fd\0"),
+            call(SYS_CHDIR, &[Str("/")], Ok(0)),
+            call(SYS_CLOSE, &[Num(3)], Ok(0)),
+            // Older forms of calls that take flags.
+            Call {
+                out: b"\x03\0\0\0\x04\0\0\0",
+                ..call(SYS_PIPE, &[Num(OUT_VA), Num(u64::MAX)], Ok(0))
+            },
+            call(SYS_EPOLL_CREATE, &[Num(0)], Err(Errno::EINVAL)),
+            call(SYS_EPOLL_CREATE, &[Num(1)], Ok(5)),
+            // The first process leads its session, so it stays in its process group.
+            call(SYS_SETPGID, &[Num(0), Num(0)], eperm),
+            // `access` also looks at the other groups of a process.
+            call(SYS_CHOWN, &[Str("/shared"), Num(9), Num(group)], Ok(0)),
+            call(SYS_CHMOD, &[Str("/shared"), Num(0o640)], Ok(0)),
+            // New files belong to the effective user, and root can't be had back.
+            call(SYS_SETGROUPS, &[Num(2), Str("bbbbaaaa")], Ok(0)),
+            call(SYS_GETGROUPS, &[Num(0), Num(0)], Ok(2)),
+            call(SYS_GETGROUPS, &[Num(1), Num(OUT_VA)], Err(Errno::EINVAL)),
+            Call {
+                out: b"aaaabbbb",
+                ..call(SYS_GETGROUPS, &[Num(8), Num(OUT_VA)], Ok(2))
+            },
+            call(SYS_SETGROUPS, &[Num(1025), Num(OUT_VA)], Err(Errno::EINVAL)),
+            call(SYS_SETRESGID, &[Num(5), Num(6), Num(keep)], Ok(0)),
+            ids_are(SYS_GETRESGID, b"\x05\0\0\0\x06\0\0\0\0\0\0\0"),
+            call(SYS_SETREUID, &[Num(1), Num(2)], Ok(0)),
+            ids_are(SYS_GETRESUID, b"\x01\0\0\0\x02\0\0\0\x02\0\0\0"),
+            call(SYS_ACCESS, &[Str("/shared"), Num(4)], Ok(0)),
+            call(SYS_ACCESS, &[Str("/shared"), Num(2)], Err(Errno::EACCES)),
+            call(SYS_SETUID, &[Num(0)], eperm),
+            call(SYS_SETGROUPS, &[Num(0), Num(0)], eperm),
+            call(SYS_SETGID, &[Num(5)], Ok(0)),
+            call(SYS_CREAT, &[Str("/mine"), Num(0o600)], Ok(6)),
+            call(SYS_FSTAT, &[Num(6), Num(OUT_VA - 28)], Ok(0)),
+            Call {
+                out: b"\x02\0\0\0\x05\0\0\0",
+                ..call(SYS_GETPID, &[], Ok(1))
+            },
+        ],
+    );
+}
+
+/// `getcwd` finds the path that the directory has now, and `..` its parent, whatever the path was
+/// when the directory was entered.
+#[test]
+fn the_working_directory_follows_renames() {
+    use Arg::{Num, Str};
+    let cwd_is = |path: &'static [u8]| Call {
+        out: path,
+        ..call(SYS_GETCWD, &[Num(OUT_VA), Num(64)], Ok(path.len() as u64))
+    };
+    let cwd_fails = |err| call(SYS_GETCWD, &[Num(OUT_VA), Num(64)], Err(err));
+    let chdir = |path| call(SYS_CHDIR, &[Str(path)], Ok(0));
+    let rename = |old, new| call(SYS_RENAME, &[Str(old), Str(new)], Ok(0));
+    let opens = |path, fd| call(SYS_OPEN, &[Str(path), Num(0)], Ok(fd));
+    let args = [SCRATCH_VA, PAGE_SIZE, PROT_RW, MAP_PRIV_ANON_FIXED].map(Num);
+    let mut calls = vec![
+        call(SYS_MMAP, &args, Ok(SCRATCH_VA)),
+        // Names of `/dev` and `/proc` in another directory are ordinary ones.
+        chdir("/x"),
+        rename("/x", "/y/x"),
+        chdir("../proc"),
+        cwd_is(b"/y/proc\0"),
+        opens("mine", 3),
+        // From the root directory, they are not.
+        chdir("/a/x"),
+        rename("/a/x", "/x"),
+        chdir("../proc"),
+        cwd_is(b"/proc\0"),
+        opens("uptime", 4),
+        chdir("self/../../a/../y/proc"),
+        cwd_is(b"/y/proc\0"),
+        chdir("/x"),
+        rename("/x", "/a/x"),
+        rename("/a/x", "/x"),
+        chdir("../dev"),
+        cwd_is(b"/dev\0"),
+        opens("null", 5),
+        // Each directory that a `..` leaves must exist.
+        call(SYS_CHDIR, &[Str("/missing/../a")], Err(Errno::ENOENT)),
+        call(SYS_CHDIR, &[Str("/proc/missing")], Err(Errno::ENOENT)),
+        call(SYS_CHDIR, &[Str("/dev/null")], Err(Errno::ENOTDIR)),
+        chdir("/dev/shm"),
+        cwd_is(b"/dev/shm\0"),
+        // A link at the old path does not hide the new one.
+        chdir("/x"),
+        rename("/x", "/y/new"),
+        call(SYS_SYMLINK, &[Str("y/new"), Str("/x")], Ok(0)),
+        cwd_is(b"/y/new\0"),
+        call(SYS_UNLINK, &[Str("/x")], Ok(0)),
+        // `/proc/self/exe` starts from the present path too.
+        call(SYS_LINK, &[Str("/init"), Str("run")], Ok(0)),
+        rename("/y", "/z"),
+    ];
+    // A process gets out of a directory with a path too long for `getcwd`.
+    let name: &'static str = Box::leak("n".repeat(255).into_boxed_str());
+    for _ in 0..16 {
+        calls.push(call(SYS_MKDIR, &[Str(name), Num(0o755)], Ok(0)));
+        calls.push(chdir(name));
+    }
+    calls.push(cwd_fails(Errno::ENAMETOOLONG));
+    calls.push(chdir(".."));
+    calls.push(cwd_fails(Errno::ERANGE));
+    calls.extend((0..15).map(|_| chdir("..")));
+    calls.extend([
+        cwd_is(b"/z/new\0"),
+        call(SYS_EXECVE, &[Str("run"), Num(0), Num(0)], Ok(0)),
+        call(SYS_MMAP, &args, Ok(SCRATCH_VA)),
+        Call {
+            out: b"/z/new/run",
+            ..call(
+                SYS_READLINK,
+                &[Str("/proc/self/exe"), Num(OUT_VA), Num(64)],
+                Ok(10),
+            )
+        },
+    ]);
+    let files = ["/x/f", "/a/x/f", "/y/proc/mine", "/dev/shm/f"];
+    run_calls(&files.map(|path| (path, b"".as_slice())), calls);
 }
 
 #[test]
