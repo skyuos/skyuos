@@ -80,6 +80,9 @@ pub struct FileMmapBacking {
     /// `true` if `mprotect` may give a `MAP_SHARED` mapping write access: the file was open for
     /// writing at `mmap` time.
     pub may_write: bool,
+    /// The [`crate::OpenFileDesc::lock_id`] of the open file if it was open for writing, or 0. The
+    /// mapping keeps that open file in use, which decides when `inotify` reports its end.
+    pub writer: u64,
 }
 
 impl FileMmapBacking {
@@ -97,6 +100,7 @@ impl FileMmapBacking {
                 offset,
                 flags: self.flags,
                 may_write: self.may_write,
+                writer: self.writer,
             }),
             None => None,
         }
@@ -108,6 +112,7 @@ impl FileMmapBacking {
             || self.handle.generation != other.handle.generation
             || self.flags.bits() != other.flags.bits()
             || self.may_write != other.may_write
+            || self.writer != other.writer
         {
             return false;
         }
@@ -859,7 +864,11 @@ pub fn mmap_file<S: VmSpaceOps>(
             MmapFlags::PRIVATE
         },
         may_write,
+        writer: if may_write { ofd.lock_id } else { 0 },
     };
+    if may_write {
+        ofd.set_mapped();
+    }
 
     vmas.mmap_file_reserved(
         space,

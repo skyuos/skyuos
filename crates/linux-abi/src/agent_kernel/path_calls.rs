@@ -5,10 +5,11 @@
 //! [`KernelSyscallDispatch::classify_path`] finds out what a path stands for.
 
 use super::*;
+use crate::fd_table::O_RDONLY;
 use crate::file_syscalls::{
-    new_fd_flags, open_file_at, open_found_file, resolve_base_dir, validate_statx_flags, LinuxStat,
-    Statx, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS, S_IFDIR, S_IFMT,
-    S_IFREG, S_IFSOCK,
+    is_socket_file, new_fd_flags, open_file_at, open_found_file, resolve_base_dir,
+    validate_statx_flags, LinuxStat, Statx, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW,
+    STATX_BASIC_STATS, S_IFDIR, S_IFMT, S_IFREG, S_IFSOCK,
 };
 use crate::misc_syscalls::{default_fd_target, fixed_link_target, O_NOFOLLOW, S_IFCHR};
 use crate::proc_files::{FdPlace, LinkTarget, ProcTask, ProcessFile, Processes};
@@ -422,7 +423,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 return self.reopen(frame, task, caller, place, flags);
             }
             ResolvedPathKind::Program(program) => {
-                return self.open_program(frame, caller.fd_table, program, flags);
+                return self.open_program(frame, task, caller.fd_table, program, flags);
             }
             ResolvedPathKind::SnapFs(path) => path,
         };
@@ -430,7 +431,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let now_ns = frame.wall_clock_ns();
         let (fds, _) = (self.procs.fd_table_mut(caller.fd_table)).ok_or(Errno::EBADF)?;
         let fd = open_file_at(fds, self.fs, self.fs_ctx, dirfd, path, flags, mode, now_ns)?;
-        self.finish_open(frame, caller.fd_table, fd, flags)
+        self.finish_open(frame, task, caller.fd_table, fd, flags)
     }
 
     /// Checks if a file of SnapFS may be opened with `flags`.
@@ -445,6 +446,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     fn finish_open<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
+        task: &Task,
         fd_table: FdTableId,
         fd: i32,
         flags: u32,
@@ -453,7 +455,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         fds.get_mut(fd)?.lock_id = self.file_locks.alloc_ofd_id();
         if flags & O_TRUNC != 0 {
             if let Some(file) = self.regular_file(fd_table, fd) {
-                self.finish_file_resize(frame, file, Some(0));
+                let res = self.finish_file_resize(frame, file, 0);
+                if res.is_err() {
+                    let _ = self.close_fd_dispatch(fd_table, task.tgid, fd);
+                }
+                res?;
             }
         }
         Ok(SyscallOutcome::Return(fd as u64))
@@ -493,6 +499,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     fn open_program<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
+        task: &Task,
         fd_table: FdTableId,
         program: Program,
         flags: u32,
@@ -504,8 +511,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         self.check_open_flags(flags)?;
         let (fds, _) = self.procs.fd_table_mut(fd_table).ok_or(Errno::EBADF)?;
         let (Program { file, place }, kind) = (program, DirEntryKind::FileData);
-        let fd = open_found_file(fds, self.fs, file, kind, place, flags, now_ns)?;
-        self.finish_open(frame, fd_table, fd, flags)
+        let place = (place, self.fs_ctx.open_names());
+        let fd = open_found_file(fds, self.fs, (file, kind), place, flags, now_ns)?;
+        self.finish_open(frame, task, fd_table, fd, flags)
     }
 
     /// Opens an open file again, as `open` does for `/proc/<pid>/fd/<fd>`. The new descriptor has
@@ -538,7 +546,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             OfdKind::Dir(dir) => (dir, DirEntryKind::Directory),
             _ if flags & O_DIRECTORY != 0 => return Err(Errno::ENOTDIR),
             OfdKind::Pipe(_) | OfdKind::Stdin | OfdKind::Stdout | OfdKind::Stderr => {
-                let ofd = OpenFileDesc::new(ofd.kind, open_flags.for_ofd());
+                // The console has one kind of descriptor for reading, and others for writing.
+                let kind = match (ofd.kind, flags & O_ACCMODE) {
+                    (OfdKind::Stdin, O_WRONLY) => OfdKind::Stdout,
+                    (OfdKind::Stdout | OfdKind::Stderr, O_RDONLY) => OfdKind::Stdin,
+                    (kind, _) => kind,
+                };
+                let ofd = OpenFileDesc::new(kind, open_flags.for_ofd());
                 if let OfdKind::Pipe(_) = ofd.kind {
                     self.pipes.retain_ofd(&ofd)?;
                 }
@@ -551,9 +565,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             _ => return Err(Errno::ENXIO),
         };
         read_only?;
-        let place = ofd.place();
-        let new_fd = open_found_file(fds, self.fs, file, kind, place, flags, now_ns)?;
-        self.finish_open(frame, caller.fd_table, new_fd, flags)
+        let place = (ofd.place(), self.fs_ctx.open_names());
+        let new_fd = open_found_file(fds, self.fs, (file, kind), place, flags, now_ns)?;
+        self.finish_open(frame, task, caller.fd_table, new_fd, flags)
     }
 
     /// Runs `readlink` or `readlinkat`.
@@ -766,11 +780,15 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         if entry.kind == DirEntryKind::Directory {
             return Err(Errno::EISDIR);
         }
+        let attr = self.fs.getattr(entry.handle).map_err(Errno::from)?;
+        if is_socket_file(attr.obj_type, attr.mode) {
+            return Err(Errno::EINVAL);
+        }
         self.check_rw()?;
-        let old_size = self.prepare_file_write(frame, entry.handle)?;
+        let old_size = self.prepare_file_resize(frame, entry.handle, len)?;
         let now_ns = frame.wall_clock_ns();
         (self.fs.truncate(entry.handle, len, now_ns)).map_err(Errno::from)?;
-        self.finish_file_resize(frame, entry.handle, old_size);
+        self.finish_file_resize(frame, entry.handle, old_size)?;
         let event = FileEvent::of_entry(IN_MODIFY, &entry, place);
         self.events.inotify.log(event);
         Ok(SyscallOutcome::Return(0))

@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use frame_api::{VerifiedFrame, VmSpaceOps};
 use hv_abi::USER_VA_LIMIT;
-use snapfs_core::{DirEntryKind, FsOps, ObjHandle, MAX_SYMLINK_DEPTH};
+use snapfs_core::{DirEntryKind, FsError, FsOps, ObjHandle, MAX_SYMLINK_DEPTH};
 
 use crate::errno::Errno;
 use crate::fd_table::{
@@ -19,6 +19,7 @@ use crate::fd_table::{
 use crate::file_syscalls::{AT_FDCWD, DEFAULT_UMASK};
 use crate::misc_syscalls::{
     fixed_link_target, resolve_pseudo_path, PseudoFs, PseudoNode, PseudoPathMatch,
+    PSEUDO_MAX_COMPONENTS,
 };
 use crate::proc_files::{FdPlace, LinkTarget, ProcTask, ProcessFile, Processes};
 use crate::process::{Credentials, RUSAGE_SIZE};
@@ -844,8 +845,11 @@ pub fn classify_at_path<S: FsOps>(
                         _ => fs.root(),
                     },
                 };
-                // Whoever uses the path gets the same errors.
-                fs.find_exit(base, path, follow).unwrap_or(None)
+                match fs.find_exit(base, path, follow) {
+                    Err(FsError::NameTooLong) => return Err(Errno::ENAMETOOLONG),
+                    // Whoever uses the path gets the same errors.
+                    found => found.unwrap_or(None),
+                }
             }
             ResolvedPathKind::Pseudo(PseudoNode::Process(task, link)) if link.is_link() => {
                 if !follow && !matches!(link, ProcessFile::FdLink(_)) {
@@ -943,14 +947,15 @@ fn classify_as_written<S: FsOps>(
 /// Returns `true` if `abs` goes on behind a file in `/dev` or `/proc`, as `/dev/null/x` does.
 fn is_behind_file(context: &PathContext<'_>, abs: &[u8]) -> bool {
     let slashes = abs.iter().enumerate().filter(|&(_, &byte)| byte == b'/');
-    slashes
-        .skip(1)
-        .any(|(end, _)| match context.resolve_pseudo_path(&abs[..end]) {
+    // Nothing in them is deeper.
+    slashes.take(PSEUDO_MAX_COMPONENTS).skip(1).any(|(end, _)| {
+        match context.resolve_pseudo_path(&abs[..end]) {
             Ok(PseudoPathMatch::Node(node)) => {
                 context.has_node(node) && !node.is_dir() && !node.is_dir_link()
             }
             _ => false,
-        })
+        }
+    })
 }
 
 /// Classifies the normalized absolute path `abs`. Its other form `orig` is what a SnapFS path

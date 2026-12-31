@@ -8,9 +8,9 @@ use crate::socket_syscalls::{
     parse_accept4_flags, parse_socket_type_flags, MSG_DONTWAIT, MSG_PEEK,
 };
 use crate::unix_socket::{
-    control_messages, ControlMessage, UnixAddress, UnixCred, UnixKind, UnixReceive, UnixReceived,
-    UnixSend, UnixTable, UnixTarget, UnixWait, AF_UNSPEC, CMSG_HEADER_SIZE, MAX_MESSAGE_FILES,
-    SCM_CREDENTIALS, SCM_RIGHTS,
+    control_messages, ControlMessage, HeldFiles, UnixAddress, UnixCred, UnixKind, UnixReceive,
+    UnixReceived, UnixSend, UnixTable, UnixTarget, UnixWait, AF_UNSPEC, CMSG_HEADER_SIZE,
+    MAX_MESSAGE_FILES, SCM_CREDENTIALS, SCM_RIGHTS,
 };
 
 const MSG_OOB: u32 = 0x1;
@@ -28,6 +28,64 @@ const MAX_TRANSFER: usize = 0x7fff_f000;
 /// `SIOCINQ`, the same as `FIONREAD`.
 const SIOCINQ: u32 = 0x541b;
 const SIOCOUTQ: u32 = 0x5411;
+
+/// The buffers of a call that may have to wait.
+#[derive(Clone, Debug)]
+pub(super) struct IoBuffers {
+    /// Address and size of each. Empty while the call waits if there are many.
+    parts: Vec<(u64, usize)>,
+    /// Address and length of the program's array of them, if it has one.
+    array: Option<(u64, usize)>,
+    /// Size of all of them together. No call transfers more than [`MAX_TRANSFER`].
+    size: usize,
+}
+
+impl IoBuffers {
+    /// Most buffers that a waiting call keeps.
+    const MOST_KEPT: usize = 8;
+
+    fn new(mut parts: Vec<(u64, usize)>, array: Option<(u64, usize)>) -> Self {
+        let mut size = 0;
+        for (_, len) in &mut parts {
+            *len = (*len).min(MAX_TRANSFER - size);
+            size += *len;
+        }
+        Self { parts, array, size }
+    }
+
+    pub(super) fn one(va: u64, len: usize) -> Self {
+        Self::new(vec![(va, len)], None)
+    }
+
+    pub(super) const fn size(&self) -> usize {
+        self.size
+    }
+
+    #[cfg(test)]
+    pub(super) const fn kept(&self) -> usize {
+        self.parts.capacity()
+    }
+
+    /// Returns address and size of each part that has some of the `len` bytes from `at` on.
+    pub(super) fn parts(&self, at: usize, len: usize) -> impl Iterator<Item = (u64, usize)> + '_ {
+        let (mut skip, mut left) = (at, len);
+        self.parts.iter().filter_map(move |&(va, size)| {
+            let skipped = skip.min(size);
+            skip -= skipped;
+            let len = left.min(size - skipped);
+            left -= len;
+            (len > 0).then(|| (va.saturating_add(skipped as u64), len))
+        })
+    }
+
+    /// Prepares for a wait. Many calls can wait at once, so together their buffers could fill the
+    /// kernel's memory. If there are more than a few, [`UserMemory::reload`] reads them again.
+    pub(super) fn keep_few(&mut self) {
+        if self.array.is_some() && self.parts.len() > Self::MOST_KEPT {
+            self.parts = Vec::new();
+        }
+    }
+}
 
 /// Where a program wants an address, and the pointer to its size.
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +120,15 @@ impl UnixIo {
     pub(super) fn restarts_after_handler(&self) -> bool {
         self.deadline_ns.is_none()
     }
+
+    #[cfg(test)]
+    pub(super) fn kept_buffers(&self) -> usize {
+        match &self.op {
+            UnixOp::Send(send) => send.buffers.kept(),
+            UnixOp::Receive(receive) => receive.buffers.kept(),
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -77,18 +144,22 @@ enum UnixOp {
 
 #[derive(Clone, Debug)]
 struct SendIo {
-    iovs: Vec<(u64, usize)>,
+    buffers: IoBuffers,
     /// The error is for after the checks that come first.
     target: Option<Result<UnixTarget, Errno>>,
-    /// Address and size of the control messages.
-    control: (u64, usize),
+    /// Address and size of the control messages, until the call reads them.
+    control: Option<(u64, usize)>,
+    /// Who the message claims to be from, if it does.
+    cred: Option<UnixCred>,
+    /// The files to pass, until the message has them.
+    files: Option<HeldFiles>,
     done: usize,
     has_waited: bool,
 }
 
 #[derive(Clone, Debug)]
 struct ReceiveIo {
-    iovs: Vec<(u64, usize)>,
+    buffers: IoBuffers,
     how: UnixReceive,
     got: UnixReceived,
     out: ReceiveOut,
@@ -113,18 +184,18 @@ enum Progress {
 }
 
 /// The memory of the calling program.
-struct UserMemory<'a, F: VerifiedFrame, B: BlockIo> {
-    frame: &'a mut F,
-    procs: &'a mut ProcessTable,
-    frame_alloc: &'a mut FrameAllocator,
-    file_cache: &'a mut FilePageCache,
-    fs: &'a mut SnapFs<B>,
-    as_id: AddrSpaceId,
-    asid: u16,
+pub(super) struct UserMemory<'a, F: VerifiedFrame, B: BlockIo> {
+    pub frame: &'a mut F,
+    pub procs: &'a mut ProcessTable,
+    pub frame_alloc: &'a mut FrameAllocator,
+    pub file_cache: &'a mut FilePageCache,
+    pub fs: &'a mut SnapFs<B>,
+    pub as_id: AddrSpaceId,
+    pub asid: u16,
 }
 
 impl<F: VerifiedFrame, B: BlockIo> UserMemory<'_, F, B> {
-    fn read(&mut self, va: u64, bytes: &mut [u8]) -> Result<(), Errno> {
+    pub(super) fn read(&mut self, va: u64, bytes: &mut [u8]) -> Result<(), Errno> {
         ensure_user_readable_any(
             self.frame,
             self.procs,
@@ -139,7 +210,8 @@ impl<F: VerifiedFrame, B: BlockIo> UserMemory<'_, F, B> {
         copy_from_user_chunked(self.frame, self.asid, va, bytes, |_, _| Ok(()))
     }
 
-    fn write(&mut self, va: u64, bytes: &[u8]) -> Result<(), Errno> {
+    /// Fails if the program can't write to the `len` bytes at `va`.
+    pub(super) fn make_writable(&mut self, va: u64, len: usize) -> Result<(), Errno> {
         ensure_user_writable_any(
             self.frame,
             self.procs,
@@ -149,19 +221,56 @@ impl<F: VerifiedFrame, B: BlockIo> UserMemory<'_, F, B> {
             self.as_id,
             self.asid,
             va,
-            bytes.len(),
-        )?;
+            len,
+        )
+    }
+
+    fn write(&mut self, va: u64, bytes: &[u8]) -> Result<(), Errno> {
+        self.make_writable(va, bytes.len())?;
         copy_to_user_chunked(self.frame, self.asid, va, bytes, |_, _| Ok(()))
     }
 
-    /// Fills `bytes` from the buffers `iovs`, starting at the position `at` in them.
+    /// Reads the array of `count` buffers at `va`.
+    pub(super) fn read_buffers(&mut self, va: u64, count: usize) -> Result<IoBuffers, Errno> {
+        let mut raw = vec![0; count * IOVEC_SIZE];
+        if count > 0 {
+            self.read(va, &mut raw)?;
+        }
+        let parts = raw.as_chunks::<IOVEC_SIZE>().0.iter().map(|raw| {
+            let [va, len] = [0, 8].map(|at| {
+                let word = raw[at..].first_chunk();
+                u64::from_le_bytes(word.copied().unwrap_or_default())
+            });
+            let len = i64::try_from(len).map_err(|_| Errno::EINVAL)?;
+            Ok::<_, Errno>((va, len as usize))
+        });
+        Ok(IoBuffers::new(
+            parts.collect::<Result<_, _>>()?,
+            Some((va, count)),
+        ))
+    }
+
+    /// Reads the buffers again that [`IoBuffers::keep_few`] has dropped. Fails if the program has
+    /// changed their size.
+    pub(super) fn reload(&mut self, buffers: &mut IoBuffers) -> Result<(), Errno> {
+        if let Some((va, count)) = buffers.array.filter(|_| buffers.parts.is_empty()) {
+            let size = buffers.size;
+            *buffers = self.read_buffers(va, count)?;
+            if buffers.size != size {
+                return Err(Errno::EFAULT);
+            }
+        }
+        Ok(())
+    }
+
+    /// Fills `bytes` from `buffers`, starting at the position `at` in them.
     fn read_at(
         &mut self,
-        iovs: &[(u64, usize)],
+        buffers: &IoBuffers,
         at: usize,
         mut bytes: &mut [u8],
     ) -> Result<(), Errno> {
-        for (va, len) in parts(iovs, at, bytes.len()) {
+        for (va, len) in buffers.parts(at, bytes.len()) {
             let (part, rest) = bytes.split_at_mut(len);
             self.read(va, part)?;
             bytes = rest;
@@ -169,14 +278,14 @@ impl<F: VerifiedFrame, B: BlockIo> UserMemory<'_, F, B> {
         Ok(())
     }
 
-    /// Stores `bytes` in the buffers `iovs`, starting at the position `at` in them.
-    fn write_at(
+    /// Stores `bytes` in `buffers`, starting at the position `at` in them.
+    pub(super) fn write_at(
         &mut self,
-        iovs: &[(u64, usize)],
+        buffers: &IoBuffers,
         at: usize,
         mut bytes: &[u8],
     ) -> Result<(), Errno> {
-        for (va, len) in parts(iovs, at, bytes.len()) {
+        for (va, len) in buffers.parts(at, bytes.len()) {
             let (part, rest) = bytes.split_at(len);
             self.write(va, part)?;
             bytes = rest;
@@ -195,29 +304,6 @@ impl<F: VerifiedFrame, B: BlockIo> UserMemory<'_, F, B> {
         self.write(out.va, &address[..size.min(address.len())])?;
         self.write(out.len_va, &(address.len() as u32).to_le_bytes())
     }
-}
-
-/// Returns the address and size of each part of the buffers `iovs` that has some of the `len`
-/// bytes from `at` on.
-fn parts(iovs: &[(u64, usize)], at: usize, len: usize) -> impl Iterator<Item = (u64, usize)> + '_ {
-    let (mut skip, mut left) = (at, len);
-    iovs.iter().filter_map(move |&(va, size)| {
-        let skipped = skip.min(size);
-        skip -= skipped;
-        let len = left.min(size - skipped);
-        left -= len;
-        (len > 0).then(|| (va.saturating_add(skipped as u64), len))
-    })
-}
-
-/// Returns the total size of buffers, and cuts them to the most that a call transfers.
-fn total_size(iovs: &mut [(u64, usize)]) -> usize {
-    let mut total = 0;
-    for (_, len) in iovs {
-        *len = (*len).min(MAX_TRANSFER - total);
-        total += *len;
-    }
-    total
 }
 
 /// The parts of the kernel that a call on a socket needs.
@@ -308,6 +394,11 @@ impl<B: BlockIo> UnixKernel<'_, B> {
         } else {
             sched.block_task(tid)?;
         }
+        match &mut io.op {
+            UnixOp::Send(send) => send.buffers.keep_few(),
+            UnixOp::Receive(receive) => receive.buffers.keep_few(),
+            UnixOp::Accept { .. } | UnixOp::Connect(_) => {}
+        }
         self.pending_syscall
             .insert(tid, PendingSyscall::UnixIo(Box::new(io)));
         task.state = TaskState::Blocked;
@@ -373,35 +464,37 @@ impl<B: BlockIo> UnixKernel<'_, B> {
     ) -> Result<Progress, Errno> {
         self.table().start_send(id)?;
         let caller = real_cred(self.procs, task.tid)?;
-        let (mut files, cred) = self.read_control(frame, task, io.control)?;
+        if let Some(control) = io.control.take() {
+            // Only once, because another thread may use the descriptors for other files during a
+            // wait.
+            let (files, cred) = self.read_control(frame, task, control)?;
+            io.cred = cred;
+            io.files = self.hold_files(files)?;
+        }
         if !self.table().is_stream(id) {
             self.table().name_sender(id)?;
         }
-        if io.done > 0 {
-            // They went with the first part.
-            files.clear();
-        }
-        for (count, file) in files.iter().enumerate() {
-            if let Err(err) = self.hook.retain_ofd(file) {
-                self.release_files(&files[..count]);
-                return Err(err);
-            }
-        }
+        let loaded = self.memory(frame, task)?.reload(&mut io.buffers);
+        let mut files = io.files.as_deref().cloned().unwrap_or_default();
         let mut send = UnixSend {
-            len: total_size(&mut io.iovs),
+            len: io.buffers.size(),
             has_address: io.target.is_some(),
             target: None,
             caller,
-            cred,
+            cred: io.cred,
             files: &mut files,
             done: io.done,
             has_waited: io.has_waited,
         };
-        let sent = self.send_message(frame, task, id, io, &mut send);
+        let sent = loaded.and_then(|()| self.send_message(frame, task, id, io, &mut send));
+        let has_waited = send.has_waited;
         io.done = send.done;
         io.has_waited = true;
-        // Those that the message did not take.
-        self.release_files(&files);
+        if files.is_empty() {
+            if let Some(held) = io.files.take() {
+                self.table().hand_over_files(&held, has_waited);
+            }
+        }
         match sent {
             Ok(Some(wait)) => Ok(Progress::Wait(wait)),
             Err(err) if io.done == 0 => Err(err),
@@ -437,7 +530,9 @@ impl<B: BlockIo> UnixKernel<'_, B> {
             asid: task.asid(),
         };
         let table = &mut self.hook.events.unix;
-        table.send(id, send, &mut |at, part| memory.read_at(&io.iovs, at, part))
+        table.send(id, send, &mut |at, part| {
+            memory.read_at(&io.buffers, at, part)
+        })
     }
 
     /// Reads the control messages at the address and with the size `control`.
@@ -495,6 +590,18 @@ impl<B: BlockIo> UnixKernel<'_, B> {
         exists.then_some(()).ok_or(Errno::ESRCH)
     }
 
+    /// Keeps `files` open for a call that sends them.
+    fn hold_files(&mut self, files: Vec<OpenFileDesc>) -> Result<Option<HeldFiles>, Errno> {
+        self.table().check_file_room(files.len())?;
+        for (count, file) in files.iter().enumerate() {
+            if let Err(err) = self.hook.retain_ofd(file) {
+                self.release_files(&files[..count]);
+                return Err(err);
+            }
+        }
+        Ok((!files.is_empty()).then(|| self.table().hold_files(files)))
+    }
+
     fn release_files(&mut self, files: &[OpenFileDesc]) {
         for file in files {
             self.hook.release_ofd(file);
@@ -518,11 +625,11 @@ impl<B: BlockIo> UnixKernel<'_, B> {
             as_id,
             asid: task.asid(),
         };
+        let loaded = memory.reload(&mut io.buffers);
         let table = &mut self.hook.events.unix;
-        let iovs = &io.iovs;
-        let received = table.receive(id, &io.how, &mut io.got, &mut |at, part| {
-            memory.write_at(iovs, at, part)
-        });
+        let buffers = &io.buffers;
+        let mut store = |at, part: &_| memory.write_at(buffers, at, part);
+        let received = loaded.and_then(|()| table.receive(id, &io.how, &mut io.got, &mut store));
         match received {
             Ok(true) => Ok(Progress::Wait(UnixWait::Input)),
             Err(err) if io.got.done == 0 => Err(err),
@@ -749,12 +856,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         fd: i32,
         id: ObjectId,
         is_read: bool,
-        iovs: Vec<(u64, usize)>,
+        buffers: IoBuffers,
     ) -> Result<SyscallOutcome, Errno> {
         let op = if is_read {
-            receive_op(iovs, 0, ReceiveOut::Nothing)
+            receive_op(buffers, 0, ReceiveOut::Nothing)
         } else {
-            send_op(iovs, None, (0, 0))
+            send_op(buffers, None, (0, 0))
         };
         if let UnixOp::Receive(ReceiveIo { how, .. }) = &op {
             if how.size == 0 {
@@ -858,7 +965,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     let raw = self.read_unix_address(frame, task, a4, a5)?;
                     self.find_receiver(caller, id, &raw)?
                 };
-                let op = send_op(vec![(a1, a2 as usize)], target, (0, 0));
+                let op = send_op(IoBuffers::one(a1, a2 as usize), target, (0, 0));
                 self.start_unix_message(frame, task, fd, id, op, a3 as u32)
             }
             SYS_SENDMSG => {
@@ -875,15 +982,15 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     let raw = self.read_unix_address(frame, task, header.msg_name, len)?;
                     target = self.find_receiver(caller, id, &raw)?;
                 }
-                let iovs = self.read_unix_iovs(frame, task, header.msg_iov, header.msg_iovlen)?;
+                let buffers = self.message_buffers(frame, task, &header)?;
                 let control = usize::try_from(header.msg_controllen).unwrap_or(usize::MAX);
-                let op = send_op(iovs, target, (header.msg_control, control));
+                let op = send_op(buffers, target, (header.msg_control, control));
                 self.start_unix_message(frame, task, fd, id, op, a2 as u32)
             }
             SYS_RECVFROM => {
                 let address = AddressOut { va: a4, len_va: a5 };
                 let out = ReceiveOut::Address(address);
-                let op = receive_op(vec![(a1, a2 as usize)], a3 as u32, out);
+                let op = receive_op(IoBuffers::one(a1, a2 as usize), a3 as u32, out);
                 self.start_unix_message(frame, task, fd, id, op, a3 as u32)
             }
             SYS_RECVMSG => {
@@ -894,13 +1001,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 if header.msg_name != 0 && (header.msg_namelen as i32) < 0 {
                     return Err(Errno::EINVAL);
                 }
-                let iovs = self.read_unix_iovs(frame, task, header.msg_iov, header.msg_iovlen)?;
+                let buffers = self.message_buffers(frame, task, &header)?;
                 let out = ReceiveOut::Message {
                     va: a1,
                     header,
                     cloexec: flags & MSG_CMSG_CLOEXEC != 0,
                 };
-                let op = receive_op(iovs, flags, out);
+                let op = receive_op(buffers, flags, out);
                 self.start_unix_message(frame, task, fd, id, op, flags)
             }
             SYS_SHUTDOWN => {
@@ -993,27 +1100,32 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         Ok(raw)
     }
 
-    fn read_unix_iovs<F: VerifiedFrame>(
+    fn message_buffers<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
         task: &Task,
-        va: u64,
-        count: u64,
-    ) -> Result<Vec<(u64, usize)>, Errno> {
-        if count > MAX_MSG_IOV as u64 {
+        header: &MsgHdr,
+    ) -> Result<IoBuffers, Errno> {
+        if header.msg_iovlen > MAX_MSG_IOV as u64 {
             return Err(Errno::EMSGSIZE);
         }
-        let mut raw = vec![0; count as usize * IOVEC_SIZE];
-        if count > 0 {
-            self.unix_kernel().memory(frame, task)?.read(va, &mut raw)?;
-        }
-        let words = raw.as_chunks().0.iter().map(|&raw| u64::from_le_bytes(raw));
-        let words: Vec<_> = words.collect();
-        let iovs = words.as_chunks().0.iter().map(|&[va, len]| {
-            let len = i64::try_from(len).map_err(|_| Errno::EINVAL)?;
-            Ok((va, len as usize))
-        });
-        iovs.collect()
+        let mut kernel = self.unix_kernel();
+        let mut memory = kernel.memory(frame, task)?;
+        memory.read_buffers(header.msg_iov, header.msg_iovlen as usize)
+    }
+
+    /// Reads the buffers of `readv` or `writev`.
+    pub(super) fn vector_buffers<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        task: &Task,
+        iov_va: u64,
+        iovcnt: i32,
+    ) -> Result<IoBuffers, Errno> {
+        let count = usize::try_from(iovcnt).ok().filter(|&n| n <= UIO_MAXIOV);
+        let count = count.ok_or(Errno::EINVAL)?;
+        let mut kernel = self.unix_kernel();
+        kernel.memory(frame, task)?.read_buffers(iov_va, count)
     }
 
     /// Finds who gets a message to the address `raw`. That fails later if there is no such socket.
@@ -1031,7 +1143,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             return Ok(Some(Err(Errno::EINVAL)));
         }
         let address = UnixAddress::parse(raw)?;
-        Ok(Some(self.find_unix_target(caller, address)))
+        match self.find_unix_target(caller, address) {
+            // The call starts over at once.
+            Err(Errno::LeavesFs) => Err(Errno::LeavesFs),
+            target => Ok(Some(target)),
+        }
     }
 
     /// Finds what `address` stands for.
@@ -1106,29 +1222,31 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
 }
 
 fn send_op(
-    iovs: Vec<(u64, usize)>,
+    buffers: IoBuffers,
     target: Option<Result<UnixTarget, Errno>>,
     control: (u64, usize),
 ) -> UnixOp {
     UnixOp::Send(SendIo {
-        iovs,
+        buffers,
         target,
-        control,
+        control: Some(control),
+        cred: None,
+        files: None,
         done: 0,
         has_waited: false,
     })
 }
 
-fn receive_op(mut iovs: Vec<(u64, usize)>, flags: u32, out: ReceiveOut) -> UnixOp {
+fn receive_op(buffers: IoBuffers, flags: u32, out: ReceiveOut) -> UnixOp {
     let how = UnixReceive {
-        size: total_size(&mut iovs),
+        size: buffers.size(),
         peek: flags & MSG_PEEK != 0,
         wait_all: flags & MSG_WAITALL != 0,
         full_len: flags & MSG_TRUNC != 0,
         nonblock: false,
     };
     UnixOp::Receive(ReceiveIo {
-        iovs,
+        buffers,
         how,
         got: UnixReceived::default(),
         out,
@@ -1168,6 +1286,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
     /// Closes the files of messages that nobody will receive, and wakes the tasks that the last
     /// calls on sockets allow to go on. Returns `true` if it closed files.
+    ///
+    /// If one of the files was the last of a terminal, that hangs up here too, because it is
+    /// possible that no other call follows.
     pub(super) fn settle_unix_sockets(&mut self) -> bool {
         if self.events.unix.is_settled() {
             return false;
@@ -1194,6 +1315,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         }
         self.events.unix.wake(&mut self.sched, &mut self.epolls);
         let _ = self.epolls.flush_wakeups(&mut self.sched);
+        if has_closed {
+            self.settle_terminals();
+        }
         has_closed
     }
 }

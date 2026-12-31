@@ -49,11 +49,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
         let ofd = fds.get(fd)?.clone();
         let node = self.pseudo_fs.node_for_ofd(&ofd).ok_or(Errno::EBADF)?;
-        if !node.is_proc() {
-            return self.read_device(frame, task, caller, (fd, buf_va, len));
-        }
         if !ofd.flags().is_readable() {
             return Err(Errno::EBADF);
+        }
+        if !node.is_proc() {
+            return self.read_device(frame, task, caller, (fd, buf_va, len));
         }
         if node.is_dir() {
             return Err(Errno::EISDIR);

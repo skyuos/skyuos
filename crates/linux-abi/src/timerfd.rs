@@ -247,7 +247,7 @@ impl IntervalTimer {
             return Ok(old);
         }
 
-        let interval_ns = new_value.it_interval.to_ns()?;
+        let interval_ns = new_value.it_interval.to_ns_u128()?.min(i64::MAX as u128) as u64;
         let val_ns = new_value.it_value.to_ns_u128()?;
         let is_abstime = (flags & TFD_TIMER_ABSTIME) != 0;
 
