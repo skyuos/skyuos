@@ -1521,6 +1521,29 @@ fn validate_stack_geometry(
     Ok(stack_bottom)
 }
 
+/// Writes `bytes` to the present pages `slots` of a new stack, `offset` bytes from its bottom.
+fn write_to_stack<S: VmSpaceOps>(
+    space: &mut S,
+    slots: &[PageSlot],
+    mut offset: u64,
+    mut bytes: &[u8],
+) -> Result<(), Errno> {
+    while !bytes.is_empty() {
+        let (page, start) = (offset / PAGE_SIZE, offset % PAGE_SIZE);
+        let Some(PageSlot::Present { frame, .. }) = slots.get(page as usize) else {
+            return Err(Errno::E2BIG);
+        };
+        let len = bytes.len().min((PAGE_SIZE - start) as usize);
+        let (now, later) = bytes.split_at(len);
+        space
+            .write_untyped(frame.gpa() + start, now)
+            .map_err(Errno::from)?;
+        offset += len as u64;
+        bytes = later;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_initial_stack<S: VmSpaceOps>(
     staged: &mut StagedImage,
@@ -1560,80 +1583,64 @@ fn build_initial_stack<S: VmSpaceOps>(
         return Err(Errno::E2BIG);
     }
 
-    // Lay out strings, AT_RANDOM bytes, and the argc/argv/envp/auxv table in a bounded buffer
-    // anchored at stack_top.
-    let mut buf = alloc::vec![0u8; 0];
-    let total_cap = max_needed;
-    buf.try_reserve_exact(total_cap)
-        .map_err(|_| Errno::ENOMEM)?;
-    buf.resize(total_cap, 0);
-
-    let buf_base = stack_top - (total_cap as u64);
-    let mut cursor = stack_top;
-
-    // Helper closure to copy a NUL-terminated string directly below `cursor`.
-    let push_cstr = |cursor: &mut u64, buf: &mut [u8], s: &[u8]| -> Result<u64, Errno> {
-        let len = s.len() + 1;
-        *cursor = cursor.checked_sub(len as u64).ok_or(Errno::E2BIG)?;
-        let off = usize::try_from(*cursor - buf_base).map_err(|_| Errno::E2BIG)?;
-        buf[off..off + s.len()].copy_from_slice(s);
-        buf[off + s.len()] = 0;
-        Ok(*cursor)
-    };
-
-    let execfn_va = push_cstr(&mut cursor, &mut buf, params.execfn)?;
-
-    let mut envp_vas = Vec::new();
-    envp_vas
-        .try_reserve_exact(params.envp.len())
-        .map_err(|_| Errno::ENOMEM)?;
-    for s in params.envp.iter().rev() {
-        envp_vas.push(push_cstr(&mut cursor, &mut buf, s)?);
-    }
-    envp_vas.reverse();
-    let env_start = cursor;
-
-    let mut argv_vas = Vec::new();
-    argv_vas
-        .try_reserve_exact(params.argv.len())
-        .map_err(|_| Errno::ENOMEM)?;
-    for s in params.argv.iter().rev() {
-        argv_vas.push(push_cstr(&mut cursor, &mut buf, s)?);
-    }
-    argv_vas.reverse();
-    let args_start = cursor;
-
-    // Write 16-byte random seed (16-byte aligned).
-    cursor = (cursor & !0xFu64)
-        .checked_sub(RANDOM_BYTES_LEN as u64)
-        .ok_or(Errno::E2BIG)?;
-    let random_va = cursor;
-    let rand_off = usize::try_from(random_va - buf_base).map_err(|_| Errno::E2BIG)?;
-    buf[rand_off..rand_off + RANDOM_BYTES_LEN].copy_from_slice(&params.random16);
-
+    // Find where everything goes: the strings from the top down, then the AT_RANDOM bytes and the
+    // argc/argv/envp/auxv table.
+    let size_of_all =
+        |strings: &[&[u8]]| -> u64 { strings.iter().map(|string| string.len() as u64 + 1).sum() };
+    let execfn_va = stack_top - (params.execfn.len() as u64 + 1);
+    let env_start = execfn_va - size_of_all(params.envp);
+    let args_start = env_start - size_of_all(params.argv);
+    // 16-byte aligned.
+    let random_va = (args_start & !0xFu64) - RANDOM_BYTES_LEN as u64;
     // Align RSP down to a 16-byte boundary (System V AMD64 ABI §3.4.1).
-    let rsp = cursor.checked_sub(table_bytes as u64).ok_or(Errno::E2BIG)? & !0xFu64;
-    if rsp < buf_base {
+    let rsp = (random_va - table_bytes as u64) & !0xFu64;
+    if rsp < stack_top - max_needed as u64 {
         return Err(Errno::E2BIG);
     }
-    debug_assert_eq!(rsp % 16, 0);
 
-    // Serialize argc, argv[], NULL, envp[], NULL, auxv[], AT_NULL.
-    let mut wpos = usize::try_from(rsp - buf_base).map_err(|_| Errno::E2BIG)?;
-    let mut push_u64 = |val: u64| {
-        buf[wpos..wpos + 8].copy_from_slice(&val.to_le_bytes());
-        wpos += 8;
-    };
+    // Populate only the pages intersecting [rsp, stack_top); keep lower pages DemandZero so stack
+    // growth faults lazily while preserving the full stack VMA reservation.
+    let populated_start = align_down_page(rsp);
+    let total_stack_pages = usize::try_from(stack_size / PAGE_SIZE).map_err(|_| Errno::ENOMEM)?;
+    let mut slots = Vec::new();
+    slots
+        .try_reserve_exact(total_stack_pages)
+        .map_err(|_| Errno::ENOMEM)?;
+    let mut page_va = stack_bottom;
+    while page_va < stack_top {
+        if page_va >= populated_start {
+            let frame = alloc.alloc_zeroed(space).map_err(Errno::from)?;
+            if let Err(err) = staged.track_private(frame) {
+                let _ = alloc.dec_ref_and_scrub(frame.gpa(), space);
+                return Err(err);
+            }
+            slots.push(PageSlot::Present { frame, cow: false });
+        } else {
+            slots.push(PageSlot::DemandZero);
+        }
+        page_va += PAGE_SIZE;
+    }
 
-    push_u64(params.argv.len() as u64);
-    for &va in &argv_vas {
-        push_u64(va);
+    // Write directly to these pages. All of it can be too large for a buffer in the kernel heap.
+    let mut put = |va: u64, bytes: &[u8]| write_to_stack(space, &slots, va - stack_bottom, bytes);
+    put(execfn_va, params.execfn)?;
+    put(random_va, &params.random16)?;
+
+    // Serialize argc, argv[], NULL, envp[], NULL, auxv[], AT_NULL. The pages are zero already, and
+    // so are the NUL bytes after the strings.
+    let mut table_va = rsp;
+    put(table_va, &(params.argv.len() as u64).to_le_bytes())?;
+    table_va += 8;
+    for (strings, start) in [(params.argv, args_start), (params.envp, env_start)] {
+        let mut va = start;
+        for string in strings {
+            put(va, string)?;
+            put(table_va, &va.to_le_bytes())?;
+            va += string.len() as u64 + 1;
+            table_va += 8;
+        }
+        table_va += 8;
     }
-    push_u64(0);
-    for &va in &envp_vas {
-        push_u64(va);
-    }
-    push_u64(0);
 
     let auxv: [(u64, u64); AUXV_ENTRY_COUNT] = [
         (AT_PHDR, main_elf.phdr_vaddr),
@@ -1653,46 +1660,9 @@ fn build_initial_stack<S: VmSpaceOps>(
         (AT_EXECFN, execfn_va),
         (AT_NULL, 0),
     ];
-    for (k, v) in auxv {
-        push_u64(k);
-        push_u64(v);
-    }
-
-    // Populate only the pages intersecting [rsp, stack_top); keep lower pages DemandZero so stack
-    // growth faults lazily while preserving the full stack VMA reservation.
-    let populated_start = align_down_page(rsp);
-    let total_stack_pages = usize::try_from(stack_size / PAGE_SIZE).map_err(|_| Errno::ENOMEM)?;
-    let mut slots = Vec::new();
-    slots
-        .try_reserve_exact(total_stack_pages)
-        .map_err(|_| Errno::ENOMEM)?;
-
-    let mut page_va = stack_bottom;
-    while page_va < stack_top {
-        if page_va >= populated_start {
-            let frame = alloc.alloc_zeroed(space).map_err(Errno::from)?;
-            // Copy the overlapping slice of `buf` into this frame.
-            let page_end = page_va + PAGE_SIZE;
-            let copy_start = page_va.max(rsp);
-            let copy_end = page_end.min(stack_top);
-            if copy_start < copy_end {
-                let src_start = usize::try_from(copy_start - buf_base).map_err(|_| Errno::E2BIG)?;
-                let src_end = usize::try_from(copy_end - buf_base).map_err(|_| Errno::E2BIG)?;
-                let dst_gpa = frame.gpa() + (copy_start - page_va);
-                if let Err(err) = space.write_untyped(dst_gpa, &buf[src_start..src_end]) {
-                    let _ = alloc.dec_ref_and_scrub(frame.gpa(), space);
-                    return Err(Errno::from(err));
-                }
-            }
-            if let Err(err) = staged.track_private(frame) {
-                let _ = alloc.dec_ref_and_scrub(frame.gpa(), space);
-                return Err(err);
-            }
-            slots.push(PageSlot::Present { frame, cow: false });
-        } else {
-            slots.push(PageSlot::DemandZero);
-        }
-        page_va += PAGE_SIZE;
+    for word in auxv.into_iter().flat_map(|(key, value)| [key, value]) {
+        put(table_va, &word.to_le_bytes())?;
+        table_va += 8;
     }
 
     let mut stack_prot = ProtFlags::READ.union(ProtFlags::WRITE);

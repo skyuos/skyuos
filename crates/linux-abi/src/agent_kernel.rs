@@ -273,11 +273,11 @@ const MAX_EXEC_PATH_LEN: usize = 4096;
 /// How much of the kernel heap the arguments and variables for `execve` can take together.
 const MAX_EXEC_MEMORY: usize = 1024 * 1024;
 
-/// What has to be free in the kernel heap for all other objects of a new program.
-const EXEC_RESERVE: usize = 256 * 1024;
+/// Blocks that have to be free in the kernel heap for all other objects of a new program.
+const EXEC_RESERVE: [usize; 8] = [32 * 1024; 8];
 
-/// What each of them takes in addition to its bytes: a [`Vec`] and its block in the heap, a slice,
-/// and its address on the new stack.
+/// What each of them takes in addition to its bytes: a [`Vec`], a slice, and the rounding of its block
+/// in the heap.
 const EXEC_STRING_COST: usize = 64;
 
 /// Error returned when validating and parsing [`BootInfo::init_cmdline`].
@@ -10387,8 +10387,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let envp = self.copy_exec_strings(frame, as_id, asid, envp_va, &mut left)?;
                 let program = self.find_program(&caller, &raw_path, &mut argv)?;
                 let (argv_refs, envp_refs) = (as_slices(&argv)?, as_slices(&envp)?);
-                // The new stack is made in the heap, with as much as the strings take.
-                check_free_heap([MAX_EXEC_MEMORY - left, EXEC_RESERVE])?;
+                check_free_heap(EXEC_RESERVE)?;
                 let mut random16 = [0u8; 16];
                 self.entropy
                     .fill_bytes(&mut random16, EntropyMode::NonBlock)
