@@ -67,9 +67,8 @@ use crate::futex_rseq::{
     SYS_GET_ROBUST_LIST, SYS_SET_ROBUST_LIST,
 };
 use crate::inotify::{
-    FileEvent, IN_ACCESS, IN_ATTRIB, IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE,
-    IN_DONT_FOLLOW, IN_EXCL_UNLINK, IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO, IN_MOVE_SELF,
-    IN_ONLYDIR, IN_OPEN,
+    FileEvent, IN_ACCESS, IN_ATTRIB, IN_CREATE, IN_DELETE, IN_DONT_FOLLOW, IN_EXCL_UNLINK,
+    IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO, IN_MOVE_SELF, IN_ONLYDIR, IN_OPEN,
 };
 use crate::local_socket::NoNicSocketOps;
 use crate::misc_syscalls::{
@@ -3739,6 +3738,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             now_ns,
         );
         self.free_unlinked_files();
+        self.events.inotify.log_unmapped(&self.procs);
         self.finish_file_changes();
     }
 
@@ -3748,6 +3748,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         for change in &changes {
             if let NameChange::Moved { from, to, file, .. } = change {
                 self.procs.follow_rename(*file, from, to);
+                self.events.inotify.follow_rename(*file, from, to);
             }
         }
         if !self.events.inotify.has_watches() {
@@ -5129,12 +5130,7 @@ impl OfdRefHook for KernelOfdHook<'_> {
                     let _ = self.sched.enqueue(wtid);
                 }
                 if !self.file_locks.is_ofd_live(ofd.lock_id) {
-                    let event = if ofd.flags().is_writable() {
-                        IN_CLOSE_WRITE
-                    } else {
-                        IN_CLOSE_NOWRITE
-                    };
-                    self.events.inotify.log_open_file(event, ofd);
+                    self.events.inotify.log_close(ofd);
                 }
             }
             OfdKind::Stdin | OfdKind::Stdout | OfdKind::Stderr => {}
@@ -7201,8 +7197,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     OfdKind::Inotify(id) => {
                         let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
                         // A read may return less than there is room for.
-                        let first = iovs.iter().find(|v| v.iov_len > 0);
-                        let (buf_va, len) = first.map_or((0, 0), |v| (v.iov_base, v.iov_len));
+                        let Some(first) = iovs.iter().find(|v| v.iov_len > 0) else {
+                            return Ok(SyscallOutcome::Return(0));
+                        };
+                        let (buf_va, len) = (first.iov_base, first.iov_len);
                         let len = usize::try_from(len).map_err(|_| Errno::EINVAL)?;
                         return self.read_inotify(frame, task, as_id, fd_id, fd, id, buf_va, len);
                     }
@@ -12117,8 +12115,8 @@ mod tests {
     use crate::fd_table::{O_APPEND, O_CREAT, O_RDONLY, O_RDWR};
     use crate::file_syscalls::{SEEK_SET, STATX_BASIC_STATS, STATX_SIZE_BYTES, STAT_SIZE_BYTES};
     use crate::inotify::{
-        INOTIFY_EVENT_SIZE, IN_ALL_EVENTS, IN_DELETE_SELF, IN_IGNORED, IN_ISDIR, IN_MASK_ADD,
-        IN_MASK_CREATE, IN_NONBLOCK,
+        INOTIFY_EVENT_SIZE, IN_ALL_EVENTS, IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_DELETE_SELF,
+        IN_IGNORED, IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_NONBLOCK,
     };
     use crate::misc_syscalls::{DeterministicEntropySource, UTSNAME_SIZE};
     use crate::process::{wexitstatus, wifexited};
@@ -13417,6 +13415,70 @@ mod tests {
     }
 
     #[test]
+    fn a_written_file_is_reported_as_closed_when_no_mapping_is_left() {
+        let mut p = Stepped::boot(&[]);
+        p.make_dir("/dir", "file");
+        let fd = p
+            .call(SYS_INOTIFY_INIT1, &[u64::from(IN_NONBLOCK)])
+            .unwrap();
+        let file = p.open("/dir/file", 0);
+        assert_eq!(p.call(SYS_FTRUNCATE, &[file, 2 * PAGE_SIZE]), Ok(0));
+        let args = [0, 2 * PAGE_SIZE, 3, 1, file];
+        let map = p.call(SYS_MMAP, &args).unwrap();
+        assert_eq!(p.call(SYS_CLOSE, &[file]), Ok(0));
+        assert_eq!(p.watch(fd, "/dir", 0), Ok(1));
+        // Another open file of the same file ends on its own.
+        let other = p.open("/dir/file", 0);
+        assert_eq!(p.call(SYS_CLOSE, &[other]), Ok(0));
+        let want = [IN_OPEN, IN_CLOSE_WRITE].map(|event| (1, event, "file".into()));
+        assert_eq!(p.events(fd), want);
+
+        let mut child = p.fork();
+        assert_eq!(p.call(SYS_MUNMAP, &[map, 2 * PAGE_SIZE]), Ok(0));
+        let paths = [p.path(0, "/dir/file"), p.path(1, "/dir/new")];
+        assert_eq!(p.call(SYS_RENAME, &paths), Ok(0));
+        let want = [
+            (1, IN_MOVED_FROM, "file".into()),
+            (1, IN_MOVED_TO, "new".into()),
+        ];
+        assert_eq!(p.events(fd), want);
+        p.switch(&mut child);
+        assert_eq!(p.call(SYS_MUNMAP, &[map, PAGE_SIZE]), Ok(0));
+        assert_eq!(p.events(fd), []);
+        p.store(map + PAGE_SIZE, b"last").unwrap();
+        // The end of the process removes its last mapping, but first comes what it wrote.
+        p.kernel.terminate_task_by_signal(p.task.tid, 9);
+        p.switch(&mut child);
+        assert_eq!(p.events(fd), [(1, IN_CLOSE_WRITE, "new".into())]);
+        assert_eq!(p.contents("/dir/new")[PAGE_SIZE as usize..][..4], *b"last");
+
+        // Neighboring mappings can belong to different open files.
+        let map = TEST_SCRATCH_VA + 0x10_0000;
+        for page in 0..2 {
+            let file = p.open("/dir/new", 0);
+            p.task.regs.r9 = page * PAGE_SIZE;
+            let args = [map + page * PAGE_SIZE, PAGE_SIZE, 3, 0x11, file];
+            assert_eq!(p.call(SYS_MMAP, &args), Ok(args[0]));
+            assert_eq!(p.call(SYS_CLOSE, &[file]), Ok(0));
+        }
+        assert_eq!(p.events(fd), [(1, IN_OPEN, "new".into())]);
+        for page in 0..2 {
+            let args = [map + page * PAGE_SIZE, PAGE_SIZE];
+            assert_eq!(p.call(SYS_MUNMAP, &args), Ok(0));
+            assert_eq!(p.events(fd), [(1, IN_CLOSE_WRITE, "new".into())]);
+        }
+
+        // A mapping that can't change the file does not count.
+        let path = p.path(0, "/dir/new");
+        let file = p.call(SYS_OPEN, &[path, 0, 0]).unwrap();
+        let map = p.call(SYS_MMAP, &[0, PAGE_SIZE, 1, 1, file]).unwrap();
+        assert_eq!(p.call(SYS_CLOSE, &[file]), Ok(0));
+        assert_eq!(p.call(SYS_MUNMAP, &[map, PAGE_SIZE]), Ok(0));
+        let want = [IN_OPEN, IN_CLOSE_NOWRITE].map(|event| (1, event, "new".into()));
+        assert_eq!(p.events(fd), want);
+    }
+
+    #[test]
     fn inotify_finds_the_names_of_directories() {
         let mut p = Stepped::boot(&[]);
         p.make_dir("/dir", "f");
@@ -13462,6 +13524,8 @@ mod tests {
         assert_eq!(p.watch(fd, "/dir", both), err(Errno::EINVAL));
         let args = [fd, p.path(0, "/dir"), 0];
         assert_eq!(p.call(SYS_INOTIFY_ADD_WATCH, &args), err(Errno::EINVAL));
+        let args = [99, p.path(0, "/dir"), 0];
+        assert_eq!(p.call(SYS_INOTIFY_ADD_WATCH, &args), err(Errno::EINVAL));
 
         let link = [p.path(0, "/dir"), p.path(1, "/link")];
         assert_eq!(p.call(SYS_SYMLINK, &link), Ok(0));
@@ -13482,6 +13546,9 @@ mod tests {
         assert_eq!(p.call(SYS_IOCTL, &[fd, FIONREAD, size]), Ok(0));
         assert_eq!(p.load(size, 4).unwrap(), 16u32.to_le_bytes());
         assert_eq!(p.call(SYS_READ, &[fd, size, 15]), err(Errno::EINVAL));
+        let iov = TEST_SCRATCH_VA + 1024;
+        p.store(iov, &[0; 16]).unwrap();
+        assert_eq!(p.call(SYS_READV, &[fd, iov, 1]), Ok(0));
         assert_eq!(p.call(SYS_READ, &[fd, size, 16]), Ok(16));
     }
 
