@@ -981,6 +981,79 @@ static int case_fs_links_and_xattr(void) {
     return rc;
 }
 
+/* Checks that `fd` still has the 8192 bytes of 'o' that case_fs_open_deleted_file wrote. */
+static int still_has_old_data(long fd, const char *when) {
+    struct linux_stat st;
+    char buf[4];
+    long r = sc2(SYS_FSTAT, fd, (long)&st);
+    if (r != 0) return fail_val(when, r);
+    if (st.st_nlink != 0 || st.st_size != 8192) return fail(when);
+    r = sc4(SYS_PREAD64, fd, (long)buf, sizeof(buf), 8188);
+    if (r != 4 || c_memcmp(buf, "oooo", 4) != 0) return fail_val(when, r);
+    return 0;
+}
+
+static int deleted_file_checks(long fd) {
+    char page[4096];
+    long r;
+    for (size_t i = 0; i < sizeof(page); i++) page[i] = 'o';
+    for (int i = 0; i < 2; i++) {
+        r = sc3(SYS_WRITE, fd, (long)page, sizeof(page));
+        if (r != (long)sizeof(page)) return fail_val("write", r);
+    }
+    long map = sc6(SYS_MMAP, 0, 8192, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map < 0) return fail_val("mmap", map);
+
+    r = sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_del", 0);
+    if (r != 0) return fail_val("unlinkat", r);
+    r = sc4(SYS_OPENAT, AT_FDCWD, (long)"/ltp_del", O_RDONLY, 0);
+    if (r != -ENOENT) return fail_val("open after unlinkat", r);
+    if (still_has_old_data(fd, "after unlinkat") != 0) return 1;
+
+    /* A new file gets the name. The child closes its descriptor by exiting. */
+    long new_fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/ltp_del", O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (new_fd < 0) return fail_val("create the same name", new_fd);
+    long pid = sc0(SYS_FORK);
+    if (pid < 0) return fail_val("fork", pid);
+    if (pid == 0) {
+        r = sc4(SYS_PWRITE64, fd, (long)"c", 1, 0);
+        sc1(SYS_EXIT_GROUP, r == 1 ? 0 : 1);
+        __builtin_unreachable();
+    }
+    int status = 0;
+    r = sc4(SYS_WAIT4, pid, (long)&status, 0, 0);
+    if (r != pid || status != 0) return fail_val("child", status);
+    if (still_has_old_data(fd, "after the child") != 0) return 1;
+
+    /* `rename` replaces the new file while it is open. */
+    long third = sc4(SYS_OPENAT, AT_FDCWD, (long)"/ltp_del2", O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (third < 0) return fail_val("create /ltp_del2", third);
+    sc1(SYS_CLOSE, third);
+    r = sc5(SYS_RENAMEAT2, AT_FDCWD, (long)"/ltp_del2", AT_FDCWD, (long)"/ltp_del", 0);
+    if (r != 0) return fail_val("renameat2", r);
+    r = sc3(SYS_WRITE, new_fd, (long)"new", 3);
+    if (r != 3) return fail_val("write to the replaced file", r);
+    sc1(SYS_CLOSE, new_fd);
+
+    /* Only the mapping is left. Its second page has not been touched before. */
+    sc1(SYS_CLOSE, fd);
+    if (((volatile char *)map)[8191] != 'o') return fail("mapping after close");
+    r = sc2(SYS_MUNMAP, map, 8192);
+    if (r != 0) return fail_val("munmap", r);
+    return 0;
+}
+
+static int case_fs_open_deleted_file(void) {
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/ltp_del", O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0) return fail_val("openat", fd);
+    int rc = deleted_file_checks(fd);
+    if (rc != 0) (void)sc1(SYS_CLOSE, fd);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_del2", 0);
+    long gone = sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_del", 0);
+    if (rc == 0 && gone != 0) return fail_val("last unlinkat", gone);
+    return rc;
+}
+
 static int case_fs_fsync_fdatasync(void) {
     const char *path = "/ltp_sync.txt";
     long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_CREAT | O_RDWR | O_TRUNC, 0644);
@@ -1833,6 +1906,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("fs_dir_rename_unlink_rmdir", case_fs_dir_rename_unlink_rmdir);
     run_case("fs_parent_dir_paths", case_fs_parent_dir_paths);
     run_case("fs_links_and_xattr", case_fs_links_and_xattr);
+    run_case("fs_open_deleted_file", case_fs_open_deleted_file);
     run_case("fs_fsync_fdatasync", case_fs_fsync_fdatasync);
     run_case("fs_truncate_unlink_large", case_fs_truncate_unlink_large);
     run_case("fs_negative_errnos", case_fs_negative_errnos);

@@ -781,6 +781,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         if !config.read_only {
             fs.recover_unlinked(frame.wall_clock_ns())
                 .map_err(AgentKernelError::SnapFs)?;
+            fs.keep_unlinked();
         }
 
         let fs_ctx = FsContext::from_fs(&fs);
@@ -3447,6 +3448,18 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let _ = self
             .file_cache
             .evict_unreferenced(self.frame.user_space_mut(), &mut self.frame_alloc);
+        self.free_unlinked_files();
+    }
+
+    /// Frees the files that have no name any more and that no process has open or mapped.
+    fn free_unlinked_files(&mut self) {
+        if !self.fs.has_unlinked() {
+            return;
+        }
+        let in_use = self.procs.files_in_use().collect();
+        // The call that led here has done its work, so there is no one to give an
+        // error to. After an I/O error, SnapFS fails every later call.
+        let _ = self.fs.reap_unlinked(self.frame.wall_clock_ns(), &in_use);
     }
 
     fn terminate_task_by_signal(&mut self, tid: TaskId, sig: u32) {
@@ -4035,6 +4048,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             (raw_outcome, None)
         };
 
+        if let StepOutcome::Syscall { nr, .. } = result.0 {
+            if may_drop_a_file(nr) {
+                self.free_unlinked_files();
+            }
+        }
+
         // Always service any EV_SNAP_DOORBELL latched during PendingEvent or in-syscall
         // preempt points (copy_*_user_chunked, file_syscalls, getrandom, console wait),
         // and flush non-doorbell SnapRevoke notices across all step_task outcomes.
@@ -4042,6 +4061,25 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         self.collect_and_flush_snap_revokes(0);
         Ok(result)
     }
+}
+
+/// Returns `true` for the system calls that can leave a file without a name, or
+/// close or unmap one. [`AgentKernel::handle_exit_outcome`] covers exiting tasks.
+const fn may_drop_a_file(nr: u64) -> bool {
+    matches!(
+        nr,
+        SYS_UNLINK
+            | SYS_UNLINKAT
+            | SYS_RENAME
+            | SYS_RENAMEAT
+            | SYS_RENAMEAT2
+            | SYS_CLOSE
+            | SYS_DUP2
+            | SYS_DUP3
+            | SYS_MMAP
+            | SYS_MUNMAP
+            | SYS_EXECVE
+    )
 }
 
 /// Wraps `&mut F` so every in-syscall preempt-point `take_pending_events()` call
@@ -11743,6 +11781,125 @@ mod tests {
             drop(AgentKernel::boot(frame, blk, config, rng).unwrap());
             assert_eq!(mount().pool().objset().unlinked_count(), 0);
         }
+    }
+
+    #[test]
+    fn unlinked_files_live_until_no_process_uses_them() {
+        let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"x", 0);
+        let data: Vec<u8> = (0..5 * BLOCK_SIZE).map(|i| (i % 251) as u8).collect();
+        let (disk, _) = build_root_snapfs_image(&[
+            ("/bin/init", &init_elf),
+            ("/data", &data),
+            ("/old", b"old"),
+            ("/new", b"new"),
+        ]);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(|_, regs| {
+                let [nr, a0, a1, a2, a3] = [regs.rax, regs.rdi, regs.rsi, regs.rdx, regs.r10];
+                syscall_exit(nr, a0, a1, a2, a3, regs.r8, regs)
+            })));
+        let config = test_config(TEST_LOG_BLOCKS, false);
+        let rng = DeterministicEntropySource::from_u64(7);
+        let mut kernel = AgentKernel::boot(frame, blk, config, rng).unwrap();
+        let mut task = kernel.procs.process(init_pid()).unwrap().task.clone();
+
+        let scratch = TEST_SCRATCH_VA;
+        let (path, path2, buf) = (scratch, scratch + 64, scratch + 128);
+        let mut run = |kernel: &mut AgentKernel<_, _, _>, nr: u64, args: &[u64]| -> u64 {
+            let mut a = [0u64; 5];
+            a[..args.len()].copy_from_slice(args);
+            task.regs.rax = nr;
+            [
+                task.regs.rdi,
+                task.regs.rsi,
+                task.regs.rdx,
+                task.regs.r10,
+                task.regs.r8,
+            ] = a;
+            kernel.step_task(&mut task).unwrap();
+            task.regs.rax
+        };
+        let map = [scratch, PAGE_SIZE, 3, MAP_PRIVATE_ANON_FIXED, 0];
+        assert_eq!(run(&mut kernel, SYS_MMAP, &map), scratch);
+        let put = |kernel: &mut AgentKernel<TestFrame, _, _>, va: u64, s: &[u8]| {
+            let us = kernel.frame.user_space_mut();
+            us.copy_to_user(1, va, s).unwrap();
+        };
+        let get = |kernel: &AgentKernel<TestFrame, _, _>, va: u64| {
+            let mut out = [0u8; 8];
+            let us = kernel.frame.user_space();
+            us.copy_from_user(1, va, &mut out).unwrap();
+            u64::from_le_bytes(out)
+        };
+        let enoent = Errno::ENOENT.to_linux_ret();
+        let rdwr = u64::from(O_RDWR);
+
+        // Two descriptors and a mapping keep `/data`.
+        put(&mut kernel, path, b"/data\0");
+        let fd = run(&mut kernel, SYS_OPEN, &[path, rdwr, 0]);
+        let fd2 = run(&mut kernel, SYS_DUP, &[fd]);
+        let va = run(&mut kernel, SYS_MMAP, &[0, 5 * PAGE_SIZE, 1, 2, fd]);
+        assert_eq!(va % PAGE_SIZE, 0);
+        let file = kernel.fs.lookup_path(b"/data").unwrap().handle;
+        assert_eq!(run(&mut kernel, SYS_UNLINK, &[path]), 0);
+        assert_eq!(run(&mut kernel, SYS_OPEN, &[path, rdwr, 0]), enoent);
+        assert_eq!(run(&mut kernel, SYS_FSTAT, &[fd, buf]), 0);
+        assert_eq!(get(&kernel, buf + 16), 0, "st_nlink");
+        assert_eq!(get(&kernel, buf + 48), data.len() as u64, "st_size");
+        put(&mut kernel, buf, b"changed!");
+        assert_eq!(run(&mut kernel, SYS_PWRITE64, &[fd, buf, 8, 0]), 8);
+        assert_eq!(run(&mut kernel, SYS_CLOSE, &[fd]), 0);
+        assert_eq!(run(&mut kernel, SYS_PREAD64, &[fd2, buf + 8, 8, 0]), 8);
+        assert_eq!(get(&kernel, buf + 8), u64::from_le_bytes(*b"changed!"));
+        assert_eq!(run(&mut kernel, SYS_CLOSE, &[fd2]), 0);
+        assert!(kernel.fs.has_unlinked());
+
+        // Nothing has touched page 4 yet, so this reads it from the file.
+        put(&mut kernel, path2, b"/copy\0");
+        let flags = u64::from(O_RDWR | O_CREAT);
+        let copy = run(&mut kernel, SYS_OPEN, &[path2, flags, 0o600]);
+        let from = va + 4 * PAGE_SIZE;
+        assert_eq!(run(&mut kernel, SYS_PWRITE64, &[copy, from, 8, 0]), 8);
+        assert_eq!(run(&mut kernel, SYS_PREAD64, &[copy, buf, 8, 0]), 8);
+        assert_eq!(get(&kernel, buf).to_le_bytes(), data[4 * BLOCK_SIZE..][..8]);
+        assert_eq!(run(&mut kernel, SYS_CLOSE, &[copy]), 0);
+        assert!(kernel.fs.has_unlinked());
+        assert_eq!(run(&mut kernel, SYS_MUNMAP, &[va, 5 * PAGE_SIZE]), 0);
+        assert!(!kernel.fs.has_unlinked());
+        assert_eq!(kernel.fs.getattr(file), Err(FsError::NotFound));
+
+        // A file that `rename` replaces, until `dup2` replaces its descriptor.
+        put(&mut kernel, path, b"/old\0");
+        put(&mut kernel, path2, b"/new\0");
+        let fd = run(&mut kernel, SYS_OPEN, &[path, rdwr, 0]);
+        assert_eq!(run(&mut kernel, SYS_RENAME, &[path2, path]), 0);
+        assert_eq!(run(&mut kernel, SYS_PREAD64, &[fd, buf, 3, 0]), 3);
+        assert_eq!(get(&kernel, buf).to_le_bytes()[..3], *b"old");
+        assert!(kernel.fs.has_unlinked());
+        assert_eq!(run(&mut kernel, SYS_DUP2, &[0, fd]), fd);
+        assert!(!kernel.fs.has_unlinked());
+
+        // `execve` closes the descriptor.
+        let cloexec = u64::from(O_RDWR | crate::fd_table::O_CLOEXEC);
+        assert!(run(&mut kernel, SYS_OPEN, &[path, cloexec, 0]) < 64);
+        assert_eq!(run(&mut kernel, SYS_UNLINK, &[path]), 0);
+        assert!(kernel.fs.has_unlinked());
+        put(&mut kernel, path, b"/bin/init\0");
+        assert_eq!(run(&mut kernel, SYS_EXECVE, &[path, 0, 0]), 0);
+        assert!(!kernel.fs.has_unlinked());
+
+        // The end of the process does so too.
+        assert_eq!(run(&mut kernel, SYS_MMAP, &map), scratch);
+        put(&mut kernel, path, b"/copy\0");
+        assert!(run(&mut kernel, SYS_OPEN, &[path, rdwr, 0]) < 64);
+        assert_eq!(run(&mut kernel, SYS_UNLINK, &[path]), 0);
+        assert!(kernel.fs.has_unlinked());
+        kernel.handle_task_exit(init_pid(), 0, true);
+        assert!(!kernel.fs.has_unlinked());
+        assert_eq!(kernel.fs.pool().objset().unlinked_count(), 0);
     }
 
     #[test]

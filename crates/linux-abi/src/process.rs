@@ -17,6 +17,7 @@ use core::mem::{offset_of, size_of};
 
 use frame_api::{VerifiedFrame, VmSpaceOps};
 use hv_abi::{MAX_USER_ASIDS, PAGE_SIZE, USER_VA_LIMIT};
+use snapfs_core::ObjHandle;
 
 use crate::console::{mask_exit_status, ConsoleRingWriter};
 use crate::errno::Errno;
@@ -1171,6 +1172,20 @@ impl ProcessTable {
             .get(id.0)
             .and_then(Option::as_ref)
             .map(|e| (&e.fds, e.refcount))
+    }
+
+    /// Returns the handle of every file that a descriptor or a memory mapping of
+    /// any process refers to. A handle can come more than once.
+    pub fn files_in_use(&self) -> impl Iterator<Item = ObjHandle> + '_ {
+        let open = self.fd_tables.iter().flatten();
+        let open = open.flat_map(|e| e.fds.unique_ofds());
+        let open = open.filter_map(|ofd| match ofd.kind {
+            OfdKind::File(handle) => Some(handle),
+            _ => None,
+        });
+        let mapped = self.addr_spaces.iter().flatten();
+        let mapped = mapped.flat_map(|e| e.vmas.iter());
+        open.chain(mapped.filter_map(|vma| Some(vma.file_backing.as_ref()?.handle)))
     }
 
     /// Returns `(&mut FDTable, refcount)` for `id`.

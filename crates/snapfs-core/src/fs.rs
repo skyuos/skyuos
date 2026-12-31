@@ -1068,6 +1068,8 @@ pub struct SnapFs<D: BlockIo> {
     pending_revokes: Vec<hv_abi::snap_ctrl::SnapRevoke>,
     /// Live objects with `nlink == 0`, which [`Self::reap_unlinked`] frees.
     unlinked: BTreeSet<ObjHandle>,
+    /// See [`Self::keep_unlinked`].
+    keep_unlinked: bool,
     dir_parents: DirParents,
     #[cfg(test)]
     inject_post_dir_fault: Option<(PostDirStep, FsError)>,
@@ -1137,6 +1139,7 @@ impl<D: BlockIo> SnapFs<D> {
             external_holds: false,
             pending_revokes: Vec::new(),
             unlinked: BTreeSet::new(),
+            keep_unlinked: false,
             dir_parents: DirParents::default(),
             #[cfg(test)]
             inject_post_dir_fault: None,
@@ -1204,6 +1207,7 @@ impl<D: BlockIo> SnapFs<D> {
             external_holds: false,
             pending_revokes: Vec::new(),
             unlinked: BTreeSet::new(),
+            keep_unlinked: false,
             dir_parents: DirParents::default(),
             #[cfg(test)]
             inject_post_dir_fault: None,
@@ -2411,18 +2415,42 @@ impl<D: BlockIo> SnapFs<D> {
         Ok(())
     }
 
-    /// Frees every object that no directory names any more.
+    /// Makes `unlink` and `rename` keep the files that lose their last name, for
+    /// a caller that has open files. They can still be used through their handles
+    /// until [`Self::reap_unlinked`] frees them. By default they are freed at once.
+    pub fn keep_unlinked(&mut self) {
+        self.keep_unlinked = true;
+    }
+
+    /// Returns `true` if there are objects for [`Self::reap_unlinked`] to free.
+    pub fn has_unlinked(&self) -> bool {
+        !self.unlinked.is_empty()
+    }
+
+    fn reap_unless_kept(&mut self, now_ns: u64) -> Result<(), FsError> {
+        if self.keep_unlinked {
+            return Ok(());
+        }
+        self.reap_unlinked(now_ns, &BTreeSet::new())
+    }
+
+    /// Frees every object that no directory names any more, except those `in_use`.
     ///
     /// Large objects are freed in steps of [`RECLAIM_STEP_BLOCKS`], and the open
     /// TXG is committed between steps as for any other mutation. After a crash the
     /// next mount finds what is left through the object set's `unlinked_count`.
     ///
     /// An object that cannot be freed for lack of space is tried again by the next
-    /// call, which every `unlink` and replacing `rename` makes. Any other error is
+    /// call, which every `unlink` and `rename` leads to. Any other error is
     /// returned, and the object is then left alone until the next mount, so that
     /// one damaged object does not fail every later `unlink`.
-    fn reap_unlinked(&mut self, now_ns: u64) -> Result<(), FsError> {
-        for handle in self.unlinked.clone() {
+    pub fn reap_unlinked(
+        &mut self,
+        now_ns: u64,
+        in_use: &BTreeSet<ObjHandle>,
+    ) -> Result<(), FsError> {
+        let unused: Vec<ObjHandle> = self.unlinked.difference(in_use).copied().collect();
+        for handle in unused {
             match self.reap_object(handle, now_ns) {
                 Err(err) if !err.is_no_space() => {
                     self.unlinked.remove(&handle);
@@ -2444,7 +2472,7 @@ impl<D: BlockIo> SnapFs<D> {
         if self.unlinked.is_empty() {
             return Ok(());
         }
-        while let Err(err) = self.reap_unlinked(now_ns) {
+        while let Err(err) = self.reap_unlinked(now_ns, &BTreeSet::new()) {
             if err.is_io_error() {
                 return Err(err);
             }
@@ -2871,7 +2899,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
             is_rmdir: false,
             now_ns,
         });
-        self.reap_unlinked(now_ns)
+        self.reap_unless_kept(now_ns)
     }
 
     fn rmdir(&mut self, parent: ObjHandle, name: &[u8], now_ns: u64) -> Result<(), FsError> {
@@ -2908,7 +2936,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
                 now_ns,
             });
         }
-        self.reap_unlinked(now_ns)
+        self.reap_unless_kept(now_ns)
     }
 
     fn readdir(
@@ -4253,6 +4281,56 @@ mod tests {
         assert_eq!(fs.getattr(files[1]), Err(FsError::NotFound));
         assert_eq!(fs.pool().objset().unlinked_count(), 0);
         assert_eq!(fs.pool().objset().object_count(), objects);
+    }
+
+    #[test]
+    fn kept_files_stay_usable_until_they_are_reaped_and_replay_the_same_way() {
+        let layout = PoolLayout::new(1600, 512).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x3C; 32], 64, 1_000, false).unwrap();
+        fs.keep_unlinked();
+        let a = fs.create_path(b"/a", file_meta(10)).unwrap();
+        let b = fs.create_path(b"/b", file_meta(10)).unwrap();
+        fs.write(a, 0, b"first", 11).unwrap();
+        fs.sync(12).unwrap();
+
+        // Everything but a new name still works on a file without one.
+        fs.unlink_path(b"/a", 13).unwrap();
+        fs.rename_path(b"/b", b"/b2", 13).unwrap();
+        assert!(fs.has_unlinked());
+        fs.write(a, 0, b"second", 14).unwrap();
+        fs.truncate(a, 3, 15).unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(fs.read(a, 0, &mut buf), Ok(3));
+        assert_eq!(&buf[..3], b"sec");
+        assert_eq!(fs.getattr(a).unwrap().nlink, 0);
+        assert_eq!(fs.link(a, fs.root(), b"again", 16), Err(FsError::NotFound));
+
+        // Only a file that is not in use is freed, and its slot is then free too.
+        let c = fs.create_path(b"/c", file_meta(17)).unwrap();
+        assert_ne!(c.id, a.id);
+        let in_use = BTreeSet::from([a, b]);
+        fs.reap_unlinked(18, &in_use).unwrap();
+        assert!(fs.has_unlinked());
+        fs.fsync(a, 18).unwrap();
+        fs.reap_unlinked(19, &BTreeSet::from([b])).unwrap();
+        assert!(!fs.has_unlinked());
+        assert_eq!(fs.getattr(a), Err(FsError::NotFound));
+        let d = fs.create_path(b"/d", file_meta(20)).unwrap();
+        assert_eq!(d.id, a.id);
+        fs.write(d, 0, b"new", 21).unwrap();
+        assert!(!fs.fsync(d, 22).unwrap().wrote_uberblock);
+
+        // The log has the writes to `a` after its `unlink`, but not when it was freed.
+        let (_pool, mut io) = fs.into_parts();
+        io.simulate_power_loss();
+        let mut fs = SnapFs::open(io, layout, None, 64, false).unwrap().unwrap();
+        for (path, file, size) in [(&b"/b2"[..], b, 0), (b"/c", c, 0), (b"/d", d, 3)] {
+            assert_eq!(fs.lookup_path(path).unwrap().handle, file);
+            assert_eq!(fs.getattr(file).unwrap().size, size);
+        }
+        assert_eq!(fs.lookup_path(b"/a"), Err(FsError::NotFound));
+        assert!(!fs.has_unlinked());
     }
 
     /// Makes a synced volume with an empty `/small` and with `/big`, `blocks` long.

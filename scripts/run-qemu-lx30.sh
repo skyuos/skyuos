@@ -14,6 +14,7 @@ EXPECTED_CASES=(
   fs_dir_rename_unlink_rmdir
   fs_parent_dir_paths
   fs_links_and_xattr
+  fs_open_deleted_file
   fs_fsync_fdatasync
   fs_truncate_unlink_large
   fs_negative_errnos
