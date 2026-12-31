@@ -103,6 +103,9 @@ const ENTRY_MEMORY: usize = mem::size_of::<QueuedEvent>();
 /// Every allocation takes a multiple of this from the kernel heap.
 const HEAP_ALIGNMENT: usize = 16;
 
+/// Most closed files that wait for the end of their last mapping, see [`InotifyTable::log_close`].
+pub(crate) const MAX_MAPPED_FILES: usize = 512;
+
 /// Something that happened to a file or directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEvent {
@@ -346,6 +349,15 @@ impl Inotify {
     }
 }
 
+/// A file that was open for writing and is closed, but that a process still has mapped.
+#[derive(Debug)]
+struct MappedFile {
+    /// The event for the end of the last mapping.
+    event: FileEvent,
+    /// Used by [`InotifyTable::log_unmapped`] while it looks for mappings.
+    is_mapped: bool,
+}
+
 /// What all objects of an [`InotifyTable`] use together.
 #[derive(Debug, Default)]
 struct Totals {
@@ -366,9 +378,8 @@ pub struct InotifyTable {
     log: Vec<FileEvent>,
     /// Watched files that have no name any more but are still in use.
     unlinked: BTreeSet<ObjHandle>,
-    /// Files that were open for writing and are closed, but still mapped, by their
-    /// [`OpenFileDesc::lock_id`].
-    still_mapped: BTreeMap<u64, OpenFileDesc>,
+    /// By the [`OpenFileDesc::lock_id`] that the mappings know. Up to [`MAX_MAPPED_FILES`].
+    still_mapped: BTreeMap<u64, MappedFile>,
 }
 
 impl Default for InotifyTable {
@@ -522,12 +533,20 @@ impl InotifyTable {
 
     /// Notes that the last descriptor of `ofd` was closed. To Linux, a mapping keeps the file
     /// open. For a file that is open for writing, the event waits for that, because the program
-    /// can still change the file through the mapping.
+    /// can still change the file through the mapping. Only if too many files wait already, the
+    /// event comes at once.
     pub fn log_close(&mut self, ofd: &OpenFileDesc) {
         if !ofd.flags().is_writable() {
             self.log_open_file(IN_CLOSE_NOWRITE, ofd);
-        } else if ofd.was_mapped() {
-            self.still_mapped.insert(ofd.lock_id, ofd.clone());
+            return;
+        }
+        if ofd.was_mapped() && self.still_mapped.len() < MAX_MAPPED_FILES {
+            if let Some(mut event) = FileEvent::of_open_file(IN_CLOSE_WRITE, ofd) {
+                event.by_open_file = true;
+                let is_mapped = true;
+                let file = MappedFile { event, is_mapped };
+                self.still_mapped.insert(ofd.lock_id, file);
+            }
         } else {
             self.log_open_file(IN_CLOSE_WRITE, ofd);
         }
@@ -535,25 +554,38 @@ impl InotifyTable {
 
     /// Notes the end of closed files that no process has mapped any more.
     pub fn log_unmapped(&mut self, procs: &ProcessTable) {
-        if self.still_mapped.is_empty() {
+        let mut unseen = self.still_mapped.len();
+        if unseen == 0 {
             return;
         }
-        let mapped: BTreeSet<u64> = procs.mapped_writers().collect();
-        for (id, ofd) in mem::take(&mut self.still_mapped) {
-            if mapped.contains(&id) {
-                self.still_mapped.insert(id, ofd);
-            } else {
-                self.log_open_file(IN_CLOSE_WRITE, &ofd);
+        for file in self.still_mapped.values_mut() {
+            file.is_mapped = false;
+        }
+        for id in procs.mapped_writers() {
+            if let Some(file) = self.still_mapped.get_mut(&id) {
+                if !mem::replace(&mut file.is_mapped, true) {
+                    unseen -= 1;
+                    if unseen == 0 {
+                        return;
+                    }
+                }
             }
         }
+        let is_reported = self.has_watches();
+        self.still_mapped.retain(|_, file| {
+            if is_reported && !file.is_mapped {
+                self.log.push(file.event.clone());
+            }
+            file.is_mapped
+        });
     }
 
     /// Makes closed files that are still mapped know a new name, like
     /// [`ProcessTable::follow_rename`].
-    pub fn follow_rename(&self, file: ObjHandle, from: &FilePlace, to: &FilePlace) {
-        for ofd in self.still_mapped.values() {
-            if ofd.kind == OfdKind::File(file) {
-                ofd.follow_rename(from, to);
+    pub fn follow_rename(&mut self, file: ObjHandle, from: &FilePlace, to: &FilePlace) {
+        for MappedFile { event, .. } in self.still_mapped.values_mut() {
+            if event.file == Some(file) && event.place.as_ref() == Some(from) {
+                event.place = Some(to.clone());
             }
         }
     }

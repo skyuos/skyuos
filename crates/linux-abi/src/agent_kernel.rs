@@ -12140,7 +12140,7 @@ mod tests {
     use crate::file_syscalls::{SEEK_SET, STATX_BASIC_STATS, STATX_SIZE_BYTES, STAT_SIZE_BYTES};
     use crate::inotify::{
         INOTIFY_EVENT_SIZE, IN_ALL_EVENTS, IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_DELETE_SELF,
-        IN_IGNORED, IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_NONBLOCK,
+        IN_IGNORED, IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_NONBLOCK, MAX_MAPPED_FILES,
     };
     use crate::misc_syscalls::{DeterministicEntropySource, UTSNAME_SIZE};
     use crate::process::{wexitstatus, wifexited};
@@ -13509,6 +13509,27 @@ mod tests {
             assert_eq!(p.events(fd), [(1, IN_CLOSE_WRITE, "new".into())]);
         }
 
+        // Only so many closed files can wait for that. After them, the event comes at once.
+        let most = MAX_MAPPED_FILES as u64;
+        for page in 0..=most {
+            let file = p.open("/dir/new", 0);
+            p.task.regs.r9 = (page % 2) * PAGE_SIZE;
+            let args = [map + page * PAGE_SIZE, PAGE_SIZE, 3, 0x11, file];
+            assert_eq!(p.call(SYS_MMAP, &args), Ok(args[0]));
+            assert_eq!(p.call(SYS_CLOSE, &[file]), Ok(0));
+            let mut want = vec![(1, IN_OPEN, "new".into())];
+            if page == most {
+                want.push((1, IN_CLOSE_WRITE, "new".into()));
+            }
+            assert_eq!(p.events(fd), want, "{page}");
+        }
+        assert_eq!(p.call(SYS_MUNMAP, &[map, PAGE_SIZE]), Ok(0));
+        assert_eq!(p.events(fd), [(1, IN_CLOSE_WRITE, "new".into())]);
+        let args = [map + PAGE_SIZE, most * PAGE_SIZE];
+        assert_eq!(p.call(SYS_MUNMAP, &args), Ok(0));
+        // The same event again and again is only reported once.
+        assert_eq!(p.events(fd), [(1, IN_CLOSE_WRITE, "new".into())]);
+
         // A mapping that can't change the file does not count.
         let path = p.path(0, "/dir/new");
         let file = p.call(SYS_OPEN, &[path, 0, 0]).unwrap();
@@ -13517,6 +13538,25 @@ mod tests {
         assert_eq!(p.call(SYS_MUNMAP, &[map, PAGE_SIZE]), Ok(0));
         let want = [IN_OPEN, IN_CLOSE_NOWRITE].map(|event| (1, event, "new".into()));
         assert_eq!(p.events(fd), want);
+
+        // The event has the name that the file was opened by. With `IN_EXCL_UNLINK`, there is none
+        // if that name is gone.
+        for (mask, want) in [(0, IN_CLOSE_WRITE), (IN_EXCL_UNLINK, IN_DELETE)] {
+            let [new, link, other] = [(3, "new"), (4, "link"), (5, "other")]
+                .map(|(slot, name)| p.path(slot, &std::format!("/dir/{name}")));
+            let _ = p.call(SYS_LINK, &[new, link]);
+            let file = p.open("/dir/new", 0);
+            let map = p.call(SYS_MMAP, &[0, PAGE_SIZE, 3, 1, file]).unwrap();
+            assert_eq!(p.call(SYS_CLOSE, &[file]), Ok(0));
+            assert_eq!(p.call(SYS_RENAME, &[link, other]), Ok(0));
+            assert_eq!(p.call(SYS_RENAME, &[other, link]), Ok(0));
+            if mask != 0 {
+                assert_eq!(p.watch(fd, "/dir", mask), Ok(1));
+                assert_eq!(p.call(SYS_UNLINK, &[new]), Ok(0));
+            }
+            assert_eq!(p.call(SYS_MUNMAP, &[map, PAGE_SIZE]), Ok(0));
+            assert_eq!(p.events(fd).pop(), Some((1, want, "new".into())));
+        }
     }
 
     #[test]
