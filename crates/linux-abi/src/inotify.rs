@@ -13,6 +13,7 @@ use snapfs_core::{DirEntry, DirEntryKind, FilePlace, ObjHandle};
 
 use crate::errno::Errno;
 use crate::fd_table::{FDTable, FdFlags, ObjectId, OfdKind, OpenFileDesc, OpenFlags};
+use crate::process::ProcessTable;
 use crate::scheduler::Scheduler;
 use crate::task::TaskId;
 use crate::wait_queue::{
@@ -94,8 +95,16 @@ pub const MAX_INOTIFY_INSTANCES: usize = 128;
 pub const MAX_INOTIFY_WATCHES: usize = 8192;
 /// Most unread events of one `inotify` object.
 pub const MAX_INOTIFY_EVENTS: usize = 8192;
-/// Most kernel heap that the unread events of all `inotify` objects together take.
+/// Most kernel heap that the unread events of all `inotify` objects together take, apart from a
+/// few entries for each object.
 const MAX_EVENT_MEMORY: usize = 512 * 1024;
+/// Size of an entry in the queue of unread events.
+const ENTRY_MEMORY: usize = mem::size_of::<QueuedEvent>();
+/// Every allocation takes a multiple of this from the kernel heap.
+const HEAP_ALIGNMENT: usize = 16;
+
+/// Most closed files that wait for the end of their last mapping, see [`InotifyTable::log_close`].
+pub(crate) const MAX_MAPPED_FILES: usize = 512;
 
 /// Something that happened to a file or directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,9 +201,15 @@ impl QueuedEvent {
         INOTIFY_EVENT_SIZE + self.name_field_len()
     }
 
-    /// Returns how much of the kernel heap the event takes.
-    fn memory(&self) -> usize {
-        mem::size_of::<Self>() + self.name.len()
+    /// Returns `true` if this event needs no entry of its own behind `last`.
+    fn repeats(&self, last: &Self) -> bool {
+        // Linux does not compare the cookies.
+        self.watch == last.watch && self.mask == last.mask && self.name == last.name
+    }
+
+    /// Returns how much of the kernel heap the name takes.
+    fn name_memory(&self) -> usize {
+        self.name.len().next_multiple_of(HEAP_ALIGNMENT)
     }
 
     fn write_to(&self, out: &mut Vec<u8>) {
@@ -241,20 +256,55 @@ impl Inotify {
 
     /// Adds an event, unless it repeats the last one.
     fn push(&mut self, event: QueuedEvent, totals: &mut Totals) {
-        if self.queue.back() == Some(&event) {
+        if self.queue.back().is_some_and(|last| event.repeats(last)) {
             return;
         }
-        let full = self.queue.len() >= MAX_INOTIFY_EVENTS
-            || totals.event_memory + event.memory() > MAX_EVENT_MEMORY;
-        let event = if full {
-            QueuedEvent::new(-1, IN_Q_OVERFLOW)
+        let len = self.queue.len();
+        let growth = if len < self.queue.capacity() {
+            0
         } else {
-            event
+            (len / 4).max(4).min(MAX_INOTIFY_EVENTS + 1 - len)
         };
-        if self.queue.back() != Some(&event) {
-            totals.event_memory += event.memory();
-            self.queue.push_back(event);
+        let memory = growth * ENTRY_MEMORY + event.name_memory();
+        if len < MAX_INOTIFY_EVENTS && totals.event_memory + memory <= MAX_EVENT_MEMORY {
+            self.add_entry(event, growth, totals);
+            return;
         }
+        let overflow = QueuedEvent::new(-1, IN_Q_OVERFLOW);
+        if self.queue.back() != Some(&overflow) {
+            self.add_entry(overflow, 1, totals);
+        }
+    }
+
+    /// Adds `event` to the queue, which grows by `growth` entries if it is full.
+    fn add_entry(&mut self, event: QueuedEvent, growth: usize, totals: &mut Totals) {
+        let old_memory = self.entry_memory();
+        self.queue.reserve_exact(growth);
+        totals.event_memory += self.entry_memory() - old_memory + event.name_memory();
+        self.queue.push_back(event);
+    }
+
+    /// Takes the first event from the queue, which shrinks if it has many unused entries.
+    fn take_first(&mut self, totals: &mut Totals) -> Option<QueuedEvent> {
+        let event = self.queue.pop_front()?;
+        let old_memory = self.entry_memory();
+        let len = self.queue.len();
+        if 2 * len < self.queue.capacity() {
+            self.queue.shrink_to(len + len / 4);
+        }
+        totals.event_memory -= old_memory - self.entry_memory() + event.name_memory();
+        Some(event)
+    }
+
+    /// Returns how much of the kernel heap the entries of the queue take, used or not.
+    fn entry_memory(&self) -> usize {
+        self.queue.capacity() * ENTRY_MEMORY
+    }
+
+    /// Returns how much of the kernel heap the unread events take.
+    fn event_memory(&self) -> usize {
+        let names = self.queue.iter().map(QueuedEvent::name_memory);
+        self.entry_memory() + names.sum::<usize>()
     }
 
     /// Removes a watch, whose last event is `IN_IGNORED`.
@@ -299,6 +349,15 @@ impl Inotify {
     }
 }
 
+/// A file that was open for writing and is closed, but that a process still has mapped.
+#[derive(Debug)]
+struct MappedFile {
+    /// The event for the end of the last mapping.
+    event: FileEvent,
+    /// Used by [`InotifyTable::log_unmapped`] while it looks for mappings.
+    is_mapped: bool,
+}
+
 /// What all objects of an [`InotifyTable`] use together.
 #[derive(Debug, Default)]
 struct Totals {
@@ -319,6 +378,8 @@ pub struct InotifyTable {
     log: Vec<FileEvent>,
     /// Watched files that have no name any more but are still in use.
     unlinked: BTreeSet<ObjHandle>,
+    /// By the [`OpenFileDesc::lock_id`] that the mappings know. Up to [`MAX_MAPPED_FILES`].
+    still_mapped: BTreeMap<u64, MappedFile>,
 }
 
 impl Default for InotifyTable {
@@ -331,6 +392,7 @@ impl Default for InotifyTable {
             last_cookie: 0,
             log: Vec::new(),
             unlinked: BTreeSet::new(),
+            still_mapped: BTreeMap::new(),
         }
     }
 }
@@ -359,9 +421,12 @@ impl InotifyTable {
 
     /// Checks the arguments of `inotify_add_watch(fd, path, mask)` that don't depend on the path.
     pub fn check_watch(&self, fds: &FDTable, fd: i32, mask: u32) -> Result<(), Errno> {
+        if mask & IN_ANY_KNOWN_BIT == 0 {
+            return Err(Errno::EINVAL);
+        }
         Self::object_of(fds, fd)?;
         let both = IN_MASK_ADD | IN_MASK_CREATE;
-        if mask & IN_ANY_KNOWN_BIT == 0 || mask & both == both {
+        if mask & both == both {
             return Err(Errno::EINVAL);
         }
         Ok(())
@@ -466,6 +531,65 @@ impl InotifyTable {
         }
     }
 
+    /// Notes that the last descriptor of `ofd` was closed. To Linux, a mapping keeps the file
+    /// open. For a file that is open for writing, the event waits for that, because the program
+    /// can still change the file through the mapping. Only if too many files wait already, the
+    /// event comes at once.
+    pub fn log_close(&mut self, ofd: &OpenFileDesc) {
+        if !ofd.flags().is_writable() {
+            self.log_open_file(IN_CLOSE_NOWRITE, ofd);
+            return;
+        }
+        if ofd.was_mapped() && self.still_mapped.len() < MAX_MAPPED_FILES {
+            if let Some(mut event) = FileEvent::of_open_file(IN_CLOSE_WRITE, ofd) {
+                event.by_open_file = true;
+                let is_mapped = true;
+                let file = MappedFile { event, is_mapped };
+                self.still_mapped.insert(ofd.lock_id, file);
+            }
+        } else {
+            self.log_open_file(IN_CLOSE_WRITE, ofd);
+        }
+    }
+
+    /// Notes the end of closed files that no process has mapped any more.
+    pub fn log_unmapped(&mut self, procs: &ProcessTable) {
+        let mut unseen = self.still_mapped.len();
+        if unseen == 0 {
+            return;
+        }
+        for file in self.still_mapped.values_mut() {
+            file.is_mapped = false;
+        }
+        for id in procs.mapped_writers() {
+            if let Some(file) = self.still_mapped.get_mut(&id) {
+                if !mem::replace(&mut file.is_mapped, true) {
+                    unseen -= 1;
+                    if unseen == 0 {
+                        return;
+                    }
+                }
+            }
+        }
+        let is_reported = self.has_watches();
+        self.still_mapped.retain(|_, file| {
+            if is_reported && !file.is_mapped {
+                self.log.push(file.event.clone());
+            }
+            file.is_mapped
+        });
+    }
+
+    /// Makes closed files that are still mapped know a new name, like
+    /// [`ProcessTable::follow_rename`].
+    pub fn follow_rename(&mut self, file: ObjHandle, from: &FilePlace, to: &FilePlace) {
+        for MappedFile { event, .. } in self.still_mapped.values_mut() {
+            if event.file == Some(file) && event.place.as_ref() == Some(from) {
+                event.place = Some(to.clone());
+            }
+        }
+    }
+
     /// Returns what was noted since the last time.
     pub fn take_log(&mut self) -> Vec<FileEvent> {
         mem::take(&mut self.log)
@@ -564,12 +688,8 @@ impl InotifyTable {
         let object = self.objects.get_mut(&id).ok_or(Errno::EBADF)?;
         let mut out = Vec::with_capacity(len);
         while out.len() < len {
-            let event = object.queue.pop_front().ok_or(Errno::EIO)?;
-            self.totals.event_memory -= event.memory();
+            let event = object.take_first(&mut self.totals).ok_or(Errno::EIO)?;
             event.write_to(&mut out);
-        }
-        if object.queue.is_empty() {
-            object.queue = VecDeque::new();
         }
         Ok(out)
     }
@@ -639,7 +759,7 @@ impl InotifyTable {
             return;
         }
         self.totals.watches -= object.watches.len();
-        self.totals.event_memory -= object.queue.iter().map(QueuedEvent::memory).sum::<usize>();
+        self.totals.event_memory -= object.event_memory();
         self.objects.remove(&id);
         if !self.has_watches() {
             self.log.clear();
@@ -800,7 +920,7 @@ mod tests {
         for i in 0..MAX_INOTIFY_EVENTS {
             t.send(in_dir(IN_CREATE, 5, &format!("{i:0255}")));
         }
-        assert!(t.table.totals.event_memory <= MAX_EVENT_MEMORY + fds.len() * 32);
+        assert!(t.table.totals.event_memory <= MAX_EVENT_MEMORY + fds.len() * ENTRY_MEMORY);
         // The unread events of one object go away with it, which makes room for the others.
         let ofd = t.fds.close(fds[2]).unwrap().unwrap();
         t.table.release_ofd(&ofd);
@@ -808,6 +928,45 @@ mod tests {
             assert_eq!(t.read(fd).last(), Some(&(-1, IN_Q_OVERFLOW)));
         }
         assert_eq!(t.table.totals.event_memory, 0);
+    }
+
+    #[test]
+    fn objects_that_are_almost_read_keep_little_memory() {
+        let mut t = Setup::new();
+        let mut queues = Vec::new();
+        for _ in 0..MAX_INOTIFY_INSTANCES {
+            let fd = t.init();
+            assert_eq!(t.watch(fd, 5, IN_ALL_EVENTS), Ok(1));
+            for i in 0..=MAX_INOTIFY_EVENTS {
+                t.send(in_dir([IN_CREATE, IN_DELETE][i % 2], 5, ""));
+            }
+            t.table
+                .remove_watch(&t.fds, fd, 1, &mut t.sched, &mut NoopReadinessHook)
+                .unwrap();
+            // All but the last event, which tells that some were lost.
+            let id = t.id(fd);
+            let len = t.table.unread_bytes(id).unwrap() - INOTIFY_EVENT_SIZE;
+            let events = t.table.read(id, len).unwrap();
+            assert_eq!(events.len(), MAX_INOTIFY_EVENTS * INOTIFY_EVENT_SIZE);
+            queues.push(id);
+        }
+        let memory = |id| t.table.objects[&id].event_memory();
+        let memory: usize = queues.into_iter().map(memory).sum();
+        assert_eq!(memory, t.table.totals.event_memory);
+        assert!(memory <= MAX_INOTIFY_INSTANCES * 8 * ENTRY_MEMORY);
+    }
+
+    #[test]
+    fn a_repeated_event_is_reported_once_even_if_it_has_another_cookie() {
+        let mut t = Setup::new();
+        let fd = t.init();
+        assert_eq!(t.watch(fd, 5, IN_MOVED_FROM), Ok(1));
+        for (name, cookie) in [("a", 1), ("a", 2), ("b", 3)] {
+            let mut event = in_dir(IN_MOVED_FROM, 5, name);
+            event.cookie = cookie;
+            t.send(event);
+        }
+        assert_eq!(t.read(fd), [(1, IN_MOVED_FROM); 2]);
     }
 
     #[test]
