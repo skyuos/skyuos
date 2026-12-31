@@ -52,7 +52,7 @@ const FAMILY_SIZE: usize = 2;
 const FIRST_ID: u64 = 1 << 20;
 /// Most sockets at a time.
 const MAX_SOCKETS: usize = 1024;
-/// Most files at a time in messages that nobody has received.
+/// Most files at a time in messages that nobody has received, and in calls that send them.
 const MAX_QUEUED_FILES: usize = 1024;
 /// Memory for the messages of all sockets. A message that starts below it can go over it.
 const QUEUE_CAPACITY: usize = 1024 * 1024;
@@ -404,6 +404,8 @@ struct Socket {
     /// Permissions, which `fchmod` can change before `bind` creates a file with them.
     mode: u32,
     queue: WaitQueue,
+    /// Tasks that wait until [`Self::can_send`]. That can be long before `poll` reports it.
+    send_queue: WaitQueue,
     /// Tasks that wait for room in the queue of this socket.
     room_queue: WaitQueue,
     /// What to tell `queue` at the end of the call.
@@ -420,6 +422,11 @@ impl Socket {
             _ => self.messages.len(),
         };
         len > self.backlog
+    }
+
+    /// Returns `true` if its send buffer has room.
+    fn can_send(&self) -> bool {
+        self.sent_cost < self.send_buffer
     }
 
     fn is_peer(&self, id: ObjectId) -> bool {
@@ -579,6 +586,7 @@ impl UnixTable {
             peer_cred: None,
             mode: 0o777,
             queue: WaitQueue::new(self.queue_ids.next_id()?),
+            send_queue: WaitQueue::new(self.queue_ids.next_id()?),
             room_queue: WaitQueue::new(self.queue_ids.next_id()?),
             news: PollEvents::EMPTY,
             has_new_room: false,
@@ -653,7 +661,9 @@ impl UnixTable {
             if let Some(other) = self.sockets.get_mut(&peer.id) {
                 other.shut_read = true;
                 other.shut_write = true;
-                if is_refused || !socket.messages.is_empty() {
+                // Like Linux, it doesn't miss an empty message, but only at the front.
+                let mut lost = socket.messages.iter().enumerate();
+                if is_refused || lost.any(|(at, message)| at > 0 || message.data.len > 0) {
                     other.error = Some(Errno::ECONNRESET);
                 }
                 self.tell(peer.id, PollEvents::ALL_VALID);
@@ -668,7 +678,8 @@ impl UnixTable {
         for message in socket.messages {
             self.drop_message(message);
         }
-        self.closed_queues.extend([socket.queue, socket.room_queue]);
+        let queues = [socket.queue, socket.send_queue, socket.room_queue];
+        self.closed_queues.extend(queues);
     }
 
     /// Notes that `events` happened to a socket. [`PollEvents::ALL_VALID`] wakes everyone who waits
@@ -788,6 +799,15 @@ impl UnixTable {
         messages.flat_map(|message| &message.files).chain(held)
     }
 
+    /// Checks if a call can send `count` files.
+    pub fn check_file_room(&self, count: usize) -> Result<(), Errno> {
+        let held: usize = self.held_files.iter().map(|files| files.len()).sum();
+        if self.queued_files + held + count > MAX_QUEUED_FILES {
+            return Err(Errno::ETOOMANYREFS);
+        }
+        Ok(())
+    }
+
     /// Keeps `files`, which the caller has counted, for a call that sends them.
     pub fn hold_files(&mut self, files: Vec<OpenFileDesc>) -> HeldFiles {
         let held = Rc::new(files);
@@ -795,9 +815,13 @@ impl UnixTable {
         held
     }
 
-    /// Forgets `files`, because a message has them now.
-    pub fn hand_over_files(&mut self, files: &HeldFiles) {
+    /// Forgets `files`, because a message has them now. `has_waited` is set if the program may have
+    /// closed its own descriptors of them since the call.
+    pub fn hand_over_files(&mut self, files: &HeldFiles, has_waited: bool) {
         self.held_files.retain(|held| !Rc::ptr_eq(held, files));
+        if has_waited {
+            self.drop_unreachable_messages();
+        }
     }
 
     // --- Names ---
@@ -1128,7 +1152,7 @@ impl UnixTable {
         if socket.shut_write {
             return Err(Errno::EPIPE);
         }
-        let is_full = is_full || socket.sent_cost >= socket.send_buffer;
+        let is_full = is_full || !socket.can_send();
         Ok(is_full.then_some(UnixWait::Output))
     }
 
@@ -1147,22 +1171,25 @@ impl UnixTable {
             let socket = self.socket(id)?;
             let is_stream = socket.kind == UnixKind::Stream;
             let mut len = send.len - send.done;
-            let to = if is_stream {
+            if is_stream {
                 if len == 0 {
                     return Ok(None);
                 }
                 len = len
                     .min(socket.send_buffer / 2 - 64)
                     .min(STREAM_MESSAGE_SIZE);
-                socket.peer.as_ref().ok_or(Errno::ENOTCONN)?.id
+            }
+            let done = send.done;
+            // Memory that can't be read is an error even if nobody can get the message.
+            let data = Payload::new(len, &mut |at, piece| read(done + at, piece))?;
+            let to = if is_stream {
+                self.socket(id)?.peer.as_ref().ok_or(Errno::ENOTCONN)?.id
             } else {
                 match self.find_receiver(id, send.target)? {
                     Ok(to) => to,
                     Err(wait) => return Ok(Some(wait)),
                 }
             };
-            let done = send.done;
-            let data = Payload::new(len, &mut |at, piece| read(done + at, piece))?;
             self.queue_message(id, to, data, send)?;
             send.done += len;
             if !is_stream {
@@ -1207,9 +1234,6 @@ impl UnixTable {
         data: Payload,
         send: &mut UnixSend<'_>,
     ) -> Result<(), Errno> {
-        if self.queued_files + send.files.len() > MAX_QUEUED_FILES {
-            return Err(Errno::ETOOMANYREFS);
-        }
         let asks_for_cred = self.socket(id)?.passes_cred || self.socket(to)?.passes_cred;
         let cred = send.cred.or(asks_for_cred.then_some(send.caller));
         let cost = MESSAGE_COST + data.len.max(192);
@@ -1345,7 +1369,14 @@ impl UnixTable {
             return Ok(!(socket.shut_read && is_end));
         };
         let len = message.data.len.min(how.size);
-        message.data.copy(0, len, write)?;
+        if let Err(err) = message.data.copy(0, len, write) {
+            if !how.peek {
+                // The message is lost.
+                self.remove_first(id);
+                self.tell_room(id, was_full);
+            }
+            return Err(err);
+        }
         got.done = len;
         got.is_truncated = len < message.data.len;
         got.full_len = how.full_len.then_some(message.data.len);
@@ -1524,7 +1555,7 @@ impl UnixTable {
     pub fn add_waiter(&mut self, id: ObjectId, wait: UnixWait, tid: TaskId) -> Result<(), Errno> {
         let (queue, events) = match wait {
             UnixWait::Input => (self.wait_queue_mut(id)?, PollEvents::READABLE),
-            UnixWait::Output => (self.wait_queue_mut(id)?, PollEvents::WRITABLE),
+            UnixWait::Output => (&mut self.socket_mut(id)?.send_queue, PollEvents::EMPTY),
             UnixWait::Queue(other) => (&mut self.socket_mut(other)?.room_queue, PollEvents::EMPTY),
         };
         queue.add_waiter(tid, events);
@@ -1533,7 +1564,13 @@ impl UnixTable {
 
     fn queues_mut(&mut self) -> impl Iterator<Item = &mut WaitQueue> {
         let sockets = self.sockets.values_mut();
-        sockets.flat_map(|socket| [&mut socket.queue, &mut socket.room_queue])
+        sockets.flat_map(|socket| {
+            [
+                &mut socket.queue,
+                &mut socket.send_queue,
+                &mut socket.room_queue,
+            ]
+        })
     }
 
     /// Makes the task `tid` stop waiting for any socket.
@@ -1567,6 +1604,7 @@ impl UnixTable {
         for mut queue in core::mem::take(&mut self.closed_queues) {
             queue.notify(sched, PollEvents::ALL_VALID);
         }
+        let is_full = self.queued_cost >= QUEUE_CAPACITY;
         for id in core::mem::take(&mut self.changed) {
             let ready = self.readiness(id).unwrap_or(PollEvents::EMPTY);
             let Ok(socket) = self.socket_mut(id) else {
@@ -1578,6 +1616,9 @@ impl UnixTable {
             let news = core::mem::take(&mut socket.news);
             if news == PollEvents::ALL_VALID {
                 socket.queue.notify(sched, news);
+                socket.send_queue.notify(sched, news);
+            } else if news.contains(PollEvents::WRITABLE) && !is_full && socket.can_send() {
+                socket.send_queue.notify(sched, news);
             }
             if news.intersects(ready) {
                 socket.queue.notify_with_hook(sched, news & ready, hook);
@@ -1628,4 +1669,41 @@ fn parse_timeval(raw: &[u8]) -> Result<Option<u64>, Errno> {
             .saturating_add(usec as u64 * 1000)
     });
     Ok(Some(ns.unwrap_or(0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fd_table::OpenFlags;
+
+    #[test]
+    fn a_socket_that_only_its_own_message_has_is_closed() {
+        let mut table = UnixTable::new();
+        let caller = UnixCred::UNKNOWN;
+        let [a, b] = table.create_pair(UnixKind::Stream, caller).unwrap();
+        // A call waits to send `b` to itself, and the program closes `b`.
+        table.retain(b).unwrap();
+        let file = OpenFileDesc::new(OfdKind::Unix(b), OpenFlags::RDWR);
+        let held = table.hold_files(vec![file]);
+        table.release(b);
+        assert!(table.take_dropped_files().is_empty());
+        let mut send = UnixSend {
+            len: 1,
+            has_address: false,
+            target: None,
+            caller,
+            cred: None,
+            files: &mut held.to_vec(),
+            done: 0,
+            has_waited: true,
+        };
+        let sent = table.send(a, &mut send, &mut |_, _| Ok(()));
+        assert_eq!(sent, Ok(None));
+        table.hand_over_files(&held, true);
+        let dropped = table.take_dropped_files();
+        assert_eq!(dropped.len(), 1);
+        table.release(b);
+        assert_eq!(table.option(a, SO_ERROR), Ok(0i32.to_le_bytes().to_vec()));
+        assert!(table.readiness(a).unwrap().contains(PollEvents::HUP));
+    }
 }

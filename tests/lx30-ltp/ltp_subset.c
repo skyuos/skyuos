@@ -52,6 +52,7 @@ typedef i64 ssize_t;
 #define SYS_SETITIMER      38
 #define SYS_GETPID         39
 #define SYS_SOCKET         41
+#define SYS_SOCKETPAIR     53
 #define SYS_CONNECT        42
 #define SYS_SENDTO         44
 #define SYS_RECVFROM       45
@@ -154,6 +155,7 @@ typedef i64 ssize_t;
 #define EINVAL  22
 #define EOPNOTSUPP 95
 #define EADDRINUSE 98
+#define ETOOMANYREFS 109
 #define ECONNREFUSED 111
 
 /* ---- Open / fcntl / seek flags ---- */
@@ -2041,6 +2043,7 @@ static int case_ipc_pty(void) {
 #define SOCK_STREAM 1
 #define SOCK_DGRAM  2
 #define SOL_SOCKET  1
+#define MSG_DONTWAIT 0x40
 #define SO_PEERCRED 17
 #define SCM_RIGHTS  1
 
@@ -2153,6 +2156,53 @@ static int unix_datagrams(void) {
     return 0;
 }
 
+/* Many processes wait to send files. The kernel has little memory, and must not run out of it. */
+static int unix_waiting_senders(void) {
+    enum { SENDERS = 60, FILES = 253, PARTS = 1024, WAITING = 4 };
+    static char page[4096];
+    static struct iovec iov[PARTS];
+    static struct {
+        size_t len;
+        i32 level, type, fds[FILES + 1];
+    } files = {.len = 16 + 4 * FILES, .level = SOL_SOCKET, .type = SCM_RIGHTS};
+    i32 pair[2];
+    long pids[SENDERS];
+    long r = sc4(SYS_SOCKETPAIR, AF_UNIX, SOCK_STREAM | O_CLOEXEC, 0, (long)pair);
+    if (r != 0) return fail_val("socketpair", r);
+    do {
+        r = sc6(SYS_SENDTO, pair[0], (long)page, sizeof(page), MSG_DONTWAIT, 0, 0);
+    } while (r > 0);
+    if (r != -EAGAIN) return fail_val("sendto a full socket", r);
+    for (int i = 0; i < FILES; i++) files.fds[i] = pair[1];
+    for (int i = 0; i < PARTS; i++) iov[i] = (struct iovec){&page[i], 1};
+    struct msghdr msg = {
+        .iov = iov, .iovlen = PARTS, .control = &files, .controllen = sizeof(files)
+    };
+    for (int i = 0; i < SENDERS; i++) {
+        pids[i] = sc0(SYS_FORK);
+        if (pids[i] < 0) return fail_val("fork of a sender", pids[i]);
+        if (pids[i] == 0) {
+            r = sc3(SYS_SENDMSG, pair[0], (long)&msg, 0);
+            sc1(SYS_EXIT_GROUP, r == -ETOOMANYREFS ? 7 : 1);
+        }
+    }
+    int status;
+    for (int left = SENDERS; left > 0; left--) {
+        /* The last ones wait until a signal ends them. */
+        for (int i = 0; left == WAITING && i < SENDERS; i++) {
+            if (pids[i] != 0) sc2(SYS_KILL, pids[i], SIGKILL);
+        }
+        long pid = sc4(SYS_WAIT4, -1, (long)&status, 0, 0);
+        for (int i = 0; i < SENDERS; i++) {
+            if (pids[i] == pid) pids[i] = 0;
+        }
+        if (status != (left > WAITING ? 7 << 8 : SIGKILL)) return fail_val("sender", status);
+    }
+    sc1(SYS_CLOSE, pair[0]);
+    sc1(SYS_CLOSE, pair[1]);
+    return 0;
+}
+
 static int unix_socket_checks(void) {
     long server = unix_socket(SOCK_STREAM, "server.sock");
     if (server < 0) return fail_val("bind", server);
@@ -2174,7 +2224,8 @@ static int unix_socket_checks(void) {
     r = unix_connect(sock, "server.sock");
     if (r != -ECONNREFUSED) return fail_val("connect to a closed server", r);
     sc1(SYS_CLOSE, sock);
-    return unix_datagrams();
+    if (unix_datagrams() != 0) return -1;
+    return unix_waiting_senders();
 }
 
 static int case_ipc_unix_socket(void) {

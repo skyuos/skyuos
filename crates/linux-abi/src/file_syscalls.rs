@@ -2247,6 +2247,10 @@ pub fn sys_truncate<F: VerifiedFrame, S: FsOps>(
     if entry.kind == DirEntryKind::Directory {
         return Err(Errno::EISDIR);
     }
+    let attr = fs.getattr(entry.handle).map_err(Errno::from)?;
+    if is_socket_file(attr.obj_type, attr.mode) {
+        return Err(Errno::EINVAL);
+    }
     fs.truncate(entry.handle, length as u64, frame.wall_clock_ns())
         .map_err(Errno::from)?;
     Ok(0)

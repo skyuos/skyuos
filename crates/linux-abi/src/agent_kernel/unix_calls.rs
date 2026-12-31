@@ -399,11 +399,12 @@ impl<B: BlockIo> UnixKernel<'_, B> {
             has_waited: io.has_waited,
         };
         let sent = self.send_message(frame, task, id, io, &mut send);
+        let has_waited = send.has_waited;
         io.done = send.done;
         io.has_waited = true;
         if files.is_empty() {
             if let Some(held) = io.files.take() {
-                self.table().hand_over_files(&held);
+                self.table().hand_over_files(&held, has_waited);
             }
         }
         match sent {
@@ -501,6 +502,7 @@ impl<B: BlockIo> UnixKernel<'_, B> {
 
     /// Keeps `files` open for a call that sends them.
     fn hold_files(&mut self, files: Vec<OpenFileDesc>) -> Result<Option<HeldFiles>, Errno> {
+        self.table().check_file_room(files.len())?;
         for (count, file) in files.iter().enumerate() {
             if let Err(err) = self.hook.retain_ofd(file) {
                 self.release_files(&files[..count]);

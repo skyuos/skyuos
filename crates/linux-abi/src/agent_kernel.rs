@@ -22369,6 +22369,30 @@ mod tests {
             self.store(pid, &raw)
         }
 
+        /// Sends pages to a socket until there is no more room. Returns the number of bytes.
+        fn fill(&mut self, pid: u32, fd: u64) -> u64 {
+            let mut sent = 0;
+            let no_wait = u64::from(crate::socket_syscalls::MSG_DONTWAIT);
+            let args = [fd, TEST_SCRATCH_VA, PAGE_SIZE, no_wait];
+            loop {
+                match self.call(pid, SYS_SENDTO, args) {
+                    Ok(len) => sent += len,
+                    Err(errno) => {
+                        assert_eq!(errno, Errno::EAGAIN as i64);
+                        return sent;
+                    }
+                }
+            }
+        }
+
+        /// Receives `left` bytes.
+        fn drain(&mut self, pid: u32, fd: u64, mut left: u64) {
+            while left > 0 {
+                let args = [fd, TEST_SCRATCH_VA, left.min(PAGE_SIZE), 0];
+                left -= self.call(pid, SYS_RECVFROM, args).unwrap();
+            }
+        }
+
         /// Starts to send `data` with open files.
         fn start_send_files(&mut self, pid: u32, fd: u64, data: &[u8], files: &[u64]) {
             let mut control = (16 + 4 * files.len() as u64).to_le_bytes().to_vec();
@@ -23455,24 +23479,9 @@ mod tests {
             let args = [sender.into(), sig.into(), 0, 0];
             assert_eq!(c.call(other, SYS_KILL, args), Ok(0));
         };
-        // Sends until there is no more room.
-        let fill = |c: &mut Crowd| {
-            let mut sent = 0;
-            let no_wait = u64::from(crate::socket_syscalls::MSG_DONTWAIT);
-            let args = [a, TEST_SCRATCH_VA, PAGE_SIZE, no_wait];
-            loop {
-                match c.call(1, SYS_SENDTO, args) {
-                    Ok(len) => sent += len,
-                    Err(errno) => {
-                        assert_eq!(errno, Errno::EAGAIN as i64);
-                        return sent;
-                    }
-                }
-            }
-        };
 
         // Another file gets the number of the one that the message has, and that has no name.
-        let mut left = fill(&mut c);
+        let filled = c.fill(1, a);
         let file = c.open(1, "/f", O_CREAT).unwrap();
         assert_eq!(c.write(1, file, b"content"), Ok(7));
         c.start_send_files(sender, a, b"!", &[file]);
@@ -23487,10 +23496,7 @@ mod tests {
             kill(&mut c, sig);
             assert_eq!(c.finish(sender), None);
         }
-        while left > 0 {
-            let args = [b, TEST_SCRATCH_VA, left.min(PAGE_SIZE), 0];
-            left -= c.call(1, SYS_RECVFROM, args).unwrap();
-        }
+        c.drain(1, b, filled);
         assert_eq!(c.finish(sender), Some(Ok(1)));
         let files = c.receive_files(1, b);
         assert_eq!(files.len(), 1);
@@ -23500,7 +23506,7 @@ mod tests {
         assert!(!c.kernel.fs.has_unlinked());
 
         // A signal ends the call, and with it the last use of the pipe.
-        fill(&mut c);
+        c.fill(1, a);
         c.handle(sender, &[SIGUSR1]);
         for sig in [SIGUSR1, crate::SIGKILL] {
             let [reader, writer] = c.pipe(1);
@@ -23516,6 +23522,158 @@ mod tests {
             }
             c.close(1, reader);
         }
+    }
+
+    #[test]
+    fn messages_of_waiting_calls_have_a_limited_number_of_files() {
+        let mut c = Crowd::boot();
+        let [a, b] = c.socket_pair(1, SOCK_STREAM);
+        let file = c.open(1, "/f", O_CREAT).unwrap();
+        let filled = c.fill(1, a);
+        let files = std::vec![file; crate::unix_socket::MAX_MESSAGE_FILES];
+        let senders = [(); 4].map(|()| c.fork(1));
+        for sender in senders {
+            c.start_send_files(sender, a, b"!", &files);
+            assert_eq!(c.finish(sender), None);
+        }
+        // They have 1,012 files, so there is room for 12.
+        let too_many = Err(Errno::ETOOMANYREFS as i64);
+        let [here, _there] = c.socket_pair(1, SOCK_DGRAM);
+        assert_eq!(c.send_files(1, here, b"!", &files[..13]), too_many);
+        assert_eq!(c.send_files(1, here, b"!", &files[..12]), Ok(1));
+        assert_eq!(c.send_files(1, here, b"!", &files[..1]), too_many);
+        assert_eq!(c.write(1, here, b"no files"), Ok(8));
+
+        // The files still count when a message has them, until that is received.
+        c.drain(1, b, filled);
+        for sender in senders {
+            assert_eq!(c.finish(sender), Some(Ok(1)));
+        }
+        assert_eq!(c.send_files(1, here, b"!", &files[..1]), too_many);
+        c.start_receive(1, b, 0);
+        assert_eq!(c.finish_receive(1).unwrap().unwrap().0, b"!");
+        assert_eq!(c.send_files(1, here, b"!", &files), Ok(1));
+        assert_eq!(c.send_files(1, here, b"!", &files[..1]), too_many);
+    }
+
+    #[test]
+    fn senders_go_on_as_soon_as_there_is_room() {
+        // Other sockets have used up the memory for messages, and this one a part of its buffer.
+        let mut c = Crowd::boot();
+        let [a, _b] = c.socket_pair(1, SOCK_STREAM);
+        let page = [a, TEST_SCRATCH_VA, PAGE_SIZE, 0];
+        for _ in 0..15 {
+            assert_eq!(c.call(1, SYS_WRITE, page), Ok(PAGE_SIZE));
+        }
+        let others = [(); 5].map(|()| c.socket_pair(1, SOCK_STREAM));
+        let filled = others.map(|[other, _]| c.fill(1, other));
+        assert!(filled[4] < filled[0]);
+        let sender = c.fork(1);
+        c.start(sender, SYS_WRITE, [a, TEST_SCRATCH_VA, 1, 0]);
+        assert_eq!(c.finish(sender), None);
+        c.drain(1, others[0][1], PAGE_SIZE);
+        assert_eq!(c.finish(sender), Some(Ok(1)));
+
+        // The peer of a socket is full, but its messages go to another one.
+        let mut c = Crowd::boot();
+        let new = [1, SOCK_DGRAM as u64, 0, 0];
+        let [a, full, to, other] = [(); 4].map(|()| c.call(1, SYS_SOCKET, new).unwrap());
+        assert_eq!(c.call_with_name(1, SYS_BIND, full, b"\0full"), Ok(0));
+        assert_eq!(c.call_with_name(1, SYS_BIND, to, b"\0to"), Ok(0));
+        for fd in [a, other] {
+            assert_eq!(c.call_with_name(1, SYS_CONNECT, fd, b"\0full"), Ok(0));
+        }
+        for _ in 0..11 {
+            assert_eq!(c.write(1, other, b"x"), Ok(1));
+        }
+        c.set_option(1, a, 7, &0u32.to_le_bytes());
+        let send_to = |c: &mut Crowd, pid| {
+            let at = |offset: u64| TEST_SCRATCH_VA + offset;
+            let words = [at(72), 5, at(56), 1, 0, 0, 0, at(0), 2000];
+            let mut message = words.map(u64::to_le_bytes).concat();
+            message.extend(b"\x01\0\0to");
+            c.store(pid, &message);
+            c.start(pid, SYS_SENDMSG, [a, TEST_SCRATCH_VA, 0, 0]);
+            c.finish(pid)
+        };
+        let sender = c.fork(1);
+        for _ in 0..2 {
+            assert_eq!(send_to(&mut c, sender), Some(Ok(2000)));
+        }
+        assert_eq!(send_to(&mut c, sender), None);
+        c.drain(1, to, 2000);
+        assert_eq!(c.finish(sender), Some(Ok(2000)));
+    }
+
+    #[test]
+    fn senders_hear_of_the_end_of_a_socket() {
+        let mut c = Crowd::boot();
+        let flags = crate::process::CLONE_FILES | u64::from(crate::process::SIGCHLD);
+        let sender = c.call(1, SYS_CLONE, [flags, 0, 0, 0]).unwrap() as u32;
+        c.map_scratch(sender);
+        c.handle(sender, &[13]);
+        let start = |c: &mut Crowd| {
+            let [a, b] = c.socket_pair(1, SOCK_STREAM);
+            c.fill(1, a);
+            c.start(sender, SYS_WRITE, [a, TEST_SCRATCH_VA, 1, 0]);
+            assert_eq!(c.finish(sender), None);
+            [a, b]
+        };
+        let [_, b] = start(&mut c);
+        c.close(1, b);
+        assert_eq!(c.finish(sender), Some(Err(Errno::ECONNRESET as i64)));
+        let [a, _] = start(&mut c);
+        assert_eq!(c.call(1, SYS_SHUTDOWN, [a, 1, 0, 0]), Ok(0));
+        assert_eq!(c.finish(sender), Some(Err(Errno::EPIPE as i64)));
+        let [a, _] = start(&mut c);
+        c.close(1, a);
+        assert_eq!(c.finish(sender), Some(Err(Errno::EBADF as i64)));
+    }
+
+    #[test]
+    fn unix_messages_with_bad_memory_or_no_data() {
+        let mut c = Crowd::boot();
+        let fault = Err(Errno::EFAULT as i64);
+        for kind in [SOCK_DGRAM, SOCK_SEQPACKET] {
+            // A message that can't be stored is lost, but not with `MSG_PEEK`.
+            let [a, b] = c.socket_pair(1, kind);
+            for data in [b"one", b"two"] {
+                assert_eq!(c.write(1, a, data), Ok(3));
+            }
+            assert_eq!(c.call(1, SYS_RECVFROM, [b, 8, 3, 2]), fault);
+            assert_eq!(c.call(1, SYS_RECVFROM, [b, 8, 3, 0]), fault);
+            assert_eq!(c.read(1, b), Some(Ok(b"two".to_vec())));
+        }
+        let socket = c.call(1, SYS_SOCKET, [1, SOCK_DGRAM as u64, 0, 0]).unwrap();
+        assert_eq!(c.call(1, SYS_WRITE, [socket, 8, 1, 0]), fault);
+        let unconnected = Err(Errno::ENOTCONN as i64);
+        assert_eq!(c.write(1, socket, b"x"), unconnected);
+
+        // The peer hears of lost data, but not of an empty message at the front.
+        let cases: [(&[&[u8]], bool); 4] = [
+            (&[b""], false),
+            (&[b"", b""], true),
+            (&[b"", b"x"], true),
+            (&[b"x"], true),
+        ];
+        for (messages, is_reset) in cases {
+            let [a, b] = c.socket_pair(1, SOCK_SEQPACKET);
+            for message in messages {
+                assert_eq!(c.write(1, a, message), Ok(message.len() as u64));
+            }
+            c.close(1, b);
+            let error = if is_reset {
+                Errno::ECONNRESET as i32
+            } else {
+                0
+            };
+            assert_eq!(c.option(1, a, 4, 4), error.to_le_bytes());
+        }
+
+        assert_eq!(c.call_with_name(1, SYS_BIND, socket, b"/s\0"), Ok(0));
+        let path = c.store(1, b"/s\0");
+        let invalid = Err(Errno::EINVAL as i64);
+        assert_eq!(c.call(1, SYS_TRUNCATE, [path, 0, 0, 0]), invalid);
     }
 
     #[test]
