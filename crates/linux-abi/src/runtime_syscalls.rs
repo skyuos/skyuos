@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use frame_api::{VerifiedFrame, VmSpaceOps};
 use hv_abi::USER_VA_LIMIT;
-use snapfs_core::{DirEntryKind, FsOps, ObjHandle, ObjectType};
+use snapfs_core::{DirEntryKind, FsOps, ObjHandle};
 
 use crate::errno::Errno;
 use crate::fd_table::{FDTable, OfdKind, FD_CLOEXEC, F_GETFL, F_SETFD, F_SETFL, O_NONBLOCK};
@@ -19,8 +19,7 @@ use crate::file_syscalls::{
     AT_SYMLINK_NOFOLLOW, DEFAULT_UMASK, STAT_SIZE_BYTES,
 };
 use crate::misc_syscalls::{
-    fstat_for_pseudo_node, readlink_pseudo_node, resolve_pseudo_path, ProcSnapshot, PseudoFs,
-    PseudoNode, PseudoPathMatch,
+    fstat_for_pseudo_node, resolve_pseudo_path, ProcSnapshot, PseudoFs, PseudoNode, PseudoPathMatch,
 };
 use crate::process::{Credentials, RUSAGE_SIZE};
 use crate::scheduler::NSEC_PER_SEC;
@@ -1155,77 +1154,4 @@ pub fn sys_faccessat<F: VerifiedFrame, S: FsOps>(
         read_only_fs,
     )?;
     Ok(0)
-}
-
-/// Implements `readlink` / `readlinkat` over `PseudoFs` (`/proc/self/exe`, `/proc/self/fd/<n>`)
-/// and `SnapFS` (returning symlink target bytes, `EINVAL` for non-symlinks, `ENOENT` if missing).
-#[allow(clippy::too_many_arguments)]
-pub fn sys_readlinkat<F: VerifiedFrame, S: FsOps>(
-    frame: &mut F,
-    fds: &FDTable,
-    fs: &mut S,
-    ctx: &FsContext,
-    cwd_path: &[u8],
-    pseudo_cwd: Option<PseudoNode>,
-    pseudo: &PseudoFs,
-    snap: &ProcSnapshot<'_>,
-    asid: u16,
-    dirfd: i32,
-    path_va: u64,
-    buf_va: u64,
-    buf_len: usize,
-    mut ensure_writable: impl FnMut(&mut F, u64, usize) -> Result<(), Errno>,
-) -> Result<u64, Errno> {
-    if buf_len == 0 {
-        return Err(Errno::EINVAL);
-    }
-    let path = copy_cstr_from_user(frame.user_space(), asid, path_va, MAX_RUNTIME_PATH_LEN)?;
-    match classify_at_path(
-        fs,
-        fds,
-        pseudo,
-        dirfd,
-        ctx.cwd(),
-        cwd_path,
-        pseudo_cwd,
-        &path,
-    )? {
-        ResolvedPathKind::Pseudo(node, _) => {
-            let target = readlink_pseudo_node(node, snap)?;
-            let take = target.len().min(buf_len);
-            validate_user_range(buf_va, take)?;
-            if take > 0 {
-                ensure_writable(frame, buf_va, take)?;
-                frame
-                    .user_space_mut()
-                    .copy_to_user(asid, buf_va, &target[..take])
-                    .map_err(Errno::from)?;
-            }
-            Ok(take as u64)
-        }
-        ResolvedPathKind::MissingInPseudo => Err(Errno::ENOENT),
-        ResolvedPathKind::SnapFs(snap_path) => {
-            let base = resolve_base_dir(fs, fds, ctx, dirfd, &snap_path)?;
-            let entry = fs
-                .lookup_path_at_nofollow(base, &snap_path)
-                .map_err(Errno::from)?;
-            let attr = fs.getattr(entry.handle).map_err(Errno::from)?;
-            match attr.obj_type {
-                ObjectType::Symlink => {
-                    let target = fs.readlink(entry.handle).map_err(Errno::from)?;
-                    let take = target.len().min(buf_len);
-                    validate_user_range(buf_va, take)?;
-                    if take > 0 {
-                        ensure_writable(frame, buf_va, take)?;
-                        frame
-                            .user_space_mut()
-                            .copy_to_user(asid, buf_va, &target[..take])
-                            .map_err(Errno::from)?;
-                    }
-                    Ok(take as u64)
-                }
-                _ => Err(Errno::EINVAL),
-            }
-        }
-    }
 }
