@@ -27,6 +27,7 @@ use snapfs_core::{
     BlockIoError, CheckpointAck, CheckpointError, CheckpointStep, CreateAttrs, DirEntry,
     DirEntryKind, FilePlace, FsError, FsOps, NameChange, ObjHandle, PoolLayout, ReadRequest,
     RingRead, SnapFs, SnapReleaseApplied, UberblockError, WriteRequest, DEFAULT_LOG_BLOCKS,
+    MAX_FILE_SIZE,
 };
 use virtio_guest::{BlkTransport, VirtioBlk, VirtioBlkError, VIRTIO_BLK_SECTORS_PER_BLOCK};
 
@@ -4438,6 +4439,17 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 self.finish_file_changes();
             }
         }
+        if self.file_cache.shared.are_too_many() {
+            let now_ns = self.frame.wall_clock_ns();
+            // Changes that can't be saved now stay in memory.
+            let _ = self.file_cache.shared.unload(
+                &mut self.procs,
+                self.frame.user_space_mut(),
+                &mut self.frame_alloc,
+                &mut self.fs,
+                now_ns,
+            );
+        }
 
         // Always service any EV_SNAP_DOORBELL latched during PendingEvent or in-syscall
         // preempt points (copy_*_user_chunked, file_syscalls, getrandom, console wait),
@@ -4813,13 +4825,14 @@ fn parse_mmap_flags(raw: u32) -> Result<(MmapFlags, bool), Errno> {
     Ok((flags, is_anon))
 }
 
-/// Returns the files whose shared mappings `msync(addr, len, flags)` has to save.
+/// Returns the files whose shared mappings `msync(addr, len, flags)` has to save, and what it
+/// returns if that works: it also saves the rest of a range of which a part is not mapped.
 fn files_to_msync(
     vmas: &VmMapSet,
     addr: u64,
     len: u64,
     flags: i32,
-) -> Result<BTreeSet<ObjHandle>, Errno> {
+) -> Result<(BTreeSet<ObjHandle>, Result<(), Errno>), Errno> {
     let is_async = flags & MS_ASYNC != 0;
     let is_sync = flags & MS_SYNC != 0;
     if flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
@@ -4831,18 +4844,17 @@ fn files_to_msync(
     let len = crate::vm_mappings::align_up_page(len).ok_or(Errno::ENOMEM)?;
     let end = addr.checked_add(len).ok_or(Errno::ENOMEM)?;
     if len == 0 {
-        return Ok(BTreeSet::new());
+        return Ok((BTreeSet::new(), Ok(())));
     }
-    vmas.verify_covered(addr, end)?;
+    let covered = vmas.verify_covered(addr, end);
     if !is_sync {
         // All processes see each other's changes at once, and the kernel saves them later.
-        return Ok(BTreeSet::new());
+        return Ok((BTreeSet::new(), covered));
     }
     let mapped = vmas.iter().filter(|vma| vma.overlaps(addr, end));
     let shared = mapped.filter(|vma| vma.is_shared_file());
-    Ok(shared
-        .filter_map(|vma| Some(vma.file_backing?.handle))
-        .collect())
+    let files = shared.filter_map(|vma| Some(vma.file_backing?.handle));
+    Ok((files.collect(), covered))
 }
 
 /// Checks `fallocate(fd, mode, offset, len)` and that there is enough space. Returns the file and
@@ -4875,6 +4887,9 @@ fn check_fallocate<F: VerifiedFrame, S: FsOps>(
         _ => return Err(Errno::ENODEV),
     };
     let end = offset.checked_add(len).ok_or(Errno::EFBIG)? as u64;
+    if end > MAX_FILE_SIZE {
+        return Err(Errno::EFBIG);
+    }
     let attr = fs.getattr(file).map_err(Errno::from)?;
     let missing = end.div_ceil(PAGE_SIZE).saturating_sub(attr.used_blocks);
     let blocks = (len as u64).div_ceil(PAGE_SIZE).min(missing);
@@ -6389,59 +6404,61 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         shared.save(self.procs, frame.user_space_mut(), self.fs, now_ns, file)
     }
 
-    /// Prepares for a write to `file`. Returns its size if processes have shared mappings of it,
-    /// for [`Self::finish_file_write`].
+    /// Prepares for a write to `file`. Returns its size for [`Self::finish_file_write`].
     fn prepare_file_write<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
         file: ObjHandle,
-    ) -> Result<Option<u64>, Errno> {
-        if !self.file_cache.shared.has_pages_of(file) {
-            return Ok(None);
-        }
+    ) -> Result<u64, Errno> {
         self.save_shared_pages(frame, Some(file))?;
-        let attr = self.fs.getattr(file).map_err(Errno::from)?;
-        Ok(Some(attr.size))
+        Ok(self.fs.getattr(file).map_err(Errno::from)?.size)
     }
 
-    /// Updates memory after `written` bytes that end at offset `end` were written to `file`.
+    /// Updates memory after `written` bytes that end at offset `end` were written to `file`. Even
+    /// if no page of it was in memory before, reading the buffer of the call can have loaded some.
+    ///
+    /// Fails only if the hypervisor can't unmap a page that is out of date.
     fn finish_file_write<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
         file: ObjHandle,
-        old_size: Option<u64>,
+        old_size: u64,
         written: u64,
         end: u64,
-    ) {
+    ) -> Result<(), Errno> {
         self.invalidate_file_cache_for_handle(frame, file);
-        if let Some(old_size) = old_size {
-            // A write behind the old end also fills the gap with zeros.
-            let start = end.saturating_sub(written).min(old_size);
-            let shared = &mut self.file_cache.shared;
-            let _ = shared.reload(frame.user_space_mut(), self.fs, file, start, end);
-        }
+        // A write behind the old end also fills the gap with zeros.
+        let start = end.saturating_sub(written).min(old_size);
+        self.file_cache.shared.refresh(
+            self.procs,
+            frame.user_space_mut(),
+            self.frame_alloc,
+            self.fs,
+            file,
+            start,
+            end,
+        )
     }
 
-    /// Updates memory after the size of `file` was set.
+    /// Updates memory after the size of `file` was set. Fails like [`Self::finish_file_write`].
     fn finish_file_resize<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
         file: ObjHandle,
-        old_size: Option<u64>,
-    ) {
+        old_size: u64,
+    ) -> Result<(), Errno> {
         self.invalidate_file_cache_for_handle(frame, file);
-        let Some(old_size) = old_size else { return };
-        if let Ok(attr) = self.fs.getattr(file) {
-            let _ = self.file_cache.shared.resize(
-                self.procs,
-                frame.user_space_mut(),
-                self.frame_alloc,
-                self.fs,
-                file,
-                old_size,
-                attr.size,
-            );
-        }
+        // With an unknown size, all pages are unmapped, and the next access loads them.
+        let size = self.fs.getattr(file).map_or(0, |attr| attr.size);
+        self.file_cache.shared.resize(
+            self.procs,
+            frame.user_space_mut(),
+            self.frame_alloc,
+            self.fs,
+            file,
+            old_size,
+            size,
+        )
     }
 
     /// Saves what processes have written to shared mappings of the file of `fd`. Fails if changes
@@ -6970,7 +6987,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             let written =
                                 sys_write_file(frame, task, fds, self.fs, fd, buf_va, valid_len)?;
                             let end = self.file_offset(fd_id, fd);
-                            self.finish_file_write(frame, handle, old_size, written, end);
+                            self.finish_file_write(frame, handle, old_size, written, end)?;
                             written
                         } else {
                             let old_size = self.prepare_file_write(frame, handle)?;
@@ -7009,7 +7026,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             }
                             if total > 0 {
                                 let end = self.file_offset(fd_id, fd);
-                                self.finish_file_write(frame, handle, old_size, total, end);
+                                self.finish_file_write(frame, handle, old_size, total, end)?;
                             }
                             total
                         }
@@ -7428,7 +7445,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         let written =
                             sys_writev_file(frame, task, fds, self.fs, fd, iov_va, iovcnt)?;
                         let end = self.file_offset(fd_id, fd);
-                        self.finish_file_write(frame, handle, old_size, written, end);
+                        self.finish_file_write(frame, handle, old_size, written, end)?;
                         written
                     }
                     OfdKind::Pipe(_) => {
@@ -7690,7 +7707,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     }
                 }
                 if total > 0 {
-                    self.finish_file_write(frame, handle, old_size, total, cur_off);
+                    self.finish_file_write(frame, handle, old_size, total, cur_off)?;
                 }
                 Ok(SyscallOutcome::Return(total))
             }
@@ -7795,7 +7812,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 }
                 if flags & O_TRUNC != 0 {
                     if let Some(file) = self.regular_file(fd_id, fd as i32) {
-                        self.finish_file_resize(frame, file, Some(0));
+                        let res = self.finish_file_resize(frame, file, 0);
+                        if res.is_err() {
+                            let _ = self.close_fd_dispatch(fd_id, task.tgid, fd as i32);
+                        }
+                        res?;
                     }
                 }
                 Ok(SyscallOutcome::Return(fd))
@@ -8150,11 +8171,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let path =
                     copy_cstr_from_user(frame.user_space(), asid, args.args[0], MAX_EXEC_PATH_LEN)?;
                 let found = self.fs.lookup_place_at(self.fs_ctx.cwd(), &path, true).ok();
-                let maybe_handle = found.as_ref().map(|(entry, _)| entry.handle);
-                let old_size = match maybe_handle {
-                    Some(h) => self.prepare_file_write(frame, h)?,
-                    None => None,
-                };
+                let file = found.as_ref().map(|(entry, _)| entry.handle);
+                let old_size = file.map(|file| self.prepare_file_write(frame, file));
+                let old_size = old_size.transpose()?;
                 let n = sys_truncate(
                     frame,
                     task,
@@ -8163,8 +8182,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     args.args[0],
                     args.args[1] as i64,
                 )?;
-                if let Some((entry, place)) = found {
-                    self.finish_file_resize(frame, entry.handle, old_size);
+                if let Some(((entry, place), old_size)) = found.zip(old_size) {
+                    self.finish_file_resize(frame, entry.handle, old_size)?;
                     let event = FileEvent::of_entry(IN_MODIFY, &entry, place);
                     self.events.inotify.log(event);
                 }
@@ -8174,14 +8193,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 self.check_rw()?;
                 let fd = args.args[0] as i32;
                 let file = self.regular_file(fd_id, fd);
-                let old_size = match file {
-                    Some(file) => self.prepare_file_write(frame, file)?,
-                    None => None,
-                };
+                let old_size = file.map(|file| self.prepare_file_write(frame, file));
+                let old_size = old_size.transpose()?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let n = sys_ftruncate(frame, fds, self.fs, fd, args.args[1] as i64)?;
-                if let Some(file) = file {
-                    self.finish_file_resize(frame, file, old_size);
+                if let Some((file, old_size)) = file.zip(old_size) {
+                    self.finish_file_resize(frame, file, old_size)?;
                 }
                 Ok(SyscallOutcome::Return(n))
             }
@@ -8203,7 +8220,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     self.fs
                         .truncate(file, size, frame.wall_clock_ns())
                         .map_err(Errno::from)?;
-                    self.finish_file_resize(frame, file, old_size);
+                    self.finish_file_resize(frame, file, old_size)?;
                 }
                 Ok(SyscallOutcome::Return(0))
             }
@@ -9970,7 +9987,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 }
             }
             SYS_EXECVE => {
-                self.save_shared_pages(frame, None)?;
+                // The program or its loader may have been written through a mapping. If there is no
+                // space to save another file, that must not keep `rm` from running.
+                match self.save_shared_pages(frame, None) {
+                    Err(Errno::ENOSPC) => {}
+                    res => res?,
+                }
                 let raw_path =
                     self.copy_cstr_faulting(frame, as_id, asid, args.args[0], MAX_EXEC_PATH_LEN)?;
                 let (base_dir, path) = if pseudo_cwd.is_some() && !raw_path.starts_with(b"/") {
@@ -10970,6 +10992,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     FileEvent::of_entry(changed, &entry, place)
                 };
                 let handle = event.file.ok_or(Errno::EBADF)?;
+                // A save that comes later would set the time of the last change again.
+                self.save_shared_pages(frame, Some(handle))?;
                 let attr = snapfs_core::SetAttr {
                     mode: None,
                     uid: None,
@@ -11441,7 +11465,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 Ok(SyscallOutcome::Return(ret))
             }
             SYS_MSYNC => {
-                let files = {
+                let (files, covered) = {
                     let (_, vmas, _) = self.procs.addr_space(as_id).ok_or(Errno::EINVAL)?;
                     files_to_msync(vmas, args.args[0], args.args[1], args.args[2] as i32)?
                 };
@@ -11452,7 +11476,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         .fsync(file, frame.wall_clock_ns())
                         .map_err(Errno::from)?;
                 }
-                Ok(SyscallOutcome::Return(0))
+                covered.map(|()| SyscallOutcome::Return(0))
             }
             SYS_MADVISE => {
                 let addr = args.args[0];
@@ -13149,6 +13173,23 @@ mod tests {
                 .unwrap()
         }
 
+        /// Fills the disk with `/fill`, and returns a descriptor of it.
+        fn fill_disk(&mut self) -> u64 {
+            let fd = self.open("/fill", O_CREAT | O_APPEND);
+            let mut left = 0;
+            // A commit frees old copies of blocks.
+            while self.kernel.fs.free_blocks() != left {
+                left = self.kernel.fs.free_blocks();
+                while self
+                    .call(SYS_WRITE, &[fd, TEST_SCRATCH_VA, PAGE_SIZE])
+                    .is_ok()
+                {}
+                assert_eq!(self.task.regs.rax as i64, -28, "ENOSPC");
+                self.kernel.fs.sync(1).unwrap();
+            }
+            fd
+        }
+
         fn fault(&mut self, va: u64, error_code: u64) -> Result<(), Errno> {
             let k = &mut self.kernel;
             resolve_fault_with_state(
@@ -13605,6 +13646,9 @@ mod tests {
         const LEN: u64 = PAGES * PAGE_SIZE;
         for seed in 0..12u64 {
             let mut p = Stepped::boot(&[("/data", &[7; 70_000])]);
+            if seed % 2 == 0 {
+                p.kernel.file_cache.shared.limits.loaded = 12;
+            }
             let mut model = vec![7u8; 70_000];
             let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
             let mut next = move |below: u64| {
@@ -13626,6 +13670,10 @@ mod tests {
                 let len = len.min(PAGE_SIZE - offset % PAGE_SIZE) as usize;
                 let map = maps[next(2) as usize];
                 let bytes = vec![step as u8; len];
+                if next(8) == 0 {
+                    // The next call that changes this page can't load it again.
+                    p.kernel.file_cache.shared.fail_reload_at = Some(offset / PAGE_SIZE);
+                }
                 match next(25) {
                     // The rest of the last page can be used too, but is not part of the file.
                     0..=7 => {
@@ -13773,6 +13821,164 @@ mod tests {
     }
 
     #[test]
+    fn a_write_from_a_file_map_to_the_same_file_loses_nothing() {
+        let page = PAGE_SIZE as usize;
+        let data = [[b'a'; PAGE_SIZE as usize], [b'b'; PAGE_SIZE as usize]].concat();
+        for nr in [SYS_PWRITE64, SYS_WRITE, SYS_WRITEV] {
+            let mut p = Stepped::boot(&[("/data", &data)]);
+            let fd = p.open("/data", 0);
+            // No page is in memory until the call reads the first one, and that loads both.
+            let map = p.call(SYS_MMAP, &map_shared(2, fd)).unwrap();
+            assert_eq!(p.call(SYS_LSEEK, &[fd, PAGE_SIZE, 0]), Ok(PAGE_SIZE));
+            let iov = [map.to_le_bytes(), PAGE_SIZE.to_le_bytes()].concat();
+            p.store(TEST_SCRATCH_VA, &iov).unwrap();
+            let args = match nr {
+                SYS_WRITEV => [fd, TEST_SCRATCH_VA, 1, 0],
+                _ => [fd, map, PAGE_SIZE, PAGE_SIZE],
+            };
+            assert_eq!(p.call(nr, &args), Ok(PAGE_SIZE));
+            assert!(p.load(map + PAGE_SIZE, page).unwrap() == data[..page]);
+            p.store(map + PAGE_SIZE, b"!").unwrap();
+            assert_eq!(p.call(SYS_MSYNC, &[map, 2 * PAGE_SIZE, 4]), Ok(0));
+            assert_eq!(p.contents("/data")[page..][..2], *b"!a");
+        }
+    }
+
+    #[test]
+    fn a_child_changes_a_file_map_after_its_parent_saved_it() {
+        let mut p = Stepped::boot(&[("/data", &[7; 2 * BLOCK_SIZE])]);
+        let fd = p.open("/data", 0);
+        let map = p.call(SYS_MMAP, &map_shared(2, fd)).unwrap();
+        // The child starts with a page that it can write to without a page fault.
+        p.store(map, b"parent").unwrap();
+        let mut child = p.fork();
+        assert_eq!(p.call(SYS_MSYNC, &[map, PAGE_SIZE, 4]), Ok(0));
+        p.switch(&mut child);
+        p.store(map, b"child!").unwrap();
+        assert_eq!(p.call(SYS_MUNMAP, &[map, 2 * PAGE_SIZE]), Ok(0));
+        p.switch(&mut child);
+        assert_eq!(p.load(map, 6).unwrap(), b"child!");
+        assert_eq!(p.call(SYS_MUNMAP, &[map, 2 * PAGE_SIZE]), Ok(0));
+        assert_eq!(p.contents("/data")[..7], *b"child!\x07");
+    }
+
+    #[test]
+    fn a_file_map_of_a_read_only_descriptor_never_becomes_writable() {
+        let mut p = Stepped::boot(&[("/data", &[7; BLOCK_SIZE])]);
+        p.open("/data", 0);
+        let read_only = p.call(SYS_OPEN, &[TEST_SCRATCH_VA, 0, 0]).unwrap();
+        let eacces = Err(13);
+        let args = |prot, flags| [0, PAGE_SIZE, prot, flags, read_only];
+        assert_eq!(p.call(SYS_MMAP, &args(3, 1)), eacces);
+        let map = p.call(SYS_MMAP, &args(1, 1)).unwrap();
+        assert_eq!(p.call(SYS_MPROTECT, &[map, PAGE_SIZE, 3]), eacces);
+        assert!(p.store(map, b"x").is_err());
+        // A private mapping has pages of its own to write to.
+        let map = p.call(SYS_MMAP, &args(1, 2)).unwrap();
+        assert_eq!(p.call(SYS_MPROTECT, &[map, PAGE_SIZE, 3]), Ok(0));
+        p.store(map, b"x").unwrap();
+        assert_eq!(p.contents("/data")[0], 7);
+    }
+
+    #[test]
+    fn execve_runs_a_program_that_was_written_through_a_file_map() {
+        let old = make_static_elf64(b"\x0f\x05\xc3", b"old", 0);
+        let new = make_static_elf64(b"\x0f\x05\xc3", b"new", 0);
+        let at = (0..old.len()).find(|&i| old[i] != new[i]).unwrap();
+        let mut p = Stepped::boot(&[("/prog", &old)]);
+        let fd = p.open("/prog", 0);
+        let pages = (old.len() as u64).div_ceil(PAGE_SIZE);
+        let map = p.call(SYS_MMAP, &map_shared(pages, fd)).unwrap();
+        p.store(map + at as u64, &new[at..at + 3]).unwrap();
+        p.store(TEST_SCRATCH_VA, b"/prog\0").unwrap();
+        assert_eq!(p.call(SYS_EXECVE, &[TEST_SCRATCH_VA, 0, 0]), Ok(0));
+        assert_eq!(p.load(0x40_2000, 3).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_time_that_a_program_sets_is_not_changed_by_a_later_save() {
+        let mut p = Stepped::boot(&[("/data", &[7; BLOCK_SIZE])]);
+        let fd = p.open("/data", 0);
+        let map = p.call(SYS_MMAP, &map_shared(1, fd)).unwrap();
+        let file = p.kernel.fs.lookup_path(b"/data").unwrap().handle;
+        let times = TEST_SCRATCH_VA + 64;
+        p.store(
+            times,
+            &[[5u64.to_le_bytes(); 2], [6u64.to_le_bytes(); 2]]
+                .concat()
+                .concat(),
+        )
+        .unwrap();
+        p.store(map, b"new").unwrap();
+        assert_eq!(p.call(SYS_UTIMENSAT, &[fd, 0, times, 0]), Ok(0));
+        assert_eq!(p.call(SYS_MUNMAP, &[map, PAGE_SIZE]), Ok(0));
+        assert_eq!(p.contents("/data")[..3], *b"new");
+        let mtime = p.kernel.fs.getattr(file).unwrap().mtime_ns;
+        assert_eq!(mtime, 6_000_000_006);
+        // A change after that sets it.
+        let map = p.call(SYS_MMAP, &map_shared(1, fd)).unwrap();
+        p.store(map, b"2").unwrap();
+        assert_eq!(p.call(SYS_MUNMAP, &[map, PAGE_SIZE]), Ok(0));
+        assert_ne!(p.kernel.fs.getattr(file).unwrap().mtime_ns, mtime);
+    }
+
+    #[test]
+    fn a_call_that_cannot_reload_a_mapped_page_unmaps_it() {
+        let mut p = Stepped::boot(&[("/data", &[7; 3 * BLOCK_SIZE])]);
+        let fd = p.open("/data", 0);
+        let map = p.call(SYS_MMAP, &map_shared(3, fd)).unwrap();
+        let mut other = p.fork();
+        let buf = TEST_SCRATCH_VA;
+        let page = PAGE_SIZE as usize;
+
+        // A write to the second and third page, of which the third can't be loaded again.
+        for i in 0..3 {
+            p.store(map + i * PAGE_SIZE, b"old").unwrap();
+        }
+        p.switch(&mut other);
+        assert_eq!(p.load(map + 2 * PAGE_SIZE, 4).unwrap(), b"old\x07");
+        p.switch(&mut other);
+        p.store(buf, &[b'n'; PAGE_SIZE as usize]).unwrap();
+        p.kernel.file_cache.shared.fail_reload_at = Some(2);
+        let args = [fd, buf, PAGE_SIZE, PAGE_SIZE + 100];
+        assert_eq!(p.call(SYS_PWRITE64, &args), Ok(PAGE_SIZE));
+        assert_eq!(p.kernel.file_cache.shared.fail_reload_at, None);
+        let mut want = vec![7; 3 * page];
+        for i in 0..3 {
+            want[i * page..][..3].copy_from_slice(b"old");
+        }
+        want[page + 100..][..page].fill(b'n');
+
+        // Both processes see it, and what they write now doesn't bring old bytes back.
+        for i in 0..2 {
+            for at in 0..3 {
+                let got = p.load(map + at * PAGE_SIZE, page).unwrap();
+                assert!(got == want[at as usize * page..][..page], "{i}, page {at}");
+            }
+            p.store(map + 2 * PAGE_SIZE + 200 + i, b"!").unwrap();
+            want[2 * page + 200 + i as usize] = b'!';
+            p.switch(&mut other);
+        }
+        let got = p.call(SYS_PREAD64, &[fd, buf, PAGE_SIZE, 2 * PAGE_SIZE]);
+        assert_eq!(got, Ok(PAGE_SIZE));
+        assert!(p.load(buf, page).unwrap() == want[2 * page..]);
+
+        // The last page of a shorter file is cut off at its end, and grows with zeros.
+        p.kernel.file_cache.shared.fail_reload_at = Some(1);
+        assert_eq!(p.call(SYS_FTRUNCATE, &[fd, PAGE_SIZE + 50]), Ok(0));
+        assert_eq!(p.kernel.file_cache.shared.fail_reload_at, None);
+        assert_eq!(p.call(SYS_FTRUNCATE, &[fd, 2 * PAGE_SIZE]), Ok(0));
+        want.truncate(2 * page);
+        want[page + 50..].fill(0);
+        for _ in 0..2 {
+            assert!(p.load(map + PAGE_SIZE, page).unwrap() == want[page..]);
+            p.switch(&mut other);
+        }
+        assert_eq!(p.call(SYS_MSYNC, &[map, 3 * PAGE_SIZE, 4]), Ok(0));
+        assert!(p.contents("/data") == want);
+    }
+
+    #[test]
     fn a_robust_mutex_in_a_file_map_tells_that_its_owner_died() {
         let mut p = Stepped::boot(&[("/data", &[0; BLOCK_SIZE])]);
         let fd = p.open("/data", 0);
@@ -13814,7 +14020,12 @@ mod tests {
             assert_eq!(p.call(SYS_MSYNC, &[addr, len, flags]), want);
         }
         type Save = fn(&mut Stepped, u64, u64);
-        let saves: [(&[u8], Save); 4] = [
+        let saves: [(&[u8], Save); 5] = [
+            (b"holes", |p, _, map| {
+                // Fails for the part that is not mapped, but saves the rest.
+                let args = [map, 9 * PAGE_SIZE, 4];
+                assert_eq!(p.call(SYS_MSYNC, &args), Err(12));
+            }),
             (b"msync", |p, _, map| {
                 assert_eq!(p.call(SYS_MSYNC, &[map, 1, 4]), Ok(0));
             }),
@@ -13852,22 +14063,19 @@ mod tests {
         for i in &first {
             p.store(map + i * PAGE_SIZE, &[1]).unwrap();
         }
-        // Fill the disk with another file. That can't take the space of the changed pages.
-        let fill = p.open("/fill", O_CREAT);
-        let mut offset = 0;
-        let enospc = loop {
-            let args = [fill, TEST_SCRATCH_VA, PAGE_SIZE, offset];
-            match p.call(SYS_PWRITE64, &args) {
-                Ok(n) => offset += n,
-                Err(err) => break err,
-            }
-        };
-        assert_eq!(enospc, 28);
+        // Another file can't take the space of the changed pages.
+        let fill = p.fill_disk();
         assert_eq!(p.call(SYS_FALLOCATE, &[fill, 0, 0, 1 << 20]), Err(28));
         let failed =
             (PAGES / 2..PAGES).find_map(|i| Some((i, p.store(map + i * PAGE_SIZE, &[2]).err()?)));
         let (failed, err) = failed.expect("no space for all pages");
         assert_eq!(err, Errno::EIO, "SIGBUS");
+        // An access that fails leaves nothing in memory.
+        let free = p.kernel.frame_alloc.free_pages();
+        for i in failed..PAGES {
+            assert_eq!(p.store(map + i * PAGE_SIZE, &[2]), Err(Errno::EIO));
+        }
+        assert_eq!(p.kernel.frame_alloc.free_pages(), free);
         assert_eq!(p.load(map + failed * PAGE_SIZE, 1).unwrap(), [0]);
 
         assert_eq!(p.call(SYS_MSYNC, &[map, PAGES * PAGE_SIZE, 4]), Ok(0));
@@ -13892,6 +14100,260 @@ mod tests {
             .iter()
             .step_by(BLOCK_SIZE)
             .all(|&b| b == 3));
+    }
+
+    #[test]
+    fn a_full_disk_loses_no_page_that_a_program_could_write() {
+        for seed in 0..24u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = move |below: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 11) % below
+            };
+            // From pages that follow each other to pages that have all indirect blocks for them.
+            let step = [1, 1, 2, 64, 100, 4096, 160_000][next(7) as usize];
+            let pages = 20 + next(80);
+            let mut p = Stepped::boot(&[("/fill", b""), ("/other", b"1")]);
+            let other = p.open("/other", 0);
+            let map = p.call(SYS_MMAP, &map_shared(1, other)).unwrap();
+            assert_eq!(p.store(map, &[2]), Ok(()));
+            let fd = p.open("/map", O_CREAT);
+            assert_eq!(
+                p.call(SYS_FTRUNCATE, &[fd, pages * step * PAGE_SIZE]),
+                Ok(0)
+            );
+            let mut maps = Vec::new();
+            for i in 0..pages {
+                p.task.regs.r9 = i * step * PAGE_SIZE;
+                maps.push(p.call(SYS_MMAP, &map_shared(1, fd)).unwrap());
+            }
+            let mut want = vec![0; pages as usize];
+            // Some pages may be on the disk already, and some have space from before it was full.
+            let on_disk = next(3) * pages / 4;
+            for i in 0..on_disk {
+                want[i as usize] = u8::from(p.store(maps[i as usize], &[1]).is_ok());
+            }
+            assert_eq!(p.call(SYS_FSYNC, &[fd]), Ok(0));
+            let before = next(pages);
+            for i in 0..pages {
+                if i == before {
+                    p.fill_disk();
+                }
+                if p.store(maps[i as usize], &[2]).is_ok() {
+                    want[i as usize] = 2;
+                }
+            }
+            p.fill_disk();
+            let how = next(5);
+            if how == 4 {
+                // Saving another file must not give the space for this one away.
+                assert_eq!(p.call(SYS_FSYNC, &[other]), Ok(0));
+                p.fill_disk();
+            }
+            for i in 0..pages {
+                match how {
+                    0 => {
+                        maps.swap(i as usize, next(pages) as usize);
+                        continue;
+                    }
+                    1 => assert_eq!(
+                        p.call(SYS_MSYNC, &[maps[i as usize], PAGE_SIZE, 4]),
+                        Ok(0),
+                        "seed {seed}"
+                    ),
+                    _ => break,
+                }
+            }
+            match how {
+                0 => {
+                    for map in &maps {
+                        assert_eq!(p.call(SYS_MUNMAP, &[*map, PAGE_SIZE]), Ok(0));
+                    }
+                }
+                3 => p.kernel.handle_task_exit(p.task.tid, 0, true),
+                _ => assert_eq!(p.call(SYS_FSYNC, &[fd]), Ok(0), "seed {seed}"),
+            }
+            let file = p.kernel.fs.lookup_path(b"/map").unwrap().handle;
+            let got: Vec<u8> = (0..pages)
+                .map(|i| {
+                    let mut byte = [9];
+                    let read = p.kernel.fs.read(file, i * step * PAGE_SIZE, &mut byte);
+                    assert_eq!(read, Ok(1));
+                    byte[0]
+                })
+                .collect();
+            assert_eq!(got, want, "seed {seed}: {pages} pages, step {step}, {how}");
+        }
+    }
+
+    #[test]
+    fn pages_without_space_on_a_full_disk_do_not_harm_others() {
+        const PAGES: u64 = 40;
+        let mut p = Stepped::boot(&[("/one", b"old"), ("/many", &[7; 40 * BLOCK_SIZE])]);
+        let (one, many) = (p.open("/one", 0), p.open("/many", 0));
+        let one = p.call(SYS_MMAP, &map_shared(1, one)).unwrap();
+        let many = p.call(SYS_MMAP, &map_shared(PAGES, many)).unwrap();
+        let msync = |p: &mut Stepped, map, pages| p.call(SYS_MSYNC, &[map, pages * PAGE_SIZE, 4]);
+        for i in 0..PAGES {
+            p.store(many + i * PAGE_SIZE, &[1]).unwrap();
+        }
+        assert_eq!(msync(&mut p, many, PAGES), Ok(0));
+        p.store(one, b"new").unwrap();
+        p.fill_disk();
+        // The kernel writes to pages that are in memory without asking SnapFS for space.
+        for i in 0..PAGES {
+            let va = many + i * PAGE_SIZE;
+            assert_eq!(p.call(SYS_GET_ROBUST_LIST, &[0, va, va + 8]), Ok(0));
+        }
+        // They can't have the space that is kept for the other file, so saving them fails. Nothing is
+        // lost, also when no process maps them any more.
+        for _ in 0..2 {
+            assert_eq!(msync(&mut p, many, PAGES), Err(28));
+        }
+        assert_eq!(p.call(SYS_MUNMAP, &[many, PAGES * PAGE_SIZE]), Ok(0));
+        let file = p.kernel.fs.lookup_path(b"/many").unwrap().handle;
+        assert!(p.kernel.file_cache.shared.has_pages_of(file));
+        assert_eq!(msync(&mut p, one, 1), Ok(0));
+        assert_eq!(p.contents("/one"), b"new");
+
+        // Without the changes to the other file, there is enough space.
+        assert_eq!(p.call(SYS_MUNMAP, &[one, PAGE_SIZE]), Ok(0));
+        assert!(!p.kernel.file_cache.shared.has_pages_of(file));
+        let saved = p.contents("/many");
+        for page in saved.as_chunks::<BLOCK_SIZE>().0 {
+            assert_eq!(
+                page[..17],
+                [&[0; 8], &24u64.to_le_bytes()[..], &[7]].concat()
+            );
+        }
+    }
+
+    #[test]
+    fn too_many_pages_on_a_full_disk_are_only_freed_if_they_are_saved() {
+        const PAGES: u64 = 40;
+        for has_other in [false, true] {
+            let mut p = Stepped::boot(&[("/one", b"old"), ("/many", &[7; 40 * BLOCK_SIZE])]);
+            let (one, many) = (p.open("/one", 0), p.open("/many", 0));
+            let one = p.call(SYS_MMAP, &map_shared(1, one)).unwrap();
+            let map = p.call(SYS_MMAP, &map_shared(PAGES, many)).unwrap();
+            for i in 0..PAGES {
+                p.store(map + i * PAGE_SIZE, &[1]).unwrap();
+            }
+            assert_eq!(p.call(SYS_FSYNC, &[many]), Ok(0));
+            if has_other {
+                p.store(one, b"new").unwrap();
+            }
+            let fill = p.fill_disk();
+            for i in 0..PAGES {
+                let va = map + i * PAGE_SIZE;
+                assert_eq!(p.call(SYS_GET_ROBUST_LIST, &[0, va, va + 8]), Ok(0));
+            }
+            p.kernel.file_cache.shared.limits.loaded = 10;
+            assert_eq!(p.call(SYS_GETPID, &[]), Ok(1));
+            if has_other {
+                // This page has space, which the others can only use after it.
+                assert_eq!(p.contents("/one"), b"new");
+            } else {
+                let file = p.kernel.fs.lookup_path(b"/many").unwrap().handle;
+                assert!(p.kernel.file_cache.shared.has_pages_of(file));
+            }
+            assert_eq!(p.call(SYS_FTRUNCATE, &[fill, 0]), Ok(0));
+            assert_eq!(p.call(SYS_FSYNC, &[many]), Ok(0));
+            let saved = p.contents("/many");
+            for page in saved.as_chunks::<BLOCK_SIZE>().0 {
+                assert_eq!(page[8..16], 24u64.to_le_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn fsync_tells_that_changes_were_lost_on_a_full_disk() {
+        let mut p = Stepped::boot(&[("/one", b"old"), ("/many", &[7; 8 * BLOCK_SIZE])]);
+        p.kernel.file_cache.shared.limits.unsaved = 5;
+        let (one, many) = (p.open("/one", 0), p.open("/many", 0));
+        let one = p.call(SYS_MMAP, &map_shared(1, one)).unwrap();
+        let many_map = p.call(SYS_MMAP, &map_shared(8, many)).unwrap();
+        for byte in 1..=2 {
+            for i in 0..8 {
+                p.store(many_map + i * PAGE_SIZE, &[byte; 16]).unwrap();
+            }
+            assert_eq!(p.call(SYS_FSYNC, &[many]), Ok(0));
+        }
+        p.store(one, b"new").unwrap();
+        p.fill_disk();
+        for i in 0..8 {
+            let va = many_map + i * PAGE_SIZE;
+            assert_eq!(p.call(SYS_GET_ROBUST_LIST, &[0, va, va + 8]), Ok(0));
+        }
+        let args = [many_map, 8 * PAGE_SIZE];
+        assert_eq!(p.call(SYS_MUNMAP, &args), Ok(0));
+        assert_eq!(p.call(SYS_FSYNC, &[many]), Err(28));
+        assert_eq!(p.call(SYS_FSYNC, &[many]), Ok(0));
+        let saved = p.contents("/many");
+        assert!(saved.iter().step_by(BLOCK_SIZE).all(|&byte| byte == 2));
+    }
+
+    #[test]
+    fn pages_of_large_file_maps_do_not_all_stay_in_memory() {
+        let mut p = Stepped::boot(&[("/data", &[7; 40 * BLOCK_SIZE])]);
+        p.kernel.file_cache.shared.limits.loaded = 20;
+        let fd = p.open("/data", 0);
+        let map = p.call(SYS_MMAP, &map_shared(40, fd)).unwrap();
+        let free = p.kernel.frame_alloc.free_pages();
+        for i in 0..40u8 {
+            let va = map + u64::from(i) * PAGE_SIZE;
+            p.store(va, &[i]).unwrap();
+            // Any call brings the number down again.
+            assert_eq!(p.call(SYS_GETPID, &[]), Ok(1));
+            assert!(free - p.kernel.frame_alloc.free_pages() <= 20 + 5);
+            assert_eq!(p.load(va, 2).unwrap(), [i, 7]);
+        }
+        for i in 0..40u8 {
+            let bytes = p.load(map + u64::from(i) * PAGE_SIZE, 2).unwrap();
+            assert_eq!(bytes, [i, 7]);
+        }
+        assert_eq!(p.call(SYS_MUNMAP, &[map, 40 * PAGE_SIZE]), Ok(0));
+        let saved = p.contents("/data");
+        for (i, page) in saved.as_chunks::<BLOCK_SIZE>().0.iter().enumerate() {
+            assert_eq!(page[..2], [i as u8, 7]);
+        }
+    }
+
+    #[test]
+    fn a_page_that_cannot_be_mapped_does_not_stay_in_memory() {
+        let mut p = Stepped::boot(&[("/data", &[7; 32 * BLOCK_SIZE])]);
+        let fd = p.open("/data", 0);
+        const MAP: u64 = 0x7000_0000;
+        let args = [MAP, 32 * PAGE_SIZE, 3, 0x11, fd];
+        assert_eq!(p.call(SYS_MMAP, &args), Ok(MAP));
+        // Use up the page tables with a mapping in each 2 MiB.
+        let asid = p.task.asid();
+        let gpa = p.kernel.frame_alloc.alloc().unwrap().gpa();
+        let mut used = Vec::new();
+        for va in (0x10_0000_0000..).step_by(1 << 21) {
+            let us = p.kernel.frame.user_space_mut();
+            if us.map_untyped(asid, va, gpa, ProtFlags::READ).is_err() {
+                break;
+            }
+            used.push(va);
+        }
+        let free = |p: &Stepped| (p.kernel.frame_alloc.free_pages(), p.kernel.fs.free_blocks());
+        let before = free(&p);
+        for i in 0..4 {
+            assert!(p.load(MAP + i * PAGE_SIZE, 1).is_err());
+            assert!(p.store(MAP + i * PAGE_SIZE, &[1]).is_err());
+            assert_eq!(free(&p), before);
+        }
+        for va in used {
+            let us = p.kernel.frame.user_space_mut();
+            us.unmap(asid, va, PAGE_SIZE).unwrap();
+        }
+        p.store(MAP + 1, &[1]).unwrap();
+        assert_eq!(p.load(MAP, 3).unwrap(), [7, 1, 7]);
+        assert_eq!(p.call(SYS_MUNMAP, &[MAP, 32 * PAGE_SIZE]), Ok(0));
+        assert_eq!(p.contents("/data")[..3], [7, 1, 7]);
     }
 
     #[test]
@@ -13955,7 +14417,9 @@ mod tests {
             ([fd, 0, u64::MAX, 5], einval, 1024),
             ([fd, 0, i64::MAX as u64, 5], efbig, 1024),
             ([fd, KEEP_SIZE | PUNCH_HOLE, 0, 5], Err(95), 1024),
-            ([fd, 0, 0, 1 << 40], Err(28), 1024),
+            ([fd, 0, 0, 1 << 35], Err(28), 1024),
+            ([fd, 0, 0, MAX_FILE_SIZE + 1], efbig, 1024),
+            ([fd, KEEP_SIZE, MAX_FILE_SIZE, 1], efbig, 1024),
             ([read_only, 0, 0, 5], ebadf, 1024),
             ([pipe, 0, 0, 5], espipe, 1024),
             ([60, 0, 0, 5], ebadf, 1024),
