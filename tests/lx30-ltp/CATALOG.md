@@ -48,7 +48,7 @@
 | `ipc_pipe2` | `pipe2_01`, `write05` | `O_NONBLOCK` empty `-EAGAIN`, write/read payload, EOF (`0`) after closing write end, `SIGPIPE` for a writer without a reader |
 | `ipc_eventfd2` | `eventfd2_01` | `EFD_NONBLOCK` empty `-EAGAIN`, counter write/drain, `EFD_SEMAPHORE` step-by-step decrement |
 | `ipc_epoll` | `epoll_create1_01`, `epoll_ctl01`, `epoll_wait01`, `epoll_pwait01` | Pipe + eventfd registration (`ADD`/`DEL`), `EPOLLOUT`, `EPOLLIN` via `epoll_pwait`, `EPOLLHUP` on closed pipe write end |
-| `ipc_pty` | `ptem01`, `ptem02`, `hangup01` | A program types into a shell on a pseudo-terminal. Backspace corrects the line. A job in the background stops when it reads, reads the line after the shell has put it in the foreground, and ends with Ctrl-C. In raw mode the shell gets Ctrl-C and Enter as bytes. After the shell has ended, `read` on the master gives `EIO` |
+| `ipc_pty` | `ptem01`, `ptem02`, `hangup01` | A program types into a shell on a pseudo-terminal. Backspace corrects the line. A job in the background stops when it reads, reads the line after the shell has put it in the foreground, and ends with Ctrl-C. In raw mode the shell gets Ctrl-C and Enter as bytes. After the shell has ended, `read` on the master gives `EIO`. Then it opens as many pseudo-terminals as there can be, and fills all of their buffers |
 
 ### 4. Processes, Threads, Futex & Signals (9)
 
