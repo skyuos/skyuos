@@ -9,8 +9,6 @@ mod path_calls;
 mod proc_calls;
 mod unix_calls;
 
-use path_calls::file_path;
-
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec;
@@ -172,7 +170,7 @@ use crate::unix_socket::AF_UNIX;
 use crate::user_copy::{
     copy_cstr_from_user, copy_from_user_chunked, copy_to_user_chunked, validate_user_range,
 };
-use crate::vm_mappings::{MmapFlags, VmMapSet};
+use crate::vm_mappings::{MmapFlags, Program, VmMapSet};
 use crate::wait_queue::{
     IoResult, PollEvents, WaitQueueId, WatcherId, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT,
 };
@@ -979,12 +977,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             &exec_params,
         )
         .map_err(AgentKernelError::InitLoad)?;
-
-        let init_exe_path = init_place.as_ref();
-        let init_exe_path = init_exe_path.and_then(|place| file_path(&mut fs, init_handle, place));
-        if let Some(place) = init_place {
-            init_vmas.set_file_place(init_handle, place);
-        }
+        init_vmas.set_program(Program {
+            file: init_handle,
+            place: init_place,
+        });
 
         let mut fds = FDTable::new(DEFAULT_MAX_FDS);
         init_stdio_fds(&mut fds).map_err(AgentKernelError::InitLoad)?;
@@ -1014,7 +1010,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let mut task_runtime = BTreeMap::new();
         let mut init_rt = TaskRuntimeState::new(b"init", init_fs_info);
         init_rt.xsave_ctx_id = 1;
-        init_rt.exe_path = init_exe_path;
         task_runtime.insert(init_tid, init_rt);
         // `handle_syscall` takes care of them.
         fs.report_exits(true);
@@ -10003,6 +9998,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         );
                         (inner, cloexec_files)
                     };
+                    if inner.is_ok() {
+                        old_vmas.set_program(program);
+                    }
                     if let Some((_, vmas, _)) = self.procs.addr_space_mut(exec_as_id) {
                         *vmas = old_vmas;
                     }
@@ -10100,16 +10098,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     rec.creds.suid = rec.creds.euid;
                     rec.creds.sgid = rec.creds.egid;
                 }
-                if let (Some((_, vmas, _)), Some(place)) =
-                    (self.procs.addr_space_mut(exec_as_id), program.place)
-                {
-                    vmas.set_file_place(program.file, place);
-                }
                 self.rseqs.remove_task(tid);
                 let wake_parent = if let Some(rt) = self.task_runtime.get_mut(&tid) {
                     rt.alt_stack = disabled_sigstack();
                     rt.pending_sigmask_restore = None;
-                    rt.exe_path = Some(program.path);
                     // A script gives the process its own name, not that of the interpreter.
                     let name = raw_path.rsplit(|&byte| byte == b'/').next();
                     rt.set_comm(name.unwrap_or(&raw_path));
@@ -22754,6 +22746,95 @@ mod tests {
         assert_eq!(k.first_argv, ["/bin/sh", "-e", "/init"]);
     }
 
+    /// Checks where `/proc/self/exe` leads: to `file`, which has the contents `want`, and by the
+    /// path `path`.
+    fn check_program(k: &mut Stepped, path: &str, file: ObjHandle, want: &[u8]) {
+        let exe = k.path(0, "/proc/self/exe");
+        let out = TEST_SCRATCH_VA + 1024;
+        let len = k.call(SYS_READLINK, &[exe, out, 256]).unwrap();
+        assert_eq!(k.load(out, len as usize).unwrap(), path.as_bytes());
+        assert_eq!(k.call(SYS_STAT, &[exe, out]), Ok(0));
+        assert_eq!(k.load(out + 8, 8).unwrap(), file.id.0.to_le_bytes());
+        let fd = k.call(SYS_OPEN, &[exe, 0]).unwrap();
+        let mut got = Vec::new();
+        while let len @ 1.. = k.call(SYS_READ, &[fd, out, 1024]).unwrap() {
+            got.extend(k.load(out, len as usize).unwrap());
+        }
+        assert!(got == want, "{path}");
+        assert_eq!(k.call(SYS_CLOSE, &[fd]), Ok(0));
+    }
+
+    #[test]
+    fn proc_self_exe_stays_the_file_that_was_started() {
+        let elf = |text| make_static_elf64(b"\x0f\x05\xc3", text, 0);
+        let (init, old, new) = (elf(b"x"), elf(b"old"), elf(b"new"));
+        let mut k = Stepped::boot(&[("/bin/app", &old), ("/bin/next", &new)]);
+        let find = |k: &mut Stepped, path: &str| {
+            let found = k.kernel.fs.lookup_path(path.as_bytes());
+            found.unwrap().handle
+        };
+        let rename = |k: &mut Stepped, from: &str, to: &str| {
+            let args = [k.path(0, from), k.path(1, to)];
+            assert_eq!(k.call(SYS_RENAME, &args), Ok(0));
+        };
+        let exec = |k: &mut Stepped, path: &str| {
+            let path = k.path(0, path);
+            assert_eq!(k.call(SYS_EXECVE, &[path, 0, 0]), Ok(0));
+            let map = [TEST_SCRATCH_VA, PAGE_SIZE, 3, MAP_PRIVATE_ANON_FIXED, 0];
+            assert_eq!(k.call(SYS_MMAP, &map), Ok(TEST_SCRATCH_VA));
+        };
+
+        let init_file = find(&mut k, "/bin/init");
+        check_program(&mut k, "/bin/init", init_file, &init);
+        rename(&mut k, "/bin/init", "/bin/first");
+        check_program(&mut k, "/bin/first", init_file, &init);
+
+        // Another program gets the name.
+        exec(&mut k, "/bin/app");
+        let old_file = find(&mut k, "/bin/app");
+        rename(&mut k, "/bin/app", "/bin/app.old");
+        rename(&mut k, "/bin/next", "/bin/app");
+        check_program(&mut k, "/bin/app.old", old_file, &old);
+        let missing = k.path(0, "/bin/next");
+        let failed = k.call(SYS_EXECVE, &[missing, 0, 0]);
+        assert_eq!(failed, Err(Errno::ENOENT as i64));
+        check_program(&mut k, "/bin/app.old", old_file, &old);
+
+        // A child runs the same program. It stays when it has no name and isn't mapped any more.
+        let mut child = k.fork();
+        let path = k.path(0, "/bin/app.old");
+        assert_eq!(k.call(SYS_UNLINK, &[path]), Ok(0));
+        let gone = "/bin/app.old (deleted)";
+        check_program(&mut k, gone, old_file, &old);
+        k.switch(&mut child);
+        let space = k.kernel.procs.process(k.task.tid).unwrap().addr_space;
+        let (_, vmas, _) = k.kernel.procs.addr_space(space).unwrap();
+        let of_file = vmas.iter().filter(|vma| vma.file_backing.is_some());
+        let ranges: Vec<_> = of_file.map(|vma| (vma.start, vma.end)).collect();
+        for (start, end) in ranges {
+            assert_eq!(k.call(SYS_MUNMAP, &[start, end - start]), Ok(0));
+        }
+        k.switch(&mut child);
+
+        // The program can start itself again, until no process runs it.
+        exec(&mut k, "/proc/self/exe");
+        check_program(&mut k, gone, old_file, &old);
+        exec(&mut k, "/bin/app");
+        let new_file = find(&mut k, "/bin/app");
+        check_program(&mut k, "/bin/app", new_file, &new);
+        // Another process can start it too.
+        assert_eq!(k.link("/proc/2/exe"), Ok(gone.into()));
+        exec(&mut k, "/proc/2/exe");
+        check_program(&mut k, gone, old_file, &old);
+        exec(&mut k, "/bin/app");
+        k.switch(&mut child);
+        check_program(&mut k, gone, old_file, &old);
+        assert!(k.kernel.fs.has_unlinked());
+        exec(&mut k, "/bin/first");
+        check_program(&mut k, "/bin/first", init_file, &init);
+        assert!(!k.kernel.fs.has_unlinked());
+    }
+
     #[test]
     fn a_descriptor_can_be_opened_again_by_its_path() {
         let mut c = Crowd::boot();
@@ -23556,13 +23637,101 @@ mod tests {
         let shown = format!(" {major:02x}:{minor:02x} {inode} ");
         assert!(maps.contains(&shown), "{shown} is not in {maps}");
 
-        // Other processes see the same, and what happened to the name.
+        // Other processes see the same, and the new name of the file.
         let mut child = p.fork();
         let [from, to] = [(0, "/data"), (1, "/new")].map(|(n, path)| p.path(n, path));
         assert_eq!(p.call(SYS_RENAME, &[from, to]), Ok(0));
         p.switch(&mut child);
         let maps = p.text("/proc/1/maps").unwrap();
-        assert_eq!(line(&maps), "/data (deleted)");
+        assert_eq!(line(&maps), "/new");
+    }
+
+    #[test]
+    fn maps_shows_the_name_that_each_mapping_was_opened_by() {
+        const MAP: u64 = 0x6000_0000;
+        let mut p = Stepped::boot(&[("/a", &[7; 5 * PAGE_SIZE as usize])]);
+        let [a, b] = [(0, "/a"), (1, "/b")].map(|(n, path)| p.path(n, path));
+        assert_eq!(p.call(SYS_LINK, &[a, b]), Ok(0));
+        let [a, b] = ["/a", "/b"].map(|path| p.open(path, 0));
+        let map = |p: &mut Stepped, fd, first: u64, count: u64, flags: u64| {
+            let va = MAP + first * PAGE_SIZE;
+            let args = [va, count * PAGE_SIZE, 1, flags | 0x10, fd];
+            // The sixth argument is the offset. With this one, the mappings could be a single one
+            // if they had the same name.
+            p.task.regs.r9 = first * PAGE_SIZE;
+            assert_eq!(p.call(SYS_MMAP, &args), Ok(va));
+        };
+        // The pages of each mapping of the file, and its name.
+        let names = |p: &mut Stepped, path: &str| -> Vec<(u64, u64, String)> {
+            let maps = p.text(path).unwrap();
+            let lines = maps.lines().filter_map(|line| {
+                let (start, rest) = line.split_once('-').unwrap();
+                let [start, end] = [start, &rest[..8]].map(|va| u64::from_str_radix(va, 16));
+                let start = start.ok()?.checked_sub(MAP)? / PAGE_SIZE;
+                let end = (end.ok()? - MAP) / PAGE_SIZE;
+                (end <= 16).then(|| (start, end, line[73..].into()))
+            });
+            lines.collect()
+        };
+        let check = |p: &mut Stepped, path: &str, want: &[(u64, u64, &str)]| {
+            let got = names(p, path);
+            let got: Vec<_> = got.iter().map(|(s, e, n)| (*s, *e, n.as_str())).collect();
+            assert_eq!(got, want);
+        };
+        map(&mut p, a, 0, 5, 2);
+        map(&mut p, b, 5, 5, 2);
+        map(&mut p, b, 11, 1, 1);
+        let before = [(0, 5, "/a"), (5, 10, "/b"), (11, 12, "/b")];
+        check(&mut p, "/proc/self/maps", &before);
+
+        // Without its name, also after the descriptors are closed.
+        let b_path = p.path(0, "/b");
+        assert_eq!(p.call(SYS_UNLINK, &[b_path]), Ok(0));
+        for fd in [a, b] {
+            assert_eq!(p.call(SYS_CLOSE, &[fd]), Ok(0));
+        }
+        let gone = "/b (deleted)";
+        let after = [(0, 5, "/a"), (5, 10, gone), (11, 12, gone)];
+        check(&mut p, "/proc/self/maps", &after);
+
+        // Each part of a mapping keeps the name, and so does the copy in a child.
+        let page = |n: u64| MAP + n * PAGE_SIZE;
+        assert_eq!(p.call(SYS_MPROTECT, &[page(1), PAGE_SIZE, 0]), Ok(0));
+        assert_eq!(p.call(SYS_MPROTECT, &[page(6), PAGE_SIZE, 0]), Ok(0));
+        assert_eq!(p.call(SYS_MUNMAP, &[page(8), PAGE_SIZE]), Ok(0));
+        let mut child = p.fork();
+        let parts = [
+            (0, 1, "/a"),
+            (1, 2, "/a"),
+            (2, 5, "/a"),
+            (5, 6, gone),
+            (6, 7, gone),
+            (7, 8, gone),
+            (9, 10, gone),
+            (11, 12, gone),
+        ];
+        for path in ["/proc/1/maps", "/proc/2/maps"] {
+            check(&mut p, path, &parts);
+        }
+
+        // A new name is only for the mappings that had the old one, in every process.
+        let [from, to] = [(0, "/a"), (1, "/c")].map(|(n, path)| p.path(n, path));
+        assert_eq!(p.call(SYS_RENAME, &[from, to]), Ok(0));
+        assert_eq!(p.call(SYS_MPROTECT, &[page(0), 2 * PAGE_SIZE, 1]), Ok(0));
+        let parts =
+            parts.map(|(start, end, name)| (start, end, if name == "/a" { "/c" } else { name }));
+        check(&mut p, "/proc/2/maps", &parts);
+        check(
+            &mut p,
+            "/proc/1/maps",
+            &[&[(0, 5, "/c")], &parts[3..]].concat(),
+        );
+
+        // A file at the old name is another one.
+        p.switch(&mut child);
+        let new = p.open("/b", O_CREAT);
+        check(&mut p, "/proc/self/maps", &parts);
+        assert_eq!(p.call(SYS_CLOSE, &[new]), Ok(0));
     }
 
     #[test]

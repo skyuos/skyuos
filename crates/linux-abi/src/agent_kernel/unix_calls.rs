@@ -1046,9 +1046,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             UnixAddress::Path(path) => path,
         };
         let path = match self.classify_path(caller, AT_FDCWD, &path, true)? {
-            ResolvedPathKind::Pseudo(..) | ResolvedPathKind::Descriptor(_) => {
-                return Err(Errno::ECONNREFUSED)
-            }
+            ResolvedPathKind::Pseudo(..)
+            | ResolvedPathKind::Descriptor(_)
+            | ResolvedPathKind::Program(_) => return Err(Errno::ECONNREFUSED),
             ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
             ResolvedPathKind::SnapFs(path) => path,
         };

@@ -415,6 +415,9 @@ pub struct VmMapping {
     pub flags: MmapFlags,
     /// The mapped file (`None` for anonymous mappings). Offset always corresponds to `self.start`.
     pub file_backing: Option<FileMmapBacking>,
+    /// The name that the mapped file was opened by. It follows renames, and stays the same if that
+    /// name is deleted.
+    pub(crate) file_place: Option<Rc<FilePlace>>,
     /// Optional lazy shared backing object for `MAP_SHARED | MAP_ANONYMOUS` mappings.
     pub(crate) shared_anon: Option<SharedAnonBacking>,
     /// Per-page backing slots indexed by `(va - start) / PAGE_SIZE`.
@@ -553,8 +556,8 @@ pub struct VmMapSet {
     changed_file_pages: Vec<FileCacheKey>,
     /// What `execve` has put on the stack.
     initial_stack: InitialStack,
-    /// The names that the mapped files were opened by.
-    file_places: BTreeMap<ObjHandle, Rc<FilePlace>>,
+    /// What [`Self::program`] returns.
+    program: Option<Program>,
 }
 
 /// Where `execve` has put the strings for a program on its stack.
@@ -574,6 +577,15 @@ impl Default for VmMapSet {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The program that an address space was made for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    pub file: ObjHandle,
+    /// The name that it was started by. It follows renames, and stays the same if that name is
+    /// deleted. `None` if the file was opened without one.
+    pub place: Option<FilePlace>,
 }
 
 /// Saved per-page state used to roll back failed `MAP_FIXED` or `mprotect` updates.
@@ -782,8 +794,53 @@ impl VmMapSet {
             last_rwx_fault: None,
             changed_file_pages: Vec::new(),
             initial_stack: InitialStack::default(),
-            file_places: BTreeMap::new(),
+            program: None,
         }
+    }
+
+    /// Returns the program that runs here, which `/proc/<pid>/exe` leads to.
+    pub const fn program(&self) -> Option<&Program> {
+        self.program.as_ref()
+    }
+
+    /// Sets what [`Self::program`] returns, and the name of its mappings.
+    pub fn set_program(&mut self, program: Program) {
+        if let Some(place) = &program.place {
+            self.name_mappings(program.file, place);
+        }
+        self.program = Some(program);
+    }
+
+    /// Makes the program and the mappings that know `file` as `from` use its new name `to`.
+    pub(crate) fn follow_rename(&mut self, file: ObjHandle, from: &FilePlace, to: &FilePlace) {
+        if let Some(program) = &mut self.program {
+            if program.file == file && program.place.as_ref() == Some(from) {
+                program.place = Some(to.clone());
+            }
+        }
+        let mut new_place = None;
+        for vma in self.mappings_of(file) {
+            if vma.file_place.as_deref() == Some(from) {
+                let place = new_place.get_or_insert_with(|| Rc::new(to.clone()));
+                vma.file_place = Some(Rc::clone(place));
+            }
+        }
+    }
+
+    /// Gives the mappings of `file` that `execve` has made the name `place`.
+    pub(crate) fn name_mappings(&mut self, file: ObjHandle, place: &FilePlace) {
+        let place = Rc::new(place.clone());
+        for vma in self.mappings_of(file) {
+            vma.file_place = Some(Rc::clone(&place));
+        }
+    }
+
+    fn mappings_of(&mut self, file: ObjHandle) -> impl Iterator<Item = &mut VmMapping> {
+        let of_file = move |vma: &&mut VmMapping| {
+            let backing = vma.file_backing.as_ref();
+            backing.is_some_and(|backing| backing.handle == file)
+        };
+        self.mappings.values_mut().filter(of_file)
     }
 
     /// Returns what `execve` has put on the stack.
@@ -794,25 +851,6 @@ impl VmMapSet {
     /// Sets what [`Self::initial_stack`] returns.
     pub fn set_initial_stack(&mut self, stack: InitialStack) {
         self.initial_stack = stack;
-    }
-
-    /// Returns the name that the mapped `file` was opened by, if there is one.
-    pub fn file_place(&self, file: ObjHandle) -> Option<&FilePlace> {
-        self.file_places.get(&file).map(Rc::as_ref)
-    }
-
-    /// Sets what [`Self::file_place`] returns for `file`, which is mapped now. Forgets the names
-    /// of files that aren't mapped any more.
-    pub fn set_file_place(&mut self, file: ObjHandle, place: FilePlace) {
-        if self.file_place(file) == Some(&place) {
-            return;
-        }
-        let mapped = |file| {
-            let mut backings = self.mappings.values().map(|vma| vma.file_backing);
-            backings.any(|backing| backing.is_some_and(|backing| backing.handle == file))
-        };
-        self.file_places.retain(|&file, _| mapped(file));
-        self.file_places.insert(file, Rc::new(place));
     }
 
     /// Returns `(backing_id, obj_offset_bytes)` when `va` lies within a `MAP_SHARED | MAP_ANONYMOUS`
@@ -1311,6 +1349,7 @@ impl VmMapSet {
                 prot,
                 flags: stored_flags,
                 file_backing: None,
+                file_place: None,
                 shared_anon,
                 pages: new_slots,
             },
@@ -1420,6 +1459,7 @@ impl VmMapSet {
                 prot,
                 flags: MmapFlags::PRIVATE | MmapFlags::ANONYMOUS,
                 file_backing: None,
+                file_place: None,
                 shared_anon: None,
                 pages: slots,
             },
@@ -1442,6 +1482,7 @@ impl VmMapSet {
         prot: ProtFlags,
         flags: MmapFlags,
         backing: FileMmapBacking,
+        place: Option<FilePlace>,
     ) -> Result<u64, Errno> {
         let page_count = usize::try_from(aligned_len / PAGE_SIZE).map_err(|_| Errno::ENOMEM)?;
         let is_fixed_noreplace = flags.contains(MmapFlags::FIXED_NOREPLACE);
@@ -1502,6 +1543,7 @@ impl VmMapSet {
                 prot,
                 flags: backing.flags,
                 file_backing: Some(backing),
+                file_place: place.map(Rc::new),
                 shared_anon: None,
                 pages: slots,
             },
@@ -1734,6 +1776,7 @@ impl VmMapSet {
                     prot,
                     flags: MmapFlags::PRIVATE | MmapFlags::ANONYMOUS,
                     file_backing: None,
+                    file_place: None,
                     shared_anon: None,
                     pages: new_slots,
                 },
@@ -2098,6 +2141,7 @@ impl VmMapSet {
                         prot: vma.prot,
                         flags: vma.flags,
                         file_backing: vma.file_backing,
+                        file_place: vma.file_place.clone(),
                         shared_anon: child_shared_anon,
                         pages: Vec::new(),
                     },
@@ -2174,6 +2218,7 @@ impl VmMapSet {
                     prot: vma.prot,
                     flags: vma.flags,
                     file_backing: vma.file_backing,
+                    file_place: vma.file_place.clone(),
                     shared_anon: child_shared_anon,
                     pages: child_pages,
                 },
@@ -2227,7 +2272,7 @@ impl VmMapSet {
         dst.brk_base = self.brk_base;
         dst.brk_cur = self.brk_cur;
         dst.initial_stack = self.initial_stack;
-        dst.file_places.clone_from(&self.file_places);
+        dst.program.clone_from(&self.program);
         Ok(())
     }
 
@@ -2588,6 +2633,7 @@ impl VmMapSet {
                             prot: vma.prot,
                             flags: vma.flags,
                             file_backing: None,
+                            file_place: None,
                             shared_anon: right_shared,
                             pages: Vec::new(),
                         },
@@ -2605,6 +2651,7 @@ impl VmMapSet {
                             prot: vma.prot,
                             flags: vma.flags,
                             file_backing: None,
+                            file_place: None,
                             shared_anon: left_shared,
                             pages: Vec::new(),
                         },
@@ -2645,6 +2692,7 @@ impl VmMapSet {
                                     prot: vma.prot,
                                     flags: vma.flags,
                                     file_backing: vma.file_backing,
+                                    file_place: vma.file_place.clone(),
                                     shared_anon: old_shared,
                                     pages: {
                                         let mut restored = pages;
@@ -2672,6 +2720,7 @@ impl VmMapSet {
                         prot: vma.prot,
                         flags: vma.flags,
                         file_backing: right_backing,
+                        file_place: vma.file_place.clone(),
                         shared_anon: right_shared,
                         pages: right_pages,
                     },
@@ -2697,6 +2746,7 @@ impl VmMapSet {
                         prot: vma.prot,
                         flags: vma.flags,
                         file_backing: vma.file_backing,
+                        file_place: vma.file_place.clone(),
                         shared_anon: left_shared,
                         pages,
                     },
@@ -2845,6 +2895,7 @@ impl VmMapSet {
                             prot: new_prot,
                             flags: vma.flags,
                             file_backing: None,
+                            file_place: None,
                             shared_anon: old_shared,
                             pages: Vec::new(),
                         },
@@ -2866,6 +2917,7 @@ impl VmMapSet {
                             prot: vma.prot,
                             flags: vma.flags,
                             file_backing: None,
+                            file_place: None,
                             shared_anon: right_shared,
                             pages: Vec::new(),
                         },
@@ -2886,6 +2938,7 @@ impl VmMapSet {
                             prot: new_prot,
                             flags: vma.flags,
                             file_backing: None,
+                            file_place: None,
                             shared_anon: mid_shared,
                             pages: Vec::new(),
                         },
@@ -2903,6 +2956,7 @@ impl VmMapSet {
                             prot: vma.prot,
                             flags: vma.flags,
                             file_backing: None,
+                            file_place: None,
                             shared_anon: left_shared,
                             pages: Vec::new(),
                         },
@@ -2922,6 +2976,7 @@ impl VmMapSet {
                         prot: new_prot,
                         flags: vma.flags,
                         file_backing: vma.file_backing,
+                        file_place: vma.file_place.clone(),
                         shared_anon: old_shared,
                         pages: vma.pages,
                     },
@@ -2952,6 +3007,7 @@ impl VmMapSet {
                         prot: vma.prot,
                         flags: vma.flags,
                         file_backing: right_backing,
+                        file_place: vma.file_place.clone(),
                         shared_anon: right_shared,
                         pages: right_pages,
                     },
@@ -2978,6 +3034,7 @@ impl VmMapSet {
                         prot: new_prot,
                         flags: vma.flags,
                         file_backing: mid_backing,
+                        file_place: vma.file_place.clone(),
                         shared_anon: mid_shared,
                         pages: mid_pages,
                     },
@@ -2996,6 +3053,7 @@ impl VmMapSet {
                         prot: vma.prot,
                         flags: vma.flags,
                         file_backing: vma.file_backing,
+                        file_place: vma.file_place.clone(),
                         shared_anon: left_shared,
                         pages,
                     },
@@ -3026,6 +3084,7 @@ impl VmMapSet {
             let cur_flags = cur.flags;
             let cur_len = cur.len();
             let cur_backing = cur.file_backing;
+            let cur_place = &cur.file_place;
             let cur_sparse = cur.is_sparse();
             let cur_shared_anon = cur.shared_anon.as_ref();
 
@@ -3044,6 +3103,7 @@ impl VmMapSet {
                 };
                 next.start == cur_end
                     && next.prot == cur_prot
+                    && next.file_place == *cur_place
                     && next.flags == cur_flags
                     && next.is_sparse() == cur_sparse
                     && shared_anon_ok
@@ -3990,6 +4050,7 @@ mod tests {
                 prot: ProtFlags::NONE,
                 flags: ANON_PRIV,
                 file_backing: None,
+                file_place: None,
                 shared_anon: None,
                 pages: Vec::new(),
             },
@@ -4199,6 +4260,7 @@ mod tests {
                 prot: ProtFlags::NONE,
                 flags: ANON_PRIV,
                 file_backing: None,
+                file_place: None,
                 shared_anon: None,
                 pages: Vec::new(),
             },

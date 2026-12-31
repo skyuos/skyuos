@@ -861,7 +861,7 @@ pub fn mmap_file<S: VmSpaceOps>(
         may_write,
     };
 
-    let mapped = vmas.mmap_file_reserved(
+    vmas.mmap_file_reserved(
         space,
         alloc,
         asid,
@@ -870,11 +870,8 @@ pub fn mmap_file<S: VmSpaceOps>(
         prot,
         args.flags,
         backing,
-    )?;
-    if let Some(place) = ofd.place() {
-        vmas.set_file_place(handle, place);
-    }
-    Ok(mapped)
+        ofd.place(),
+    )
 }
 
 /// Unmaps `[addr, align_up(addr + len))` in user `asid`, releasing VMA frame references and

@@ -1275,6 +1275,7 @@ fn push_segment_vma(
         prot,
         flags: MmapFlags::PRIVATE,
         file_backing,
+        file_place: None,
         shared_anon: None,
         pages: slots,
     })
@@ -1706,6 +1707,7 @@ fn build_initial_stack<S: VmSpaceOps>(
         prot: ProtFlags::NONE,
         flags: MmapFlags::PRIVATE | MmapFlags::ANONYMOUS,
         file_backing: None,
+        file_place: None,
         shared_anon: None,
         pages: alloc::vec![PageSlot::DemandZero],
     })?;
@@ -1716,6 +1718,7 @@ fn build_initial_stack<S: VmSpaceOps>(
         prot: stack_prot,
         flags: MmapFlags::PRIVATE | MmapFlags::ANONYMOUS,
         file_backing: None,
+        file_place: None,
         shared_anon: None,
         pages: slots,
     })?;
@@ -1874,7 +1877,7 @@ fn stage_full_image<S: VmSpaceOps, F: FsOps>(
             return Err(err);
         }
         if let Some(place) = place {
-            staged.vmas.set_file_place(ihandle, place);
+            staged.vmas.name_mappings(ihandle, &place);
         }
         (ielf.entry, ielf.load_bias)
     } else {

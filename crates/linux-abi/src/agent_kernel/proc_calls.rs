@@ -3,6 +3,8 @@
 //! [`crate::proc_files`] knows what the files of a process look like. This finds out what to fill
 //! in. Each `read` does so again, so a file is as new as the last call.
 
+use alloc::rc::Rc;
+
 use super::path_calls::file_path;
 use super::*;
 use crate::file_syscalls::{Statx, S_IFLNK};
@@ -251,7 +253,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             BTreeMap::new()
         };
         let view = self.process_view(caller, target).ok_or(Errno::ESRCH)?;
-        view.render(file, out, |file| paths.get(&file).cloned());
+        view.render(file, out, |vma| {
+            let place = vma.file_place.clone()?;
+            paths.get(&(vma.file_backing?.handle, place)).cloned()
+        });
         Ok(())
     }
 
@@ -366,26 +371,24 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         sets
     }
 
-    /// Returns the paths of the files that `target` has mapped.
+    /// Returns the paths of the files that `target` has mapped, for each name that it opened one by.
     fn mapped_file_paths(
         &mut self,
         caller: &Caller<'_>,
         target: ProcTask,
-    ) -> BTreeMap<ObjHandle, Vec<u8>> {
-        let mut places = BTreeMap::new();
+    ) -> BTreeMap<(ObjHandle, Rc<FilePlace>), Vec<u8>> {
         let tid = self.processes(caller).thread_of(target);
         let record = tid.and_then(|tid| self.procs.process(tid));
         let memory = record.and_then(|record| self.procs.addr_space(record.addr_space));
-        for vma in memory.into_iter().flat_map(|(_, memory, _)| memory.iter()) {
-            if let Some(backing) = vma.file_backing {
-                let place = memory.and_then(|(_, memory, _)| memory.file_place(backing.handle));
-                places.insert(backing.handle, place.cloned());
-            }
-        }
-        let places = places.into_iter();
-        places
-            .filter_map(|(file, place)| Some((file, file_path(self.fs, file, &place?)?)))
-            .collect()
+        let mappings = memory.into_iter().flat_map(|(_, memory, _)| memory.iter());
+        let files =
+            mappings.filter_map(|vma| Some((vma.file_backing?.handle, vma.file_place.clone()?)));
+        let files: BTreeSet<_> = files.collect();
+        let paths = files.into_iter().filter_map(|(file, place)| {
+            let path = file_path(self.fs, file, &place)?;
+            Some(((file, place), path))
+        });
+        paths.collect()
     }
 
     /// Writes the arguments or the environment of `target`, which are in its memory.
