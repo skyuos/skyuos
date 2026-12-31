@@ -54,10 +54,10 @@ use crate::file_mmap::{
     DEFAULT_FILE_PAGE_CACHE_CAPACITY,
 };
 use crate::file_syscalls::{
-    sys_fdatasync, sys_fstat, sys_fsync, sys_ftruncate, sys_getdents64, sys_linkat, sys_lseek,
-    sys_mkdirat, sys_openat, sys_pread64, sys_pwrite64, sys_read_file, sys_readv_file, sys_statx,
-    sys_symlinkat, sys_truncate, sys_unlinkat, sys_write_file, sys_writev_file, FsContext,
-    AT_FDCWD, AT_REMOVEDIR, MAX_IO_CHUNK,
+    resolve_base_dir, sys_fdatasync, sys_fstat, sys_fsync, sys_ftruncate, sys_getdents64,
+    sys_linkat, sys_lseek, sys_mkdirat, sys_openat, sys_pread64, sys_pwrite64, sys_read_file,
+    sys_readv_file, sys_statx, sys_symlinkat, sys_truncate, sys_unlinkat, sys_write_file,
+    sys_writev_file, FsContext, AT_FDCWD, AT_REMOVEDIR, MAX_IO_CHUNK,
 };
 use crate::frame_alloc::FrameAllocator;
 use crate::futex_rseq::{
@@ -96,11 +96,11 @@ use crate::run_loop::{EventDisposition, EventHandler, KernelLoop, PageFaultHandl
 use crate::runtime_syscalls::{
     classify_at_path, classify_madvise, decode_sigstack, disabled_sigstack, encode_sigstack,
     on_alt_stack, preserve_escape_snapfs_path, sys_capget, sys_faccessat, sys_getrusage, sys_ioctl,
-    sys_newfstatat, sys_readlinkat, sys_sched_getaffinity, validate_new_sigstack, FsInfoId,
-    FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage, FIONREAD,
-    MAX_POLL_FDS, MAX_RUNTIME_PATH_LEN, POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME,
-    PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA,
-    PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
+    sys_newfstatat, sys_sched_getaffinity, validate_new_sigstack, FsInfoId, FsInfoTable, PollFd,
+    ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage, FIONREAD, MAX_POLL_FDS,
+    MAX_RUNTIME_PATH_LEN, POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS,
+    PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA, PR_SET_VMA_ANON_NAME,
+    SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
 };
 use crate::scheduler::{
     clock_gettime, IdleResult, Scheduler, SleepOutcome, TimeSpec, CLOCK_MONOTONIC, CLOCK_REALTIME,
@@ -8219,6 +8219,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     .kind;
                 let n = match kind {
                     OfdKind::Custom(_) => {
+                        let len = crate::file_syscalls::STAT_SIZE_BYTES;
+                        self.ensure_writable(frame, as_id, asid, stat_va, len)?;
                         let now = frame.monotonic_ns();
                         let snap = self.make_proc_snapshot(task, creds, ppid, fd_id, as_id, now);
                         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -11700,51 +11702,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let raw_rl_path =
                     self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_RUNTIME_PATH_LEN)?;
                 let kind = self.classify_path(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw_rl_path)?;
-                let ret = match kind {
+                let mut target = match kind {
                     ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
                     ResolvedPathKind::Pseudo(node, _) => {
-                        let exe_owned: Vec<u8> = self
-                            .task_runtime
-                            .get(&tid)
-                            .and_then(|rt| rt.exe_path.clone())
-                            .unwrap_or_else(|| self.init_cmdline.to_vec());
-                        let target = {
-                            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                            let snap = ProcSnapshot {
-                                pid: task.tgid,
-                                ppid,
-                                pgid,
-                                sid,
-                                creds,
-                                thread_count,
-                                comm: &comm_owned,
-                                cmdline: self.init_cmdline,
-                                environ: b"",
-                                exe_path: &exe_owned,
-                                vmas: None,
-                                fds: Some(fds),
-                                fd_targets: None,
-                                total_mem_bytes: (self.frame_alloc.total_pages() as u64)
-                                    * PAGE_SIZE,
-                                free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
-                                monotonic_ns: now,
-                                uts: self.misc.uts(),
-                                boot_id: self.misc.boot_id(),
-                            };
-                            crate::misc_syscalls::readlink_pseudo_node(node, &snap)?
-                        };
-                        let take = target.len().min(buf_len);
-                        validate_user_range(buf_va, take)?;
-                        if take > 0 {
-                            self.ensure_writable(frame, as_id, asid, buf_va, take)?;
-                            frame
-                                .user_space_mut()
-                                .copy_to_user(asid, buf_va, &target[..take])
-                                .map_err(Errno::from)?;
-                        }
-                        take as u64
-                    }
-                    ResolvedPathKind::SnapFs(_) => {
                         let exe_owned: Vec<u8> = self
                             .task_runtime
                             .get(&tid)
@@ -11771,25 +11731,27 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             uts: self.misc.uts(),
                             boot_id: self.misc.boot_id(),
                         };
-                        sys_readlinkat(
-                            frame,
-                            fds,
-                            self.fs,
-                            self.fs_ctx,
-                            &cwd_path,
-                            pseudo_cwd,
-                            self.pseudo_fs,
-                            &snap,
-                            asid,
-                            dirfd,
-                            path_va,
-                            buf_va,
-                            buf_len,
-                            |_, _, _| Ok(()),
-                        )?
+                        crate::misc_syscalls::readlink_pseudo_node(node, &snap)?
+                    }
+                    ResolvedPathKind::SnapFs(path) => {
+                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                        let base = resolve_base_dir(self.fs, fds, self.fs_ctx, dirfd, &path)?;
+                        let entry = self.fs.lookup_path_at_nofollow(base, &path);
+                        let entry = entry.map_err(Errno::from)?;
+                        if entry.kind != DirEntryKind::Symlink {
+                            return Err(Errno::EINVAL);
+                        }
+                        self.fs.readlink(entry.handle).map_err(Errno::from)?
                     }
                 };
-                Ok(SyscallOutcome::Return(ret))
+                target.truncate(buf_len);
+                validate_user_range(buf_va, target.len())?;
+                self.ensure_writable(frame, as_id, asid, buf_va, target.len())?;
+                frame
+                    .user_space_mut()
+                    .copy_to_user(asid, buf_va, &target)
+                    .map_err(Errno::from)?;
+                Ok(SyscallOutcome::Return(target.len() as u64))
             }
             SYS_IOCTL => {
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -15146,18 +15108,20 @@ mod tests {
         const OUT: u64 = 0xdead_0000;
         const CWD: u64 = -100i64 as u64;
         const PAGES: u64 = 80;
-        let (path, link, cap, time) = (
-            TEST_SCRATCH_VA,
-            TEST_SCRATCH_VA + 100,
-            TEST_SCRATCH_VA + 200,
-            TEST_SCRATCH_VA + 300,
-        );
-        for memory in [
+        let [path, exe, link, empty, cap, time, addr, len, event, name] =
+            core::array::from_fn(|i| TEST_SCRATCH_VA + 100 * i as u64);
+        let mut failed = Vec::new();
+        let kinds = [
             Memory::New,
             Memory::CopyOnWrite,
             Memory::Unloaded,
             Memory::Clean,
-        ] {
+        ];
+        // The disk is too small for the pages of all calls at once.
+        for (memory, part) in kinds
+            .into_iter()
+            .flat_map(|memory| [(memory, 0), (memory, 1), (memory, 2)])
+        {
             let mut p = Stepped::boot(&[]);
             let fd = p.open("/map", O_CREAT);
             assert_eq!(p.call(SYS_FTRUNCATE, &[fd, PAGES * PAGE_SIZE]), Ok(0));
@@ -15170,14 +15134,43 @@ mod tests {
             };
             for (va, bytes) in [
                 (path, &b"/\0"[..]),
-                (link, b"/proc/self/exe\0"),
+                (exe, b"/proc/self/exe\0"),
+                (link, b"/link\0"),
+                (empty, b"\0"),
                 (cap, &0x2008_0522_u32.to_le_bytes()),
                 (time, &[0; 32]),
+                // 127.0.0.1, port 5000
+                (addr, &[2, 0, 0x13, 0x88, 127, 0, 0, 1]),
+                (len, &[16, 0, 0, 0]),
+                (event, &[1, 0, 0, 0]),
             ] {
                 p.store(va, bytes).unwrap();
             }
-            let dir = p.call(SYS_OPEN, &[path, 0, 0]).unwrap();
+            assert_eq!(p.call(SYS_SYMLINK, &[path, link]), Ok(0));
             let timer = p.call(SYS_TIMERFD_CREATE, &[1, 0]).unwrap();
+            assert_eq!(p.call(SYS_TIMER_CREATE, &[1, 0, name]), Ok(0));
+            let old_timer = p.load(name, 1).unwrap()[0].into();
+            let counter = p.call(SYS_EVENTFD2, &[1, 0]).unwrap();
+            let epoll = p.call(SYS_EPOLL_CREATE1, &[0]).unwrap();
+            assert_eq!(p.call(SYS_EPOLL_CTL, &[epoll, 1, counter, event]), Ok(0));
+            assert_eq!(p.call(SYS_PIPE, &[name]), Ok(0));
+            let [pipe, _, _, _, pipe_in, ..] = p.load(name, 8).unwrap()[..] else {
+                unreachable!()
+            };
+            assert_eq!(p.call(SYS_WRITE, &[pipe_in.into(), path, 9]), Ok(9));
+            let pipe = pipe.into();
+            let socket = p.call(SYS_SOCKET, &[2, 2, 0]).unwrap();
+            assert_eq!(p.call(SYS_BIND, &[socket, addr, 16]), Ok(0));
+            assert_eq!(p.call(SYS_CONNECT, &[socket, addr, 16]), Ok(0));
+            for _ in 0..2 {
+                assert_eq!(p.call(SYS_WRITE, &[socket, path, 9]), Ok(9));
+            }
+            let mut open = |path: &str| {
+                p.store(name, &[path.as_bytes(), &[0]].concat()).unwrap();
+                p.call(SYS_OPEN, &[name, 0, 0]).unwrap()
+            };
+            let [dir, dev, proc_dir, null] =
+                ["/", "/dev", "/proc/self/fd", "/dev/null"].map(&mut open);
             for va in (map..map + PAGES * PAGE_SIZE).step_by(PAGE_SIZE as usize) {
                 match memory {
                     Memory::New => {}
@@ -15196,13 +15189,50 @@ mod tests {
                 (SYS_WAIT4, &[u64::MAX, OUT, 0, OUT + 64]),
                 (SYS_FSTAT, &[fd, OUT]),
                 (SYS_FSTAT, &[1, OUT]),
+                (SYS_FSTAT, &[dir, OUT]),
+                (SYS_FSTAT, &[dev, OUT]),
+                (SYS_FSTAT, &[null, OUT]),
+                (SYS_FSTAT, &[pipe, OUT]),
                 (SYS_STAT, &[path, OUT]),
-                (SYS_STAT, &[link, OUT]),
+                (SYS_STAT, &[exe, OUT]),
+                (SYS_LSTAT, &[link, OUT]),
+                (SYS_NEWFSTATAT, &[CWD, path, OUT, 0]),
+                (SYS_NEWFSTATAT, &[null, empty, OUT, 0x1000]),
+                (SYS_NEWFSTATAT, &[fd, empty, OUT, 0x1000]),
                 (SYS_STATX, &[CWD, path, 0, 0x7ff, OUT]),
-                (SYS_STATX, &[CWD, link, 0, 0x7ff, OUT]),
+                (SYS_STATX, &[CWD, exe, 0, 0x7ff, OUT]),
+                (SYS_STATX, &[null, empty, 0x1000, 0x7ff, OUT]),
+                (SYS_STATX, &[fd, empty, 0x1000, 0x7ff, OUT]),
+                (SYS_READLINK, &[exe, OUT, 100]),
                 (SYS_READLINK, &[link, OUT, 100]),
+                (SYS_READLINKAT, &[CWD, link, OUT, 100]),
                 (SYS_GETCWD, &[OUT, 100]),
                 (SYS_GETDENTS64, &[dir, OUT, 8192]),
+                (SYS_GETDENTS64, &[dev, OUT, 8192]),
+                (SYS_GETDENTS64, &[proc_dir, OUT, 8192]),
+                (SYS_FCNTL, &[fd, 5, OUT]),
+                (SYS_SOCKETPAIR, &[1, 1, 0, OUT]),
+                (SYS_TIMERFD_GETTIME, &[timer, OUT]),
+                (SYS_TIMER_GETTIME, &[old_timer, OUT]),
+                (SYS_TIMER_SETTIME, &[old_timer, 0, time, OUT]),
+                (SYS_SETITIMER, &[0, time, OUT]),
+                (SYS_CLOCK_NANOSLEEP, &[1, 0, time, OUT]),
+                (SYS_EPOLL_WAIT, &[epoll, OUT, 1, 0]),
+                (SYS_EPOLL_PWAIT, &[epoll, OUT, 1, 0, 0]),
+                (SYS_READ, &[counter, OUT, 9]),
+                (SYS_READ, &[pipe, OUT, 9]),
+                (SYS_READ, &[fd, OUT, 100]),
+                (SYS_READ, &[null, OUT, 100]),
+                (SYS_PREAD64, &[fd, OUT, 100, 0]),
+                (SYS_GETSOCKNAME, &[socket, OUT, len]),
+                (SYS_GETPEERNAME, &[socket, OUT, len]),
+                (SYS_GETSOCKOPT, &[socket, 1, 3, OUT, len]),
+                (SYS_RECVFROM, &[socket, OUT, 9, 0, 0]),
+                (SYS_RECVFROM, &[socket, path, 9, 0, OUT]),
+                (SYS_GETGROUPS, &[64, OUT]),
+                (SYS_PPOLL, &[OUT, 3, time, 0, 8]),
+                (SYS_PSELECT6, &[64, OUT, OUT + 8, OUT + 16, time]),
+                (SYS_PIPE2, &[OUT, 0]),
                 (SYS_UNAME, &[OUT]),
                 (SYS_SYSINFO, &[OUT]),
                 (SYS_CLOCK_GETTIME, &[1, OUT]),
@@ -15232,7 +15262,8 @@ mod tests {
                 (SYS_SELECT, &[64, OUT, OUT + 8, OUT + 16, time]),
             ];
             // Each call needs two pages, and its results start 8 bytes before the second.
-            for (&(nr, args), page) in calls.iter().zip((map..).step_by(2 * PAGE_SIZE as usize)) {
+            let calls = calls.iter().skip(part).step_by(3);
+            for (&(nr, args), page) in calls.zip((map..).step_by(2 * PAGE_SIZE as usize)) {
                 let args: Vec<u64> = args
                     .iter()
                     .map(|&arg| match arg.checked_sub(OUT) {
@@ -15240,10 +15271,14 @@ mod tests {
                         _ => arg,
                     })
                     .collect();
-                let ret = p.call(nr, &args);
-                assert!(ret.is_ok(), "call {nr} with {memory:?} memory: {ret:?}");
+                // The sixth argument of `recvfrom`.
+                p.task.regs.r9 = if nr == SYS_RECVFROM { len } else { 0 };
+                if let Err(err) = p.call(nr, &args) {
+                    failed.push((memory, nr, args, err));
+                }
             }
         }
+        assert!(failed.is_empty(), "{failed:#x?}");
     }
 
     #[test]
