@@ -560,6 +560,8 @@ pub struct VmMapSet {
     program: Option<Program>,
     /// What [`Self::is_dumpable`] returns.
     dumpable: bool,
+    /// What [`Self::exec_serial`] returns.
+    exec_serial: u64,
 }
 
 /// Where `execve` has put the strings for a program on its stack.
@@ -798,6 +800,7 @@ impl VmMapSet {
             initial_stack: InitialStack::default(),
             program: None,
             dumpable: true,
+            exec_serial: 0,
         }
     }
 
@@ -823,6 +826,16 @@ impl VmMapSet {
     /// Sets what [`Self::is_dumpable`] returns.
     pub fn set_dumpable(&mut self, dumpable: bool) {
         self.dumpable = dumpable;
+    }
+
+    /// Returns a number that changes with each `execve`. A child has the one of its parent.
+    pub const fn exec_serial(&self) -> u64 {
+        self.exec_serial
+    }
+
+    /// Sets what [`Self::exec_serial`] returns.
+    pub fn set_exec_serial(&mut self, serial: u64) {
+        self.exec_serial = serial;
     }
 
     /// Makes the program and the mappings that know `file` as `from` use its new name `to`.
@@ -2295,6 +2308,7 @@ impl VmMapSet {
         dst.initial_stack = self.initial_stack;
         dst.program.clone_from(&self.program);
         dst.dumpable = self.dumpable;
+        dst.exec_serial = self.exec_serial;
         Ok(())
     }
 

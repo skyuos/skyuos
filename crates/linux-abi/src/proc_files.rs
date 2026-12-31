@@ -507,46 +507,68 @@ pub struct MapsPosition {
     va: u64,
 }
 
-/// Returns up to `len` bytes of the text of `maps` from `start` on, and where they end.
+/// Part of the text of `maps`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MapsPart {
+    pub text: Vec<u8>,
+    /// Where the next `read` goes on.
+    pub end: MapsPosition,
+    /// Set if there is more to come, but it took too long.
+    pub is_cut: bool,
+}
+
+/// Most paths that a `read` of `maps` remembers. All of them together could fill the memory.
+const KEPT_PATHS: usize = 4;
+
+/// Returns up to `len` bytes of the text of `maps` from `start` on.
 ///
 /// `last` is where the last `read` has ended. `file_path` finds the path of a file that was opened
-/// at a place. This has only one of them at a time, since together they could fill the memory.
+/// at a place. If `is_late` returns `true`, this looks for no more than one path.
 pub fn render_maps(
     memory: &VmMapSet,
     (start, len): (u64, usize),
     last: MapsPosition,
     mut file_path: impl FnMut(ObjHandle, &FilePlace) -> Option<Vec<u8>>,
-) -> (Vec<u8>, MapsPosition) {
-    let mut position = if last.offset <= start {
+    is_late: impl Fn() -> bool,
+) -> MapsPart {
+    let mut end = if last.offset <= start {
         last
     } else {
         MapsPosition::default()
     };
-    let mut out = TextWindow::new(start - position.offset, len);
-    // The parts of a file are mapped next to each other.
-    let mut last_file: Option<(ObjHandle, &FilePlace, Vec<u8>)> = None;
-    let start_va = position.va;
+    let mut out = TextWindow::new(start - end.offset, len);
+    let mut paths: Vec<((ObjHandle, &FilePlace), Vec<u8>)> = Vec::new();
+    let mut is_cut = false;
+    let start_va = end.va;
     for vma in memory.iter().filter(|vma| start_va < vma.end) {
         if out.is_full() {
             break;
         }
         let file = vma.file_backing.zip(vma.file_place.as_deref());
         let file = file.map(|(backing, place)| (backing.handle, place));
-        if file != last_file.as_ref().map(|&(file, place, _)| (file, place)) {
-            last_file = file.map(|(file, place)| {
-                let path = file_path(file, place).unwrap_or_default();
-                (file, place, path)
-            });
+        if let Some(file) = file.filter(|file| paths.iter().all(|(known, _)| known != file)) {
+            if !paths.is_empty() && is_late() {
+                is_cut = true;
+                break;
+            }
+            if paths.len() == KEPT_PATHS {
+                paths.remove(0);
+            }
+            paths.push((file, file_path(file.0, file.1).unwrap_or_default()));
         }
-        let path = last_file.as_ref().map_or(&[][..], |(_, _, path)| path);
-        let line = maps_line(memory, vma, path);
+        let path = paths.iter().find(|&&(known, _)| Some(known) == file);
+        let line = maps_line(memory, vma, path.map_or(&[], |(_, path)| path));
         out.push(&line);
         if !out.is_full() {
-            position.offset += line.len() as u64;
-            position.va = vma.end;
+            end.offset += line.len() as u64;
+            end.va = vma.end;
         }
     }
-    (out.into_text(), position)
+    MapsPart {
+        text: out.into_text(),
+        end,
+        is_cut,
+    }
 }
 
 /// Returns the line of `maps` for `vma`, which maps the file `path`, if any.
@@ -971,7 +993,11 @@ mod tests {
             stack + "[stack]",
         ];
         let expected = (lines.join("\n") + "\n").into_bytes();
-        let read = |start, len, last| render_maps(&memory, (start, len), last, |_, _| None);
+        let read = |start, len, last| {
+            let part = render_maps(&memory, (start, len), last, |_, _| None, || true);
+            assert!(!part.is_cut);
+            (part.text, part.end)
+        };
         let (maps, end) = read(0, usize::MAX, MapsPosition::default());
         assert_eq!(maps, expected);
         assert_eq!(end.offset, maps.len() as u64);

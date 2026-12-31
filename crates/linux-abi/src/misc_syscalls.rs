@@ -2262,6 +2262,9 @@ struct OpenNode {
     refs: usize,
     /// [`ThreadGroup::serial`](crate::process::ThreadGroup::serial) of the process that `node` is about.
     process: Option<u64>,
+    /// [`VmMapSet::exec_serial`](crate::vm_mappings::VmMapSet::exec_serial) of the memory that
+    /// `node` shows, if only some processes may look at that.
+    memory: Option<u64>,
     /// Where the last `read` of `/proc/<pid>/maps` has ended.
     maps_position: MapsPosition,
 }
@@ -2381,11 +2384,19 @@ impl PseudoFs {
     }
 
     /// Ties `desc` to the process with this
-    /// [`ThreadGroup::serial`](crate::process::ThreadGroup::serial).
-    pub fn set_process(&mut self, desc: &OpenFileDesc, serial: u64) {
+    /// [`ThreadGroup::serial`](crate::process::ThreadGroup::serial), and to its `memory`: see
+    /// [`Self::memory`].
+    pub fn set_process(&mut self, desc: &OpenFileDesc, serial: u64, memory: Option<u64>) {
         if let Some(open) = self.open_file_mut(desc) {
             open.process = Some(serial);
+            open.memory = memory;
         }
+    }
+
+    /// Returns the [`VmMapSet::exec_serial`](crate::vm_mappings::VmMapSet::exec_serial) of the only
+    /// memory that `desc` may show, if there is such a limit.
+    pub fn memory(&self, desc: &OpenFileDesc) -> Option<u64> {
+        self.open_file(desc)?.memory
     }
 
     /// Returns where the last `read` of `desc` has ended if that is `/proc/<pid>/maps`.
@@ -2517,6 +2528,7 @@ impl PseudoFs {
             node,
             refs: 1,
             process: None,
+            memory: None,
             maps_position: MapsPosition::default(),
         };
         self.open_files.insert(id, open);

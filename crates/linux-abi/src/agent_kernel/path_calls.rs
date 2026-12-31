@@ -483,15 +483,20 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 return Err(Errno::EACCES);
             }
             let group = self.procs.thread_group(target.tgid).ok_or(Errno::ENOENT)?;
-            process = Some(group.serial);
+            let memory = match file {
+                ProcessFile::Environ | ProcessFile::Maps => self.exec_serial(caller, target),
+                _ => None,
+            };
+            process = Some((group.serial, memory));
         }
         let (fds, _) = self
             .procs
             .fd_table_mut(caller.fd_table)
             .ok_or(Errno::EBADF)?;
         let fd = self.pseudo_fs.open_node(fds, node, flags)?;
-        if let Some(serial) = process {
-            self.pseudo_fs.set_process(fds.get(fd)?, serial);
+        if let Some((serial, memory)) = process {
+            let ofd = fds.get(fd)?;
+            self.pseudo_fs.set_process(ofd, serial, memory);
         }
         Ok(SyscallOutcome::Return(fd as u64))
     }
