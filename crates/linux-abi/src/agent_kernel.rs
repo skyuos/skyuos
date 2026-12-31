@@ -6796,11 +6796,15 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         Ok(SyscallOutcome::Return(0))
     }
 
+    /// Fails if the file system is read-only.
+    ///
+    /// The path of the call can still lead out of it, as to `/dev/null`. So the first failure is
+    /// [`Errno::LeavesFs`], and the second attempt finds out before it gets here.
     fn check_rw(&self) -> Result<(), Errno> {
-        if self.read_only {
-            Err(Errno::EROFS)
-        } else {
-            Ok(())
+        match (self.read_only, self.fs.reports_exits()) {
+            (false, _) => Ok(()),
+            (true, true) => Err(Errno::LeavesFs),
+            (true, false) => Err(Errno::EROFS),
         }
     }
 
@@ -23146,6 +23150,19 @@ mod tests {
             ("/dev/pts/../null", Ok(S_IFCHR)),
             ("/dev/none/../null", Err(Errno::ENOENT)),
             ("/dev/stdin/../null", Err(Errno::ENOTDIR)),
+            // From `/dev/shm`, the way up leads to `/dev` in SnapFS.
+            ("/dev/shm/../null", Ok(S_IFCHR)),
+            ("/dev/shm/../fd/0/..", Err(Errno::ENOTDIR)),
+            ("/dev/shm/../fd/99/..", Err(Errno::ENOENT)),
+            ("/dev/shm/../fd/DIR/../f", Ok(S_IFREG)),
+            ("/dev/shm/../fd/DIR/sub/..", Ok(S_IFDIR)),
+            ("/dev/shm/../fd/DIR/sub/../../f", Ok(S_IFREG)),
+            ("/dev/shm/../fd/DIR/none/..", Err(Errno::ENOENT)),
+            ("/dev/shm/../fd/PROCESS/../version", Ok(S_IFREG)),
+            ("/dev/shm/../fd/../stat", Ok(S_IFREG)),
+            ("/dev/shm/../proc/none/..", Err(Errno::ENOENT)),
+            ("/dev/shm/../shm/dir/..", Ok(S_IFDIR)),
+            ("/dev/shm/../../f", Ok(S_IFREG)),
         ] {
             let path = path.replace("DIR", &format!("{dir}"));
             let path = path.replace("FILE", &format!("{file}"));
@@ -23153,6 +23170,36 @@ mod tests {
             let mode = c.mode(SYS_STAT, &path).map(|mode| mode & S_IFMT);
             assert_eq!(mode, want.map_err(|errno| errno as i64), "{path}");
         }
+    }
+
+    #[test]
+    fn links_out_of_a_read_only_file_system_work() {
+        let mut c = Crowd::boot();
+        for (target, path) in [
+            ("/dev/null", "/null"),
+            ("/dev/pts/0", "/terminal"),
+            ("/dev/none", "/none"),
+        ] {
+            c.symlink(target, path);
+        }
+        let file = c.open(1, "/f", O_CREAT).unwrap();
+        c.open(1, "/dev/ptmx", O_NOCTTY).unwrap();
+        c.kernel.read_only = true;
+
+        let null = c.open(1, "/null", O_CREAT | O_TRUNC).unwrap();
+        assert_eq!(c.write(1, null, b"gone"), Ok(4));
+        let chmod = |c: &mut Crowd, path| c.call_at_path(SYS_CHMOD, 0, path, [0, 0o604, 0, 0]);
+        assert_eq!(chmod(&mut c, "/terminal"), 0);
+        assert_eq!(c.mode(SYS_STAT, "/dev/pts/0"), Ok(S_IFCHR | 0o604));
+
+        let read_only = Errno::EROFS as i64;
+        for path in ["/f", "/new", "/dev/shm/new"] {
+            assert_eq!(c.open(1, path, O_CREAT), Err(read_only), "{path}");
+        }
+        assert_eq!(chmod(&mut c, "/f"), -read_only);
+        assert_eq!(c.call_at_path(SYS_MKDIR, 0, "/new", [0; 4]), -read_only);
+        assert_eq!(c.write(1, file, b"new"), Err(read_only));
+        assert!(c.kernel.fs.reports_exits());
     }
 
     #[test]
@@ -23170,6 +23217,59 @@ mod tests {
             let err = c.call_at_path(SYS_TRUNCATE, 0, path, [0; 4]);
             assert_eq!(err, -(errno as i64), "{path}");
         }
+    }
+
+    #[test]
+    fn a_message_waits_for_a_socket_behind_a_link_out_of_snapfs() {
+        let mut c = Crowd::boot();
+        c.symlink("/dev/shm/server", "/link");
+        let new = |c: &mut Crowd| {
+            let args = [1, SOCK_DGRAM as u64, 0, 0];
+            c.call(1, SYS_SOCKET, args).unwrap()
+        };
+        let (server, client) = (new(&mut c), new(&mut c));
+        assert_eq!(
+            c.call_with_name(1, SYS_BIND, server, b"/dev/shm/server\0"),
+            Ok(0)
+        );
+        let child = c.fork(1);
+        let send = |c: &mut Crowd, name: &str, flags: u32| {
+            let address = [&[1, 0], name.as_bytes(), b"\0"].concat();
+            let at = TEST_SCRATCH_VA;
+            // A `struct msghdr`, ten times a page of data, and the address. The buffer of the
+            // sender is full before the queue of the receiver.
+            let name = [at + 56 + 160, address.len() as u64];
+            let words = [
+                &name[..],
+                &[at + 56, 10, 0, 0, 0],
+                &[at, PAGE_SIZE].repeat(10),
+            ]
+            .concat();
+            let mut raw: Vec<u8> = words.into_iter().flat_map(u64::to_le_bytes).collect();
+            raw.extend(address);
+            let message = c.store(child, &raw);
+            c.start(child, SYS_SENDMSG, [client, message, flags.into(), 0]);
+            c.finish(child)
+        };
+        let no_wait = crate::socket_syscalls::MSG_DONTWAIT;
+        let mut sent = 0;
+        while send(&mut c, "/link", no_wait) == Some(Ok(10 * PAGE_SIZE)) {
+            sent += 1;
+        }
+        assert!(sent > 0);
+        assert_eq!(
+            send(&mut c, "/link", no_wait),
+            Some(Err(Errno::EAGAIN as i64))
+        );
+        assert_eq!(send(&mut c, "/link", 0), None);
+        for _ in 0..sent {
+            assert!(c.read(1, server).unwrap().is_ok());
+        }
+        assert_eq!(c.finish(child), Some(Ok(10 * PAGE_SIZE)));
+        assert!(c.read(1, server).unwrap().is_ok());
+        c.symlink("/dev/null", "/null");
+        let refused = Some(Err(Errno::ECONNREFUSED as i64));
+        assert_eq!(send(&mut c, "/null", 0), refused);
     }
 
     #[test]

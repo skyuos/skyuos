@@ -1031,7 +1031,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             return Ok(Some(Err(Errno::EINVAL)));
         }
         let address = UnixAddress::parse(raw)?;
-        Ok(Some(self.find_unix_target(caller, address)))
+        match self.find_unix_target(caller, address) {
+            // The call starts over at once.
+            Err(Errno::LeavesFs) => Err(Errno::LeavesFs),
+            target => Ok(Some(target)),
+        }
     }
 
     /// Finds what `address` stands for.
