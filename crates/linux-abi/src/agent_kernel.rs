@@ -9422,7 +9422,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 }
                 self.signals.reset_on_exec(sighand_id);
                 self.process_timers.delete_on_exec(task.tgid);
-                discard_timer_signals(self.procs, self.signals, task.tgid);
+                discard_timer_signals(self.procs, self.signals, task.tgid, None);
                 if let Some(tg) = self.procs.thread_group_mut(task.tgid) {
                     tg.has_execed = true;
                 }
@@ -9865,6 +9865,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     now_ns,
                     wall_clock_offset_ns(frame, now_ns)?,
                 )?;
+                discard_timer_signals(self.procs, self.signals, task.tgid, Some(id as i32));
                 self.sync_extra_timer_deadline();
                 if old_va != 0 {
                     self.write_user(frame, as_id, asid, old_va, &old.to_le_bytes())?;
@@ -9884,7 +9885,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 Ok(SyscallOutcome::Return(count as u64))
             }
             SYS_TIMER_DELETE => {
-                self.process_timers.delete(task.tgid, args.args[0] as i32)?;
+                let id = args.args[0] as i32;
+                self.process_timers.delete(task.tgid, id)?;
+                discard_timer_signals(self.procs, self.signals, task.tgid, Some(id));
                 self.sync_extra_timer_deadline();
                 Ok(SyscallOutcome::Return(0))
             }
@@ -19981,6 +19984,80 @@ mod tests {
             let raw: [u8; 128] = end.read(va, 128).try_into().unwrap();
             let expected = SigInfo::for_timer(34, 0, overrun, 0x1234_5678_9ABC);
             assert_eq!(raw, expected.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn timers_with_the_same_signal_each_send_it() {
+        let events = [7u64, 8].map(|value| {
+            let mut event = [0u8; SIGEVENT_SIZE];
+            event[..8].copy_from_slice(&value.to_le_bytes());
+            event[8..12].copy_from_slice(&10i32.to_le_bytes());
+            event
+        });
+        // The interval is more than a `u64` of nanoseconds.
+        let once = ITimerSpec {
+            it_interval: TimeSpec {
+                tv_sec: i64::MAX,
+                tv_nsec: 0,
+            },
+            it_value: TimeSpec::from_ns(1_000_000),
+        };
+        let set = SigSet::from_signal(10);
+        let (data, [event7, event8, once, never, set, nap, id, info, left]) = script_data([
+            &events[0],
+            &events[1],
+            &once.to_le_bytes(),
+            &[0; 32],
+            &set.to_le_bytes(),
+            &TimeSpec::from_ns(1_000_000).to_le_bytes(),
+            &[0xAA; 4],
+            &[0; 512],
+            &[0; 32],
+        ]);
+        let wait = |info| (SYS_RT_SIGTIMEDWAIT, [set, info, never, 8], Ok(10));
+        let none = (SYS_RT_SIGTIMEDWAIT, [set, 0, never, 8], Err(Errno::EAGAIN));
+        let end = run_script(
+            &data,
+            vec![
+                (SYS_RT_SIGPROCMASK, [0, set, 0, 8], Ok(0)),
+                (SYS_TIMER_CREATE, [1, event7, id, 0], Ok(0)),
+                (SYS_TIMER_CREATE, [1, event8, id, 0], Ok(0)),
+                (SYS_TIMER_SETTIME, [0, 0, once, 0], Ok(0)),
+                (SYS_TIMER_SETTIME, [1, 0, once, 0], Ok(0)),
+                (SYS_TIMER_GETTIME, [1, left, 0, 0], Ok(0)),
+                (SYS_NANOSLEEP, [nap, 0, 0, 0], Ok(0)),
+                wait(info),
+                wait(info + 128),
+                none,
+                // One comes after a signal of `kill`, but another `kill` adds nothing.
+                (SYS_TIMER_SETTIME, [0, 0, once, 0], Ok(0)),
+                (SYS_KILL, [1, 10, 0, 0], Ok(0)),
+                (SYS_NANOSLEEP, [nap, 0, 0, 0], Ok(0)),
+                (SYS_KILL, [1, 10, 0, 0], Ok(0)),
+                wait(info + 256),
+                wait(info + 384),
+                none,
+                // Setting or deleting a timer takes its signal back.
+                (SYS_TIMER_SETTIME, [0, 0, once, 0], Ok(0)),
+                (SYS_TIMER_SETTIME, [1, 0, once, 0], Ok(0)),
+                (SYS_NANOSLEEP, [nap, 0, 0, 0], Ok(0)),
+                (SYS_TIMER_SETTIME, [0, 0, never, 0], Ok(0)),
+                (SYS_TIMER_DELETE, [1, 0, 0, 0], Ok(0)),
+                none,
+            ],
+        );
+        assert!(end.handled.is_empty());
+        let spec: [u8; 32] = end.read(left, 32).try_into().unwrap();
+        let interval = ITimerSpec::from_le_bytes(&spec).it_interval;
+        assert_eq!(interval, TimeSpec::from_ns(i64::MAX as u64));
+        for (at, expected) in [
+            (info, SigInfo::for_timer(10, 0, 0, 7)),
+            (info + 128, SigInfo::for_timer(10, 1, 0, 8)),
+            (info + 256, SigInfo::for_kill(10, init_pid(), 0)),
+            (info + 384, SigInfo::for_timer(10, 0, 0, 7)),
+        ] {
+            assert_eq!(end.read(at, 128), expected.to_le_bytes());
         }
     }
 

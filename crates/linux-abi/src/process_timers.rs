@@ -308,7 +308,8 @@ impl ProcessTimers {
         Ok(id)
     }
 
-    /// Arms or disarms timer `id` of `tgid`, and returns the old setting.
+    /// Arms or disarms timer `id` of `tgid`, and returns the old setting. The caller discards the
+    /// signal that the timer may have pending.
     pub fn settime(
         &mut self,
         tgid: TaskId,
@@ -354,7 +355,7 @@ impl ProcessTimers {
         })
     }
 
-    /// Deletes timer `id` of `tgid`. A signal that it has already sent stays pending.
+    /// Deletes timer `id` of `tgid`. The caller discards the signal that it may have pending.
     pub fn delete(&mut self, tgid: TaskId, id: i32) -> Result<(), Errno> {
         let group = self.groups.get_mut(&tgid).ok_or(Errno::EINVAL)?;
         group.posix.remove(&id).ok_or(Errno::EINVAL)?;
@@ -412,7 +413,7 @@ impl ProcessTimers {
                 timer.overrun = add_overrun(0, ticks - 1);
                 let value = timer.event.value.unwrap_or(id as u32 as u64);
                 let info = SigInfo::for_timer(signo, id, timer.overrun, value);
-                // The signal is lost if the queue is full or the thread is gone.
+                // The signal is lost if the thread is gone.
                 sent.extend(match target {
                     SignalTarget::Group(tgid) => {
                         send_signal_group(procs, signals, tgid, signo, info).ok()
@@ -434,7 +435,7 @@ mod tests {
     use super::*;
     use crate::fd_table::{FDTable, DEFAULT_MAX_FDS};
     use crate::process::init_pid;
-    use crate::signals::{SigSet, SI_KERNEL, SI_TIMER};
+    use crate::signals::{discard_timer_signals, SigSet, SI_KERNEL, SI_TIMER};
     use crate::vm_mappings::VmMapSet;
     use hv_abi::UserRegs;
 
@@ -554,6 +555,41 @@ mod tests {
     }
 
     #[test]
+    fn no_signal_of_a_timer_is_lost() {
+        let (mut procs, mut signals, mut timers, tid) = setup();
+        for signo in [10, 40] {
+            // The signal is already pending, as often as possible.
+            let info = SigInfo::for_kill(signo, tid, 0);
+            let from_kill = (0..100)
+                .filter(|_| signals.enqueue_group(tid, signo, info) == Ok(true))
+                .count();
+            let ids: Vec<i32> = (0..50)
+                .map(|_| {
+                    let event = event(signo as i32, SIGEV_SIGNAL, 0);
+                    let event = TimerEvent::from_le_bytes(&event, &procs, tid).unwrap();
+                    let id = timers.create(tid, CLOCK_MONOTONIC, event).unwrap();
+                    timers.settime(tid, id, 0, every(MS, 0), 0, 0).unwrap();
+                    id
+                })
+                .collect();
+            assert_eq!(timers.expire(MS, &mut procs, &mut signals).len(), 50);
+            // One is deleted before its signal is delivered.
+            timers.delete(tid, ids[7]).unwrap();
+            discard_timer_signals(&mut procs, &mut signals, tid, Some(ids[7]));
+            for _ in 0..from_kill {
+                assert!(signals.pending_mask(tid, tid).contains(signo));
+                assert_eq!(take(&mut signals, tid), Some(info));
+            }
+            for id in ids.iter().filter(|&&id| id != ids[7]) {
+                assert!(signals.pending_mask(tid, tid).contains(signo));
+                assert_eq!(take(&mut signals, tid).unwrap().si_pid, *id);
+            }
+            assert!(signals.pending_mask(tid, tid).is_empty());
+            assert_eq!(take(&mut signals, tid), None);
+        }
+    }
+
+    #[test]
     fn a_fast_timer_leaves_time_for_the_program() {
         let (mut procs, mut signals, mut timers, tid) = setup();
         let event = TimerEvent::default_for(tid);
@@ -651,7 +687,7 @@ mod tests {
         assert!(signals.pending_mask(tid, tid).contains(SIGALRM));
 
         timers.delete_on_exec(tid);
-        crate::signals::discard_timer_signals(&mut procs, &mut signals, tid);
+        discard_timer_signals(&mut procs, &mut signals, tid, None);
         assert!(signals.pending_mask(tid, tid).is_empty());
         assert_eq!(timers.gettime(tid, id, MS), Err(Errno::EINVAL));
         assert_eq!(timers.real(tid, 2 * MS), every(7 * MS, 0));
