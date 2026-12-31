@@ -345,7 +345,8 @@ Shared implementation notes for Milestone M4 (*Agent workloads*). Each task owns
     - `proc_files.rs` knows the format of each text, and `proc_calls.rs` collects what goes in. Each `read` does so again. `ProcessView::render` writes to a `TextWindow`, which keeps only the part that the call asks for.
     - `cmdline` and `environ` come from the memory of the process, so they show what the process itself writes there, as `setproctitle` does.
     - A process that has ended stays in `/proc` until its parent waits for it. Only its user and root may read `environ` and `maps`, list `fd`, or follow `cwd`, `exe`, `root` and `fd/<n>`.
-    - **Limits:** `/proc/<tid>` works only for the first thread of a process. The load averages and the counts of page faults and context switches are always 0, and all CPU time counts as user time. `exe` of a deleted program doesn't open. The sizes count the whole 8 MiB of the stack. `maps` shows the last page of a program's segment as anonymous memory, because only whole pages come from the file.
+    - Each mapping keeps the name that its file was opened by (`VmMapping::file_place`), so `maps` shows two names of one file apart. A rename changes it, and ` (deleted)` follows a name that is gone.
+    - **Limits:** `/proc/<tid>` works only for the first thread of a process. The load averages and the counts of page faults and context switches are always 0, and all CPU time counts as user time. The sizes count the whole 8 MiB of the stack. `maps` shows the last page of a program's segment as anonymous memory, because only whole pages come from the file.
 
 ## LX30
 

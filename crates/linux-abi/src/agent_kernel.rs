@@ -22822,6 +22822,11 @@ mod tests {
         exec(&mut k, "/bin/app");
         let new_file = find(&mut k, "/bin/app");
         check_program(&mut k, "/bin/app", new_file, &new);
+        // Another process can start it too.
+        assert_eq!(k.link("/proc/2/exe"), Ok(gone.into()));
+        exec(&mut k, "/proc/2/exe");
+        check_program(&mut k, gone, old_file, &old);
+        exec(&mut k, "/bin/app");
         k.switch(&mut child);
         check_program(&mut k, gone, old_file, &old);
         assert!(k.kernel.fs.has_unlinked());
@@ -23632,13 +23637,101 @@ mod tests {
         let shown = format!(" {major:02x}:{minor:02x} {inode} ");
         assert!(maps.contains(&shown), "{shown} is not in {maps}");
 
-        // Other processes see the same, and what happened to the name.
+        // Other processes see the same, and the new name of the file.
         let mut child = p.fork();
         let [from, to] = [(0, "/data"), (1, "/new")].map(|(n, path)| p.path(n, path));
         assert_eq!(p.call(SYS_RENAME, &[from, to]), Ok(0));
         p.switch(&mut child);
         let maps = p.text("/proc/1/maps").unwrap();
-        assert_eq!(line(&maps), "/data (deleted)");
+        assert_eq!(line(&maps), "/new");
+    }
+
+    #[test]
+    fn maps_shows_the_name_that_each_mapping_was_opened_by() {
+        const MAP: u64 = 0x6000_0000;
+        let mut p = Stepped::boot(&[("/a", &[7; 5 * PAGE_SIZE as usize])]);
+        let [a, b] = [(0, "/a"), (1, "/b")].map(|(n, path)| p.path(n, path));
+        assert_eq!(p.call(SYS_LINK, &[a, b]), Ok(0));
+        let [a, b] = ["/a", "/b"].map(|path| p.open(path, 0));
+        let map = |p: &mut Stepped, fd, first: u64, count: u64, flags: u64| {
+            let va = MAP + first * PAGE_SIZE;
+            let args = [va, count * PAGE_SIZE, 1, flags | 0x10, fd];
+            // The sixth argument is the offset. With this one, the mappings could be a single one
+            // if they had the same name.
+            p.task.regs.r9 = first * PAGE_SIZE;
+            assert_eq!(p.call(SYS_MMAP, &args), Ok(va));
+        };
+        // The pages of each mapping of the file, and its name.
+        let names = |p: &mut Stepped, path: &str| -> Vec<(u64, u64, String)> {
+            let maps = p.text(path).unwrap();
+            let lines = maps.lines().filter_map(|line| {
+                let (start, rest) = line.split_once('-').unwrap();
+                let [start, end] = [start, &rest[..8]].map(|va| u64::from_str_radix(va, 16));
+                let start = start.ok()?.checked_sub(MAP)? / PAGE_SIZE;
+                let end = (end.ok()? - MAP) / PAGE_SIZE;
+                (end <= 16).then(|| (start, end, line[73..].into()))
+            });
+            lines.collect()
+        };
+        let check = |p: &mut Stepped, path: &str, want: &[(u64, u64, &str)]| {
+            let got = names(p, path);
+            let got: Vec<_> = got.iter().map(|(s, e, n)| (*s, *e, n.as_str())).collect();
+            assert_eq!(got, want);
+        };
+        map(&mut p, a, 0, 5, 2);
+        map(&mut p, b, 5, 5, 2);
+        map(&mut p, b, 11, 1, 1);
+        let before = [(0, 5, "/a"), (5, 10, "/b"), (11, 12, "/b")];
+        check(&mut p, "/proc/self/maps", &before);
+
+        // Without its name, also after the descriptors are closed.
+        let b_path = p.path(0, "/b");
+        assert_eq!(p.call(SYS_UNLINK, &[b_path]), Ok(0));
+        for fd in [a, b] {
+            assert_eq!(p.call(SYS_CLOSE, &[fd]), Ok(0));
+        }
+        let gone = "/b (deleted)";
+        let after = [(0, 5, "/a"), (5, 10, gone), (11, 12, gone)];
+        check(&mut p, "/proc/self/maps", &after);
+
+        // Each part of a mapping keeps the name, and so does the copy in a child.
+        let page = |n: u64| MAP + n * PAGE_SIZE;
+        assert_eq!(p.call(SYS_MPROTECT, &[page(1), PAGE_SIZE, 0]), Ok(0));
+        assert_eq!(p.call(SYS_MPROTECT, &[page(6), PAGE_SIZE, 0]), Ok(0));
+        assert_eq!(p.call(SYS_MUNMAP, &[page(8), PAGE_SIZE]), Ok(0));
+        let mut child = p.fork();
+        let parts = [
+            (0, 1, "/a"),
+            (1, 2, "/a"),
+            (2, 5, "/a"),
+            (5, 6, gone),
+            (6, 7, gone),
+            (7, 8, gone),
+            (9, 10, gone),
+            (11, 12, gone),
+        ];
+        for path in ["/proc/1/maps", "/proc/2/maps"] {
+            check(&mut p, path, &parts);
+        }
+
+        // A new name is only for the mappings that had the old one, in every process.
+        let [from, to] = [(0, "/a"), (1, "/c")].map(|(n, path)| p.path(n, path));
+        assert_eq!(p.call(SYS_RENAME, &[from, to]), Ok(0));
+        assert_eq!(p.call(SYS_MPROTECT, &[page(0), 2 * PAGE_SIZE, 1]), Ok(0));
+        let parts =
+            parts.map(|(start, end, name)| (start, end, if name == "/a" { "/c" } else { name }));
+        check(&mut p, "/proc/2/maps", &parts);
+        check(
+            &mut p,
+            "/proc/1/maps",
+            &[&[(0, 5, "/c")], &parts[3..]].concat(),
+        );
+
+        // A file at the old name is another one.
+        p.switch(&mut child);
+        let new = p.open("/b", O_CREAT);
+        check(&mut p, "/proc/self/maps", &parts);
+        assert_eq!(p.call(SYS_CLOSE, &[new]), Ok(0));
     }
 
     #[test]

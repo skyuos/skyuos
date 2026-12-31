@@ -19,7 +19,7 @@ use crate::process::{Credentials, FdTableId, ProcessTable};
 use crate::pty::slave_device;
 use crate::runtime_syscalls::{FsInfoTable, TaskRuntimeState};
 use crate::task::TaskId;
-use crate::vm_mappings::{MmapFlags, Program, VmMapSet};
+use crate::vm_mappings::{MmapFlags, Program, VmMapSet, VmMapping};
 
 /// Clock ticks in a second, as `sysconf(_SC_CLK_TCK)` returns them.
 const TICKS_PER_SEC: u64 = 100;
@@ -338,12 +338,12 @@ impl ProcessView<'_> {
     /// Writes the text of `file`. That is nothing for files with no text, and for those that the
     /// kernel has to read from the memory of the process.
     ///
-    /// `file_path` finds the path of a file that `maps` shows.
+    /// `file_path` finds the path of a mapped file, which `maps` shows.
     pub fn render(
         &self,
         file: ProcessFile,
         out: &mut TextWindow,
-        file_path: impl FnMut(ObjHandle) -> Option<Vec<u8>>,
+        file_path: impl FnMut(&VmMapping) -> Option<Vec<u8>>,
     ) {
         // Writing to a `TextWindow` can't fail.
         let _ = match file {
@@ -507,7 +507,7 @@ impl ProcessView<'_> {
     fn render_maps(
         &self,
         out: &mut TextWindow,
-        mut file_path: impl FnMut(ObjHandle) -> Option<Vec<u8>>,
+        mut file_path: impl FnMut(&VmMapping) -> Option<Vec<u8>>,
     ) -> fmt::Result {
         /// Column that the names start at.
         const NAME_COLUMN: usize = 73;
@@ -550,7 +550,7 @@ impl ProcessView<'_> {
                     " {:08x} {major:02x}:{minor:02x} {inode} ",
                     backing.offset
                 )?;
-                for byte in file_path(backing.handle).unwrap_or_default() {
+                for byte in file_path(vma).unwrap_or_default() {
                     match byte {
                         b'\n' => name.extend_from_slice(b"\\012"),
                         byte => name.push(byte),
