@@ -1320,6 +1320,7 @@ fn stage_elf_segments<S: VmSpaceOps, F: FsOps>(
                         offset: file_page_off,
                         flags: MmapFlags::PRIVATE,
                         may_write: false,
+                        writer: 0,
                     };
                     if *prepop_remaining > 0 {
                         // Clean full file page within pre-population budget: reuse FilePageCache

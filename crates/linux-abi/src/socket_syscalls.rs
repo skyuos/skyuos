@@ -812,7 +812,7 @@ impl<S: SocketOps> SocketTable<S> {
                 }
             };
             for (opt, val) in &opts {
-                if matches!(opt, SocketOption::ReuseAddr | SocketOption::ReusePort) {
+                if is_for_mirror(*opt) {
                     if let Err(err) = self.local.setsockopt(mh, *opt, *val) {
                         let _ = self.local.close(mh);
                         let _ = self.ops.close(new_handle);
@@ -1538,10 +1538,21 @@ impl<S: SocketOps> SocketTable<S> {
         let opt = SocketOption::from_linux(level, optname).ok_or(Errno::ENOPROTOOPT)?;
         let val = decode_sockopt_value(opt, raw_val)?;
         if is_local_handle(handle) {
-            self.local.setsockopt(handle, opt, val).map_err(Errno::from)
-        } else {
-            self.ops.setsockopt(handle, opt, val).map_err(Errno::from)
+            return self.local.setsockopt(handle, opt, val).map_err(Errno::from);
         }
+        self.ops.setsockopt(handle, opt, val).map_err(Errno::from)?;
+        match self.mirror_for_fd(fds, fd)? {
+            Some(mirror) if opt == SocketOption::IpRecvErr => {
+                self.local.setsockopt(mirror, opt, val).map_err(Errno::from)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Returns the socket on 127.0.0.1 that belongs to a socket on all addresses.
+    fn mirror_for_fd(&self, fds: &FDTable, fd: i32) -> Result<Option<SocketHandleId>, Errno> {
+        let (id, _) = self.lookup_fd(fds, fd)?;
+        Ok(self.wildcard_mirrors.get(&id).copied())
     }
 
     /// Implements Linux `getsockopt(fd, level, optname)` returning encoded Linux option bytes.
@@ -1554,12 +1565,17 @@ impl<S: SocketOps> SocketTable<S> {
     ) -> Result<Vec<u8>, Errno> {
         let handle = self.handle_for_fd(fds, fd)?;
         let opt = SocketOption::from_linux(level, optname).ok_or(Errno::ENOPROTOOPT)?;
-        let val = if is_local_handle(handle) {
+        let mut val = if is_local_handle(handle) {
             self.local.getsockopt(handle, opt)
         } else {
             self.ops.getsockopt(handle, opt)
         }
         .map_err(Errno::from)?;
+        if opt == SocketOption::Error && val == SocketOptionValue::Int(0) {
+            if let Some(mirror) = self.mirror_for_fd(fds, fd)? {
+                val = self.local.getsockopt(mirror, opt).map_err(Errno::from)?;
+            }
+        }
         Ok(encode_sockopt_value(val))
     }
 
@@ -1573,6 +1589,14 @@ impl<S: SocketOps> SocketTable<S> {
     pub fn allocate_io_buf(len: usize) -> Vec<u8> {
         vec![0u8; len.min(MAX_SOCKET_IO_BYTES)]
     }
+}
+
+/// Returns `true` for the options that change what a socket on 127.0.0.1 does.
+fn is_for_mirror(option: SocketOption) -> bool {
+    matches!(
+        option,
+        SocketOption::ReuseAddr | SocketOption::ReusePort | SocketOption::IpRecvErr
+    )
 }
 
 impl<S: SocketPollOps> SocketTable<S> {
