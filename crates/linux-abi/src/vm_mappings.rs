@@ -558,6 +558,8 @@ pub struct VmMapSet {
     initial_stack: InitialStack,
     /// What [`Self::program`] returns.
     program: Option<Program>,
+    /// What [`Self::is_dumpable`] returns.
+    dumpable: bool,
 }
 
 /// Where `execve` has put the strings for a program on its stack.
@@ -795,6 +797,7 @@ impl VmMapSet {
             changed_file_pages: Vec::new(),
             initial_stack: InitialStack::default(),
             program: None,
+            dumpable: true,
         }
     }
 
@@ -809,6 +812,17 @@ impl VmMapSet {
             self.name_mappings(program.file, place);
         }
         self.program = Some(program);
+    }
+
+    /// Returns `true` if other processes of the same user may look at this memory.
+    /// `PR_SET_DUMPABLE` changes that, and so do calls that change the effective user or group.
+    pub const fn is_dumpable(&self) -> bool {
+        self.dumpable
+    }
+
+    /// Sets what [`Self::is_dumpable`] returns.
+    pub fn set_dumpable(&mut self, dumpable: bool) {
+        self.dumpable = dumpable;
     }
 
     /// Makes the program and the mappings that know `file` as `from` use its new name `to`.
@@ -2045,8 +2059,8 @@ impl VmMapSet {
         Ok(())
     }
 
-    /// Unmaps the pages of `file` from page `first` on in all shared mappings of it. The next
-    /// access to one of them is a page fault.
+    /// Unmaps the pages of `file` from page `first` on in all shared mappings of it, except those
+    /// for which `stays` returns `true`. The next access to one of them is a page fault.
     pub(crate) fn unmap_shared_file<S: VmSpaceOps>(
         &mut self,
         space: &mut S,
@@ -2054,23 +2068,30 @@ impl VmMapSet {
         asid: u16,
         file: ObjHandle,
         first: u64,
+        stays: impl Fn(u64) -> bool,
     ) -> Result<(), Errno> {
         for vma in self.shared_mappings_of(file) {
             let map_first = vma.file_backing.map_or(0, |b| b.offset / PAGE_SIZE);
-            let skip = usize::try_from(first.saturating_sub(map_first)).unwrap_or(usize::MAX);
-            let Some(slots) = vma.pages.get_mut(skip..).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            if !slots.iter().any(|slot| slot.is_present()) {
-                continue;
+            let mut next = usize::try_from(first.saturating_sub(map_first)).unwrap_or(usize::MAX);
+            while next < vma.pages.len() {
+                let start = next;
+                let mut pages = start..vma.pages.len();
+                let end = pages.find(|&i| stays(map_first + i as u64));
+                let end = end.unwrap_or(vma.pages.len());
+                next = end + 1;
+                let slots = &mut vma.pages[start..end];
+                if !slots.iter().any(|slot| slot.is_present()) {
+                    continue;
+                }
+                if vma.prot != ProtFlags::NONE {
+                    let va = vma.start + start as u64 * PAGE_SIZE;
+                    let len = slots.len() as u64 * PAGE_SIZE;
+                    let (_, res) = run_unmap_resumable(space, asid, va, len);
+                    res.map_err(Errno::from)?;
+                }
+                release_and_scrub_slots(space, alloc, slots)?;
+                slots.fill(PageSlot::DemandZero);
             }
-            if vma.prot != ProtFlags::NONE {
-                let start = vma.start + skip as u64 * PAGE_SIZE;
-                let (_, res) = run_unmap_resumable(space, asid, start, vma.end - start);
-                res.map_err(Errno::from)?;
-            }
-            release_and_scrub_slots(space, alloc, slots)?;
-            slots.fill(PageSlot::DemandZero);
         }
         Ok(())
     }
@@ -2273,6 +2294,7 @@ impl VmMapSet {
         dst.brk_cur = self.brk_cur;
         dst.initial_stack = self.initial_stack;
         dst.program.clone_from(&self.program);
+        dst.dumpable = self.dumpable;
         Ok(())
     }
 

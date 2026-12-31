@@ -3,14 +3,13 @@
 //! [`crate::proc_files`] knows what the files of a process look like. This finds out what to fill
 //! in. Each `read` does so again, so a file is as new as the last call.
 
-use alloc::rc::Rc;
-
 use super::path_calls::file_path;
 use super::*;
 use crate::file_syscalls::{Statx, S_IFLNK};
 use crate::misc_syscalls::{render_proc_node, SystemView, PSEUDO_MAX_RENDER_BYTES};
 use crate::proc_files::{
-    ProcTask, ProcessFile, ProcessState, ProcessView, Processes, SignalSets, TextWindow,
+    render_maps, ProcTask, ProcessFile, ProcessState, ProcessView, Processes, SignalSets,
+    TextWindow,
 };
 use crate::process::{EndedLeader, ProcessRecord};
 use crate::runtime_syscalls::TASK_COMM_LEN;
@@ -50,14 +49,18 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
         let ofd = fds.get(fd)?.clone();
         let node = self.pseudo_fs.node_for_ofd(&ofd).ok_or(Errno::EBADF)?;
-        if !node.is_proc() {
-            return self.read_device(frame, task, caller, (fd, buf_va, len));
-        }
         if !ofd.flags().is_readable() {
             return Err(Errno::EBADF);
         }
+        if !node.is_proc() {
+            return self.read_device(frame, task, caller, (fd, buf_va, len));
+        }
         if node.is_dir() {
             return Err(Errno::EISDIR);
+        }
+        // Who may read this was checked for the process that the file was opened for.
+        if !self.pseudo_fs.has_process(self.procs, &ofd) {
+            return Err(Errno::ESRCH);
         }
         validate_user_range(buf_va, len)?;
         let mut position = match offset {
@@ -66,9 +69,17 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         };
         let start = position.as_ref().map(|position| position.get());
         let start = offset.or(start).unwrap_or(0);
-        let mut text = TextWindow::new(start, len.min(PSEUDO_MAX_RENDER_BYTES));
-        self.render_node(frame, caller, node, &mut text)?;
-        let text = text.into_text();
+        let len = len.min(PSEUDO_MAX_RENDER_BYTES);
+        let text = match node {
+            PseudoNode::Process(target, ProcessFile::Maps) => {
+                self.render_maps(caller, target, &ofd, (start, len))?
+            }
+            node => {
+                let mut text = TextWindow::new(start, len);
+                self.render_node(frame, caller, node, &mut text)?;
+                text.into_text()
+            }
+        };
         self.write_user(frame, caller.addr_space, task.asid(), buf_va, &text)?;
         if let Some(position) = &mut position {
             position.set(start.saturating_add(text.len() as u64));
@@ -155,7 +166,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     ) -> Result<u64, Errno> {
         self.ensure_writable(frame, caller.addr_space, task.asid(), buf_va, len)?;
         let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
-        let numbers = match self.pseudo_fs.node_for_ofd(fds.get(fd)?) {
+        let ofd = fds.get(fd)?;
+        if !self.pseudo_fs.has_process(self.procs, ofd) {
+            return Err(Errno::ENOENT);
+        }
+        let numbers = match self.pseudo_fs.node_for_ofd(ofd) {
             Some(PseudoNode::ProcDir) => {
                 let groups = self.procs.thread_groups();
                 groups.map(|(tgid, _)| tgid.get()).collect()
@@ -203,12 +218,16 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         })
     }
 
-    /// Returns what `statx` reports for `node`. The files of a process belong to its user, and the
-    /// permissions of a link to an open file say what the file is open for.
+    /// Returns what `statx` reports for `node`. The files of a process belong to its user, or to
+    /// root if others may not look at its memory. The permissions of a link to an open file say what
+    /// the file is open for.
     pub(super) fn statx_of_node(&self, caller: &Caller<'_>, node: PseudoNode) -> Statx {
         let mut statx = self.pseudo_fs.statx(node);
-        if let PseudoNode::Process(target, _) = node {
-            if let Some(creds) = self.processes(caller).creds_of(target) {
+        if let PseudoNode::Process(target, file) = node {
+            let processes = self.processes(caller);
+            let is_public = matches!(file, ProcessFile::Dir | ProcessFile::TaskDir);
+            if is_public || processes.is_dumpable(target) {
+                let creds = processes.creds_of(target).unwrap_or_default();
                 statx.stx_uid = creds.euid;
                 statx.stx_gid = creds.egid;
             }
@@ -247,17 +266,31 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         if let ProcessFile::Cmdline | ProcessFile::Environ = file {
             return self.render_strings(frame, caller, target, file, out);
         }
-        let paths = if file == ProcessFile::Maps {
-            self.mapped_file_paths(caller, target)
-        } else {
-            BTreeMap::new()
-        };
         let view = self.process_view(caller, target).ok_or(Errno::ESRCH)?;
-        view.render(file, out, |vma| {
-            let place = vma.file_place.clone()?;
-            paths.get(&(vma.file_backing?.handle, place)).cloned()
-        });
+        view.render(file, out);
         Ok(())
+    }
+
+    /// Returns the part `range` (start and length) of `maps`, which is open as `ofd`.
+    fn render_maps(
+        &mut self,
+        caller: &Caller<'_>,
+        target: ProcTask,
+        ofd: &OpenFileDesc,
+        range: (u64, usize),
+    ) -> Result<Vec<u8>, Errno> {
+        let tid = self.processes(caller).thread_of(target);
+        let record = self.procs.process(tid.ok_or(Errno::ESRCH)?);
+        let space = record.and_then(|record| self.procs.addr_space(record.addr_space));
+        let Some((_, memory, _)) = space else {
+            // It has ended.
+            return Ok(Vec::new());
+        };
+        let last = self.pseudo_fs.maps_position(ofd);
+        let find_path = |file, place: &_| file_path(self.fs, file, place);
+        let (text, position) = render_maps(memory, range, last, find_path);
+        self.pseudo_fs.set_maps_position(ofd, position);
+        Ok(text)
     }
 
     fn system_view<F: VerifiedFrame>(&self, frame: &F) -> SystemView<'_> {
@@ -371,26 +404,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         sets
     }
 
-    /// Returns the paths of the files that `target` has mapped, for each name that it opened one by.
-    fn mapped_file_paths(
-        &mut self,
-        caller: &Caller<'_>,
-        target: ProcTask,
-    ) -> BTreeMap<(ObjHandle, Rc<FilePlace>), Vec<u8>> {
-        let tid = self.processes(caller).thread_of(target);
-        let record = tid.and_then(|tid| self.procs.process(tid));
-        let memory = record.and_then(|record| self.procs.addr_space(record.addr_space));
-        let mappings = memory.into_iter().flat_map(|(_, memory, _)| memory.iter());
-        let files =
-            mappings.filter_map(|vma| Some((vma.file_backing?.handle, vma.file_place.clone()?)));
-        let files: BTreeSet<_> = files.collect();
-        let paths = files.into_iter().filter_map(|(file, place)| {
-            let path = file_path(self.fs, file, &place)?;
-            Some(((file, place), path))
-        });
-        paths.collect()
-    }
-
     /// Writes the arguments or the environment of `target`, which are in its memory.
     fn render_strings<F: VerifiedFrame>(
         &mut self,
@@ -426,10 +439,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             self.render_memory(frame, (id, asid), args, out);
             return Ok(());
         }
-        // The program has written a longer text over its arguments, into the environment.
-        let end = env.end.min(env.start + PAGE_SIZE);
-        let mut title = TextWindow::all();
-        self.render_memory(frame, (id, asid), args.start..end, &mut title);
+        // The program has written another text over its arguments, which can go on in the
+        // environment. Linux shows no more than a page of it, too.
+        let mut title = TextWindow::new(0, PAGE_SIZE as usize);
+        self.render_memory(frame, (id, asid), args.start..env.end, &mut title);
         let title = title.into_text();
         let text = title.split_inclusive(|&byte| byte == 0).next();
         out.push(text.unwrap_or_default());

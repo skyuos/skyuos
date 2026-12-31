@@ -823,6 +823,8 @@ pub struct ThreadGroup {
     pub exiting: bool,
     /// `true` once all threads have exited and the group awaits `wait4` reaping.
     pub zombie: bool,
+    /// A number that no other process has had. `tgid` can go to another one after this has ended.
+    pub serial: u64,
     /// When the process started, in nanoseconds since the kernel did.
     pub start_ns: u64,
     /// What stays of the first thread, `leader_tid`, once that has ended.
@@ -1137,6 +1139,8 @@ pub struct ProcessTable {
     free_sighands: Vec<usize>,
     tasks: BTreeMap<TaskId, ProcessRecord>,
     thread_groups: BTreeMap<TaskId, ThreadGroup>,
+    /// The highest [`ThreadGroup::serial`] so far.
+    last_serial: u64,
     waiters: BTreeMap<TaskId, WaiterEntry>,
     pending_teardowns: VecDeque<PendingTeardown>,
 }
@@ -1451,6 +1455,14 @@ impl ProcessTable {
         open.chain(programs).chain(mapped)
     }
 
+    /// Returns the [`OpenFileDesc::lock_id`] of every open file that was open for writing when a
+    /// process mapped it. An ID can come more than once.
+    pub fn mapped_writers(&self) -> impl Iterator<Item = u64> + '_ {
+        let mapped = self.addr_spaces.iter().flatten();
+        let mapped = mapped.flat_map(|e| e.vmas.iter());
+        mapped.filter_map(|vma| Some(vma.file_backing.as_ref()?.writer))
+    }
+
     /// Makes open files and programs that `file` was found as `from` for know its new name `to`.
     pub fn follow_rename(&mut self, file: ObjHandle, from: &FilePlace, to: &FilePlace) {
         let open = self.fd_tables.iter().flatten();
@@ -1531,6 +1543,7 @@ impl ProcessTable {
             pending_signals: 0,
         };
         self.tasks.insert(pid, rec);
+        let serial = self.next_serial();
         self.thread_groups.insert(
             pid,
             ThreadGroup {
@@ -1549,6 +1562,7 @@ impl ProcessTable {
                 job_event: None,
                 exiting: false,
                 zombie: false,
+                serial,
                 start_ns: 0,
                 ended_leader: None,
             },
@@ -1992,6 +2006,7 @@ impl ProcessTable {
                 tg.threads.insert(child_tid);
             }
         } else {
+            let serial = self.next_serial();
             self.thread_groups.insert(
                 child_tgid,
                 ThreadGroup {
@@ -2010,6 +2025,7 @@ impl ProcessTable {
                     job_event: None,
                     exiting: false,
                     zombie: false,
+                    serial,
                     start_ns: 0,
                     ended_leader: None,
                 },
@@ -2238,6 +2254,17 @@ impl ProcessTable {
             },
         );
         Ok(WaitResult::Blocked)
+    }
+
+    /// Makes the next process or thread get the ID `next`, or the first free one after it.
+    #[cfg(test)]
+    pub(crate) fn set_next_id(&mut self, next: u32) {
+        self.pids.next = next;
+    }
+
+    fn next_serial(&mut self) -> u64 {
+        self.last_serial += 1;
+        self.last_serial
     }
 
     /// Returns the ID that the newest process or thread got.

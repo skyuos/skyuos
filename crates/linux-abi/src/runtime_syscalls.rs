@@ -10,13 +10,16 @@ use alloc::vec::Vec;
 
 use frame_api::{VerifiedFrame, VmSpaceOps};
 use hv_abi::USER_VA_LIMIT;
-use snapfs_core::{DirEntryKind, FsOps, ObjHandle, MAX_SYMLINK_DEPTH};
+use snapfs_core::{DirEntryKind, FsError, FsOps, ObjHandle, MAX_SYMLINK_DEPTH};
 
 use crate::errno::Errno;
-use crate::fd_table::{FDTable, OfdKind, FD_CLOEXEC, F_GETFL, F_SETFD, F_SETFL, O_NONBLOCK};
+use crate::fd_table::{
+    FDTable, OfdKind, OpenFileDesc, FD_CLOEXEC, F_GETFL, F_SETFD, F_SETFL, O_NONBLOCK,
+};
 use crate::file_syscalls::{AT_FDCWD, DEFAULT_UMASK};
 use crate::misc_syscalls::{
     fixed_link_target, resolve_pseudo_path, PseudoFs, PseudoNode, PseudoPathMatch,
+    PSEUDO_MAX_COMPONENTS,
 };
 use crate::proc_files::{FdPlace, LinkTarget, ProcTask, ProcessFile, Processes};
 use crate::process::{Credentials, RUSAGE_SIZE};
@@ -355,8 +358,6 @@ pub struct TaskRuntimeState {
     pub comm: [u8; TASK_COMM_LEN],
     /// `PR_SET_NO_NEW_PRIVS` flag (`false` initially).
     pub no_new_privs: bool,
-    /// `PR_SET_DUMPABLE` flag (`true` initially).
-    pub dumpable: bool,
     /// Alternate signal stack (`sigaltstack`).
     pub alt_stack: SigStack,
     /// Refcounted filesystem working-directory state (`CLONE_FS` shares this ID).
@@ -390,7 +391,6 @@ impl TaskRuntimeState {
         Self {
             comm,
             no_new_privs: false,
-            dumpable: true,
             alt_stack: disabled_sigstack(),
             fs_info,
             pending_sigmask_restore: None,
@@ -789,6 +789,14 @@ impl PathContext<'_> {
         resolve_pseudo_path(path, self.processes.reader)
     }
 
+    /// Returns the file of `/dev` or `/proc` that is open as `ofd`. Fails if its process has gone.
+    fn open_node(&self, ofd: &OpenFileDesc) -> Result<Option<PseudoNode>, Errno> {
+        if !self.pseudo.has_process(self.processes.table, ofd) {
+            return Err(Errno::ENOENT);
+        }
+        Ok(self.pseudo.node_for_ofd(ofd))
+    }
+
     /// Returns the directory that a path behind `link` goes on in.
     fn linked_dir<S: FsOps>(
         &self,
@@ -803,7 +811,7 @@ impl PathContext<'_> {
             LinkTarget::Node(node) => Some(node),
             LinkTarget::Open(_, ofd) => match ofd.kind {
                 OfdKind::Dir(dir) => return Ok(LinkedDir::SnapFs(dir)),
-                _ => self.pseudo.node_for_ofd(ofd),
+                _ => self.open_node(ofd)?,
             },
         };
         let path = node.and_then(PseudoNode::dir_path).ok_or(Errno::ENOTDIR)?;
@@ -837,8 +845,11 @@ pub fn classify_at_path<S: FsOps>(
                         _ => fs.root(),
                     },
                 };
-                // Whoever uses the path gets the same errors.
-                fs.find_exit(base, path, follow).unwrap_or(None)
+                match fs.find_exit(base, path, follow) {
+                    Err(FsError::NameTooLong) => return Err(Errno::ENAMETOOLONG),
+                    // Whoever uses the path gets the same errors.
+                    found => found.unwrap_or(None),
+                }
             }
             ResolvedPathKind::Pseudo(PseudoNode::Process(task, link)) if link.is_link() => {
                 if !follow && !matches!(link, ProcessFile::FdLink(_)) {
@@ -899,10 +910,13 @@ fn classify_as_written<S: FsOps>(
         }
     } else {
         let ofd = context.fds.get(dirfd)?;
-        let node = context.pseudo.node_for_ofd(ofd);
+        let node = match path {
+            b"" => None,
+            _ => context.open_node(ofd)?,
+        };
         match (ofd.kind, node.and_then(PseudoNode::dir_path)) {
             (OfdKind::Dir(dir), _) => (dir, Vec::new()),
-            (_, Some(pseudo_dir)) if !path.is_empty() => (fs.root(), pseudo_dir),
+            (_, Some(pseudo_dir)) => (fs.root(), pseudo_dir),
             _ => return Ok(ResolvedPathKind::SnapFs(path.to_vec())),
         }
     };
@@ -933,14 +947,15 @@ fn classify_as_written<S: FsOps>(
 /// Returns `true` if `abs` goes on behind a file in `/dev` or `/proc`, as `/dev/null/x` does.
 fn is_behind_file(context: &PathContext<'_>, abs: &[u8]) -> bool {
     let slashes = abs.iter().enumerate().filter(|&(_, &byte)| byte == b'/');
-    slashes
-        .skip(1)
-        .any(|(end, _)| match context.resolve_pseudo_path(&abs[..end]) {
+    // Nothing in them is deeper.
+    slashes.take(PSEUDO_MAX_COMPONENTS).skip(1).any(|(end, _)| {
+        match context.resolve_pseudo_path(&abs[..end]) {
             Ok(PseudoPathMatch::Node(node)) => {
                 context.has_node(node) && !node.is_dir() && !node.is_dir_link()
             }
             _ => false,
-        })
+        }
+    })
 }
 
 /// Classifies the normalized absolute path `abs`. Its other form `orig` is what a SnapFS path
@@ -1028,8 +1043,12 @@ fn place_after_ups<S: FsOps>(
             continue;
         }
         while !names.is_empty() {
-            let near_root = path_near_root(fs, top);
-            let abs = near_root.map(|near_root| join_names(near_root, &names));
+            let abs = path_near_root(fs, top).map(|near_root| join_names(near_root, &names));
+            if let Some(abs) = &abs {
+                // From `/dev` in SnapFS, the path goes on as if it had come from `/`.
+                top = fs.root();
+                names = path_names(abs);
+            }
             let found = abs
                 .as_deref()
                 .map_or(Ok(PseudoPathMatch::NotPseudo), |abs| {

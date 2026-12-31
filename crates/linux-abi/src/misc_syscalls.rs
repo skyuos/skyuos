@@ -23,7 +23,7 @@ use crate::file_syscalls::{
     encode_dirent64, FsContext, Statx, StatxTimestamp, DT_DIR, DT_LNK, DT_REG, SEEK_CUR, SEEK_END,
     SEEK_SET, STATX_BASIC_STATS, S_IFDIR, S_IFLNK, S_IFREG,
 };
-use crate::proc_files::{ProcTask, ProcessFile, TextWindow};
+use crate::proc_files::{MapsPosition, ProcTask, ProcessFile, TextWindow};
 use crate::process::{Credentials, ProcessTable, PID_MAX};
 use crate::pty::{PtyEnd, PtySide, PTS_MAJOR};
 use crate::scheduler::NSEC_PER_SEC;
@@ -1748,10 +1748,8 @@ fn parse_task_id(name: &[u8]) -> Option<TaskId> {
 /// `/proc/self`, `/proc/thread-self` and `/dev/fd` are those of the thread `reader`. This doesn't
 /// check whether the process in a path exists.
 ///
-/// Classifies on the **first normalized component** before enforcing [`PSEUDO_MAX_PATH_LEN`],
-/// [`PSEUDO_MAX_COMPONENTS`], or embedded-NUL checks, so deep/long non-pseudo SnapFS paths
-/// (e.g. `>256` bytes or `>16` components) return `Ok(PseudoPathMatch::NotPseudo)` instead of
-/// failing early with `ENAMETOOLONG`.
+/// Paths can have any length and depth. Those with more than [`PSEUDO_MAX_COMPONENTS`] names inside
+/// of `/dev` or `/proc` match no node, so a directory tree in `/dev/shm` can be as deep as any other.
 ///
 /// Enforces exact component boundary matching so paths like `/proc/self2`, `/proc2/meminfo`,
 /// or `/dev2/null` never alias `/proc/self`, `/proc`, or `/dev`. Returns [`Errno::ENOTDIR`] if a
@@ -1796,17 +1794,16 @@ pub fn resolve_pseudo_path(path: &[u8], reader: ProcTask) -> Result<PseudoPathMa
         return Ok(PseudoPathMatch::NotPseudo);
     }
 
-    // Enforce NUL, depth, and normalized length limits only inside `/dev` and `/proc`.
     if path.contains(&0) {
         return Err(Errno::EINVAL);
     }
     let own_process = ProcTask::process(reader.tgid);
-    let known = &parts[..depth.min(PSEUDO_MAX_COMPONENTS)];
-    let of_process = match *known {
-        [b"dev", b"fd", ..] if known.len() > 2 || trailing_slash => Some(resolve_process_path(
+    let names = &parts[..depth.min(PSEUDO_MAX_COMPONENTS)];
+    let of_process = match *names {
+        [b"dev", b"fd", ..] if names.len() > 2 || trailing_slash => Some(resolve_process_path(
             own_process,
             1,
-            &known[1..],
+            &names[1..],
             trailing_slash,
         )),
         [b"proc", b"self", ref rest @ ..] if !rest.is_empty() || trailing_slash => {
@@ -1823,15 +1820,14 @@ pub fn resolve_pseudo_path(path: &[u8], reader: ProcTask) -> Result<PseudoPathMa
     if let Some(found @ PseudoPathMatch::BehindLink { .. }) = of_process {
         return Ok(found);
     }
-    if depth > PSEUDO_MAX_COMPONENTS {
-        return Err(Errno::ENAMETOOLONG);
-    }
-    let normalized_len: usize = parts[..depth].iter().map(|seg| 1 + seg.len()).sum();
-    if normalized_len > PSEUDO_MAX_PATH_LEN {
+    if names
+        .iter()
+        .any(|name| name.len() > snapfs_core::MAX_DIR_NAME_LEN)
+    {
         return Err(Errno::ENAMETOOLONG);
     }
 
-    let matched = match &parts[..depth] {
+    let matched = match names {
         _ if of_process.is_some() => of_process.unwrap_or(PseudoPathMatch::MissingInPseudo),
         [b"dev"] => PseudoPathMatch::Node(PseudoNode::DevDir),
         [b"dev", b"null"] => PseudoPathMatch::Node(PseudoNode::DevNull),
@@ -2254,9 +2250,20 @@ fn parent_dir(node: PseudoNode) -> PseudoNode {
 #[derive(Clone, Debug)]
 pub struct PseudoFs {
     next_id: u64,
-    open_files: BTreeMap<ObjectId, (PseudoNode, usize)>,
+    open_files: BTreeMap<ObjectId, OpenNode>,
     /// The files in `/dev/pts`, by their numbers.
     terminals: BTreeMap<u32, TerminalNode>,
+}
+
+/// An open file description.
+#[derive(Clone, Copy, Debug)]
+struct OpenNode {
+    node: PseudoNode,
+    refs: usize,
+    /// [`ThreadGroup::serial`](crate::process::ThreadGroup::serial) of the process that `node` is about.
+    process: Option<u64>,
+    /// Where the last `read` of `/proc/<pid>/maps` has ended.
+    maps_position: MapsPosition,
 }
 
 /// Owner and mode of a file in `/dev/pts`.
@@ -2353,11 +2360,58 @@ impl PseudoFs {
     /// Returns the [`PseudoNode`] that `desc` was opened by, or `None` if there is none.
     pub fn node_for_ofd(&self, desc: &OpenFileDesc<OfdKind>) -> Option<PseudoNode> {
         match desc.kind {
-            OfdKind::Custom(id) => self.open_files.get(&id).map(|(node, _)| *node),
+            OfdKind::Custom(id) => self.open_files.get(&id).map(|open| open.node),
             OfdKind::Pty(PtyEnd { index, side }) => Some(match side {
                 PtySide::Master => PseudoNode::DevPtmx,
                 PtySide::Slave => PseudoNode::DevPts(index),
             }),
+            _ => None,
+        }
+    }
+
+    /// Returns `false` if `desc` is a file of a process that `procs` no longer has. That is so, too,
+    /// if another process has got its number.
+    pub fn has_process(&self, procs: &ProcessTable, desc: &OpenFileDesc) -> bool {
+        match self.open_file(desc).map(|open| (open.node, open.process)) {
+            Some((PseudoNode::Process(task, _), Some(serial))) => {
+                let group = procs.thread_group(task.tgid);
+                group.is_some_and(|group| group.serial == serial)
+            }
+            _ => true,
+        }
+    }
+
+    /// Ties `desc` to the process with this
+    /// [`ThreadGroup::serial`](crate::process::ThreadGroup::serial).
+    pub fn set_process(&mut self, desc: &OpenFileDesc, serial: u64) {
+        if let Some(open) = self.open_file_mut(desc) {
+            open.process = Some(serial);
+        }
+    }
+
+    /// Returns where the last `read` of `desc` has ended if that is `/proc/<pid>/maps`.
+    pub fn maps_position(&self, desc: &OpenFileDesc) -> MapsPosition {
+        let open = self.open_file(desc);
+        open.map_or_else(MapsPosition::default, |open| open.maps_position)
+    }
+
+    /// Sets what [`Self::maps_position`] returns.
+    pub fn set_maps_position(&mut self, desc: &OpenFileDesc, position: MapsPosition) {
+        if let Some(open) = self.open_file_mut(desc) {
+            open.maps_position = position;
+        }
+    }
+
+    fn open_file(&self, desc: &OpenFileDesc) -> Option<&OpenNode> {
+        match desc.kind {
+            OfdKind::Custom(id) => self.open_files.get(&id),
+            _ => None,
+        }
+    }
+
+    fn open_file_mut(&mut self, desc: &OpenFileDesc) -> Option<&mut OpenNode> {
+        match desc.kind {
+            OfdKind::Custom(id) => self.open_files.get_mut(&id),
             _ => None,
         }
     }
@@ -2372,10 +2426,8 @@ impl PseudoFs {
 
     /// Increments the reference count for a pseudo-file OFD when duplicating an `FDTable` across `fork`.
     pub fn retain_ofd(&mut self, desc: &OpenFileDesc<OfdKind>) -> Result<(), Errno> {
-        if let OfdKind::Custom(id) = desc.kind {
-            if let Some((_, refcount)) = self.open_files.get_mut(&id) {
-                *refcount = refcount.checked_add(1).ok_or(Errno::EMFILE)?;
-            }
+        if let Some(open) = self.open_file_mut(desc) {
+            open.refs = open.refs.checked_add(1).ok_or(Errno::EMFILE)?;
         }
         Ok(())
     }
@@ -2384,9 +2436,9 @@ impl PseudoFs {
     pub fn release_ofd(&mut self, desc: &OpenFileDesc<OfdKind>) {
         if let OfdKind::Custom(id) = desc.kind {
             let remove = match self.open_files.get_mut(&id) {
-                Some((_, refcount)) => {
-                    *refcount = refcount.saturating_sub(1);
-                    *refcount == 0
+                Some(open) => {
+                    open.refs = open.refs.saturating_sub(1);
+                    open.refs == 0
                 }
                 None => false,
             };
@@ -2462,7 +2514,13 @@ impl PseudoFs {
         };
         let desc = OpenFileDesc::new(OfdKind::Custom(id), open_flags);
         let fd = fds.alloc(desc, fd_flags)?;
-        self.open_files.insert(id, (node, 1));
+        let open = OpenNode {
+            node,
+            refs: 1,
+            process: None,
+            maps_position: MapsPosition::default(),
+        };
+        self.open_files.insert(id, open);
         Ok(fd)
     }
 
@@ -3504,11 +3562,18 @@ mod tests {
             Ok(PseudoPathMatch::NotPseudo)
         );
 
-        // Overlong/deep/NUL paths strictly INSIDE /dev or /proc are still rejected cleanly.
-        let long_pseudo = alloc::format!("/dev/{}", "a".repeat(PSEUDO_MAX_PATH_LEN));
-        assert_eq!(resolve(long_pseudo.as_bytes()), Err(Errno::ENAMETOOLONG));
-        let deep_pseudo = alloc::format!("/proc/{}", ["sub"; 20].join("/"));
-        assert_eq!(resolve(deep_pseudo.as_bytes()), Err(Errno::ENAMETOOLONG));
+        // So do paths inside /dev or /proc that match nothing. Only a name can be too long.
+        let missing = Ok(PseudoPathMatch::MissingInPseudo);
+        for (name, count, want) in [
+            ("sub", 20, missing),
+            (&*"a".repeat(255), 15, missing),
+            (&*"a".repeat(256), 1, Err(Errno::ENAMETOOLONG)),
+        ] {
+            for dir in ["dev", "proc"] {
+                let path = alloc::format!("/{dir}/{}", vec![name; count].join("/"));
+                assert_eq!(resolve(path.as_bytes()), want, "{path}");
+            }
+        }
         // Deep/slash-padded paths that normalize back inside limits must succeed.
         let deep_cancelled =
             alloc::format!("/dev/{}/{}/null", ["a"; 17].join("/"), [".."; 17].join("/"));
