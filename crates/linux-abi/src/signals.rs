@@ -25,8 +25,8 @@ use hv_abi::{UserRegs, PAGE_SIZE, USER_VA_LIMIT};
 use crate::errno::Errno;
 use crate::frame_alloc::FrameAllocator;
 use crate::process::{
-    init_pid, write_user_bytes_with_cow, Credentials, ExitOutcome, OfdRefHook, ProcessTable,
-    SighandId, MAX_SIGNAL, SIGCHLD, SIGKILL, SIGSEGV, SIGTERM,
+    init_pid, write_user_bytes_with_cow, Credentials, ExitOutcome, JobEvent, OfdRefHook,
+    ProcessTable, SighandId, MAX_SIGNAL, SIGCHLD, SIGKILL, SIGSEGV, SIGTERM,
 };
 use crate::task::{TaskId, TaskState};
 use crate::user_copy::{copy_from_user_chunked, validate_user_range};
@@ -1840,6 +1840,8 @@ fn apply_job_control_side_effects(
                     push_unique(&mut outcome.wake_tids, tid);
                 }
             }
+            let waiters = procs.set_job_event(tgid, JobEvent::Continued);
+            outcome.woken_waiters.extend(waiters);
             if let Some((ppid, uid)) = group_parent_and_uid(procs, tgid) {
                 if let Some(notify) = notify_parent_sigchld(
                     procs,
@@ -1905,6 +1907,8 @@ pub struct SignalSendOutcome {
     pub wake_tids: Vec<TaskId>,
     /// Parent `(parent_tgid, SIGCHLD)` notifications emitted (e.g., `CLD_CONTINUED`).
     pub parent_notifications: Vec<(TaskId, u32)>,
+    /// Tasks in `wait4` that have to look at their children again.
+    pub woken_waiters: Vec<TaskId>,
 }
 
 /// Reason signal handler invocation or `rt_sigreturn` failed.
@@ -1949,12 +1953,16 @@ pub enum SignalDelivery {
         sig: u32,
         parent_notify: Option<(TaskId, u32)>,
         stopped_tids: Vec<TaskId>,
+        /// Tasks in `wait4` that have to look at their children again.
+        woken_waiters: Vec<TaskId>,
     },
     /// Resumed a stopped thread group due to `SIGCONT`.
     Continued {
         sig: u32,
         parent_notify: Option<(TaskId, u32)>,
         woken_tids: Vec<TaskId>,
+        /// Tasks in `wait4` that have to look at their children again.
+        woken_waiters: Vec<TaskId>,
     },
     /// Terminated the thread group due to `SIGKILL` or a fatal default disposition.
     Terminated {
@@ -2801,6 +2809,30 @@ pub fn send_signal_group(
     Ok(outcome)
 }
 
+/// Sends a signal from the kernel itself to all processes of the group `pgid`, such as those that
+/// a terminal sends.
+pub fn send_signal_process_group(
+    procs: &mut ProcessTable,
+    signals: &mut SignalTable,
+    pgid: TaskId,
+    sig: u32,
+) -> SignalSendOutcome {
+    let members = procs.thread_groups().filter(|(_, tg)| tg.pgid == pgid);
+    let members: Vec<TaskId> = members.map(|(&tgid, _)| tgid).collect();
+    let mut all = SignalSendOutcome::default();
+    for tgid in members {
+        let info = SigInfo::for_kernel(sig);
+        if let Ok(sent) = send_signal_group(procs, signals, tgid, sig, info) {
+            all.delivered += sent.delivered;
+            all.resumed_tids.extend(sent.resumed_tids);
+            all.wake_tids.extend(sent.wake_tids);
+            all.parent_notifications.extend(sent.parent_notifications);
+            all.woken_waiters.extend(sent.woken_waiters);
+        }
+    }
+    all
+}
+
 /// Kernel-originated thread-directed signal sender (for `LX30`: `SIGPIPE`, timers, etc.).
 ///
 /// Drops uncaught non-uncatchable signals directed at `init` (PID 1).
@@ -3169,6 +3201,7 @@ fn deliver_signal_inner<F: VerifiedFrame, H: OfdRefHook>(
                         sig: SIGSTOP,
                         parent_notify: None,
                         stopped_tids: alloc::vec![tid],
+                        woken_waiters: Vec::new(),
                     });
                 }
                 return Ok(SignalDelivery::None);
@@ -3220,6 +3253,7 @@ fn deliver_signal_inner<F: VerifiedFrame, H: OfdRefHook>(
                 sig,
                 parent_notify,
                 stopped_tids,
+                woken_waiters: procs.set_job_event(tgid, JobEvent::Stopped(sig)),
             });
         }
 
@@ -3234,6 +3268,14 @@ fn deliver_signal_inner<F: VerifiedFrame, H: OfdRefHook>(
             }
             match default_action(sig).unwrap_or(DefaultAction::Terminate) {
                 DefaultAction::Ignore => continue,
+                // Nobody could continue it.
+                DefaultAction::Stop
+                    if procs
+                        .pgid(tgid)
+                        .is_some_and(|pgid| procs.is_orphaned_group(pgid)) =>
+                {
+                    continue
+                }
                 DefaultAction::Stop => {
                     let (parent_notify, stopped_tids) =
                         stop_thread_group(procs, signals, tgid, ppid, uid, sig);
@@ -3241,6 +3283,7 @@ fn deliver_signal_inner<F: VerifiedFrame, H: OfdRefHook>(
                         sig,
                         parent_notify,
                         stopped_tids,
+                        woken_waiters: procs.set_job_event(tgid, JobEvent::Stopped(sig)),
                     });
                 }
                 DefaultAction::Continue => {
@@ -3253,6 +3296,7 @@ fn deliver_signal_inner<F: VerifiedFrame, H: OfdRefHook>(
                         sig,
                         parent_notify,
                         woken_tids,
+                        woken_waiters: procs.set_job_event(tgid, JobEvent::Continued),
                     });
                 }
                 DefaultAction::Terminate => {
@@ -4880,6 +4924,43 @@ mod tests {
     }
 
     #[test]
+    fn terminal_stops_need_a_parent_that_can_continue() {
+        let mut env = TestEnv::new();
+        let root = Credentials::default();
+        let parent = env.add_process(1, 1, 1, root);
+        let child = env.add_process(2, 1, 2, root);
+        let stop = |env: &mut TestEnv, sig: u32| {
+            let pid = child.get() as i32;
+            kill(&mut env.procs, &mut env.signals, parent, pid, sig as i32).unwrap();
+            let delivery = deliver_pending_signal(
+                &mut env.frame,
+                &mut env.procs,
+                &mut env.signals,
+                child,
+                &mut env.alloc,
+                &mut NoopOfdRefHook,
+            );
+            matches!(delivery, Ok(SignalDelivery::Stopped { sig: s, .. }) if s == sig)
+        };
+
+        // The parent is in another session, so the group of the child is orphaned.
+        env.procs.thread_group_mut(child).unwrap().sid = child;
+        for sig in [SIGTSTP, SIGTTIN, SIGTTOU] {
+            assert!(!stop(&mut env, sig));
+        }
+        assert!(stop(&mut env, SIGSTOP));
+        assert!(!stop(&mut env, SIGCONT));
+        env.procs.thread_group_mut(child).unwrap().sid = parent;
+        assert!(stop(&mut env, SIGTSTP));
+        assert!(env.signals.is_group_stopped(child));
+
+        let sent = send_signal_process_group(&mut env.procs, &mut env.signals, child, SIGCONT);
+        assert_eq!((sent.delivered, sent.resumed_tids), (1, alloc::vec![child]));
+        let sent = send_signal_process_group(&mut env.procs, &mut env.signals, parent, SIGKILL);
+        assert_eq!((sent.delivered, sent.wake_tids), (1, alloc::vec![parent]));
+    }
+
+    #[test]
     fn stop_continue_and_sa_nocldstop_behavior() {
         let mut env = TestEnv::new();
         let root = Credentials::default();
@@ -4936,6 +5017,7 @@ mod tests {
                 sig: SIGSTOP,
                 parent_notify: Some((parent, SIGCHLD)),
                 stopped_tids: alloc::vec![child],
+                woken_waiters: Vec::new(),
             }
         );
         assert!(env.signals.is_group_stopped(child));
@@ -5030,6 +5112,7 @@ mod tests {
                 sig: SIGSTOP,
                 parent_notify: None,
                 stopped_tids: alloc::vec![child],
+                woken_waiters: Vec::new(),
             }
         );
 
@@ -5849,6 +5932,7 @@ mod tests {
                 sig: SIGSTOP,
                 parent_notify: None,
                 stopped_tids: alloc::vec![sib],
+                woken_waiters: Vec::new(),
             }
         );
         assert_eq!(env.procs.task(sib).unwrap().state, TaskState::Blocked);

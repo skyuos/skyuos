@@ -85,7 +85,7 @@ use crate::page_fault::{resolve_page_fault, resolve_page_fault_with_rip, PageFau
 use crate::pipe::{PipeTable, MAX_TOTAL_PIPE_BYTES};
 use crate::process::{
     copy_clone_args_from_user, ensure_user_writable_with_cow, init_pid, AddrSpaceId, CloneArgs,
-    Credentials, ExitOutcome, ExitStatus, FdTableId, IdSet, OfdRefHook, ProcessTable,
+    Credentials, ExitOutcome, ExitStatus, FdTableId, IdSet, OfdRefHook, ProcessTable, ThreadGroup,
     CLONE_CLEAR_SIGHAND, CLONE_FS, CLONE_VFORK, CLONE_VM, MAX_GROUPS, SIGSEGV,
 };
 use crate::process_timers::{
@@ -108,10 +108,10 @@ use crate::scheduler::{
 };
 use crate::signals::{
     deliver_pending_signal_with_xsave_and_hook, discard_ignored_signals, discard_timer_signals,
-    has_signal_to_take, kill_with_outcome, rewind_to_syscall, sys_rt_sigaction, sys_rt_sigprocmask,
-    sys_rt_sigreturn_with_xsave, take_waited_signal, tgkill_with_outcome, tkill_with_outcome,
-    SigInfo, SigSet, SigStack, SignalDelivery, SignalSendOutcome, SignalTable, SigreturnError,
-    SIGBUS, SIGSET_SIZE,
+    has_signal_to_take, kill_with_outcome, rewind_to_syscall, send_signal_process_group,
+    sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn_with_xsave, take_waited_signal,
+    tgkill_with_outcome, tkill_with_outcome, SigInfo, SigSet, SigStack, SignalDelivery,
+    SignalSendOutcome, SignalTable, SigreturnError, SIGBUS, SIGCONT, SIGHUP, SIGSET_SIZE,
 };
 use crate::socket_syscalls::{
     BoxedSocketStack, MsgHdr, SockAddrIn, SocketOpOutcome, SocketPollOps, SocketTable, MAX_MSG_IOV,
@@ -1886,6 +1886,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     SignalDelivery::Stopped {
                         stopped_tids,
                         parent_notify,
+                        woken_waiters,
                         ..
                     } => {
                         for stid in stopped_tids {
@@ -1900,6 +1901,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                                 }
                             }
                         }
+                        wake_tasks(&mut self.procs, &mut self.sched, woken_waiters);
                         if let Some((notify_ppid, _sig)) = parent_notify {
                             wake_task_for_deliverable_signal(
                                 &mut self.procs,
@@ -1916,21 +1918,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     SignalDelivery::Continued {
                         woken_tids,
                         parent_notify,
+                        woken_waiters,
                         ..
                     } => {
-                        for rtid in woken_tids {
-                            if let Some(rec) = self.procs.process_mut(rtid) {
-                                if rec.task.state == TaskState::Blocked {
-                                    rec.task.state = TaskState::Runnable;
-                                }
-                            }
-                            if let Some(st) = self.sched.task_mut(rtid) {
-                                if st.state == TaskState::Blocked {
-                                    st.state = TaskState::Runnable;
-                                }
-                            }
-                            let _ = self.sched.enqueue(rtid);
-                        }
+                        let woken = woken_tids.into_iter().chain(woken_waiters);
+                        wake_tasks(&mut self.procs, &mut self.sched, woken);
                         if let Some((notify_ppid, _sig)) = parent_notify {
                             wake_task_for_deliverable_signal(
                                 &mut self.procs,
@@ -3568,6 +3560,19 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         }
     }
 
+    /// Sends a signal from the kernel itself to all processes of a group.
+    fn signal_process_group(&mut self, pgid: TaskId, sig: u32) {
+        let sent = send_signal_process_group(&mut self.procs, &mut self.signals, pgid, sig);
+        wake_signaled_tasks(
+            &mut self.procs,
+            &self.signals,
+            &mut self.futexes,
+            &mut self.sched,
+            &self.pending_syscall,
+            sent,
+        );
+    }
+
     fn handle_exit_outcome(
         &mut self,
         outcome: ExitOutcome,
@@ -3636,20 +3641,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             } else {
                 // Wake only the exact waiter TIDs matched by `ProcessTable::wake_matching_waiters`
                 // so a sibling thread blocked in e.g. a pipe read is not disturbed.
-                let _ = parent_tgid;
-                for waiter_tid in outcome.woken_waiters {
-                    if let Some(waiter_rec) = self.procs.process_mut(waiter_tid) {
-                        if waiter_rec.task.state == TaskState::Blocked {
-                            waiter_rec.task.state = TaskState::Runnable;
-                        }
-                    }
-                    if let Some(st) = self.sched.task_mut(waiter_tid) {
-                        if st.state == TaskState::Blocked {
-                            st.state = TaskState::Runnable;
-                        }
-                    }
-                    let _ = self.sched.enqueue(waiter_tid);
-                }
+                wake_tasks(&mut self.procs, &mut self.sched, outcome.woken_waiters);
                 if let Some(ppid) = parent_tgid {
                     let (si_code, si_status) = match outcome.status {
                         ExitStatus::Exited(c) => (1, c),                     // CLD_EXITED
@@ -3675,6 +3667,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                             );
                         }
                     }
+                }
+            }
+            for pgid in outcome.orphaned_groups {
+                let is_stopped = |(&tgid, tg): (&TaskId, &ThreadGroup)| {
+                    tg.pgid == pgid && self.signals.is_group_stopped(tgid)
+                };
+                if self.procs.thread_groups().any(is_stopped) {
+                    self.signal_process_group(pgid, SIGHUP);
+                    self.signal_process_group(pgid, SIGCONT);
                 }
             }
         }
@@ -5887,6 +5888,23 @@ fn wake_task_for_deliverable_signal(
     }
 }
 
+/// Makes blocked tasks run again, without interrupting the call that they are blocked in.
+fn wake_tasks(
+    procs: &mut ProcessTable,
+    sched: &mut Scheduler,
+    tids: impl IntoIterator<Item = TaskId>,
+) {
+    for tid in tids {
+        let task = procs.process_mut(tid).map(|rec| &mut rec.task);
+        for task in task.into_iter().chain(sched.task_mut(tid)) {
+            if task.state == TaskState::Blocked {
+                task.state = TaskState::Runnable;
+            }
+        }
+        let _ = sched.enqueue(tid);
+    }
+}
+
 /// Wakes the tasks that a signal resumes or interrupts.
 fn wake_signaled_tasks(
     procs: &mut ProcessTable,
@@ -5899,19 +5917,8 @@ fn wake_signaled_tasks(
     // Job-control resumes (`SIGCONT`, or `SIGKILL` on a stopped group) must re-enqueue
     // stopped tasks unconditionally, even when `SIGCONT` is blocked in `sigmask`, without
     // injecting `-EINTR` or disturbing unrelated waiters.
-    for rtid in outcome.resumed_tids {
-        if let Some(rec) = procs.process_mut(rtid) {
-            if rec.task.state == TaskState::Blocked {
-                rec.task.state = TaskState::Runnable;
-            }
-        }
-        if let Some(st) = sched.task_mut(rtid) {
-            if st.state == TaskState::Blocked {
-                st.state = TaskState::Runnable;
-            }
-        }
-        let _ = sched.enqueue(rtid);
-    }
+    let resumed = outcome.resumed_tids.into_iter();
+    wake_tasks(procs, sched, resumed.chain(outcome.woken_waiters));
     let parents = outcome.parent_notifications.into_iter().map(|(tid, _)| tid);
     for wtid in outcome.wake_tids.into_iter().chain(parents) {
         wake_task_for_deliverable_signal(procs, signals, futexes, sched, pending_syscall, wtid);
