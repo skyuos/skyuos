@@ -11,8 +11,8 @@ use std::os::unix::fs::FileExt;
 use ostd_hv::allocator::{BumpFreeListAllocator, DEFAULT_AGENT_HEAP_SIZE};
 use snapfs_core::{
     record_len_blocks, BlockId, BlockIo, BlockIoError, CreateAttrs, FsOps, ObjHandle, PoolLayout,
-    SnapFs, BLOCK_SIZE, DEFAULT_LOG_BLOCKS, LOG_KEY_LEN, MAX_PENDING_LOG_BYTES,
-    WRITE_OP_HEADER_LEN,
+    SnapFs, BLOCK_SIZE, DEFAULT_LOG_BLOCKS, LOG_KEY_LEN, MAX_PATH_LEN, MAX_PENDING_LOG_BYTES,
+    MAX_SYMLINK_DEPTH, WRITE_OP_HEADER_LEN,
 };
 
 #[global_allocator]
@@ -154,6 +154,28 @@ fn delete_on_a_full_volume() {
     assert!(fs.pool().used_blocks() < before - 368 * 16);
 }
 
+/// Follows a chain of as many symbolic links as Linux allows, with targets that have as
+/// many names as they can.
+fn follow_long_links() {
+    println!("follow {MAX_SYMLINK_DEPTH} links of {MAX_PATH_LEN} bytes");
+    let mut fs = mount("links", true);
+    let root = fs.root();
+    for i in 0..MAX_SYMLINK_DEPTH {
+        let mut target = format!("{}/", i + 1);
+        while target.len() + 2 < MAX_PATH_LEN {
+            target.push_str("./");
+        }
+        let attrs = CreateAttrs::new(0o120_777, 0, 0, 2);
+        fs.symlink(root, i.to_string().as_bytes(), target.as_bytes(), attrs)
+            .unwrap();
+    }
+    let last = format!("/{MAX_SYMLINK_DEPTH}");
+    let dir = fs
+        .mkdir_path(last.as_bytes(), CreateAttrs::new(0o040_755, 0, 0, 2))
+        .unwrap();
+    assert_eq!(fs.lookup_path(b"/0").unwrap().handle, dir);
+}
+
 fn main() {
     // Without a session key nothing is queued. 24 MiB is six times the heap.
     let mut fs = mount("no-key", false);
@@ -176,6 +198,7 @@ fn main() {
     write_then_shrink("delete it", |fs, _| fs.unlink_path(b"/f", 5).unwrap());
     write_then_shrink("truncate it", |fs, f| fs.truncate(f, 0, 5).unwrap());
     delete_on_a_full_volume();
+    follow_long_links();
 
     let used = HEAP.bump_cursor().unwrap();
     println!("ok, using at most {used} of {DEFAULT_AGENT_HEAP_SIZE} heap bytes");

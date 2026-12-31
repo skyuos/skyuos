@@ -15,9 +15,11 @@
 //! | [`IntentOp::Unlink`] | `Unlink` (`4`) | `4` | `is_rmdir(1) \| reserved(2) \| parent(16) \| now_ns(8) \| name_len(2) \| name` |
 //! | [`IntentOp::Rename`] | `Rename` (`5`) | `5` | `reserved(2) \| src_dir(16) \| dst_dir(16) \| now_ns(8) \| src_len(2) \| dst_len(2) \| src \| dst` |
 //! | [`IntentOp::SetAttr`] | `SetAttr` (`6`) | `6` | `mask(1) \| reserved(2) \| handle(16) \| mode(4) \| uid(4) \| gid(4) \| flags(4) \| atime(8) \| mtime(8) \| ctime(8)` |
+//! | [`IntentOp::Symlink`] | `Symlink` (`9`) | `7` | `reserved(3) \| parent(16) \| expected(16) \| meta(24) \| name_len(2) \| target_len(2) \| name \| target` |
+//! | [`IntentOp::Link`] | `Link` (`10`) | `8` | `reserved(3) \| handle(16) \| parent(16) \| now_ns(8) \| name_len(2) \| name` |
 //!
 //! Decoders reject tag/kind mismatches, nonzero reserved bytes, invalid boolean
-//! flags, invalid directory entry names, unset `SetAttr` fields carrying nonzero
+//! flags, invalid directory entry names, invalid symbolic link targets, unset `SetAttr` fields carrying nonzero
 //! bytes, truncation, and trailing garbage.
 
 use alloc::vec;
@@ -25,7 +27,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::dir::{self, MAX_DIR_NAME_LEN};
-use crate::fs::{CreateAttrs, SetAttr};
+use crate::fs::{validate_symlink_target, CreateAttrs, SetAttr};
 use crate::intent_log::{LogRecordKind, LOG_RECORD_HEADER_LEN};
 use crate::objset::ObjHandle;
 use crate::types::ObjectId;
@@ -45,12 +47,16 @@ const OP_TAG_CREATE: u8 = 3;
 const OP_TAG_UNLINK: u8 = 4;
 const OP_TAG_RENAME: u8 = 5;
 const OP_TAG_SETATTR: u8 = 6;
+const OP_TAG_SYMLINK: u8 = 7;
+const OP_TAG_LINK: u8 = 8;
 
 const TRUNCATE_OP_LEN: usize = 33;
 const CREATE_OP_HEADER_LEN: usize = 62;
 const UNLINK_OP_HEADER_LEN: usize = 30;
 const RENAME_OP_HEADER_LEN: usize = 47;
 const SETATTR_OP_LEN: usize = 60;
+pub(crate) const SYMLINK_OP_HEADER_LEN: usize = 64;
+const LINK_OP_HEADER_LEN: usize = 46;
 
 const SETATTR_MODE: u8 = 1 << 0;
 const SETATTR_UID: u8 = 1 << 1;
@@ -130,6 +136,31 @@ pub enum IntentOp {
         /// Updated metadata fields.
         attr: SetAttr,
     },
+    /// Symbolic link creation.
+    Symlink {
+        /// Parent directory handle.
+        parent: ObjHandle,
+        /// Entry name bytes.
+        name: Vec<u8>,
+        /// Path the link points to.
+        target: Vec<u8>,
+        /// Creation metadata attributes.
+        meta: CreateAttrs,
+        /// Deterministic handle allocated during the original operation,
+        /// verified on replay.
+        expected_handle: ObjHandle,
+    },
+    /// Additional name for an existing object (hard link).
+    Link {
+        /// Object that gets the name.
+        handle: ObjHandle,
+        /// Parent directory handle.
+        parent: ObjHandle,
+        /// Entry name bytes.
+        name: Vec<u8>,
+        /// Timestamp in nanoseconds.
+        now_ns: u64,
+    },
 }
 
 impl IntentOp {
@@ -143,6 +174,8 @@ impl IntentOp {
             Self::Unlink { .. } => LogRecordKind::Unlink,
             Self::Rename { .. } => LogRecordKind::Rename,
             Self::SetAttr { .. } => LogRecordKind::SetAttr,
+            Self::Symlink { .. } => LogRecordKind::Symlink,
+            Self::Link { .. } => LogRecordKind::Link,
         }
     }
 }
@@ -172,6 +205,8 @@ pub enum IntentOpCodecError {
     NonZeroUnsetField,
     /// Entry name was empty, too long, or failed POSIX component validation.
     InvalidName,
+    /// Symbolic link target was empty, too long, or contained a NUL byte.
+    InvalidTarget,
     /// Payload field length overflowed `u16` or `u32`.
     LengthOverflow,
 }
@@ -196,6 +231,9 @@ impl fmt::Display for IntentOpCodecError {
                 f.write_str("nonzero bytes in unset SetAttr field in intent-log payload")
             }
             Self::InvalidName => f.write_str("invalid entry name in intent-log payload"),
+            Self::InvalidTarget => {
+                f.write_str("invalid symbolic link target in intent-log payload")
+            }
             Self::LengthOverflow => f.write_str("intent-log payload length overflow"),
         }
     }
@@ -355,6 +393,46 @@ fn validate_name(name: &[u8]) -> Result<(), IntentOpCodecError> {
     dir::validate_entry_name(name).map_err(|_| IntentOpCodecError::InvalidName)
 }
 
+fn validate_target(target: &[u8]) -> Result<(), IntentOpCodecError> {
+    validate_symlink_target(target).map_err(|_| IntentOpCodecError::InvalidTarget)
+}
+
+fn push_meta(buf: &mut Vec<u8>, meta: &CreateAttrs) {
+    buf.extend_from_slice(&meta.mode.to_le_bytes());
+    buf.extend_from_slice(&meta.uid.to_le_bytes());
+    buf.extend_from_slice(&meta.gid.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&meta.now_ns.to_le_bytes());
+}
+
+/// Reads the 24 bytes written by [`push_meta`].
+fn read_meta(src: &[u8]) -> Result<CreateAttrs, IntentOpCodecError> {
+    if src[12..16] != [0u8; 4] {
+        return Err(IntentOpCodecError::NonZeroReserved);
+    }
+    Ok(CreateAttrs::new(
+        read_u32(&src[0..4])?,
+        read_u32(&src[4..8])?,
+        read_u32(&src[8..12])?,
+        read_u64(&src[16..24])?,
+    ))
+}
+
+/// Returns the variable-length part of `payload` after checking that it is
+/// exactly `tail_len` bytes long.
+fn exact_tail(
+    payload: &[u8],
+    header_len: usize,
+    tail_len: usize,
+) -> Result<&[u8], IntentOpCodecError> {
+    let tail = &payload[header_len..];
+    match tail.len() {
+        len if len < tail_len => Err(IntentOpCodecError::Truncated),
+        len if len > tail_len => Err(IntentOpCodecError::TrailingBytes),
+        _ => Ok(tail),
+    }
+}
+
 /// Encodes `op` into its canonical little-endian payload bytes.
 pub fn encode_intent_op(op: &IntentOp) -> Result<Vec<u8>, IntentOpCodecError> {
     let mut buf = Vec::new();
@@ -402,11 +480,7 @@ pub fn encode_intent_op(op: &IntentOp) -> Result<Vec<u8>, IntentOpCodecError> {
             buf.extend_from_slice(&[0u8; 2]);
             push_handle(&mut buf, *parent);
             push_handle(&mut buf, *expected_handle);
-            buf.extend_from_slice(&meta.mode.to_le_bytes());
-            buf.extend_from_slice(&meta.uid.to_le_bytes());
-            buf.extend_from_slice(&meta.gid.to_le_bytes());
-            buf.extend_from_slice(&0u32.to_le_bytes());
-            buf.extend_from_slice(&meta.now_ns.to_le_bytes());
+            push_meta(&mut buf, meta);
             buf.extend_from_slice(&name_len.to_le_bytes());
             buf.extend_from_slice(name);
         }
@@ -451,6 +525,47 @@ pub fn encode_intent_op(op: &IntentOp) -> Result<Vec<u8>, IntentOpCodecError> {
             buf.extend_from_slice(&dst_len.to_le_bytes());
             buf.extend_from_slice(src_name);
             buf.extend_from_slice(dst_name);
+        }
+        IntentOp::Symlink {
+            parent,
+            name,
+            target,
+            meta,
+            expected_handle,
+        } => {
+            validate_name(name)?;
+            validate_target(target)?;
+            buf.reserve(SYMLINK_OP_HEADER_LEN + name.len() + target.len());
+            buf.push(OP_TAG_SYMLINK);
+            buf.extend_from_slice(&[0u8; 3]);
+            push_handle(&mut buf, *parent);
+            push_handle(&mut buf, *expected_handle);
+            push_meta(&mut buf, meta);
+            for part in [name, target] {
+                let len =
+                    u16::try_from(part.len()).map_err(|_| IntentOpCodecError::LengthOverflow)?;
+                buf.extend_from_slice(&len.to_le_bytes());
+            }
+            buf.extend_from_slice(name);
+            buf.extend_from_slice(target);
+        }
+        IntentOp::Link {
+            handle,
+            parent,
+            name,
+            now_ns,
+        } => {
+            validate_name(name)?;
+            let name_len =
+                u16::try_from(name.len()).map_err(|_| IntentOpCodecError::LengthOverflow)?;
+            buf.reserve(LINK_OP_HEADER_LEN + name.len());
+            buf.push(OP_TAG_LINK);
+            buf.extend_from_slice(&[0u8; 3]);
+            push_handle(&mut buf, *handle);
+            push_handle(&mut buf, *parent);
+            buf.extend_from_slice(&now_ns.to_le_bytes());
+            buf.extend_from_slice(&name_len.to_le_bytes());
+            buf.extend_from_slice(name);
         }
         IntentOp::SetAttr { handle, attr } => {
             let mut mask = 0u8;
@@ -508,7 +623,11 @@ pub fn decode_intent_op(
         LogRecordKind::Unlink => OP_TAG_UNLINK,
         LogRecordKind::Rename => OP_TAG_RENAME,
         LogRecordKind::SetAttr => OP_TAG_SETATTR,
-        _ => return Err(IntentOpCodecError::KindTagMismatch { tag, kind }),
+        LogRecordKind::Symlink => OP_TAG_SYMLINK,
+        LogRecordKind::Link => OP_TAG_LINK,
+        LogRecordKind::PunchHole | LogRecordKind::Raw => {
+            return Err(IntentOpCodecError::KindTagMismatch { tag, kind })
+        }
     };
     if tag != expected_tag {
         return Err(IntentOpCodecError::KindTagMismatch { tag, kind });
@@ -565,30 +684,15 @@ pub fn decode_intent_op(
             }
             let parent = read_handle(&payload[4..20])?;
             let expected_handle = read_handle(&payload[20..36])?;
-            let mode = read_u32(&payload[36..40])?;
-            let uid = read_u32(&payload[40..44])?;
-            let gid = read_u32(&payload[44..48])?;
-            if payload[48..52] != [0u8; 4] {
-                return Err(IntentOpCodecError::NonZeroReserved);
-            }
-            let now_ns = read_u64(&payload[52..60])?;
+            let meta = read_meta(&payload[36..60])?;
             let name_len = read_u16(&payload[60..62])? as usize;
-            let expected_len = CREATE_OP_HEADER_LEN
-                .checked_add(name_len)
-                .ok_or(IntentOpCodecError::LengthOverflow)?;
-            if payload.len() < expected_len {
-                return Err(IntentOpCodecError::Truncated);
-            }
-            if payload.len() != expected_len {
-                return Err(IntentOpCodecError::TrailingBytes);
-            }
-            let name = &payload[CREATE_OP_HEADER_LEN..];
+            let name = exact_tail(payload, CREATE_OP_HEADER_LEN, name_len)?;
             validate_name(name)?;
             Ok(IntentOp::Create {
                 parent,
                 name: name.to_vec(),
                 is_dir,
-                meta: CreateAttrs::new(mode, uid, gid, now_ns),
+                meta,
                 expected_handle,
             })
         }
@@ -653,6 +757,47 @@ pub fn decode_intent_op(
                 dst_dir,
                 dst_name: dst_name.to_vec(),
                 now_ns,
+            })
+        }
+        OP_TAG_SYMLINK => {
+            if payload.len() < SYMLINK_OP_HEADER_LEN {
+                return Err(IntentOpCodecError::Truncated);
+            }
+            if payload[1..4] != [0u8; 3] {
+                return Err(IntentOpCodecError::NonZeroReserved);
+            }
+            let parent = read_handle(&payload[4..20])?;
+            let expected_handle = read_handle(&payload[20..36])?;
+            let meta = read_meta(&payload[36..60])?;
+            let name_len = read_u16(&payload[60..62])? as usize;
+            let target_len = read_u16(&payload[62..64])? as usize;
+            let tail = exact_tail(payload, SYMLINK_OP_HEADER_LEN, name_len + target_len)?;
+            let (name, target) = tail.split_at(name_len);
+            validate_name(name)?;
+            validate_target(target)?;
+            Ok(IntentOp::Symlink {
+                parent,
+                name: name.to_vec(),
+                target: target.to_vec(),
+                meta,
+                expected_handle,
+            })
+        }
+        OP_TAG_LINK => {
+            if payload.len() < LINK_OP_HEADER_LEN {
+                return Err(IntentOpCodecError::Truncated);
+            }
+            if payload[1..4] != [0u8; 3] {
+                return Err(IntentOpCodecError::NonZeroReserved);
+            }
+            let name_len = read_u16(&payload[44..46])? as usize;
+            let name = exact_tail(payload, LINK_OP_HEADER_LEN, name_len)?;
+            validate_name(name)?;
+            Ok(IntentOp::Link {
+                handle: read_handle(&payload[4..20])?,
+                parent: read_handle(&payload[20..36])?,
+                name: name.to_vec(),
+                now_ns: read_u64(&payload[36..44])?,
             })
         }
         OP_TAG_SETATTR => {
@@ -813,12 +958,38 @@ mod tests {
                     ctime_ns: Some(2001),
                 },
             },
+            IntentOp::Symlink {
+                parent: h(1, 1),
+                name: b"link".to_vec(),
+                target: b"../some where/file".to_vec(),
+                meta: CreateAttrs::new(0o120_777, 1000, 1001, 1008),
+                expected_handle: h(5, 8),
+            },
+            IntentOp::Link {
+                handle: h(2, 5),
+                parent: h(4, 7),
+                name: b"other name".to_vec(),
+                now_ns: 1009,
+            },
         ];
 
         for op in &cases {
             let encoded = encode_intent_op(op).unwrap();
             let decoded = decode_intent_op(op.record_kind(), &encoded).unwrap();
             assert_eq!(&decoded, op);
+
+            // Every cut and every extra byte is noticed.
+            for len in 0..encoded.len() {
+                assert_eq!(
+                    decode_intent_op(op.record_kind(), &encoded[..len]),
+                    Err(IntentOpCodecError::Truncated)
+                );
+            }
+            let longer = [&encoded[..], &[0]].concat();
+            assert_eq!(
+                decode_intent_op(op.record_kind(), &longer),
+                Err(IntentOpCodecError::TrailingBytes)
+            );
         }
     }
 
@@ -898,6 +1069,35 @@ mod tests {
         assert_eq!(
             decode_intent_op(LogRecordKind::SetAttr, &bad_sa),
             Err(IntentOpCodecError::NonZeroUnsetField)
+        );
+
+        let symlink = IntentOp::Symlink {
+            parent: h(1, 1),
+            name: b"l".to_vec(),
+            target: b"t".to_vec(),
+            meta: CreateAttrs::new(0o120_777, 0, 0, 1),
+            expected_handle: h(2, 2),
+        };
+        let link = IntentOp::Link {
+            handle: h(2, 2),
+            parent: h(1, 1),
+            name: b"l".to_vec(),
+            now_ns: 1,
+        };
+        for op in [&symlink, &link] {
+            let mut bad = encode_intent_op(op).unwrap();
+            bad[3] = 1;
+            let kind = op.record_kind();
+            assert_eq!(
+                decode_intent_op(kind, &bad),
+                Err(IntentOpCodecError::NonZeroReserved)
+            );
+        }
+        let mut bad_target = encode_intent_op(&symlink).unwrap();
+        *bad_target.last_mut().unwrap() = 0;
+        assert_eq!(
+            decode_intent_op(LogRecordKind::Symlink, &bad_target),
+            Err(IntentOpCodecError::InvalidTarget)
         );
 
         // Display smoke check.

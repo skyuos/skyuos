@@ -50,9 +50,10 @@ use crate::file_mmap::{
     DEFAULT_FILE_PAGE_CACHE_CAPACITY,
 };
 use crate::file_syscalls::{
-    sys_fdatasync, sys_fstat, sys_fsync, sys_ftruncate, sys_getdents64, sys_lseek, sys_mkdirat,
-    sys_openat, sys_pread64, sys_pwrite64, sys_read_file, sys_readv_file, sys_statx, sys_truncate,
-    sys_unlinkat, sys_write_file, sys_writev_file, FsContext, AT_FDCWD, AT_REMOVEDIR,
+    sys_fdatasync, sys_fstat, sys_fsync, sys_ftruncate, sys_getdents64, sys_linkat, sys_lseek,
+    sys_mkdirat, sys_openat, sys_pread64, sys_pwrite64, sys_read_file, sys_readv_file, sys_statx,
+    sys_symlinkat, sys_truncate, sys_unlinkat, sys_write_file, sys_writev_file, FsContext,
+    AT_FDCWD, AT_REMOVEDIR,
 };
 use crate::frame_alloc::FrameAllocator;
 use crate::futex_rseq::{
@@ -107,22 +108,24 @@ use crate::syscall::{
     SYS_CLOCK_GETTIME, SYS_CLOCK_NANOSLEEP, SYS_CLONE, SYS_CLONE3, SYS_CLOSE, SYS_CONNECT, SYS_DUP,
     SYS_DUP2, SYS_DUP3, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT, SYS_EPOLL_WAIT,
     SYS_EVENTFD2, SYS_EXECVE, SYS_EXIT, SYS_EXIT_GROUP, SYS_FACCESSAT, SYS_FACCESSAT2, SYS_FCHMOD,
-    SYS_FCHMODAT, SYS_FCHOWN, SYS_FCHOWNAT, SYS_FCNTL, SYS_FDATASYNC, SYS_FLOCK, SYS_FORK,
-    SYS_FSTAT, SYS_FSYNC, SYS_FTRUNCATE, SYS_FUTEX, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS64,
-    SYS_GETEGID, SYS_GETEUID, SYS_GETGID, SYS_GETPEERNAME, SYS_GETPGID, SYS_GETPGRP, SYS_GETPID,
-    SYS_GETPPID, SYS_GETRANDOM, SYS_GETRESGID, SYS_GETRESUID, SYS_GETRLIMIT, SYS_GETRUSAGE,
-    SYS_GETSID, SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_GETTID, SYS_GETTIMEOFDAY, SYS_GETUID,
-    SYS_IOCTL, SYS_KILL, SYS_LCHOWN, SYS_LISTEN, SYS_LSEEK, SYS_LSTAT, SYS_MADVISE, SYS_MKDIR,
-    SYS_MKDIRAT, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPEN,
-    SYS_OPENAT, SYS_PIPE2, SYS_POLL, SYS_PPOLL, SYS_PRCTL, SYS_PREAD64, SYS_PRLIMIT64,
-    SYS_PSELECT6, SYS_PWRITE64, SYS_READ, SYS_READLINK, SYS_READLINKAT, SYS_READV, SYS_RECVFROM,
-    SYS_RECVMSG, SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ, SYS_RT_SIGACTION,
-    SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_SCHED_GETAFFINITY, SYS_SCHED_YIELD, SYS_SELECT,
-    SYS_SENDMSG, SYS_SENDTO, SYS_SETRLIMIT, SYS_SETSID, SYS_SETSOCKOPT, SYS_SET_TID_ADDRESS,
-    SYS_SHUTDOWN, SYS_SIGALTSTACK, SYS_SOCKET, SYS_SOCKETPAIR, SYS_STAT, SYS_STATX, SYS_SYSINFO,
-    SYS_TGKILL, SYS_TIMERFD_CREATE, SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TKILL,
-    SYS_TRUNCATE, SYS_UMASK, SYS_UNAME, SYS_UNLINK, SYS_UNLINKAT, SYS_UTIMENSAT, SYS_VFORK,
-    SYS_WAIT4, SYS_WRITE, SYS_WRITEV,
+    SYS_FCHMODAT, SYS_FCHOWN, SYS_FCHOWNAT, SYS_FCNTL, SYS_FDATASYNC, SYS_FGETXATTR,
+    SYS_FLISTXATTR, SYS_FLOCK, SYS_FORK, SYS_FREMOVEXATTR, SYS_FSETXATTR, SYS_FSTAT, SYS_FSYNC,
+    SYS_FTRUNCATE, SYS_FUTEX, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS64, SYS_GETEGID, SYS_GETEUID,
+    SYS_GETGID, SYS_GETPEERNAME, SYS_GETPGID, SYS_GETPGRP, SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM,
+    SYS_GETRESGID, SYS_GETRESUID, SYS_GETRLIMIT, SYS_GETRUSAGE, SYS_GETSID, SYS_GETSOCKNAME,
+    SYS_GETSOCKOPT, SYS_GETTID, SYS_GETTIMEOFDAY, SYS_GETUID, SYS_GETXATTR, SYS_IOCTL, SYS_KILL,
+    SYS_LCHOWN, SYS_LGETXATTR, SYS_LINK, SYS_LINKAT, SYS_LISTEN, SYS_LISTXATTR, SYS_LLISTXATTR,
+    SYS_LREMOVEXATTR, SYS_LSEEK, SYS_LSETXATTR, SYS_LSTAT, SYS_MADVISE, SYS_MKDIR, SYS_MKDIRAT,
+    SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPEN, SYS_OPENAT,
+    SYS_PIPE2, SYS_POLL, SYS_PPOLL, SYS_PRCTL, SYS_PREAD64, SYS_PRLIMIT64, SYS_PSELECT6,
+    SYS_PWRITE64, SYS_READ, SYS_READLINK, SYS_READLINKAT, SYS_READV, SYS_RECVFROM, SYS_RECVMSG,
+    SYS_REMOVEXATTR, SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ,
+    SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_SCHED_GETAFFINITY, SYS_SCHED_YIELD,
+    SYS_SELECT, SYS_SENDMSG, SYS_SENDTO, SYS_SETRLIMIT, SYS_SETSID, SYS_SETSOCKOPT, SYS_SETXATTR,
+    SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SIGALTSTACK, SYS_SOCKET, SYS_SOCKETPAIR, SYS_STAT,
+    SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT, SYS_SYSINFO, SYS_TGKILL, SYS_TIMERFD_CREATE,
+    SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TKILL, SYS_TRUNCATE, SYS_UMASK, SYS_UNAME,
+    SYS_UNLINK, SYS_UNLINKAT, SYS_UTIMENSAT, SYS_VFORK, SYS_WAIT4, SYS_WRITE, SYS_WRITEV,
 };
 use crate::task::{Task, TaskId, TaskState};
 use crate::timerfd::{ITimerSpec, TimerFdTable, ITIMERSPEC_SIZE};
@@ -196,6 +199,14 @@ const MAP_NORESERVE: u32 = 0x4000;
 const MAP_POPULATE: u32 = 0x8000;
 /// Linux `MAP_STACK` flag (`0x20000`).
 const MAP_STACK: u32 = 0x2_0000;
+
+/// The flags of `setxattr`.
+const XATTR_CREATE: u32 = 0x1;
+const XATTR_REPLACE: u32 = 0x2;
+/// Longest name of an extended attribute.
+const XATTR_NAME_MAX: usize = 255;
+/// Largest value of an extended attribute, in bytes.
+const XATTR_SIZE_MAX: u64 = 64 * 1024;
 
 /// Linux `PROT_READ` / `PROT_WRITE` / `PROT_EXEC` bits.
 const PROT_READ: u32 = 0x1;
@@ -7441,6 +7452,150 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     args.args[2] as u32,
                 )?))
             }
+            SYS_SYMLINK | SYS_SYMLINKAT => {
+                self.check_rw()?;
+                let (target_va, dirfd, path_va) = if args.nr == SYS_SYMLINK {
+                    (args.args[0], AT_FDCWD, args.args[1])
+                } else {
+                    (args.args[0], args.args[1] as i32, args.args[2])
+                };
+                let target =
+                    self.copy_cstr_faulting(frame, as_id, asid, target_va, MAX_EXEC_PATH_LEN)?;
+                let path =
+                    self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
+                guard_pseudo_mut_path(
+                    self.fs,
+                    self.fs_ctx,
+                    self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0,
+                    self.pseudo_fs,
+                    dirfd,
+                    &cwd_path,
+                    pseudo_cwd,
+                    &path,
+                    Errno::EEXIST,
+                    Errno::EROFS,
+                    false,
+                )?;
+                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                let now_ns = frame.wall_clock_ns();
+                Ok(SyscallOutcome::Return(sys_symlinkat(
+                    fds,
+                    self.fs,
+                    self.fs_ctx,
+                    &target,
+                    dirfd,
+                    &path,
+                    now_ns,
+                )?))
+            }
+            SYS_LINK | SYS_LINKAT => {
+                self.check_rw()?;
+                let (olddirfd, oldpath_va, newdirfd, newpath_va, flags) = if args.nr == SYS_LINK {
+                    (AT_FDCWD, args.args[0], AT_FDCWD, args.args[1], 0)
+                } else {
+                    (
+                        args.args[0] as i32,
+                        args.args[1],
+                        args.args[2] as i32,
+                        args.args[3],
+                        args.args[4] as u32,
+                    )
+                };
+                let oldpath =
+                    self.copy_cstr_faulting(frame, as_id, asid, oldpath_va, MAX_EXEC_PATH_LEN)?;
+                let newpath =
+                    self.copy_cstr_faulting(frame, as_id, asid, newpath_va, MAX_EXEC_PATH_LEN)?;
+                for (dirfd, path, pseudo_err, missing_err) in [
+                    (olddirfd, &oldpath, Errno::EXDEV, Errno::ENOENT),
+                    (newdirfd, &newpath, Errno::EEXIST, Errno::EROFS),
+                ] {
+                    if !path.is_empty() {
+                        guard_pseudo_mut_path(
+                            self.fs,
+                            self.fs_ctx,
+                            self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0,
+                            self.pseudo_fs,
+                            dirfd,
+                            &cwd_path,
+                            pseudo_cwd,
+                            path,
+                            pseudo_err,
+                            missing_err,
+                            false,
+                        )?;
+                    }
+                }
+                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                let now_ns = frame.wall_clock_ns();
+                Ok(SyscallOutcome::Return(sys_linkat(
+                    fds,
+                    self.fs,
+                    self.fs_ctx,
+                    olddirfd,
+                    &oldpath,
+                    newdirfd,
+                    &newpath,
+                    flags,
+                    now_ns,
+                )?))
+            }
+            SYS_SETXATTR | SYS_LSETXATTR | SYS_FSETXATTR | SYS_GETXATTR | SYS_LGETXATTR
+            | SYS_FGETXATTR | SYS_LISTXATTR | SYS_LLISTXATTR | SYS_FLISTXATTR | SYS_REMOVEXATTR
+            | SYS_LREMOVEXATTR | SYS_FREMOVEXATTR => {
+                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                if matches!(
+                    args.nr,
+                    SYS_FSETXATTR | SYS_FGETXATTR | SYS_FLISTXATTR | SYS_FREMOVEXATTR
+                ) {
+                    fds.get(args.args[0] as i32)?;
+                } else {
+                    let raw = self.copy_cstr_faulting(
+                        frame,
+                        as_id,
+                        asid,
+                        args.args[0],
+                        MAX_EXEC_PATH_LEN,
+                    )?;
+                    match self.classify_path(fd_id, AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
+                        ResolvedPathKind::Pseudo(_, _) => {}
+                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
+                        ResolvedPathKind::SnapFs(path) => {
+                            let cwd = self.fs_ctx.cwd();
+                            if matches!(
+                                args.nr,
+                                SYS_LSETXATTR | SYS_LGETXATTR | SYS_LLISTXATTR | SYS_LREMOVEXATTR
+                            ) {
+                                self.fs.lookup_path_at_nofollow(cwd, &path)
+                            } else {
+                                self.fs.lookup_path_at(cwd, &path)
+                            }
+                            .map_err(Errno::from)?;
+                        }
+                    }
+                }
+                // SnapFS has no extended attributes, so every list is empty.
+                if matches!(args.nr, SYS_LISTXATTR | SYS_LLISTXATTR | SYS_FLISTXATTR) {
+                    return Ok(SyscallOutcome::Return(0));
+                }
+                let sets = matches!(args.nr, SYS_SETXATTR | SYS_LSETXATTR | SYS_FSETXATTR);
+                if sets && args.args[4] as u32 & !(XATTR_CREATE | XATTR_REPLACE) != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let name_va = args.args[1];
+                match self.copy_cstr_faulting(frame, as_id, asid, name_va, XATTR_NAME_MAX) {
+                    Ok(name) if !name.is_empty() => {}
+                    Ok(_) | Err(Errno::ENAMETOOLONG) => return Err(Errno::ERANGE),
+                    Err(err) => return Err(err),
+                }
+                if sets {
+                    let size = args.args[3];
+                    if size > XATTR_SIZE_MAX {
+                        return Err(Errno::E2BIG);
+                    }
+                    self.ensure_readable(frame, as_id, asid, args.args[2], size as usize)?;
+                }
+                Err(Errno::EOPNOTSUPP)
+            }
             SYS_RENAME | SYS_RENAMEAT | SYS_RENAMEAT2 => {
                 self.check_rw()?;
                 let (olddirfd, oldpath_va, newdirfd, newpath_va, rflags) = if args.nr == SYS_RENAME
@@ -8998,12 +9153,20 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 }
                 self.signals.reset_on_exec(sighand_id);
                 self.rseqs.remove_task(tid);
+                // `/proc/self/exe` leads to the file itself, not to a symbolic link to it.
+                let base_path = if base_dir == self.fs_ctx.root() {
+                    b"/"
+                } else {
+                    cwd_path.as_slice()
+                };
+                let exe_path = self
+                    .fs
+                    .lookup_real_path(base_dir, base_path, &path)
+                    .map_or_else(|_| path.clone(), |(_, real)| real);
                 let wake_parent = if let Some(rt) = self.task_runtime.get_mut(&tid) {
                     rt.alt_stack = disabled_sigstack();
                     rt.pending_sigmask_restore = None;
-                    rt.exe_path = normalize_posix_path(&cwd_path, &path)
-                        .ok()
-                        .or_else(|| Some(path.clone()));
+                    rt.exe_path = Some(exe_path);
                     frame.user_space_mut().reset_task_xsave(rt.xsave_ctx_id);
                     rt.vfork_parent.take()
                 } else {
@@ -9780,18 +9943,22 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     }
                     return Ok(SyscallOutcome::Return(0));
                 }
-                let entry = self
-                    .fs
-                    .lookup_path_at(self.fs_ctx.root(), &normalized)
-                    .map_err(Errno::from)?;
-                let attr = self.fs.getattr(entry.handle).map_err(Errno::from)?;
-                if attr.obj_type != snapfs_core::ObjectType::Directory {
+                // `getcwd` returns the path without the symbolic links in `raw`.
+                let (entry, real_path) = if pseudo_cwd.is_some() {
+                    let root = self.fs_ctx.root();
+                    self.fs.lookup_real_path(root, b"/", &normalized)
+                } else {
+                    let cwd = self.fs_ctx.cwd();
+                    self.fs.lookup_real_path(cwd, &cwd_path, &raw)
+                }
+                .map_err(Errno::from)?;
+                if entry.kind != snapfs_core::DirEntryKind::Directory {
                     return Err(Errno::ENOTDIR);
                 }
                 self.fs_ctx.set_cwd(entry.handle);
                 if let Some(fi) = self.fs_infos.get_mut(fs_info_id) {
                     fi.cwd_handle = entry.handle;
-                    fi.cwd_path = normalized;
+                    fi.cwd_path = real_path;
                     fi.pseudo_cwd = None;
                 }
                 Ok(SyscallOutcome::Return(0))

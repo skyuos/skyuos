@@ -53,8 +53,11 @@ typedef i64 ssize_t;
 #define SYS_FDATASYNC      75
 #define SYS_TRUNCATE       76
 #define SYS_FTRUNCATE      77
+#define SYS_GETCWD         79
 #define SYS_CHDIR          80
 #define SYS_RMDIR          84
+#define SYS_LINK           86
+#define SYS_SYMLINK        88
 #define SYS_UMASK          95
 #define SYS_SYSINFO        99
 #define SYS_GETUID         102
@@ -64,6 +67,10 @@ typedef i64 ssize_t;
 #define SYS_GETPPID        110
 #define SYS_SETSID         112
 #define SYS_GETTID         186
+#define SYS_GETXATTR       191
+#define SYS_LISTXATTR      194
+#define SYS_LLISTXATTR     195
+#define SYS_FLISTXATTR     196
 #define SYS_FUTEX          202
 #define SYS_GETDENTS64     217
 #define SYS_CLOCK_GETTIME  228
@@ -74,6 +81,9 @@ typedef i64 ssize_t;
 #define SYS_OPENAT         257
 #define SYS_MKDIRAT        258
 #define SYS_UNLINKAT       263
+#define SYS_LINKAT         265
+#define SYS_SYMLINKAT      266
+#define SYS_READLINKAT     267
 #define SYS_EPOLL_PWAIT    281
 #define SYS_EVENTFD2       290
 #define SYS_EPOLL_CREATE1  291
@@ -96,10 +106,13 @@ typedef i64 ssize_t;
 #define ENOTDIR 20
 #define EISDIR  21
 #define EINVAL  22
+#define EOPNOTSUPP 95
 
 /* ---- Open / fcntl / seek flags ---- */
 #define AT_FDCWD     (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_REMOVEDIR 0x200
+#define AT_SYMLINK_FOLLOW 0x400
 
 #define O_RDONLY    0
 #define O_WRONLY    1
@@ -877,6 +890,92 @@ static int case_fs_parent_dir_paths(void) {
     (void)sc1(SYS_RMDIR, (long)"/ltp_up/a/b");
     (void)sc1(SYS_RMDIR, (long)"/ltp_up/a");
     long gone = sc1(SYS_RMDIR, (long)"/ltp_up");
+    if (rc == 0 && r != 0) return fail_val("chdir /", r);
+    if (rc == 0 && gone != 0) return fail_val("rmdir", gone);
+    return rc;
+}
+
+/* Runs with `/ltp_ln` as the working directory. */
+static int link_checks(void) {
+    struct linux_statx st;
+    char buf[64];
+    long r;
+
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"d/f", O_CREAT | O_EXCL | O_RDWR, 0644);
+    if (fd < 0) return fail_val("create d/f", fd);
+    r = sc3(SYS_WRITE, fd, (long)"data", 4);
+    sc1(SYS_CLOSE, fd);
+    if (r != 4) return fail_val("write d/f", r);
+
+    /* A symbolic link to a directory, and one with a relative target inside it. */
+    r = sc2(SYS_SYMLINK, (long)"d", (long)"ds");
+    if (r == 0) r = sc3(SYS_SYMLINKAT, (long)"../d/f", AT_FDCWD, (long)"ds/s");
+    if (r != 0) return fail_val("symlink", r);
+    r = sc2(SYS_SYMLINK, (long)"x", (long)"ds");
+    if (r != -EEXIST) return fail_val("symlink over a link", r);
+    r = sc4(SYS_READLINKAT, AT_FDCWD, (long)"d/s", (long)buf, sizeof(buf));
+    if (r != 6 || c_memcmp(buf, "../d/f", 6) != 0) return fail_val("readlinkat", r);
+    r = sc5(SYS_STATX, AT_FDCWD, (long)"d/s", AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS, (long)&st);
+    if (r != 0 || st.stx_mode != 0120777 || st.stx_size != 6) {
+        return fail_val("statx of the link", r != 0 ? r : st.stx_mode);
+    }
+
+    /* A hard link keeps the file when the first name goes away. */
+    r = sc2(SYS_LINK, (long)"ds/f", (long)"hard");
+    if (r != 0) return fail_val("link", r);
+    r = sc5(SYS_LINKAT, AT_FDCWD, (long)"ds/s", AT_FDCWD, (long)"hard2", AT_SYMLINK_FOLLOW);
+    if (r != 0) return fail_val("linkat AT_SYMLINK_FOLLOW", r);
+    r = sc5(SYS_STATX, AT_FDCWD, (long)"d/f", 0, STATX_BASIC_STATS, (long)&st);
+    if (r != 0 || st.stx_nlink != 3) return fail_val("link count", r != 0 ? r : st.stx_nlink);
+    r = sc5(SYS_LINKAT, AT_FDCWD, (long)"d", AT_FDCWD, (long)"d2", 0);
+    if (r != -EPERM) return fail_val("linkat of a directory", r);
+    r = sc3(SYS_UNLINKAT, AT_FDCWD, (long)"d/f", 0);
+    if (r == 0) r = sc3(SYS_UNLINKAT, AT_FDCWD, (long)"hard2", 0);
+    if (r != 0) return fail_val("unlinkat", r);
+    fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"hard", O_RDONLY, 0);
+    if (fd < 0) return fail_val("open hard", fd);
+    r = sc3(SYS_READ, fd, (long)buf, sizeof(buf));
+    long names = sc3(SYS_FLISTXATTR, fd, (long)buf + 8, 8);
+    sc1(SYS_CLOSE, fd);
+    if (r != 4 || c_memcmp(buf, "data", 4) != 0) return fail_val("read hard", r);
+    if (names != 0) return fail_val("flistxattr", names);
+
+    /* Now `ds/s` is broken: `O_CREAT` makes the file it leads to. */
+    r = sc4(SYS_OPENAT, AT_FDCWD, (long)"ds/s", O_RDONLY, 0);
+    if (r != -ENOENT) return fail_val("open a broken link", r);
+    r = sc4(SYS_OPENAT, AT_FDCWD, (long)"ds/s", O_CREAT | O_EXCL | O_RDWR, 0644);
+    if (r != -EEXIST) return fail_val("O_EXCL through a broken link", r);
+    r = sc3(SYS_LISTXATTR, (long)"ds/s", (long)buf, sizeof(buf));
+    if (r != -ENOENT) return fail_val("listxattr of a broken link", r);
+    r = sc3(SYS_LLISTXATTR, (long)"ds/s", (long)buf, sizeof(buf));
+    if (r != 0) return fail_val("llistxattr", r);
+    fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"ds/s", O_CREAT | O_RDWR, 0644);
+    if (fd < 0) return fail_val("O_CREAT through a broken link", fd);
+    sc1(SYS_CLOSE, fd);
+    r = sc4(SYS_GETXATTR, (long)"d/f", (long)"user.a", (long)buf, sizeof(buf));
+    if (r != -EOPNOTSUPP) return fail_val("getxattr", r);
+
+    r = sc1(SYS_CHDIR, (long)"ds");
+    if (r != 0) return fail_val("chdir through a link", r);
+    r = sc2(SYS_GETCWD, (long)buf, sizeof(buf));
+    if (r != 10 || !c_streq(buf, "/ltp_ln/d")) return fail_val("getcwd", r);
+    return 0;
+}
+
+static int case_fs_links_and_xattr(void) {
+    long r = sc3(SYS_MKDIRAT, AT_FDCWD, (long)"/ltp_ln", 0755);
+    if (r == 0) r = sc3(SYS_MKDIRAT, AT_FDCWD, (long)"/ltp_ln/d", 0755);
+    if (r == 0) r = sc1(SYS_CHDIR, (long)"/ltp_ln");
+    int rc = r == 0 ? link_checks() : fail_val("mkdirat or chdir", r);
+
+    r = sc1(SYS_CHDIR, (long)"/");
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_ln/d/s", 0);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_ln/d/f", 0);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_ln/hard", 0);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_ln/hard2", 0);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_ln/ds", 0);
+    (void)sc1(SYS_RMDIR, (long)"/ltp_ln/d");
+    long gone = sc1(SYS_RMDIR, (long)"/ltp_ln");
     if (rc == 0 && r != 0) return fail_val("chdir /", r);
     if (rc == 0 && gone != 0) return fail_val("rmdir", gone);
     return rc;
@@ -1733,6 +1832,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("fs_fstat_statx_getdents64", case_fs_fstat_statx_getdents64);
     run_case("fs_dir_rename_unlink_rmdir", case_fs_dir_rename_unlink_rmdir);
     run_case("fs_parent_dir_paths", case_fs_parent_dir_paths);
+    run_case("fs_links_and_xattr", case_fs_links_and_xattr);
     run_case("fs_fsync_fdatasync", case_fs_fsync_fdatasync);
     run_case("fs_truncate_unlink_large", case_fs_truncate_unlink_large);
     run_case("fs_negative_errnos", case_fs_negative_errnos);

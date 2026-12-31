@@ -636,6 +636,39 @@ fn verify_accepts_unlinked_objects_that_are_still_to_be_freed() {
 }
 
 #[test]
+fn verify_counts_every_name_of_an_object() {
+    let tmp = TempDir::new("links");
+    let img = tmp.path().join("links.img");
+    let layout = build_one_file_image(&img, 256, b"abc", |_, _, _, _, _, _, _| {});
+    let dev = FileBlockDev::open_read_write(&img).unwrap();
+    let mut fs = SnapFs::open_with_session_key(dev, layout, None, [9; 32], 32, false, 5)
+        .unwrap()
+        .unwrap();
+    let root = fs.root();
+    let file = fs.lookup_path(b"/f").unwrap().handle;
+    let meta = CreateAttrs::new(0o120_777, 0, 0, 6);
+    let link = fs.symlink(root, b"s", b"f", meta).unwrap();
+    fs.link(file, root, b"g", 7).unwrap();
+    fs.link(link, root, b"t", 8).unwrap();
+    fs.sync(9).unwrap();
+    fs.into_parts().1.sync_and_close().unwrap();
+    let report = verify_image(&img, &VerifyOptions::default()).unwrap();
+    assert_eq!((report.files, report.symlinks), (2, 2));
+    assert_eq!(report.total_bytes, 6);
+
+    // The names, contents and digest are those of a tree without hard links.
+    let host = tmp.path().join("tree");
+    fs::create_dir(&host).unwrap();
+    for name in ["f", "g"] {
+        fs::write(host.join(name), b"abc").unwrap();
+    }
+    for name in ["s", "t"] {
+        std::os::unix::fs::symlink("f", host.join(name)).unwrap();
+    }
+    compare_image_to_dir(&img, &host, &VerifyOptions::default()).unwrap();
+}
+
+#[test]
 fn verify_rejects_deadlist_entry_marked_free() {
     let tmp = TempDir::new("dl_free");
     let img = tmp.path().join("dl_free.img");
