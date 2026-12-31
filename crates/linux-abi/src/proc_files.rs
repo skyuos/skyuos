@@ -17,7 +17,7 @@ use crate::file_syscalls::{ROOT_DEV_MAJOR, ROOT_DEV_MINOR, S_IFDIR, S_IFLNK, S_I
 use crate::misc_syscalls::PseudoNode;
 use crate::process::{Credentials, FdTableId, ProcessTable};
 use crate::pty::slave_device;
-use crate::runtime_syscalls::{FsInfoTable, TaskRuntimeState};
+use crate::runtime_syscalls::{FsInfo, FsInfoTable, TaskRuntimeState};
 use crate::task::TaskId;
 use crate::vm_mappings::{MmapFlags, Program, VmMapSet, VmMapping};
 
@@ -652,6 +652,27 @@ impl<'a> Processes<'a> {
         self.thread_of(task).is_some()
     }
 
+    /// Returns `true` if the current directory of the reader is in `/proc/<pid>`, and that process
+    /// is gone.
+    pub fn has_lost_cwd(&self) -> bool {
+        let runtime = self
+            .thread_of(self.reader)
+            .and_then(|tid| self.runtimes.get(&tid));
+        let info = runtime.and_then(|runtime| self.fs_infos.get(runtime.fs_info));
+        info.is_some_and(|info| !self.has_cwd(info))
+    }
+
+    /// Returns `false` if the current directory `info` is in `/proc/<pid>`, and that process is gone.
+    /// Another process can have got its number.
+    fn has_cwd(&self, info: &FsInfo) -> bool {
+        match (info.pseudo_cwd, info.cwd_process) {
+            (Some(PseudoNode::Process(task, _)), Some(serial)) => {
+                self.table.has_process(task.tgid, serial)
+            }
+            _ => true,
+        }
+    }
+
     /// Returns the user and groups of `task`, also if it has ended.
     pub fn creds_of(&self, task: ProcTask) -> Option<Credentials> {
         let record = self.table.process(self.thread_of(task)?);
@@ -698,7 +719,10 @@ impl<'a> Processes<'a> {
                 Ok(LinkTarget::Open(FdPlace { table, fd }, ofd))
             }
             ProcessFile::Cwd => {
-                let info = self.fs_infos.get(runtime.fs_info).ok_or(Errno::ENOENT)?;
+                let info = self.fs_infos.get(runtime.fs_info);
+                let info = info
+                    .filter(|info| self.has_cwd(info))
+                    .ok_or(Errno::ENOENT)?;
                 Ok(match info.pseudo_cwd {
                     Some(node) => LinkTarget::Node(node),
                     None => LinkTarget::Dir(info.cwd_handle),

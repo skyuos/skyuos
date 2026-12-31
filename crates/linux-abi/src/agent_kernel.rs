@@ -6574,6 +6574,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             fi.cwd_handle = dir;
             fi.cwd_path = path;
             fi.pseudo_cwd = None;
+            fi.cwd_process = None;
         }
     }
 
@@ -6592,6 +6593,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         self.set_cwd(fs_info_id, dir, path);
         if let Some(fi) = self.fs_infos.get_mut(fs_info_id) {
             fi.pseudo_cwd = Some(node);
+            if let PseudoNode::Process(task, _) = node {
+                fi.cwd_process = self.procs.thread_group(task.tgid).map(|group| group.serial);
+            }
         }
     }
 
@@ -11449,6 +11453,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let size = usize::try_from(args.args[1]).map_err(|_| Errno::ERANGE)?;
                 if size == 0 {
                     return Err(Errno::ERANGE);
+                }
+                if self.processes(&caller).has_lost_cwd() {
+                    return Err(Errno::ENOENT);
                 }
                 let cwd_path = self.current_cwd_path(cwd_path, pseudo_cwd, fs_info_id)?;
                 let needed = cwd_path.len().checked_add(1).ok_or(Errno::ERANGE)?;
@@ -26682,6 +26689,7 @@ mod tests {
 
     #[test]
     fn an_open_file_stays_with_its_process() {
+        const CWD: u64 = AT_FDCWD as u64;
         let mut p = Stepped::boot(&[]);
         let mut child = p.fork();
         p.on(&mut child, |p| {
@@ -26700,12 +26708,17 @@ mod tests {
         };
         let fd = inside(&mut p, dirs[0], "stat").unwrap();
         assert_eq!(p.call(SYS_CLOSE, &[fd]), Ok(0));
+        let comm = p.open("/proc/2/comm", 0);
+        let dir = p.path(0, "/proc/2");
+        assert_eq!(p.call(SYS_CHDIR, &[dir]), Ok(0));
+        let fd = inside(&mut p, CWD, "stat").unwrap();
+        assert_eq!(p.call(SYS_CLOSE, &[fd]), Ok(0));
 
         // Another process gets the number of the one that has ended.
         p.on(&mut child, |p| p.exit(true));
         assert_eq!(p.call(SYS_WAIT4, &[u64::MAX, 0, 0, 0]), Ok(2));
         p.kernel.procs.set_next_id(2);
-        let other = p.fork();
+        let mut other = p.fork();
         assert_eq!(other.tid.get(), 2);
         let again = p.open_to_read("/proc/2/stat", 0);
         assert!(p.read_text(again).unwrap().starts_with("2 (init)"));
@@ -26722,6 +26735,30 @@ mod tests {
             let path = p.path(0, &path);
             assert_eq!(p.call(SYS_OPEN, &[path, 0, 0]), err(Errno::ENOENT));
         }
+        // The new process has the descriptors and the current directory, too.
+        p.on(&mut other, |p| {
+            let name = p.path(0, "other");
+            assert_eq!(p.call(SYS_WRITE, &[comm, name, 5]), err(Errno::ESRCH));
+            assert_eq!(p.text("/proc/self/comm"), Ok("init\n".into()));
+            assert_eq!(p.link("/proc/1/cwd"), err(Errno::ENOENT));
+            for name in ["stat", ".", "..", "fd/0"] {
+                assert_eq!(inside(p, CWD, name), err(Errno::ENOENT), "{name}");
+            }
+            let [empty, dot] = [p.path(1, ""), p.path(2, ".")];
+            let out = TEST_SCRATCH_VA + 1024;
+            let stat = [CWD, empty, out, AT_EMPTY_PATH.into()];
+            assert_eq!(p.call(SYS_NEWFSTATAT, &stat), err(Errno::ENOENT));
+            assert_eq!(p.call(SYS_CHDIR, &[dot]), err(Errno::ENOENT));
+            assert_eq!(p.call(SYS_GETCWD, &[out, 100]), err(Errno::ENOENT));
+            assert_eq!(p.call(SYS_FCHDIR, &[dirs[0]]), err(Errno::ESRCH));
+            let root = p.path(0, "/");
+            assert_eq!(p.call(SYS_CHDIR, &[root]), Ok(0));
+            assert_eq!(p.call(SYS_GETCWD, &[out, 100]), Ok(2));
+            assert_eq!(p.link("/proc/self/cwd"), Ok("/".into()));
+            let new = p.path(0, "/proc/2/");
+            assert_eq!(p.call(SYS_CHDIR, &[new]), Ok(0));
+            assert!(inside(p, CWD, "stat").is_ok());
+        });
     }
 
     #[test]

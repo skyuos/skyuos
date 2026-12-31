@@ -146,6 +146,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let name = &mut name[..len.min(TASK_COMM_LEN - 1)];
         self.ensure_readable(frame, caller.addr_space, task.asid(), buf_va, name.len())?;
         copy_from_user_chunked(frame, task.asid(), buf_va, name, |_, _| Ok(()))?;
+        let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
+        if !self.pseudo_fs.has_process(self.procs, fds.get(fd)?) {
+            return Err(Errno::ESRCH);
+        }
         // Only the threads of a process may change its names.
         if target.tgid != caller.tgid {
             return Err(Errno::EINVAL);
