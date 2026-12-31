@@ -15,7 +15,9 @@ use snapfs_core::{DirEntryKind, FsError, FsOps, ObjHandle, MAX_SYMLINK_DEPTH};
 use crate::errno::Errno;
 use crate::fd_table::{FDTable, OfdKind, FD_CLOEXEC, F_GETFL, F_SETFD, F_SETFL, O_NONBLOCK};
 use crate::file_syscalls::{AT_FDCWD, DEFAULT_UMASK};
-use crate::misc_syscalls::{resolve_pseudo_path, PseudoFs, PseudoNode, PseudoPathMatch};
+use crate::misc_syscalls::{
+    resolve_pseudo_path, PseudoFs, PseudoNode, PseudoPathMatch, PSEUDO_MAX_COMPONENTS,
+};
 use crate::process::{Credentials, RUSAGE_SIZE};
 use crate::scheduler::NSEC_PER_SEC;
 use crate::signals::{SigStack, SS_DISABLE};
@@ -884,14 +886,15 @@ fn classify_as_written<S: FsOps>(
 /// Returns `true` if `abs` goes on behind a file in `/dev` or `/proc`, as `/dev/null/x` does.
 fn is_behind_file(pseudo: &PseudoFs, abs: &[u8]) -> bool {
     let slashes = abs.iter().enumerate().filter(|&(_, &byte)| byte == b'/');
-    slashes
-        .skip(1)
-        .any(|(end, _)| match resolve_pseudo_path(&abs[..end]) {
+    // Nothing in them is deeper.
+    slashes.take(PSEUDO_MAX_COMPONENTS).skip(1).any(|(end, _)| {
+        match resolve_pseudo_path(&abs[..end]) {
             Ok(PseudoPathMatch::Node(node)) => {
                 pseudo.has_node(node) && !node.is_dir() && node != PseudoNode::DevFd
             }
             _ => false,
-        })
+        }
+    })
 }
 
 /// Classifies the normalized absolute path `abs`. Its other form `orig` is what a SnapFS path

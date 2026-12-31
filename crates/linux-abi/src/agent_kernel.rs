@@ -23115,6 +23115,36 @@ mod tests {
     }
 
     #[test]
+    fn directories_in_dev_can_be_deep() {
+        let mut c = Crowd::boot();
+        c.symlink("/dev/shm", "/way");
+        for start in ["/way", "/dev/shm"] {
+            let mut path = alloc::string::String::from(start);
+            for depth in 0..40 {
+                path.push_str("/directory");
+                if start == "/way" {
+                    let made = c.call_at_path(SYS_MKDIR, 0, &path, [0, 0o755, 0, 0]);
+                    assert_eq!(made, 0, "{depth}");
+                }
+                assert_eq!(c.mode(SYS_STAT, &path).unwrap() & S_IFMT, S_IFDIR);
+            }
+            assert_eq!(c.call_at_path(SYS_CHDIR, 0, &path, [0; 4]), 0);
+            let file = c.open(1, "../file", O_CREAT).unwrap();
+            assert_eq!(c.write(1, file, b"data"), Ok(4));
+            let file = c.open(1, &format!("{path}/../file"), 0).unwrap();
+            assert_eq!(c.read(1, file), Some(Ok(b"data".to_vec())));
+            let not_dir = -(Errno::ENOTDIR as i64);
+            path.push_str("/../file/x");
+            assert_eq!(c.call_at_path(SYS_MKDIR, 0, &path, [0; 4]), not_dir);
+        }
+        // That many names behind a device lead nowhere.
+        let path = format!("/dev/null{}", "/x".repeat(30));
+        assert_eq!(c.mode(SYS_STAT, &path), Err(Errno::ENOTDIR as i64));
+        let path = format!("/proc{}", "/x".repeat(30));
+        assert_eq!(c.mode(SYS_STAT, &path), Err(Errno::ENOENT as i64));
+    }
+
+    #[test]
     fn links_in_dev_lead_to_devices() {
         let mut c = Crowd::boot();
         for (target, path) in [
