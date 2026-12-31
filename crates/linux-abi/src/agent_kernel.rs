@@ -6508,6 +6508,22 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         }
     }
 
+    /// Reads the array of the buffers of a message.
+    fn read_message_parts<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        as_id: AddrSpaceId,
+        asid: u16,
+        header: &MsgHdr,
+    ) -> Result<Vec<IoVec>, Errno> {
+        if header.msg_iovlen > MAX_MSG_IOV as u64 {
+            return Err(Errno::EMSGSIZE);
+        }
+        let len = header.msg_iovlen as usize * IOVEC_SIZE;
+        self.ensure_readable(frame, as_id, asid, header.msg_iov, len)?;
+        read_msg_iovecs(frame, asid, header.msg_iov, header.msg_iovlen)
+    }
+
     /// Runs [`Self::ensure_writable`] for calls that write their results without it. They find errors
     /// themselves.
     fn ensure_results_writable<F: VerifiedFrame>(
@@ -8176,6 +8192,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     for iov in &iovs {
                         let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
                         let l = match kind {
+                            // These load the buffers when they get to them.
+                            OfdKind::Pty(_) | OfdKind::Unix(_) => break,
                             OfdKind::Pipe(_) => l.min(MAX_IO_CHUNK),
                             OfdKind::Socket(_) => l.min(MAX_SOCKET_IO_BYTES),
                             _ => l,
@@ -9754,7 +9772,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 }
                 let raw_msg = self.read_user(frame, as_id, asid, msg_va)?;
                 let hdr = MsgHdr::from_le_bytes(raw_msg);
-                let control_len = hdr.msg_controllen.min(MAX_SOCKET_IO_BYTES as u64) as usize;
+                if hdr.msg_controllen > MAX_SOCKET_IO_BYTES as u64 {
+                    return Err(Errno::EINVAL);
+                }
+                let control_len = hdr.msg_controllen as usize;
                 self.ensure_readable(frame, as_id, asid, hdr.msg_control, control_len)?;
                 validate_msg_control(frame, asid, hdr.msg_control, hdr.msg_controllen)?;
                 let dest = if hdr.msg_name != 0 {
@@ -9768,9 +9789,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 } else {
                     None
                 };
-                let iovs_len = (hdr.msg_iovlen as usize).min(MAX_MSG_IOV) * 16;
-                self.ensure_readable(frame, as_id, asid, hdr.msg_iov, iovs_len)?;
-                let iovs = read_msg_iovecs(frame, asid, hdr.msg_iov, hdr.msg_iovlen)?;
+                let iovs = self.read_message_parts(frame, as_id, asid, &hdr)?;
                 let mut payload = Vec::new();
                 for iov in &iovs {
                     let avail = MAX_SOCKET_IO_BYTES.saturating_sub(payload.len());
@@ -9848,9 +9867,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         self.ensure_writable(frame, as_id, asid, hdr.msg_name, name_cap)?;
                     }
                 }
-                let iovs_len = (hdr.msg_iovlen as usize).min(MAX_MSG_IOV) * 16;
-                self.ensure_readable(frame, as_id, asid, hdr.msg_iov, iovs_len)?;
-                let iovs = read_msg_iovecs(frame, asid, hdr.msg_iov, hdr.msg_iovlen)?;
+                let iovs = self.read_message_parts(frame, as_id, asid, &hdr)?;
                 // P2-9: Cap faulted/validated iovec bytes at MAX_SOCKET_IO_BYTES.
                 let mut total_cap = 0usize;
                 for iov in &iovs {
@@ -14517,6 +14534,44 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_or_a_unix_socket_loads_no_more_than_it_takes() {
+        const PAGES: u64 = 60;
+        let mut p = Stepped::boot(&[("/data", &[b'a'; PAGES as usize * BLOCK_SIZE])]);
+        let fd = p.open("/data", 0);
+        let map = p.call(SYS_MMAP, &map_shared(PAGES, fd)).unwrap();
+        let limits = &mut p.kernel.file_cache.shared.limits;
+        (limits.loaded, limits.most) = (20, 40);
+        let len = PAGES * PAGE_SIZE;
+        for (nr, socket) in [
+            (SYS_WRITE, false),
+            (SYS_WRITEV, false),
+            (SYS_WRITE, true),
+            (SYS_WRITEV, true),
+        ] {
+            let out = if socket {
+                let pair = [
+                    1,
+                    1 | u64::from(crate::inotify::IN_NONBLOCK),
+                    0,
+                    TEST_SCRATCH_VA,
+                ];
+                assert_eq!(p.call(SYS_SOCKETPAIR, &pair), Ok(0));
+                p.load(TEST_SCRATCH_VA, 1).unwrap()[0].into()
+            } else {
+                p.open("/dev/ptmx", crate::inotify::IN_NONBLOCK)
+            };
+            let parts = [map, 100, map + 100, len - 100].map(u64::to_le_bytes);
+            p.store(TEST_SCRATCH_VA, &parts.concat()).unwrap();
+            let args = match nr {
+                SYS_WRITEV => [out, TEST_SCRATCH_VA, 2],
+                _ => [out, map, len],
+            };
+            assert!((101..len).contains(&p.call(nr, &args).unwrap()));
+            assert!(p.kernel.file_cache.shared.len() <= 40);
+        }
+    }
+
+    #[test]
     fn one_call_cannot_load_too_many_pages() {
         const LEN: usize = 60 * BLOCK_SIZE;
         let data: Vec<u8> = (0..LEN).map(|i| (i / 100) as u8).collect();
@@ -14865,18 +14920,20 @@ mod tests {
         const OUT: u64 = 0xdead_0000;
         const CWD: u64 = -100i64 as u64;
         const PAGES: u64 = 80;
-        let (path, link, cap, time) = (
-            TEST_SCRATCH_VA,
-            TEST_SCRATCH_VA + 100,
-            TEST_SCRATCH_VA + 200,
-            TEST_SCRATCH_VA + 300,
-        );
-        for memory in [
+        let [path, exe, link, empty, cap, time, addr, len, event, name] =
+            core::array::from_fn(|i| TEST_SCRATCH_VA + 100 * i as u64);
+        let mut failed = Vec::new();
+        let kinds = [
             Memory::New,
             Memory::CopyOnWrite,
             Memory::Unloaded,
             Memory::Clean,
-        ] {
+        ];
+        // The disk is too small for the pages of all calls at once.
+        for (memory, part) in kinds
+            .into_iter()
+            .flat_map(|memory| [(memory, 0), (memory, 1), (memory, 2)])
+        {
             let mut p = Stepped::boot(&[]);
             let fd = p.open("/map", O_CREAT);
             assert_eq!(p.call(SYS_FTRUNCATE, &[fd, PAGES * PAGE_SIZE]), Ok(0));
@@ -14889,14 +14946,43 @@ mod tests {
             };
             for (va, bytes) in [
                 (path, &b"/\0"[..]),
-                (link, b"/proc/self/exe\0"),
+                (exe, b"/proc/self/exe\0"),
+                (link, b"/link\0"),
+                (empty, b"\0"),
                 (cap, &0x2008_0522_u32.to_le_bytes()),
                 (time, &[0; 32]),
+                // 127.0.0.1, port 5000
+                (addr, &[2, 0, 0x13, 0x88, 127, 0, 0, 1]),
+                (len, &[16, 0, 0, 0]),
+                (event, &[1, 0, 0, 0]),
             ] {
                 p.store(va, bytes).unwrap();
             }
-            let dir = p.call(SYS_OPEN, &[path, 0, 0]).unwrap();
+            assert_eq!(p.call(SYS_SYMLINK, &[path, link]), Ok(0));
             let timer = p.call(SYS_TIMERFD_CREATE, &[1, 0]).unwrap();
+            assert_eq!(p.call(SYS_TIMER_CREATE, &[1, 0, name]), Ok(0));
+            let old_timer = p.load(name, 1).unwrap()[0].into();
+            let counter = p.call(SYS_EVENTFD2, &[1, 0]).unwrap();
+            let epoll = p.call(SYS_EPOLL_CREATE1, &[0]).unwrap();
+            assert_eq!(p.call(SYS_EPOLL_CTL, &[epoll, 1, counter, event]), Ok(0));
+            assert_eq!(p.call(SYS_PIPE, &[name]), Ok(0));
+            let [pipe, _, _, _, pipe_in, ..] = p.load(name, 8).unwrap()[..] else {
+                unreachable!()
+            };
+            assert_eq!(p.call(SYS_WRITE, &[pipe_in.into(), path, 9]), Ok(9));
+            let pipe = pipe.into();
+            let socket = p.call(SYS_SOCKET, &[2, 2, 0]).unwrap();
+            assert_eq!(p.call(SYS_BIND, &[socket, addr, 16]), Ok(0));
+            assert_eq!(p.call(SYS_CONNECT, &[socket, addr, 16]), Ok(0));
+            for _ in 0..2 {
+                assert_eq!(p.call(SYS_WRITE, &[socket, path, 9]), Ok(9));
+            }
+            let mut open = |path: &str| {
+                p.store(name, &[path.as_bytes(), &[0]].concat()).unwrap();
+                p.call(SYS_OPEN, &[name, 0, 0]).unwrap()
+            };
+            let [dir, dev, proc_dir, null] =
+                ["/", "/dev", "/proc/self/fd", "/dev/null"].map(&mut open);
             for va in (map..map + PAGES * PAGE_SIZE).step_by(PAGE_SIZE as usize) {
                 match memory {
                     Memory::New => {}
@@ -14915,13 +15001,50 @@ mod tests {
                 (SYS_WAIT4, &[u64::MAX, OUT, 0, OUT + 64]),
                 (SYS_FSTAT, &[fd, OUT]),
                 (SYS_FSTAT, &[1, OUT]),
+                (SYS_FSTAT, &[dir, OUT]),
+                (SYS_FSTAT, &[dev, OUT]),
+                (SYS_FSTAT, &[null, OUT]),
+                (SYS_FSTAT, &[pipe, OUT]),
                 (SYS_STAT, &[path, OUT]),
-                (SYS_STAT, &[link, OUT]),
+                (SYS_STAT, &[exe, OUT]),
+                (SYS_LSTAT, &[link, OUT]),
+                (SYS_NEWFSTATAT, &[CWD, path, OUT, 0]),
+                (SYS_NEWFSTATAT, &[null, empty, OUT, 0x1000]),
+                (SYS_NEWFSTATAT, &[fd, empty, OUT, 0x1000]),
                 (SYS_STATX, &[CWD, path, 0, 0x7ff, OUT]),
-                (SYS_STATX, &[CWD, link, 0, 0x7ff, OUT]),
+                (SYS_STATX, &[CWD, exe, 0, 0x7ff, OUT]),
+                (SYS_STATX, &[null, empty, 0x1000, 0x7ff, OUT]),
+                (SYS_STATX, &[fd, empty, 0x1000, 0x7ff, OUT]),
+                (SYS_READLINK, &[exe, OUT, 100]),
                 (SYS_READLINK, &[link, OUT, 100]),
+                (SYS_READLINKAT, &[CWD, link, OUT, 100]),
                 (SYS_GETCWD, &[OUT, 100]),
                 (SYS_GETDENTS64, &[dir, OUT, 8192]),
+                (SYS_GETDENTS64, &[dev, OUT, 8192]),
+                (SYS_GETDENTS64, &[proc_dir, OUT, 8192]),
+                (SYS_FCNTL, &[fd, 5, OUT]),
+                (SYS_SOCKETPAIR, &[1, 1, 0, OUT]),
+                (SYS_TIMERFD_GETTIME, &[timer, OUT]),
+                (SYS_TIMER_GETTIME, &[old_timer, OUT]),
+                (SYS_TIMER_SETTIME, &[old_timer, 0, time, OUT]),
+                (SYS_SETITIMER, &[0, time, OUT]),
+                (SYS_CLOCK_NANOSLEEP, &[1, 0, time, OUT]),
+                (SYS_EPOLL_WAIT, &[epoll, OUT, 1, 0]),
+                (SYS_EPOLL_PWAIT, &[epoll, OUT, 1, 0, 0]),
+                (SYS_READ, &[counter, OUT, 9]),
+                (SYS_READ, &[pipe, OUT, 9]),
+                (SYS_READ, &[fd, OUT, 100]),
+                (SYS_READ, &[null, OUT, 100]),
+                (SYS_PREAD64, &[fd, OUT, 100, 0]),
+                (SYS_GETSOCKNAME, &[socket, OUT, len]),
+                (SYS_GETPEERNAME, &[socket, OUT, len]),
+                (SYS_GETSOCKOPT, &[socket, 1, 3, OUT, len]),
+                (SYS_RECVFROM, &[socket, OUT, 9, 0, 0]),
+                (SYS_RECVFROM, &[socket, path, 9, 0, OUT]),
+                (SYS_GETGROUPS, &[64, OUT]),
+                (SYS_PPOLL, &[OUT, 3, time, 0, 8]),
+                (SYS_PSELECT6, &[64, OUT, OUT + 8, OUT + 16, time]),
+                (SYS_PIPE2, &[OUT, 0]),
                 (SYS_UNAME, &[OUT]),
                 (SYS_SYSINFO, &[OUT]),
                 (SYS_CLOCK_GETTIME, &[1, OUT]),
@@ -14951,7 +15074,8 @@ mod tests {
                 (SYS_SELECT, &[64, OUT, OUT + 8, OUT + 16, time]),
             ];
             // Each call needs two pages, and its results start 8 bytes before the second.
-            for (&(nr, args), page) in calls.iter().zip((map..).step_by(2 * PAGE_SIZE as usize)) {
+            let calls = calls.iter().skip(part).step_by(3);
+            for (&(nr, args), page) in calls.zip((map..).step_by(2 * PAGE_SIZE as usize)) {
                 let args: Vec<u64> = args
                     .iter()
                     .map(|&arg| match arg.checked_sub(OUT) {
@@ -14959,10 +15083,14 @@ mod tests {
                         _ => arg,
                     })
                     .collect();
-                let ret = p.call(nr, &args);
-                assert!(ret.is_ok(), "call {nr} with {memory:?} memory: {ret:?}");
+                // The sixth argument of `recvfrom`.
+                p.task.regs.r9 = if nr == SYS_RECVFROM { len } else { 0 };
+                if let Err(err) = p.call(nr, &args) {
+                    failed.push((memory, nr, args, err));
+                }
             }
         }
+        assert!(failed.is_empty(), "{failed:#x?}");
     }
 
     #[test]
@@ -24545,6 +24673,34 @@ mod tests {
         assert_eq!(c.call(1, SYS_RECVMMSG, [b, va, 4, errors]), again);
         assert_eq!(c.call(1, SYS_RECVMSG, [b, va, errors, 0]), again);
         assert_eq!(c.call(1, SYS_RECVMMSG, [b, va, 4, 0]), Ok(1));
+    }
+
+    #[test]
+    fn a_message_with_a_wrong_length_fails_whatever_its_pointers_are() {
+        let mut c = Crowd::boot();
+        let [udp, _] = c.udp_pair(1);
+        let [unix, _] = c.socket_pair(1, SOCK_DGRAM);
+        for socket in [udp, unix] {
+            // Too many buffers, at address 0, for one message and for several.
+            let mut raw = [0; 64];
+            raw[24..32].copy_from_slice(&2_000u64.to_le_bytes());
+            let va = c.store(1, &raw);
+            for nr in [SYS_SENDMSG, SYS_RECVMSG] {
+                assert_eq!(c.call(1, nr, [socket, va, 0, 0]), Err(90)); // EMSGSIZE
+            }
+            for nr in [SYS_SENDMMSG, SYS_RECVMMSG] {
+                assert_eq!(c.call(1, nr, [socket, va, 1, 0]), Err(90));
+            }
+        }
+        let mut raw = [0; 64];
+        raw[40..48].copy_from_slice(&(1u64 << 31).to_le_bytes());
+        let va = c.store(1, &raw);
+        let invalid = Err(Errno::EINVAL as i64);
+        assert_eq!(c.call(1, SYS_SENDMSG, [udp, va, 0, 0]), invalid);
+        raw[40..48].copy_from_slice(&16u64.to_le_bytes());
+        let va = c.store(1, &raw);
+        let fault = Err(Errno::EFAULT as i64);
+        assert_eq!(c.call(1, SYS_SENDMSG, [udp, va, 0, 0]), fault);
     }
 
     /// A file with the arguments of socket calls, so far from each other that a fault loads only
