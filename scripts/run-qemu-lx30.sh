@@ -21,6 +21,7 @@ EXPECTED_CASES=(
   fs_negative_errnos
   mm_mmap_anon_demand
   mm_mmap_file_private
+  mm_shared_file_map
   mm_mprotect_munmap
   mm_brk
   ipc_dup_and_fcntl

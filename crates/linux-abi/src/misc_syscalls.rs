@@ -1452,6 +1452,15 @@ impl PseudoNode {
         )
     }
 
+    /// Returns how many bytes one read of this node gives at most.
+    pub(crate) const fn most_to_read(self) -> u64 {
+        match self {
+            Self::DevNull => 0,
+            Self::DevZero | Self::DevRandom | Self::DevUrandom => u64::MAX,
+            _ => PSEUDO_MAX_RENDER_BYTES as u64,
+        }
+    }
+
     /// Returns `true` if this node belongs to `/proc`.
     pub const fn is_proc(self) -> bool {
         !matches!(

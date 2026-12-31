@@ -1,6 +1,6 @@
 //! Integration tests for `LX31b-runtime-python-node` Phase 1 prerequisites:
 //! - Fable's 3 follow-ups from `#157` (`LX31a`): `AT_NO_AUTOMOUNT` (`0x800`),
-//!   `rename("../dev/shm/y")` from `/dev`, `statx("../w7/nodir/../f")` from `/proc`,
+//!   `rename("../dev/sub/y")` from `/dev`, `statx("../w7/nodir/../f")` from `/proc`,
 //!   and `mkdir("/dev")` when `/dev` already exists (`EEXIST`).
 //! - `SYS_CLOCK_NANOSLEEP` (`230`) relative, `TIMER_ABSTIME`, and `EINTR` remaining time.
 //! - `SYS_SOCKETPAIR` (`53`) `AF_UNIX` stream/dgram and in-kernel `127.0.0.1` loopback TCP/UDP
@@ -334,7 +334,7 @@ fn lx31b_fable_followups_automount_pseudo_escape_and_mkdir_dev() {
     let step = Arc::new(AtomicUsize::new(0));
     let s = step.clone();
     run_kernel(
-        &[("/dev/shm/x", b"hi"), ("/w7/f", b"ok")],
+        &[("/dev/sub/x", b"hi"), ("/w7/f", b"ok")],
         Box::new(
             move |asid, regs, mem| match s.fetch_add(1, Ordering::SeqCst) {
                 0 => syscall_exit(
@@ -398,16 +398,16 @@ fn lx31b_fable_followups_automount_pseudo_escape_and_mkdir_dev() {
                         regs,
                     )
                 }
-                // chdir("/dev") then rename("../dev/shm/x", "../dev/shm/y") -> 0.
+                // chdir("/dev") then rename("../dev/sub/x", "../dev/sub/y") -> 0.
                 6 => {
                     assert_eq!(regs.rax, Errno::ENOENT.to_linux_ret());
                     syscall_exit(SYS_CHDIR, SCRATCH_VA, 0, 0, 0, 0, regs)
                 }
                 7 => {
                     assert_eq!(regs.rax, 0);
-                    mem.copy_to_user(asid, SCRATCH_VA + 80, b"../dev/shm/x\0")
+                    mem.copy_to_user(asid, SCRATCH_VA + 80, b"../dev/sub/x\0")
                         .unwrap();
-                    mem.copy_to_user(asid, SCRATCH_VA + 112, b"../dev/shm/y\0")
+                    mem.copy_to_user(asid, SCRATCH_VA + 112, b"../dev/sub/y\0")
                         .unwrap();
                     syscall_exit(SYS_RENAME, SCRATCH_VA + 80, SCRATCH_VA + 112, 0, 0, 0, regs)
                 }
@@ -1023,7 +1023,7 @@ fn lx31b_socketpair_loopback_clock_nanosleep_and_map_shared() {
                         vector: 14,
                     }
                 }
-                // Verify contents, then assert writable file-backed MAP_SHARED -> ENOSYS.
+                // Verify contents. A writable MAP_SHARED mapping needs a descriptor open for writing.
                 19 => {
                     let va = regs.rax;
                     let mut got = [0u8; 15];
@@ -1034,7 +1034,7 @@ fn lx31b_socketpair_loopback_clock_nanosleep_and_map_shared() {
                 }
                 // MAP_SHARED | MAP_ANONYMOUS succeeds and shares writes across fork.
                 20 => {
-                    assert_eq!(regs.rax, Errno::ENOSYS.to_linux_ret());
+                    assert_eq!(regs.rax, Errno::EACCES.to_linux_ret());
                     syscall_exit(
                         SYS_MMAP,
                         0,
@@ -1155,7 +1155,7 @@ fn lx31b_child_first_unfaulted_file_fork_mprotect_shared_and_madvise_dontfork() 
                         SYS_MMAP, 0, PAGE_SIZE, PROT_READ, MAP_SHARED, fd as u64, regs,
                     )
                 }
-                // mprotect(PROT_READ | PROT_WRITE) on RO MAP_SHARED file VMA -> ENOSYS (kills PRRT_kwDOWXqvDs7JON6T).
+                // mprotect(PROT_READ | PROT_WRITE) on RO MAP_SHARED file VMA -> EACCES (kills PRRT_kwDOWXqvDs7JON6T).
                 4 => {
                     assert!(regs.rax < 0x8000_0000_0000);
                     saved_shared.store(regs.rax, Ordering::SeqCst);
@@ -4307,9 +4307,8 @@ fn paths_relative_to_a_directory_descriptor_reach_dev_and_proc() {
         open(None, "/", Opens(DIR)),
         open(None, "/proc", Opens(DIR)),
         // `/dev` also exists on SnapFS, for what is no device.
-        mkdir(root, "dev", Done),
         mkdir(root, "dev", Fails(Errno::EEXIST)),
-        mkdir(low, "../../dev/shm", Done),
+        mkdir(low, "../../dev/shm", Fails(Errno::EEXIST)),
         open(low, "../../dev/shm", Opens(DIR)),
         // Devices and `/proc` files, not new files with their names.
         create(low, "../../dev/null", Opens(DEVICE)),

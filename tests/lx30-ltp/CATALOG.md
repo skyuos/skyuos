@@ -3,16 +3,14 @@
 `tests/lx30-ltp/` is a **freestanding static x86-64 C LTP-derived syscall conformance suite** running end-to-end inside `cvm-hv --features it02-first-boot` + `p0-kernel` + `agent-kernel` + encrypted `FS28` SnapFS under QEMU.
 
 > **Honest scope note:** These tests are **not** compiled from upstream `linux-test-project/ltp`'s `lib/tst_test.c`. Upstream `lib/tst_test.c` unconditionally requires syscalls and semantics that SkyuOS's pruned Linux ABI (§5) intentionally omits:
-> - `MAP_SHARED` file mappings (rejected with `-EINVAL` in `crates/linux-abi/src/file_mmap.rs:771`)
 > - SysV IPC (`shmget` / `shmat`)
 > - `statfs`
-> - `sigaltstack`
 >
 > Instead, each `LX30_CASE` models the core conformance contract of the corresponding upstream LTP `runtest/syscalls` test ID(s) directly over raw Linux x86-64 `SYSCALL` instructions, emitting LTP-style `TPASS` / `TFAIL` markers (`LX30_CASE <name>: TPASS` / `TFAIL (<detail>)`) and `LX30_LTP_SUMMARY: <passed>/<total> TPASS`.
 >
 > On 100% pass, `/init` prints `LX30_SUITE_OK` alongside `IT02_FIRST_BOOT_MARKER` (retained solely so `cvm-hv`'s existing `It02SerialConsoleSink` detects completion without changing `it02_runner.rs`) and exits via `exit_group(42)`. Any failure exits `1`.
 
-## Included Cases (33 Cases, 5 Categories)
+## Included Cases (34 Cases, 5 Categories)
 
 ### 1. Filesystem & SnapFS (12)
 
@@ -31,12 +29,13 @@
 | `fs_truncate_unlink_large` | `ftruncate01`, `unlinkat01` | `ftruncate` to half its size and `unlinkat` of a file that has more blocks (128 MiB) than the kernel heap can list at once. Debug builds use 256 KiB |
 | `fs_negative_errnos` | `openat01`, `read01` | Negative errno contract: `ENOENT`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EBADF`, `EFAULT` |
 
-### 2. Memory (4)
+### 2. Memory (5)
 
 | Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
 |---|---|---|
 | `mm_mmap_anon_demand` | `mmap01`, `munmap01` | 4-page `MAP_PRIVATE\|MAP_ANONYMOUS` demand-zero fault-in, read/write, `munmap` |
 | `mm_mmap_file_private` | `mmap02`, `munmap01` | File-backed `MAP_PRIVATE` CoW read/write (volatile store check) without mutating disk backing |
+| `mm_shared_file_map` | `mmap01`, `mmap12`, `msync01`, `fallocate01`, `futex_wake04`, `linkat01` | Two processes with their own `MAP_SHARED` mappings of a file in `/dev/shm` take turns with a futex in it, and see each other's changes in memory, `pread64` and `pwrite64`. `msync` and `munmap` keep them in the file; access behind the end is `SIGBUS`; a read-only descriptor gives `-EACCES`. `fallocate` sets the size. The file is made as `sem_open` does it, with `linkat` |
 | `mm_mprotect_munmap` | `mprotect01`, `munmap01` | `RW -> R -> RW` transitions verifying `PROT_READ` rejects writes (`SIGSEGV` in forked child) and `munmap` rejects reads (`SIGSEGV` in forked child) |
 | `mm_brk` | `brk01` | `brk(0)` query, grow 2 pages, verify demand-zero bytes before writing, shrink back |
 
@@ -77,5 +76,5 @@
 | Category | Status / Owner | Reason |
 |---|---|---|
 | Networking / sockets (`socket`, `bind`, `listen`, `accept`, `connect`, `sendto`, `recvfrom`, `setsockopt`, `getsockopt`, etc.) | Deferred to `LX15` / `IT04` | Socket syscall wiring into `AgentKernel` over `net-core` (`NET01`–`NET03`) lands in `LX15` / `IT04` |
-| `MAP_SHARED`, SysV IPC (`shmget`/`shmat`/`msgget`/`semget`), mounts/pivot_root/namespaces, `sigaltstack`, `ptrace`, `statfs` | Intentionally pruned (§5) | Excluded from SkyuOS's minimal confidential-agent Linux ABI by design (`docs/skyuos-design.md` §5) |
+| SysV IPC (`shmget`/`shmat`/`msgget`/`semget`), mounts/pivot_root/namespaces, `ptrace`, `statfs` | Intentionally pruned (§5) | Excluded from SkyuOS's minimal confidential-agent Linux ABI by design (`docs/skyuos-design.md` §5) |
 | Unmodified `glibc` / `musl` dynamically & statically linked binaries (and upstream `lib/tst_test.c` harness binaries) | Deferred to `LX31` | Full runtime compatibility (`FP/XSAVE` signal state, dynamic loader/libc bring-up) is tracked in `LX31` |

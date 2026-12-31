@@ -1319,6 +1319,7 @@ fn stage_elf_segments<S: VmSpaceOps, F: FsOps>(
                         handle,
                         offset: file_page_off,
                         flags: MmapFlags::PRIVATE,
+                        may_write: false,
                     };
                     if *prepop_remaining > 0 {
                         // Clean full file page within pre-population budget: reuse FilePageCache
@@ -2048,6 +2049,7 @@ pub fn execve_elf_at<S: VmSpaceOps, F: FsOps>(
             return Err(ExecveError::Recoverable(err));
         }
         let mut retired_vmas = core::mem::replace(old_vmas, staged.vmas);
+        old_vmas.take_notes_of(&mut retired_vmas);
         if let Err(err) = retired_vmas.teardown(space, alloc, old_asid) {
             teardown_error = Some(err);
             pending_teardown = Some((old_asid, retired_vmas));
@@ -2104,6 +2106,7 @@ pub fn execve_elf_at<S: VmSpaceOps, F: FsOps>(
         info.batch_calls = calls;
 
         let mut retired_vmas = core::mem::replace(old_vmas, staged.vmas);
+        old_vmas.take_notes_of(&mut retired_vmas);
         if let Err(err) = retired_vmas.release_all_frames_and_scrub(space, alloc) {
             teardown_error = Some(err);
         }

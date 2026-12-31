@@ -59,6 +59,8 @@ pub enum Errno {
     EMFILE = 24,
     /// Inappropriate ioctl for device.
     ENOTTY = 25,
+    /// File too large.
+    EFBIG = 27,
     /// No space left on device.
     ENOSPC = 28,
     /// Illegal seek.

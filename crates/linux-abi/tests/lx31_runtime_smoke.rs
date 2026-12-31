@@ -3188,7 +3188,7 @@ fn lx31a_rename_dest_dev_shm_trailing_slash_and_statx() {
                     syscall_exit(SYS_MKDIRAT, AT_FDCWD, SCRATCH_VA + 80, 0o755, 0, 0, 0, regs)
                 }
                 16 => {
-                    assert_eq!(regs.rax, 0);
+                    assert_eq!(regs.rax, Errno::EEXIST.to_linux_ret());
                     mem.copy_to_user(asid, SCRATCH_VA + 96, b"/dev/shm/x\0")
                         .unwrap();
                     syscall_exit(
@@ -3729,20 +3729,20 @@ fn lx31a_dev_cross_tree_rename_both_directions_with_decoy() {
             .create(root, b"init", CreateAttrs::new(0o755, 0, 0, 1000))
             .unwrap();
         fs.write(ih, 0, &init_elf, 1000).unwrap();
-        // Real /dev/shm/x
+        // Real /dev/sub/x
         let dev = fs
             .mkdir(root, b"dev", CreateAttrs::new(0o755, 0, 0, 1000))
             .unwrap();
         let dshm = fs
-            .mkdir(dev, b"shm", CreateAttrs::new(0o755, 0, 0, 1000))
+            .mkdir(dev, b"sub", CreateAttrs::new(0o755, 0, 0, 1000))
             .unwrap();
         let dx = fs
             .create(dshm, b"x", CreateAttrs::new(0o644, 0, 0, 1000))
             .unwrap();
         fs.write(dx, 0, b"real-dev", 1000).unwrap();
-        // Decoy /shm/x
+        // Decoy /sub/x
         let shm = fs
-            .mkdir(root, b"shm", CreateAttrs::new(0o755, 0, 0, 1000))
+            .mkdir(root, b"sub", CreateAttrs::new(0o755, 0, 0, 1000))
             .unwrap();
         let sx = fs
             .create(shm, b"x", CreateAttrs::new(0o644, 0, 0, 1000))
@@ -3812,8 +3812,8 @@ fn lx31a_dev_cross_tree_rename_both_directions_with_decoy() {
                 }
                 3 => {
                     assert_eq!(regs.rax, Errno::EROFS.to_linux_ret());
-                    // Record exact inode of /dev/shm/x via absolute statx.
-                    mem.copy_to_user(asid, SCRATCH_VA + 192, b"/dev/shm/x\0")
+                    // Record exact inode of /dev/sub/x via absolute statx.
+                    mem.copy_to_user(asid, SCRATCH_VA + 192, b"/dev/sub/x\0")
                         .unwrap();
                     syscall_exit(
                         SYS_STATX,
@@ -3840,8 +3840,8 @@ fn lx31a_dev_cross_tree_rename_both_directions_with_decoy() {
                 }
                 5 => {
                     assert_eq!(regs.rax, 0);
-                    // Verify statx("shm/x") from /dev returns /dev/shm/x's inode (NOT decoy /shm/x!).
-                    mem.copy_to_user(asid, SCRATCH_VA + 16, b"shm/x\0").unwrap();
+                    // Verify statx("sub/x") from /dev returns /dev/sub/x's inode (NOT decoy /sub/x!).
+                    mem.copy_to_user(asid, SCRATCH_VA + 16, b"sub/x\0").unwrap();
                     syscall_exit(
                         SYS_STATX,
                         AT_FDCWD,
@@ -3862,9 +3862,9 @@ fn lx31a_dev_cross_tree_rename_both_directions_with_decoy() {
                     assert_eq!(
                         rel_ino,
                         dxi.load(Ordering::SeqCst),
-                        "statx(shm/x) from /dev must return /dev/shm/x inode, not decoy /shm/x"
+                        "statx(sub/x) from /dev must return /dev/sub/x inode, not decoy /sub/x"
                     );
-                    // Direction 1: rename("shm/x", "../moved") moves /dev/shm/x -> /moved.
+                    // Direction 1: rename("sub/x", "../moved") moves /dev/sub/x -> /moved.
                     mem.copy_to_user(asid, SCRATCH_VA + 32, b"../moved\0")
                         .unwrap();
                     syscall_exit(
@@ -3896,7 +3896,7 @@ fn lx31a_dev_cross_tree_rename_both_directions_with_decoy() {
                     mem.copy_from_user(asid, SCRATCH_VA + 256, &mut b).unwrap();
                     assert_eq!(
                         &b, b"real-dev",
-                        "rename(shm/x, ../moved) must move /dev/shm/x"
+                        "rename(sub/x, ../moved) must move /dev/sub/x"
                     );
                     syscall_exit(
                         SYS_CLOSE,
@@ -3910,8 +3910,8 @@ fn lx31a_dev_cross_tree_rename_both_directions_with_decoy() {
                     )
                 }
                 10 => {
-                    // Verify decoy /shm/x is untouched.
-                    mem.copy_to_user(asid, SCRATCH_VA + 64, b"/shm/x\0")
+                    // Verify decoy /sub/x is untouched.
+                    mem.copy_to_user(asid, SCRATCH_VA + 64, b"/sub/x\0")
                         .unwrap();
                     syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA + 64, 0, 0, 0, 0, regs)
                 }
@@ -3925,7 +3925,7 @@ fn lx31a_dev_cross_tree_rename_both_directions_with_decoy() {
                     assert_eq!(regs.rax, 8);
                     let mut b = [0u8; 8];
                     mem.copy_from_user(asid, SCRATCH_VA + 256, &mut b).unwrap();
-                    assert_eq!(&b, b"decoy-ok", "decoy /shm/x must remain untouched");
+                    assert_eq!(&b, b"decoy-ok", "decoy /sub/x must remain untouched");
                     syscall_exit(
                         SYS_CLOSE,
                         rf.load(Ordering::SeqCst) as u64,
@@ -3938,8 +3938,8 @@ fn lx31a_dev_cross_tree_rename_both_directions_with_decoy() {
                     )
                 }
                 13 => {
-                    // Direction 2: rename("../moved", "shm/back") moves /moved -> /dev/shm/back.
-                    mem.copy_to_user(asid, SCRATCH_VA + 80, b"shm/back\0")
+                    // Direction 2: rename("../moved", "sub/back") moves /moved -> /dev/sub/back.
+                    mem.copy_to_user(asid, SCRATCH_VA + 80, b"sub/back\0")
                         .unwrap();
                     syscall_exit(
                         SYS_RENAME,
@@ -3954,7 +3954,7 @@ fn lx31a_dev_cross_tree_rename_both_directions_with_decoy() {
                 }
                 14 => {
                     assert_eq!(regs.rax, 0);
-                    // Direction 3: rename("shm/back", "/q/z") (relative /dev -> absolute /q/z).
+                    // Direction 3: rename("sub/back", "/q/z") (relative /dev -> absolute /q/z).
                     mem.copy_to_user(asid, SCRATCH_VA + 112, b"/q/z\0").unwrap();
                     syscall_exit(
                         SYS_RENAME,
@@ -3969,9 +3969,9 @@ fn lx31a_dev_cross_tree_rename_both_directions_with_decoy() {
                 }
                 15 => {
                     assert_eq!(regs.rax, 0);
-                    // Direction 4: rename("/q/a", "shm/n") (absolute /q/a -> relative /dev/shm/n).
+                    // Direction 4: rename("/q/a", "sub/n") (absolute /q/a -> relative /dev/sub/n).
                     mem.copy_to_user(asid, SCRATCH_VA + 128, b"/q/a\0").unwrap();
-                    mem.copy_to_user(asid, SCRATCH_VA + 144, b"shm/n\0")
+                    mem.copy_to_user(asid, SCRATCH_VA + 144, b"sub/n\0")
                         .unwrap();
                     syscall_exit(
                         SYS_RENAME,
@@ -3986,7 +3986,7 @@ fn lx31a_dev_cross_tree_rename_both_directions_with_decoy() {
                 }
                 16 => {
                     assert_eq!(regs.rax, 0);
-                    mem.copy_to_user(asid, SCRATCH_VA + 208, b"/dev/shm/n\0")
+                    mem.copy_to_user(asid, SCRATCH_VA + 208, b"/dev/sub/n\0")
                         .unwrap();
                     syscall_exit(SYS_OPENAT, AT_FDCWD, SCRATCH_VA + 208, 0, 0, 0, 0, regs)
                 }
@@ -4085,22 +4085,18 @@ fn lx31a_fable_round4_regressions() {
                     regs,
                 ),
                 1 => {
-                    // mkdir("/dev") on bare disk without `/dev` succeeds (`mkdir -p /dev/shm`).
+                    // The start of the kernel made `/dev/shm`, as `mkdir -p /dev/shm` expects.
                     mem.copy_to_user(asid, SCRATCH_VA, b"/dev\0").unwrap();
                     syscall_exit(SYS_MKDIRAT, AT_FDCWD, SCRATCH_VA, 0o755, 0, 0, 0, regs)
                 }
                 2 => {
-                    assert_eq!(
-                        regs.rax, 0,
-                        "mkdir(/dev) must succeed when no real /dev exists"
-                    );
+                    assert_eq!(regs.rax, Errno::EEXIST.to_linux_ret());
                     mem.copy_to_user(asid, SCRATCH_VA + 16, b"/dev/shm\0")
                         .unwrap();
                     syscall_exit(SYS_MKDIRAT, AT_FDCWD, SCRATCH_VA + 16, 0o755, 0, 0, 0, regs)
                 }
                 3 => {
-                    assert_eq!(regs.rax, 0);
-                    // Second mkdir("/dev") now returns EEXIST.
+                    assert_eq!(regs.rax, Errno::EEXIST.to_linux_ret());
                     syscall_exit(SYS_MKDIRAT, AT_FDCWD, SCRATCH_VA, 0o755, 0, 0, 0, regs)
                 }
                 4 => {

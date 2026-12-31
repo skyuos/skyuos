@@ -42,6 +42,7 @@ typedef i64 ssize_t;
 #define SYS_PIPE           22
 #define SYS_DUP            32
 #define SYS_DUP2           33
+#define SYS_MSYNC          26
 #define SYS_NANOSLEEP      35
 #define SYS_PAUSE          34
 #define SYS_GETITIMER      36
@@ -108,6 +109,7 @@ typedef i64 ssize_t;
 #define SYS_SYMLINKAT      266
 #define SYS_READLINKAT     267
 #define SYS_EPOLL_PWAIT    281
+#define SYS_FALLOCATE      285
 #define SYS_EVENTFD2       290
 #define SYS_EPOLL_CREATE1  291
 #define SYS_DUP3           292
@@ -167,8 +169,10 @@ typedef i64 ssize_t;
 #define PROT_NONE     0
 #define PROT_READ     1
 #define PROT_WRITE    2
+#define MAP_SHARED    0x01
 #define MAP_PRIVATE   0x02
 #define MAP_ANONYMOUS 0x20
+#define MS_SYNC       4
 
 /* ---- eventfd / epoll flags ---- */
 #define EFD_SEMAPHORE 1
@@ -204,6 +208,7 @@ typedef i64 ssize_t;
 #define FUTEX_WAIT_BITSET  9
 #define FUTEX_PRIVATE_FLAG 128
 
+#define SIGBUS     7
 #define SIGUSR1    10
 #define SIGSEGV    11
 #define SIGUSR2    12
@@ -1307,6 +1312,131 @@ static int case_mm_mmap_file_private(void) {
     return 0;
 }
 
+#define SHM_TEXT 4096
+#define SHM_SIZE 8192
+
+static long map_shared(long fd, int prot) {
+    return sc6(SYS_MMAP, 0, SHM_SIZE, prot, MAP_SHARED, fd, 0);
+}
+
+/* Waits until the first word of the mapping, a futex, is no longer `old`. */
+static void wait_for_turn(volatile u32 *turn, u32 old) {
+    while (*turn == old) (void)sc4(SYS_FUTEX, (long)turn, FUTEX_WAIT, old, 0);
+}
+
+static void give_turn(volatile u32 *turn, u32 next) {
+    *turn = next;
+    (void)sc3(SYS_FUTEX, (long)turn, FUTEX_WAKE, 1);
+}
+
+/* The other process. It has its own descriptor and mapping, and uses calls too. */
+static int shared_map_child(void) {
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/dev/shm/ltp_shm", O_RDWR, 0);
+    if (fd < 0) return 1;
+    long addr = map_shared(fd, PROT_READ | PROT_WRITE);
+    if (addr < 0 && addr > -4096) return 2;
+    volatile u32 *turn = (volatile u32 *)addr;
+    wait_for_turn(turn, 0);
+    char buf[6];
+    if (c_memcmp((const char *)addr + SHM_TEXT, "parent", 6) != 0) return 3;
+    if (sc4(SYS_PREAD64, fd, (long)buf, 6, SHM_TEXT) != 6) return 4;
+    if (c_memcmp(buf, "parent", 6) != 0) return 5;
+    if (sc4(SYS_PWRITE64, fd, (long)"child!", 6, SHM_TEXT) != 6) return 6;
+    give_turn(turn, 2);
+    return 0;
+}
+
+static int shared_map_checks(long fd) {
+    long rc = sc4(SYS_FALLOCATE, fd, 0, 0, SHM_SIZE);
+    if (rc != 0) return fail_val("fallocate", rc);
+    rc = sc3(SYS_LSEEK, fd, 0, SEEK_END);
+    if (rc != SHM_SIZE) return fail_val("size after fallocate", rc);
+    rc = sc4(SYS_FALLOCATE, fd, 3, 0, 4096); /* FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE */
+    if (rc != -EOPNOTSUPP) return fail_val("fallocate to punch a hole", rc);
+
+    /* sem_open makes the file under another name first, so no one sees it half done. */
+    rc = sc5(SYS_LINKAT, AT_FDCWD, (long)"/dev/shm/ltp_tmp", AT_FDCWD, (long)"/dev/shm/ltp_shm", 0);
+    if (rc != 0) return fail_val("linkat", rc);
+    rc = sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/dev/shm/ltp_tmp", 0);
+    if (rc != 0) return fail_val("unlinkat", rc);
+
+    long addr = map_shared(fd, PROT_READ | PROT_WRITE);
+    if (addr < 0 && addr > -4096) return fail_val("mmap", addr);
+    volatile u32 *turn = (volatile u32 *)addr;
+    volatile char *text = (volatile char *)addr + SHM_TEXT;
+    int status = 0;
+    long pid = sc0(SYS_FORK);
+    if (pid < 0) return fail_val("fork", pid);
+    if (pid == 0) {
+        sc1(SYS_EXIT_GROUP, shared_map_child());
+        __builtin_unreachable();
+    }
+    for (int i = 0; i < 6; i++) text[i] = "parent"[i];
+    give_turn(turn, 1);
+    while (*turn == 1) {
+        /* Not for ever, in case the child has failed. */
+        struct timespec limit = {5, 0};
+        rc = sc4(SYS_FUTEX, (long)turn, FUTEX_WAIT, 1, (long)&limit);
+        if (rc != 0 && rc != -EAGAIN) break;
+    }
+    rc = sc4(SYS_WAIT4, pid, (long)&status, 0, 0);
+    if (rc != pid || status != 0) return fail_val("child's status", status);
+    if (*turn != 2 || c_memcmp((const char *)text, "child!", 6) != 0) {
+        return fail("the child's changes are missing");
+    }
+
+    /* The file has what was written to memory, now and after munmap. */
+    text[0] = 'C';
+    rc = sc3(SYS_MSYNC, addr, SHM_SIZE, MS_SYNC);
+    if (rc != 0) return fail_val("msync", rc);
+    text[5] = '?';
+    rc = sc2(SYS_MUNMAP, addr, SHM_SIZE);
+    if (rc != 0) return fail_val("munmap", rc);
+    char buf[6];
+    rc = sc4(SYS_PREAD64, fd, (long)buf, 6, SHM_TEXT);
+    if (rc != 6 || c_memcmp(buf, "Child?", 6) != 0) return fail_val("pread64", rc);
+
+    /* Memory behind the end of the file can't be used. */
+    addr = map_shared(fd, PROT_READ | PROT_WRITE);
+    if (addr < 0 && addr > -4096) return fail_val("second mmap", addr);
+    text = (volatile char *)addr + SHM_TEXT;
+    if (text[0] != 'C') return fail("second mapping");
+    rc = sc2(SYS_FTRUNCATE, fd, 10);
+    if (rc != 0) return fail_val("ftruncate", rc);
+    pid = sc0(SYS_FORK);
+    if (pid == 0) {
+        text[0] = 'x';
+        sc1(SYS_EXIT_GROUP, 0);
+        __builtin_unreachable();
+    }
+    rc = sc4(SYS_WAIT4, pid, (long)&status, 0, 0);
+    if (rc != pid || !WIFSIGNALED(status) || WTERMSIG(status) != SIGBUS) {
+        return fail_val("write behind the end of the file", status);
+    }
+    (void)sc2(SYS_MUNMAP, addr, SHM_SIZE);
+
+    /* A file that is open for reading can't be changed this way. */
+    long reader = sc4(SYS_OPENAT, AT_FDCWD, (long)"/dev/shm/ltp_shm", O_RDONLY, 0);
+    rc = map_shared(reader, PROT_READ | PROT_WRITE);
+    if (rc != -EACCES) return fail_val("writable map of a read-only descriptor", rc);
+    addr = map_shared(reader, PROT_READ);
+    rc = sc3(SYS_MPROTECT, addr, SHM_SIZE, PROT_READ | PROT_WRITE);
+    if (rc != -EACCES) return fail_val("mprotect", rc);
+    (void)sc2(SYS_MUNMAP, addr, SHM_SIZE);
+    (void)sc1(SYS_CLOSE, reader);
+    return 0;
+}
+
+static int case_mm_shared_file_map(void) {
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/dev/shm/ltp_tmp", O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0) return fail_val("openat", fd);
+    int rc = shared_map_checks(fd);
+    (void)sc1(SYS_CLOSE, fd);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/dev/shm/ltp_tmp", 0);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/dev/shm/ltp_shm", 0);
+    return rc;
+}
+
 static int case_mm_mprotect_munmap(void) {
     long addr = sc6(SYS_MMAP, 0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (addr < 0 && addr > -4096) return fail_val("mmap", addr);
@@ -2372,6 +2502,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     /* 2. Memory */
     run_case("mm_mmap_anon_demand", case_mm_mmap_anon_demand);
     run_case("mm_mmap_file_private", case_mm_mmap_file_private);
+    run_case("mm_shared_file_map", case_mm_shared_file_map);
     run_case("mm_mprotect_munmap", case_mm_mprotect_munmap);
     run_case("mm_brk", case_mm_brk);
 
