@@ -5957,6 +5957,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         iovs: &[IoVec],
     ) -> Result<(), Errno> {
         let ofd = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
+        if !ofd.flags().is_readable() {
+            return Err(Errno::EBADF);
+        }
         let node = self.pseudo_fs.node_for_ofd(ofd);
         let len = node.map_or(0, PseudoNode::most_to_read);
         self.ensure_parts_writable(frame, as_id, asid, iovs, len)
@@ -7203,6 +7206,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         0
                     }
                     OfdKind::File(handle) => {
+                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                        if !fds.get(fd)?.flags().is_readable() {
+                            return Err(Errno::EBADF);
+                        }
                         self.save_shared_pages(frame, Some(handle))?;
                         let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
                         let size = self.fs.getattr(handle).map_err(Errno::from)?.size;
@@ -7358,19 +7365,19 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             if l == 0 {
                                 continue;
                             }
-                            let outcome = self
-                                .pseudo_fs
-                                .try_read_fd(
-                                    frame,
-                                    asid,
-                                    fds,
-                                    fd,
-                                    iov.iov_base,
-                                    l,
-                                    &snap,
-                                    self.entropy,
-                                )?
-                                .ok_or(Errno::EBADF)?;
+                            let outcome = match self.pseudo_fs.try_read_fd(
+                                frame,
+                                asid,
+                                fds,
+                                fd,
+                                iov.iov_base,
+                                l,
+                                &snap,
+                                self.entropy,
+                            ) {
+                                Err(_) if total > 0 => break,
+                                outcome => outcome?.ok_or(Errno::EBADF)?,
+                            };
                             match outcome {
                                 EntropyIoOutcome::Copied(got) => {
                                     total = total.saturating_add(got);
@@ -13241,10 +13248,13 @@ mod tests {
 
         /// Opens `path` for reading and writing, with more `flags`.
         fn open(&mut self, path: &str, flags: u32) -> u64 {
+            self.open_as(path, O_RDWR | flags)
+        }
+
+        fn open_as(&mut self, path: &str, flags: u32) -> u64 {
             let path = [path.as_bytes(), b"\0"].concat();
             self.store(TEST_SCRATCH_VA, &path).unwrap();
-            let flags = u64::from(O_RDWR | flags);
-            self.call(SYS_OPEN, &[TEST_SCRATCH_VA, flags, 0o600])
+            self.call(SYS_OPEN, &[TEST_SCRATCH_VA, flags.into(), 0o600])
                 .unwrap()
         }
 
@@ -14567,6 +14577,52 @@ mod tests {
         assert_eq!(p.call(SYS_READV, &[fd, iovs, 1]), Ok(FILE_LEN));
         assert!(p.kernel.file_cache.shared.len() <= 2 * 16);
         assert_eq!(p.call(SYS_READV, &[fd, 0, 0]), Ok(0));
+    }
+
+    #[test]
+    fn vectored_reads_stop_at_a_bad_buffer() {
+        let text: Vec<u8> = (0..40).collect();
+        let mut p = Stepped::boot(&[("/data", &text)]);
+        let [good, ..] = map_far_pages(&mut p);
+        let bad = PAGE_SIZE;
+        for path in ["/data", "/dev/zero", "/dev/urandom", "/proc/self/stat"] {
+            let fd = p.open_as(path, 0);
+            let mut read = |vas: [u64; 2]| -> Result<Vec<u8>, i64> {
+                let entries = vas.map(|va| [va, 16].map(u64::to_le_bytes).concat());
+                p.store(TEST_SCRATCH_VA, &entries.concat()).unwrap();
+                p.unload();
+                let read = p.call(SYS_READV, &[fd, TEST_SCRATCH_VA, 2])?;
+                Ok(p.load(good, read as usize).unwrap())
+            };
+            assert_eq!(read([bad, good]), Err(14), "{path}");
+            let first = read([good, bad]).unwrap();
+            assert_eq!(first.len(), 16, "{path}");
+            // The next call goes on behind these bytes.
+            let next = read([good, bad]).unwrap();
+            let fd = p.open_as(path, 0);
+            assert_eq!(p.call(SYS_READ, &[fd, good, 32]), Ok(32), "{path}");
+            if path != "/dev/urandom" {
+                assert_eq!([first, next].concat(), p.load(good, 32).unwrap(), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn reads_check_the_descriptor_before_they_load_a_buffer() {
+        let mut p = Stepped::boot(&[("/data", &[5; 40])]);
+        let [buffer, iovs, ..] = map_far_pages(&mut p);
+        let len = 40 * PAGE_SIZE;
+        let entry = [buffer, len].map(u64::to_le_bytes).concat();
+        p.store(iovs, &entry).unwrap();
+        for path in ["/data", "/dev/zero"] {
+            let fd = p.open_as(path, O_WRONLY);
+            for (nr, args) in [(SYS_READ, [fd, buffer, len]), (SYS_READV, [fd, iovs, 1])] {
+                p.unload();
+                assert_eq!(p.call(nr, &args), Err(9), "{path}");
+                // Only the argument itself.
+                assert_eq!(p.kernel.file_cache.shared.len(), 16, "{path}");
+            }
+        }
     }
 
     #[test]
