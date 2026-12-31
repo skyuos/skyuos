@@ -244,8 +244,8 @@ pub use user_copy::{
     PREEMPT_COPY_CHUNK,
 };
 pub use vm_mappings::{
-    MmapFlags, PageSlot, RwxPageMode, VmMapSet, VmMapping, DEFAULT_MMAP_BASE, MAX_VMAS_PER_AS,
-    USER_MMAP_MIN,
+    MmapFlags, PageSlot, Program, RwxPageMode, VmMapSet, VmMapping, DEFAULT_MMAP_BASE,
+    MAX_VMAS_PER_AS, USER_MMAP_MIN,
 };
 pub use wait_queue::{
     IoResult, IpcIdAlloc, NoopReadinessHook, ObjectIdAlloc, PollEvents, ReadinessHook,

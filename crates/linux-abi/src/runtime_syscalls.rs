@@ -24,6 +24,7 @@ use crate::scheduler::NSEC_PER_SEC;
 use crate::signals::{SigStack, SS_DISABLE};
 use crate::task::TaskId;
 use crate::user_copy::validate_user_range;
+use crate::vm_mappings::Program;
 
 // --- ioctl constants (Linux x86-64 <asm-generic/ioctls.h>) ---
 
@@ -368,8 +369,6 @@ pub struct TaskRuntimeState {
     pub user_cpu_ns: u64,
     /// When the thread started, in nanoseconds since the kernel did.
     pub start_ns: u64,
-    /// Normalized executable path updated by `execve` (falls back to `init_cmdline` when `None`).
-    pub exe_path: Option<Vec<u8>>,
     /// Stable monotonic context ID identifying this task lifetime for per-task XSAVE slots.
     pub xsave_ctx_id: u64,
     /// Calling parent suspended in `CLONE_VFORK` waiting for this child to `execve` or exit.
@@ -398,7 +397,6 @@ impl TaskRuntimeState {
             blocked_syscall: None,
             user_cpu_ns: 0,
             start_ns: 0,
-            exe_path: None,
             xsave_ctx_id: 0,
             vfork_parent: None,
         }
@@ -751,6 +749,8 @@ pub enum ResolvedPathKind {
     MissingInPseudo,
     /// A file that a process has open, by way of a link in `/proc/<pid>/fd`.
     Descriptor(FdPlace),
+    /// The program that a process runs, by way of the link `/proc/<pid>/exe`.
+    Program(Program),
     /// SnapFS path. It is absolute if a link or a directory of `/proc` or `/dev` is on the way,
     /// and what the caller wrote otherwise.
     SnapFs(Vec<u8>),
@@ -853,7 +853,9 @@ pub fn classify_at_path<S: FsOps>(
                         Ok(ResolvedPathKind::SnapFs(path))
                     }
                     Ok(LinkTarget::Node(node)) => Ok(ResolvedPathKind::Pseudo(node)),
-                    Ok(LinkTarget::Program(path)) => Ok(ResolvedPathKind::SnapFs(path.to_vec())),
+                    Ok(LinkTarget::Program(program)) => {
+                        Ok(ResolvedPathKind::Program(program.clone()))
+                    }
                     Err(Errno::ENOENT) => Ok(ResolvedPathKind::MissingInPseudo),
                     Err(err) => Err(err),
                 };

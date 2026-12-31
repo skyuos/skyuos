@@ -555,6 +555,8 @@ pub struct VmMapSet {
     initial_stack: InitialStack,
     /// The names that the mapped files were opened by.
     file_places: BTreeMap<ObjHandle, Rc<FilePlace>>,
+    /// What [`Self::program`] returns.
+    program: Option<Program>,
 }
 
 /// Where `execve` has put the strings for a program on its stack.
@@ -574,6 +576,15 @@ impl Default for VmMapSet {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The program that an address space was made for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    pub file: ObjHandle,
+    /// The name that it was started by. It follows renames, and stays the same if that name is
+    /// deleted. `None` if the file was opened without one.
+    pub place: Option<FilePlace>,
 }
 
 /// Saved per-page state used to roll back failed `MAP_FIXED` or `mprotect` updates.
@@ -783,6 +794,29 @@ impl VmMapSet {
             changed_file_pages: Vec::new(),
             initial_stack: InitialStack::default(),
             file_places: BTreeMap::new(),
+            program: None,
+        }
+    }
+
+    /// Returns the program that runs here, which `/proc/<pid>/exe` leads to.
+    pub const fn program(&self) -> Option<&Program> {
+        self.program.as_ref()
+    }
+
+    /// Sets what [`Self::program`] returns, and the name of its mappings.
+    pub fn set_program(&mut self, program: Program) {
+        if let Some(place) = &program.place {
+            self.set_file_place(program.file, place.clone());
+        }
+        self.program = Some(program);
+    }
+
+    /// Makes the program know its new name if it is `file`, which was `from` and is `to` now.
+    pub(crate) fn follow_rename(&mut self, file: ObjHandle, from: &FilePlace, to: &FilePlace) {
+        if let Some(program) = &mut self.program {
+            if program.file == file && program.place.as_ref() == Some(from) {
+                program.place = Some(to.clone());
+            }
         }
     }
 
@@ -2228,6 +2262,7 @@ impl VmMapSet {
         dst.brk_cur = self.brk_cur;
         dst.initial_stack = self.initial_stack;
         dst.file_places.clone_from(&self.file_places);
+        dst.program.clone_from(&self.program);
         Ok(())
     }
 

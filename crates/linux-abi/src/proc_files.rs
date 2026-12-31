@@ -19,7 +19,7 @@ use crate::process::{Credentials, FdTableId, ProcessTable};
 use crate::pty::slave_device;
 use crate::runtime_syscalls::{FsInfoTable, TaskRuntimeState};
 use crate::task::TaskId;
-use crate::vm_mappings::{MmapFlags, VmMapSet};
+use crate::vm_mappings::{MmapFlags, Program, VmMapSet};
 
 /// Clock ticks in a second, as `sysconf(_SC_CLK_TCK)` returns them.
 const TICKS_PER_SEC: u64 = 100;
@@ -594,8 +594,8 @@ pub enum LinkTarget<'a> {
     Dir(ObjHandle),
     /// A directory in `/dev` or `/proc`.
     Node(PseudoNode),
-    /// The program, which had this path when it was started.
-    Program(&'a [u8]),
+    /// The program.
+    Program(&'a Program),
 }
 
 /// The processes that a thread sees in `/proc`.
@@ -674,8 +674,9 @@ impl<'a> Processes<'a> {
             }
             ProcessFile::Root => Ok(LinkTarget::Root),
             ProcessFile::Exe => {
-                let path = runtime.exe_path.as_deref().ok_or(Errno::ENOENT)?;
-                Ok(LinkTarget::Program(path))
+                let space = self.table.addr_space(record.addr_space);
+                let program = space.and_then(|(_, memory, _)| memory.program());
+                Ok(LinkTarget::Program(program.ok_or(Errno::ENOENT)?))
             }
             _ => Err(Errno::EINVAL),
         }
