@@ -16,8 +16,8 @@ use snapfs_core::{
 use crate::console::{IoVec, IOVEC_SIZE, UIO_MAXIOV};
 use crate::errno::Errno;
 use crate::fd_table::{
-    FDTable, FdFlags, OfdKind, OpenFileDesc, OpenFlags, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL,
-    O_TRUNC,
+    FDTable, FdFlags, NameMemory, OfdKind, OpenFileDesc, OpenFlags, O_CLOEXEC, O_CREAT,
+    O_DIRECTORY, O_EXCL, O_TRUNC,
 };
 use crate::misc_syscalls::makedev;
 use crate::task::Task;
@@ -405,6 +405,8 @@ pub struct FsContext {
     uid: u32,
     gid: u32,
     umask: u32,
+    /// Counts the names of all open files.
+    open_names: NameMemory,
 }
 
 impl FsContext {
@@ -417,6 +419,7 @@ impl FsContext {
             uid: 0,
             gid: 0,
             umask: DEFAULT_UMASK,
+            open_names: NameMemory::default(),
         }
     }
 
@@ -453,6 +456,11 @@ impl FsContext {
     #[inline]
     pub const fn gid(&self) -> u32 {
         self.gid
+    }
+
+    /// Returns the memory for the names that files are opened by.
+    pub(crate) const fn open_names(&self) -> &NameMemory {
+        &self.open_names
     }
 
     /// Sets the effective `(uid, gid)` applied to newly created files and directories.
@@ -666,7 +674,15 @@ pub(crate) fn open_file_at<S: FsOps>(
             if exclusive {
                 return Err(Errno::EEXIST);
             }
-            open_found_file(fds, fs, entry.handle, entry.kind, place, flags, now_ns)
+            let names = &ctx.open_names;
+            open_found_file(
+                fds,
+                fs,
+                (entry.handle, entry.kind),
+                (place, names),
+                flags,
+                now_ns,
+            )
         }
         Err(FsError::NotFound) => {
             if !has_creat {
@@ -682,7 +698,8 @@ pub(crate) fn open_file_at<S: FsOps>(
             let attrs = CreateAttrs::new(file_mode, ctx.uid(), ctx.gid(), now_ns);
             let (place, handle) = create_file_at(fs, base, path, attrs)?;
             let ofd = OpenFileDesc::new(OfdKind::File(handle), raw_flags.for_ofd());
-            match fds.alloc(ofd.opened_at(Some(place.clone())), new_fd_flags(flags)) {
+            let ofd = ofd.opened_at(Some(place.clone()), &ctx.open_names);
+            match fds.alloc(ofd, new_fd_flags(flags)) {
                 Ok(fd) => Ok(fd),
                 Err(err) => {
                     let _ = fs.unlink(place.dir, &place.name, now_ns);
@@ -694,13 +711,12 @@ pub(crate) fn open_file_at<S: FsOps>(
     }
 }
 
-/// Opens a file that exists, as `open` does with `flags`.
+/// Opens a file that exists, as `open` does with `flags`. It was found at `place`.
 pub(crate) fn open_found_file<S: FsOps>(
     fds: &mut FDTable,
     fs: &mut S,
-    file: ObjHandle,
-    kind: DirEntryKind,
-    place: Option<FilePlace>,
+    (file, kind): (ObjHandle, DirEntryKind),
+    (place, names): (Option<FilePlace>, &NameMemory),
     flags: u32,
     now_ns: u64,
 ) -> Result<i32, Errno> {
@@ -731,7 +747,7 @@ pub(crate) fn open_found_file<S: FsOps>(
         }
         DirEntryKind::Symlink => return Err(Errno::EINVAL),
     };
-    let ofd = OpenFileDesc::new(ofd_kind, ofd_flags).opened_at(place);
+    let ofd = OpenFileDesc::new(ofd_kind, ofd_flags).opened_at(place, names);
     fds.alloc(ofd, new_fd_flags(flags))
 }
 

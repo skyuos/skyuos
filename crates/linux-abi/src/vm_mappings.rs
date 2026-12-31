@@ -1985,8 +1985,8 @@ impl VmMapSet {
         Ok(())
     }
 
-    /// Unmaps the pages of `file` from page `first` on in all shared mappings of it. The next
-    /// access to one of them is a page fault.
+    /// Unmaps the pages of `file` from page `first` on in all shared mappings of it, except those
+    /// for which `stays` returns `true`. The next access to one of them is a page fault.
     pub(crate) fn unmap_shared_file<S: VmSpaceOps>(
         &mut self,
         space: &mut S,
@@ -1994,23 +1994,30 @@ impl VmMapSet {
         asid: u16,
         file: ObjHandle,
         first: u64,
+        stays: impl Fn(u64) -> bool,
     ) -> Result<(), Errno> {
         for vma in self.shared_mappings_of(file) {
             let map_first = vma.file_backing.map_or(0, |b| b.offset / PAGE_SIZE);
-            let skip = usize::try_from(first.saturating_sub(map_first)).unwrap_or(usize::MAX);
-            let Some(slots) = vma.pages.get_mut(skip..).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            if !slots.iter().any(|slot| slot.is_present()) {
-                continue;
+            let mut next = usize::try_from(first.saturating_sub(map_first)).unwrap_or(usize::MAX);
+            while next < vma.pages.len() {
+                let start = next;
+                let mut pages = start..vma.pages.len();
+                let end = pages.find(|&i| stays(map_first + i as u64));
+                let end = end.unwrap_or(vma.pages.len());
+                next = end + 1;
+                let slots = &mut vma.pages[start..end];
+                if !slots.iter().any(|slot| slot.is_present()) {
+                    continue;
+                }
+                if vma.prot != ProtFlags::NONE {
+                    let va = vma.start + start as u64 * PAGE_SIZE;
+                    let len = slots.len() as u64 * PAGE_SIZE;
+                    let (_, res) = run_unmap_resumable(space, asid, va, len);
+                    res.map_err(Errno::from)?;
+                }
+                release_and_scrub_slots(space, alloc, slots)?;
+                slots.fill(PageSlot::DemandZero);
             }
-            if vma.prot != ProtFlags::NONE {
-                let start = vma.start + skip as u64 * PAGE_SIZE;
-                let (_, res) = run_unmap_resumable(space, asid, start, vma.end - start);
-                res.map_err(Errno::from)?;
-            }
-            release_and_scrub_slots(space, alloc, slots)?;
-            slots.fill(PageSlot::DemandZero);
         }
         Ok(())
     }

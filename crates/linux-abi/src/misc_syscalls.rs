@@ -1482,6 +1482,15 @@ impl PseudoNode {
         matches!(self, Self::DevTty | Self::DevPtmx | Self::DevPts(_))
     }
 
+    /// Returns how many bytes one read of this node gives at most.
+    pub(crate) const fn most_to_read(self) -> u64 {
+        match self {
+            Self::DevNull => 0,
+            Self::DevZero | Self::DevRandom | Self::DevUrandom => u64::MAX,
+            _ => PSEUDO_MAX_RENDER_BYTES as u64,
+        }
+    }
+
     /// Returns `true` if this node belongs to `/proc`.
     pub const fn is_proc(self) -> bool {
         !self.is_chr() && !matches!(self, Self::DevDir | Self::DevPtsDir)
@@ -1616,10 +1625,8 @@ fn parse_canonical_fd(bytes: &[u8]) -> Option<i32> {
 
 /// Normalizes an absolute path and classifies whether it falls inside `/dev` or `/proc`.
 ///
-/// Classifies on the **first normalized component** before enforcing [`PSEUDO_MAX_PATH_LEN`],
-/// [`PSEUDO_MAX_COMPONENTS`], or embedded-NUL checks, so deep/long non-pseudo SnapFS paths
-/// (e.g. `>256` bytes or `>16` components) return `Ok(PseudoPathMatch::NotPseudo)` instead of
-/// failing early with `ENAMETOOLONG`.
+/// Paths can have any length and depth. Those with more than [`PSEUDO_MAX_COMPONENTS`] names inside
+/// of `/dev` or `/proc` match no node, so a directory tree in `/dev/shm` can be as deep as any other.
 ///
 /// Enforces exact component boundary matching so paths like `/proc/self2`, `/proc2/meminfo`,
 /// or `/dev2/null` never alias `/proc/self`, `/proc`, or `/dev`. Returns [`Errno::ENOTDIR`] if a
@@ -1664,7 +1671,6 @@ pub fn resolve_pseudo_path(path: &[u8]) -> Result<PseudoPathMatch, Errno> {
         return Ok(PseudoPathMatch::NotPseudo);
     }
 
-    // Enforce NUL, depth, and normalized length limits only inside `/dev` and `/proc`.
     if path.contains(&0) {
         return Err(Errno::EINVAL);
     }
@@ -1676,15 +1682,15 @@ pub fn resolve_pseudo_path(path: &[u8]) -> Result<PseudoPathMatch, Errno> {
             None => PseudoPathMatch::MissingInPseudo,
         });
     }
-    if depth > PSEUDO_MAX_COMPONENTS {
-        return Err(Errno::ENAMETOOLONG);
-    }
-    let normalized_len: usize = parts[..depth].iter().map(|seg| 1 + seg.len()).sum();
-    if normalized_len > PSEUDO_MAX_PATH_LEN {
+    let names = &parts[..depth.min(PSEUDO_MAX_COMPONENTS)];
+    if names
+        .iter()
+        .any(|name| name.len() > snapfs_core::MAX_DIR_NAME_LEN)
+    {
         return Err(Errno::ENAMETOOLONG);
     }
 
-    let matched = match &parts[..depth] {
+    let matched = match names {
         [b"dev"] => PseudoPathMatch::Node(PseudoNode::DevDir),
         [b"dev", b"null"] => PseudoPathMatch::Node(PseudoNode::DevNull),
         [b"dev", b"zero"] => PseudoPathMatch::Node(PseudoNode::DevZero),
@@ -3741,17 +3747,18 @@ mod tests {
             Ok(PseudoPathMatch::NotPseudo)
         );
 
-        // Overlong/deep/NUL paths strictly INSIDE /dev or /proc are still rejected cleanly.
-        let long_pseudo = alloc::format!("/dev/{}", "a".repeat(PSEUDO_MAX_PATH_LEN));
-        assert_eq!(
-            resolve_pseudo_path(long_pseudo.as_bytes()),
-            Err(Errno::ENAMETOOLONG)
-        );
-        let deep_pseudo = alloc::format!("/proc/{}", ["sub"; 20].join("/"));
-        assert_eq!(
-            resolve_pseudo_path(deep_pseudo.as_bytes()),
-            Err(Errno::ENAMETOOLONG)
-        );
+        // So do paths inside /dev or /proc that match nothing. Only a name can be too long.
+        let missing = Ok(PseudoPathMatch::MissingInPseudo);
+        for (name, count, want) in [
+            ("sub", 20, missing),
+            (&*"a".repeat(255), 15, missing),
+            (&*"a".repeat(256), 1, Err(Errno::ENAMETOOLONG)),
+        ] {
+            for dir in ["dev", "proc"] {
+                let path = alloc::format!("/{dir}/{}", vec![name; count].join("/"));
+                assert_eq!(resolve_pseudo_path(path.as_bytes()), want, "{path}");
+            }
+        }
         // Deep/slash-padded paths that normalize back inside limits must succeed.
         let deep_cancelled =
             alloc::format!("/dev/{}/{}/null", ["a"; 17].join("/"), [".."; 17].join("/"));
