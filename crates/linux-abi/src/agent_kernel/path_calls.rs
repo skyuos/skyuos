@@ -483,11 +483,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 return Err(Errno::EACCES);
             }
             let group = self.procs.thread_group(target.tgid).ok_or(Errno::ENOENT)?;
-            let memory = match file {
-                ProcessFile::Environ | ProcessFile::Maps => self.exec_serial(caller, target),
-                _ => None,
-            };
-            process = Some((group.serial, memory));
+            process = Some((group.serial, self.exec_serial(caller, target)));
         }
         let (fds, _) = self
             .procs

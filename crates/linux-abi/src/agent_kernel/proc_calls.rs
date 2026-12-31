@@ -65,11 +65,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         if !self.pseudo_fs.has_process(self.procs, &ofd) {
             return Err(Errno::ESRCH);
         }
-        if let (PseudoNode::Process(target, _), Some(memory)) = (node, self.pseudo_fs.memory(&ofd))
-        {
-            // Another program runs there now, whose memory the reader may not know.
+        if let PseudoNode::Process(target, ProcessFile::Environ | ProcessFile::Maps) = node {
+            // If another program runs there now, the reader may not know its memory.
             let now = self.exec_serial(caller, target);
-            if now.is_some_and(|now| now != memory) {
+            if now.is_some() && now != self.pseudo_fs.memory(&ofd) {
                 return Ok(Some(0));
             }
         }
@@ -102,7 +101,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         Ok(Some(text.len() as u64))
     }
 
-    /// Returns the [`VmMapSet::exec_serial`](crate::vm_mappings::VmMapSet::exec_serial) of `target`.
+    /// Returns the [`VmMapSet::exec_serial`](crate::vm_mappings::VmMapSet::exec_serial) of `target`,
+    /// or `None` if it has ended and has no memory any more.
     pub(super) fn exec_serial(&self, caller: &Caller<'_>, target: ProcTask) -> Option<u64> {
         let tid = self.processes(caller).thread_of(target)?;
         let (_, memory, _) = self.procs.addr_space(self.procs.process(tid)?.addr_space)?;
