@@ -1617,8 +1617,13 @@ impl UnixTable {
             if news == PollEvents::ALL_VALID {
                 socket.queue.notify(sched, news);
                 socket.send_queue.notify(sched, news);
-            } else if news.contains(PollEvents::WRITABLE) && !is_full && socket.can_send() {
-                socket.send_queue.notify(sched, news);
+            } else {
+                // A waiting sender gets the error.
+                let is_failed = news.contains(PollEvents::ERR);
+                let has_room = !is_full && socket.can_send();
+                if is_failed || news.contains(PollEvents::WRITABLE) && has_room {
+                    socket.send_queue.notify(sched, news);
+                }
             }
             if news.intersects(ready) {
                 socket.queue.notify_with_hook(sched, news & ready, hook);

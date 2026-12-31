@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use core::fmt;
 use core::mem::offset_of;
-use unix_calls::{Caller, UnixIo};
+use unix_calls::{Caller, IoBuffers, UnixIo, UserMemory};
 
 use frame_api::{EventMask, FrameError, UntypedSliceOps, VerifiedFrame, VmSpaceOps};
 use hv_abi::arena::{
@@ -758,7 +758,7 @@ struct TerminalIo {
     fd: i32,
     end: PtyEnd,
     is_read: bool,
-    iovs: Vec<(u64, usize)>,
+    buffers: IoBuffers,
     /// Number of bytes that are written already.
     done: usize,
     wait: ReadWait,
@@ -5976,6 +5976,24 @@ struct TerminalKernel<'a, B: BlockIo> {
 }
 
 impl<B: BlockIo> TerminalKernel<'_, B> {
+    fn memory<'a, F: VerifiedFrame>(
+        &'a mut self,
+        frame: &'a mut F,
+        task: &Task,
+    ) -> Result<UserMemory<'a, F, B>, Errno> {
+        let rec = self.procs.process(task.tid).ok_or(Errno::ESRCH)?;
+        let as_id = rec.addr_space;
+        Ok(UserMemory {
+            frame,
+            procs: self.procs,
+            frame_alloc: self.frame_alloc,
+            file_cache: self.file_cache,
+            fs: self.fs,
+            as_id,
+            asid: task.asid(),
+        })
+    }
+
     /// Goes on with `io`. Returns `None` if it has to wait. `interrupted` is set if a signal ends
     /// the wait.
     fn run_io<F: VerifiedFrame>(
@@ -6024,6 +6042,7 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
         } else {
             self.sched.block_task(tid)?;
         }
+        io.buffers.keep_few();
         self.pending_syscall
             .insert(tid, PendingSyscall::TerminalIo(io));
         task.state = TaskState::Blocked;
@@ -6038,40 +6057,21 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
         nonblock: bool,
         interrupted: bool,
     ) -> Result<Option<u64>, Errno> {
-        let max = io
-            .iovs
-            .iter()
-            .fold(0, |sum: usize, &(_, len)| sum.saturating_add(len));
+        self.memory(frame, task)?.reload(&mut io.buffers)?;
+        let max = io.buffers.size();
         let now_ns = frame.monotonic_ns();
         let ptys = &mut *self.ptys;
         let ready = ptys.prepare_read(io.end, max, &mut io.wait, now_ns, nonblock, interrupted)?;
         if ready == Readiness::Wait {
             return Ok(None);
         }
-        let as_id = self.procs.process(task.tid).ok_or(Errno::ESRCH)?.addr_space;
-        let mut left = max.min(ptys.readable_len(io.end));
-        for &(va, len) in &io.iovs {
-            let len = len.min(left);
-            ensure_user_writable_any(
-                frame,
-                self.procs,
-                self.frame_alloc,
-                self.file_cache,
-                self.fs,
-                as_id,
-                task.asid(),
-                va,
-                len,
-            )?;
-            left -= len;
+        let len = max.min(ptys.readable_len(io.end));
+        let mut memory = self.memory(frame, task)?;
+        for (va, len) in io.buffers.parts(0, len) {
+            memory.make_writable(va, len)?;
         }
         let data = self.ptys.read(io.end, max);
-        let mut left = &data[..];
-        for &(va, len) in &io.iovs {
-            let (now, later) = left.split_at(len.min(left.len()));
-            copy_to_user_chunked(frame, task.asid(), va, now, |_, _| Ok(()))?;
-            left = later;
-        }
+        self.memory(frame, task)?.write_at(&io.buffers, 0, &data)?;
         Ok(Some(data.len() as u64))
     }
 
@@ -6083,35 +6083,20 @@ impl<B: BlockIo> TerminalKernel<'_, B> {
         nonblock: bool,
         interrupted: bool,
     ) -> Result<Option<u64>, Errno> {
-        let as_id = self.procs.process(task.tid).ok_or(Errno::ESRCH)?.addr_space;
+        let loaded = self.memory(frame, task)?.reload(&mut io.buffers);
         let mut buf = [0u8; TERMINAL_WRITE_CHUNK];
         let stopped = loop {
+            if let Err(err) = loaded {
+                break err;
+            }
             // Find what comes after the bytes that are written already.
-            let mut skip = io.done;
-            let rest = io.iovs.iter().find_map(|&(va, len)| {
-                if skip < len {
-                    return Some((va.saturating_add(skip as u64), len - skip));
-                }
-                skip -= len;
-                None
-            });
-            let Some((va, len)) = rest else {
+            let left = io.buffers.size() - io.done;
+            let Some((va, len)) = io.buffers.parts(io.done, left).next() else {
                 return Ok(Some(io.done as u64));
             };
             let chunk = &mut buf[..len.min(TERMINAL_WRITE_CHUNK)];
-            let copied = ensure_user_readable_any(
-                frame,
-                self.procs,
-                self.frame_alloc,
-                self.file_cache,
-                self.fs,
-                as_id,
-                task.asid(),
-                va,
-                chunk.len(),
-            )
-            .and_then(|()| copy_from_user_chunked(frame, task.asid(), va, chunk, |_, _| Ok(())));
-            match copied.and_then(|_| self.ptys.write(io.end, chunk)) {
+            let copied = self.memory(frame, task)?.read(va, chunk);
+            match copied.and_then(|()| self.ptys.write(io.end, chunk)) {
                 Ok(0) if interrupted => break Errno::EINTR,
                 Ok(0) if nonblock => break Errno::EAGAIN,
                 Ok(0) => return Ok(None),
@@ -6583,7 +6568,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         fd: i32,
         end: PtyEnd,
         is_read: bool,
-        iovs: Vec<(u64, usize)>,
+        buffers: IoBuffers,
     ) -> Result<SyscallOutcome, Errno> {
         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
         let flags = fds.get(fd)?.flags();
@@ -6601,7 +6586,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             fd,
             end,
             is_read,
-            iovs,
+            buffers,
             done: 0,
             wait: ReadWait::default(),
         };
@@ -7474,12 +7459,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         }
                     }
                     OfdKind::Pty(end) => {
-                        let iovs = vec![(buf_va, len)];
-                        return self.start_terminal_io(frame, task, fd_id, fd, end, true, iovs);
+                        let buffers = IoBuffers::one(buf_va, len);
+                        return self.start_terminal_io(frame, task, fd_id, fd, end, true, buffers);
                     }
                     OfdKind::Unix(id) => {
-                        let iovs = vec![(buf_va, len)];
-                        return self.read_or_write_unix(frame, task, fd, id, true, iovs);
+                        let buffers = IoBuffers::one(buf_va, len);
+                        return self.read_or_write_unix(frame, task, fd, id, true, buffers);
                     }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
                     OfdKind::Stdout | OfdKind::Stderr | OfdKind::Epoll(_) => {
@@ -7681,12 +7666,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         }
                     }
                     OfdKind::Pty(end) => {
-                        let iovs = vec![(buf_va, len)];
-                        return self.start_terminal_io(frame, task, fd_id, fd, end, false, iovs);
+                        let buffers = IoBuffers::one(buf_va, len);
+                        return self.start_terminal_io(frame, task, fd_id, fd, end, false, buffers);
                     }
                     OfdKind::Unix(id) => {
-                        let iovs = vec![(buf_va, len)];
-                        return self.read_or_write_unix(frame, task, fd, id, false, iovs);
+                        let buffers = IoBuffers::one(buf_va, len);
+                        return self.read_or_write_unix(frame, task, fd, id, false, buffers);
                     }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
                     OfdKind::Stdin
@@ -7968,21 +7953,15 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         }
                     }
                     OfdKind::Pty(end) => {
-                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
-                        let iovs = iovs.iter().map(|v| (v.iov_base, v.iov_len as usize));
-                        let iovs = iovs.collect();
-                        return self.start_terminal_io(frame, task, fd_id, fd, end, true, iovs);
+                        let buffers = self.vector_buffers(frame, task, iov_va, iovcnt)?;
+                        return self.start_terminal_io(frame, task, fd_id, fd, end, true, buffers);
                     }
                     OfdKind::Unix(id) => {
-                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
-                        let iovs: Vec<_> = iovs
-                            .iter()
-                            .map(|v| (v.iov_base, v.iov_len as usize))
-                            .collect();
-                        if iovs.iter().all(|&(_, len)| len == 0) {
+                        let buffers = self.vector_buffers(frame, task, iov_va, iovcnt)?;
+                        if buffers.size() == 0 {
                             return Ok(SyscallOutcome::Return(0));
                         }
-                        return self.read_or_write_unix(frame, task, fd, id, true, iovs);
+                        return self.read_or_write_unix(frame, task, fd, id, true, buffers);
                     }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
                     OfdKind::Stdout | OfdKind::Stderr | OfdKind::Epoll(_) => {
@@ -8148,21 +8127,15 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         }
                     }
                     OfdKind::Pty(end) => {
-                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
-                        let iovs = iovs.iter().map(|v| (v.iov_base, v.iov_len as usize));
-                        let iovs = iovs.collect();
-                        return self.start_terminal_io(frame, task, fd_id, fd, end, false, iovs);
+                        let buffers = self.vector_buffers(frame, task, iov_va, iovcnt)?;
+                        return self.start_terminal_io(frame, task, fd_id, fd, end, false, buffers);
                     }
                     OfdKind::Unix(id) => {
-                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
-                        let iovs: Vec<_> = iovs
-                            .iter()
-                            .map(|v| (v.iov_base, v.iov_len as usize))
-                            .collect();
-                        if iovs.iter().all(|&(_, len)| len == 0) {
+                        let buffers = self.vector_buffers(frame, task, iov_va, iovcnt)?;
+                        if buffers.size() == 0 {
                             return Ok(SyscallOutcome::Return(0));
                         }
-                        return self.read_or_write_unix(frame, task, fd, id, false, iovs);
+                        return self.read_or_write_unix(frame, task, fd, id, false, buffers);
                     }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
                     OfdKind::Stdin
@@ -22385,6 +22358,21 @@ mod tests {
             }
         }
 
+        /// Writes to a terminal until it is full, and returns the number of bytes.
+        fn fill_terminal(&mut self, pid: u32, fd: u64) -> u64 {
+            let set_flags = |this: &mut Self, flags| {
+                let args = [fd, crate::F_SETFL as u64, flags, 0];
+                assert_eq!(this.call(pid, SYS_FCNTL, args), Ok(0));
+            };
+            set_flags(self, u64::from(crate::fd_table::O_NONBLOCK));
+            let mut written = 0;
+            while let Ok(len) = self.write(pid, fd, &[0; 256]) {
+                written += len;
+            }
+            set_flags(self, 0);
+            written
+        }
+
         /// Receives `left` bytes.
         fn drain(&mut self, pid: u32, fd: u64, mut left: u64) {
             while left > 0 {
@@ -23628,6 +23616,169 @@ mod tests {
         let [a, _] = start(&mut c);
         c.close(1, a);
         assert_eq!(c.finish(sender), Some(Err(Errno::EBADF as i64)));
+    }
+
+    #[test]
+    fn a_waiting_sender_hears_of_an_error_of_its_socket() {
+        let mut c = Crowd::boot();
+        let [a, b, to] = [b"\0a", b"\0b", b"\0t"].map(|name| {
+            let args = [1, SOCK_DGRAM as u64, 0, 0];
+            let socket = c.call(1, SYS_SOCKET, args).unwrap();
+            assert_eq!(c.call_with_name(1, SYS_BIND, socket, name), Ok(0));
+            socket
+        });
+        assert_eq!(c.call_with_name(1, SYS_CONNECT, a, b"\0b"), Ok(0));
+        assert_eq!(c.call_with_name(1, SYS_CONNECT, b, b"\0a"), Ok(0));
+        assert_eq!(c.write(1, a, b"lost"), Ok(4));
+        c.set_option(1, a, 7, &0u32.to_le_bytes());
+        // The other messages are for a third socket.
+        let sender = c.fork(1);
+        let at = |offset: u64| TEST_SCRATCH_VA + offset;
+        let words = [at(72), 4, at(56), 1, 0, 0, 0, at(0), 2000];
+        let mut message = words.map(u64::to_le_bytes).concat();
+        message.extend(b"\x01\0\0t");
+        let send = [a, c.store(sender, &message), 0, 0];
+        for _ in 0..2 {
+            assert_eq!(c.call(sender, SYS_SENDMSG, send), Ok(2000));
+        }
+        c.start(sender, SYS_SENDMSG, send);
+        assert_eq!(c.finish(sender), None);
+        // This one drops the message of its old peer, which is an error for that one.
+        assert_eq!(c.call_with_name(1, SYS_CONNECT, b, b"\0t"), Ok(0));
+        let reset = Err(Errno::ECONNRESET as i64);
+        assert_eq!(c.finish(sender), Some(reset));
+        c.start(sender, SYS_SENDMSG, send);
+        assert_eq!(c.finish(sender), None);
+        c.drain(1, to, 2000);
+        assert_eq!(c.finish(sender), Some(Ok(2000)));
+    }
+
+    /// Stores a `msghdr` with these buffers, addresses and sizes, and returns the address of the
+    /// array. The first bytes of the page are for data.
+    fn store_buffers(c: &mut Crowd, pid: u32, data: &[u8], buffers: &[(u64, u64)]) -> u64 {
+        let header = TEST_SCRATCH_VA + PAGE_SIZE - 64;
+        let array = header - 16 * buffers.len() as u64;
+        let mut page = data.to_vec();
+        page.resize((array - TEST_SCRATCH_VA) as usize, 0);
+        for &(va, len) in buffers {
+            page.extend([va, len].map(u64::to_le_bytes).concat());
+        }
+        let words = [0, 0, array, buffers.len() as u64, 0, 0, 0];
+        page.extend(words.map(u64::to_le_bytes).concat());
+        c.store(pid, &page);
+        array
+    }
+
+    #[test]
+    fn waiting_calls_keep_few_buffers() {
+        for (nr, is_terminal) in [
+            (SYS_READV, false),
+            (SYS_WRITEV, false),
+            (SYS_RECVMSG, false),
+            (SYS_SENDMSG, false),
+            (SYS_READV, true),
+            (SYS_WRITEV, true),
+        ] {
+            for (count, most) in [(8, 8), (200, 0)] {
+                let mut c = Crowd::boot();
+                let (here, there, pid) = if is_terminal {
+                    let (master, shell) = c.open_shell();
+                    (master, 4, shell)
+                } else {
+                    let [here, there] = c.socket_pair(1, SOCK_STREAM);
+                    (here, there, c.fork(1))
+                };
+                let is_read = matches!(nr, SYS_READV | SYS_RECVMSG);
+                let full = match is_terminal {
+                    _ if is_read => 0,
+                    true => c.fill_terminal(pid, there),
+                    false => c.fill(pid, there),
+                };
+
+                // The buffers have a byte each, from the last one to the first one.
+                let mut line: Vec<u8> = (0..count).map(|n| b'A' + n % 16).collect();
+                line[usize::from(count) - 1] = b'\n';
+                let mut data = line.clone();
+                data.reverse();
+                let vas = (0..u64::from(count))
+                    .rev()
+                    .map(|n| (TEST_SCRATCH_VA + n, 1));
+                let own = if is_read { &[][..] } else { &data };
+                let array = store_buffers(&mut c, pid, own, &vas.collect::<Vec<_>>());
+                let args = match nr {
+                    SYS_READV | SYS_WRITEV => [there, array, count.into(), 0],
+                    _ => [there, TEST_SCRATCH_VA + PAGE_SIZE - 64, 0, 0],
+                };
+                c.start(pid, nr, args);
+                assert_eq!(c.finish(pid), None);
+                let kept = match &c.kernel.pending_syscall[&TaskId::new(pid).unwrap()] {
+                    PendingSyscall::UnixIo(io) => io.kept_buffers(),
+                    PendingSyscall::TerminalIo(io) => io.buffers.kept(),
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(kept, most);
+
+                if is_read {
+                    assert_eq!(c.write(1, here, &line), Ok(count.into()));
+                    assert_eq!(c.finish(pid), Some(Ok(count.into())));
+                    let page = c.load::<200>(pid);
+                    assert_eq!(page[..usize::from(count)], data);
+                    continue;
+                }
+                let mut got = Vec::new();
+                while !got.ends_with(b"\n") {
+                    got.extend(c.read(1, here).unwrap().unwrap());
+                }
+                assert_eq!(c.finish(pid), Some(Ok(count.into())));
+                if is_terminal {
+                    line.insert(line.len() - 1, b'\r');
+                }
+                assert_eq!(got[full as usize..], line);
+            }
+        }
+    }
+
+    #[test]
+    fn the_buffers_of_a_waiting_call_keep_their_size() {
+        let mut c = Crowd::boot();
+        let fault = Some(Err(Errno::EFAULT as i64));
+        let start = |c: &mut Crowd, pid, nr, fd, len| {
+            let array = store_buffers(c, pid, b"", &[(TEST_SCRATCH_VA, len); 100]);
+            c.start(pid, nr, [fd, array, 100, 0]);
+            assert_eq!(c.finish(pid), None);
+            store_buffers(c, pid, b"", &[(TEST_SCRATCH_VA, len - 1); 100]);
+        };
+        let [here, there] = c.socket_pair(1, SOCK_STREAM);
+        let pid = c.fork(1);
+        start(&mut c, pid, SYS_READV, there, 2);
+        assert_eq!(c.write(1, here, b"data"), Ok(4));
+        assert_eq!(c.finish(pid), fault);
+        assert_eq!(c.read(pid, there), Some(Ok(b"data".to_vec())));
+
+        let full = c.fill(pid, there);
+        start(&mut c, pid, SYS_WRITEV, there, 2);
+        c.drain(1, here, full);
+        assert_eq!(c.finish(pid), fault);
+        // If it has sent something before, the call returns how much.
+        start(&mut c, pid, SYS_WRITEV, there, PAGE_SIZE);
+        c.drain(1, here, 100 * PAGE_SIZE / 2);
+        let sent = c.finish(pid).unwrap().unwrap();
+        assert!((100 * PAGE_SIZE / 2..100 * PAGE_SIZE).contains(&sent));
+
+        store_buffers(&mut c, pid, b"", &[(TEST_SCRATCH_VA, 1 << 63)]);
+        let header = TEST_SCRATCH_VA + PAGE_SIZE - 64;
+        let result = c.call(pid, SYS_SENDMSG, [there, header, 0, 0]);
+        assert_eq!(result, Err(Errno::EINVAL as i64));
+
+        let (master, shell) = c.open_shell();
+        start(&mut c, shell, SYS_READV, 4, 2);
+        assert_eq!(c.write(1, master, b"x\n"), Ok(2));
+        assert_eq!(c.finish(shell), fault);
+        assert_eq!(c.read(1, master), Some(Ok(b"x\r\n".to_vec())));
+        start(&mut c, shell, SYS_WRITEV, 4, PAGE_SIZE);
+        assert_eq!(c.read(1, master).unwrap().unwrap().len(), 256);
+        let sent = c.finish(shell).unwrap().unwrap();
+        assert!((PAGE_SIZE..100 * PAGE_SIZE).contains(&sent));
     }
 
     #[test]

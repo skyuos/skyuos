@@ -42,6 +42,7 @@ typedef i64 ssize_t;
 #define SYS_READV          19
 #define SYS_WRITEV         20
 #define SYS_PIPE           22
+#define SYS_SCHED_YIELD    24
 #define SYS_DUP            32
 #define SYS_DUP2           33
 #define SYS_MSYNC          26
@@ -2156,9 +2157,41 @@ static int unix_datagrams(void) {
     return 0;
 }
 
-/* Many processes wait to send files. The kernel has little memory, and must not run out of it. */
-static int unix_waiting_senders(void) {
-    enum { SENDERS = 60, FILES = 253, PARTS = 1024, WAITING = 4 };
+/* Makes many processes run `nr` with a message. All but `waiting` of them fail because too many
+ * files are on their way, and these wait until a signal ends them. */
+static int unix_waiting(long nr, long fd, const struct msghdr *msg, int waiting) {
+    enum { CALLERS = 60 };
+    long pids[CALLERS];
+    for (int i = 0; i < CALLERS; i++) {
+        pids[i] = sc0(SYS_FORK);
+        if (pids[i] < 0) return fail_val("fork of a waiting process", pids[i]);
+        if (pids[i] == 0) {
+            long r = sc3(nr, fd, (long)msg, 0);
+            sc1(SYS_EXIT_GROUP, r == -ETOOMANYREFS ? 7 : 1);
+        }
+    }
+    /* Each of them gets to its call. */
+    for (int i = 0; i < 10 * CALLERS; i++) sc0(SYS_SCHED_YIELD);
+    int status;
+    for (int left = CALLERS; left > 0; left--) {
+        for (int i = 0; left == waiting && i < CALLERS; i++) {
+            if (pids[i] != 0) sc2(SYS_KILL, pids[i], SIGKILL);
+        }
+        long pid = sc4(SYS_WAIT4, -1, (long)&status, 0, 0);
+        for (int i = 0; i < CALLERS; i++) {
+            if (pids[i] == pid) pids[i] = 0;
+        }
+        if (status != (left > waiting ? 7 << 8 : SIGKILL)) {
+            return fail_val("status of a waiting process", status);
+        }
+    }
+    return 0;
+}
+
+/* Many processes wait to send or receive. The kernel has little memory, and must not run out of
+ * it. */
+static int unix_waiting_calls(void) {
+    enum { FILES = 253, PARTS = 1024 };
     static char page[4096];
     static struct iovec iov[PARTS];
     static struct {
@@ -2166,7 +2199,6 @@ static int unix_waiting_senders(void) {
         i32 level, type, fds[FILES + 1];
     } files = {.len = 16 + 4 * FILES, .level = SOL_SOCKET, .type = SCM_RIGHTS};
     i32 pair[2];
-    long pids[SENDERS];
     long r = sc4(SYS_SOCKETPAIR, AF_UNIX, SOCK_STREAM | O_CLOEXEC, 0, (long)pair);
     if (r != 0) return fail_val("socketpair", r);
     do {
@@ -2178,26 +2210,10 @@ static int unix_waiting_senders(void) {
     struct msghdr msg = {
         .iov = iov, .iovlen = PARTS, .control = &files, .controllen = sizeof(files)
     };
-    for (int i = 0; i < SENDERS; i++) {
-        pids[i] = sc0(SYS_FORK);
-        if (pids[i] < 0) return fail_val("fork of a sender", pids[i]);
-        if (pids[i] == 0) {
-            r = sc3(SYS_SENDMSG, pair[0], (long)&msg, 0);
-            sc1(SYS_EXIT_GROUP, r == -ETOOMANYREFS ? 7 : 1);
-        }
-    }
-    int status;
-    for (int left = SENDERS; left > 0; left--) {
-        /* The last ones wait until a signal ends them. */
-        for (int i = 0; left == WAITING && i < SENDERS; i++) {
-            if (pids[i] != 0) sc2(SYS_KILL, pids[i], SIGKILL);
-        }
-        long pid = sc4(SYS_WAIT4, -1, (long)&status, 0, 0);
-        for (int i = 0; i < SENDERS; i++) {
-            if (pids[i] == pid) pids[i] = 0;
-        }
-        if (status != (left > WAITING ? 7 << 8 : SIGKILL)) return fail_val("sender", status);
-    }
+    if (unix_waiting(SYS_SENDMSG, pair[0], &msg, 4) != 0) return fail("sendmsg with files");
+    msg.controllen = 0;
+    if (unix_waiting(SYS_SENDMSG, pair[0], &msg, 60) != 0) return fail("sendmsg");
+    if (unix_waiting(SYS_RECVMSG, pair[0], &msg, 60) != 0) return fail("recvmsg");
     sc1(SYS_CLOSE, pair[0]);
     sc1(SYS_CLOSE, pair[1]);
     return 0;
@@ -2225,7 +2241,7 @@ static int unix_socket_checks(void) {
     if (r != -ECONNREFUSED) return fail_val("connect to a closed server", r);
     sc1(SYS_CLOSE, sock);
     if (unix_datagrams() != 0) return -1;
-    return unix_waiting_senders();
+    return unix_waiting_calls();
 }
 
 static int case_ipc_unix_socket(void) {
