@@ -2269,7 +2269,8 @@ impl ProcessTable {
         self.pids.next = next;
     }
 
-    fn next_serial(&mut self) -> u64 {
+    /// Returns a number that no process and no `execve` has got yet.
+    pub(crate) fn next_serial(&mut self) -> u64 {
         self.last_serial += 1;
         self.last_serial
     }

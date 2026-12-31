@@ -759,6 +759,8 @@ enum PendingSyscall {
     },
     /// A signal has ended the call, which runs again from its start.
     Retry,
+    /// The call runs again from its start after other tasks, also if there is a signal.
+    StartOver,
 }
 
 /// A read from a terminal, or a write to it, that may have to wait.
@@ -2257,7 +2259,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         match pending {
             PendingSyscall::Interrupted { .. } => Err(Errno::EINTR),
             PendingSyscall::Retry if has_signal => Err(Errno::EINTR),
-            PendingSyscall::Retry => {
+            PendingSyscall::Retry | PendingSyscall::StartOver => {
                 let rt = self.task_runtime.get_mut(&tid).ok_or(Errno::ESRCH)?;
                 let nr = rt.blocked_syscall.take().ok_or(Errno::EINTR)?;
                 rewind_to_syscall(&mut task.regs, nr);
@@ -6939,6 +6941,17 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         })
     }
 
+    /// Lets other tasks run. Then the current call starts over.
+    fn start_over(&mut self, task: &mut Task) -> SyscallOutcome {
+        if let Some(runtime) = self.task_runtime.get_mut(&task.tid) {
+            runtime.blocked_syscall = Some(*self.last_syscall_nr);
+        }
+        self.pending_syscall
+            .insert(task.tid, PendingSyscall::StartOver);
+        task.state = TaskState::Runnable;
+        SyscallOutcome::Yield(0)
+    }
+
     /// Makes the current call start over after the signal that `access` stands for, if it is
     /// [`Errno::EINTR`]. See [`PtyTable::check_access`].
     fn retry_in_foreground(&mut self, tid: TaskId, access: Result<(), Errno>) -> Result<(), Errno> {
@@ -7643,7 +7656,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         }
                     }
                     OfdKind::Custom(_) => {
-                        self.read_pseudo(frame, task, &caller, (fd, buf_va, len), None)?
+                        let read = self.read_pseudo(frame, task, &caller, (fd, buf_va, len), None);
+                        let Some(read) = read? else {
+                            return Ok(self.start_over(task));
+                        };
+                        read
                     }
                     OfdKind::Socket(_) => {
                         let chunk = len.min(MAX_SOCKET_IO_BYTES);
@@ -8079,7 +8096,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
                             let buf = (fd, iov.iov_base, l);
                             match self.read_pseudo(frame, task, &caller, buf, None) {
-                                Ok(n) => {
+                                Ok(None) if total > 0 => break,
+                                Ok(None) => return Ok(self.start_over(task)),
+                                Ok(Some(n)) => {
                                     total = total.saturating_add(n);
                                     if n < l as u64 {
                                         break;
@@ -8381,7 +8400,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     OfdKind::Custom(_) => {
                         let buf = (fd, buf_va, len);
                         let read = self.read_pseudo(frame, task, &caller, buf, Some(offset as u64));
-                        return Ok(SyscallOutcome::Return(read?));
+                        let read = read?.map(SyscallOutcome::Return);
+                        return Ok(read.unwrap_or_else(|| self.start_over(task)));
                     }
                     _ => return Err(Errno::ESPIPE),
                 };
@@ -10370,6 +10390,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         old_vmas.set_program(program);
                         let real_ids = (creds.uid, creds.gid);
                         old_vmas.set_dumpable(real_ids == (creds.euid, creds.egid));
+                        old_vmas.set_exec_serial(self.procs.next_serial());
                     }
                     if let Some((_, vmas, _)) = self.procs.addr_space_mut(exec_as_id) {
                         *vmas = old_vmas;
@@ -26849,55 +26870,95 @@ mod tests {
         assert_eq!(read(&mut p, PAGE_SIZE, 10), "");
     }
 
-    #[test]
-    fn maps_finds_one_path_at_a_time() {
-        const MAP: u64 = 0x6000_0000;
-        let mut p = Stepped::boot(&[("/a", &[7; PAGE_SIZE as usize])]);
-        let [a, b] = [(0, "/a"), (1, "/b")].map(|(n, path)| p.path(n, path));
-        assert_eq!(p.call(SYS_LINK, &[a, b]), Ok(0));
-        let fds = ["/a", "/b"].map(|path| p.open(path, 0));
-        // `/a` twice, `/b`, memory with no name, `/b`, `/a`.
-        for (index, fd) in [Some(0), Some(0), Some(1), None, Some(1), Some(0)]
-            .into_iter()
-            .enumerate()
-        {
-            let va = MAP + index as u64 * 2 * PAGE_SIZE;
-            let (flags, fd) = fd.map_or((0x32, u64::MAX), |fd: usize| (0x12, fds[fd]));
+    /// Maps a page of each of `files`, or memory with no name.
+    fn map_in_turn(p: &mut Stepped, files: &[Option<u64>]) {
+        for (index, fd) in files.iter().enumerate() {
+            let va = 0x6000_0000 + index as u64 * 2 * PAGE_SIZE;
+            let (flags, fd) = fd.map_or((0x32, u64::MAX), |fd| (0x12, fd));
             p.task.regs.r9 = 0;
-            let map = [va, PAGE_SIZE, 1, flags, fd];
-            assert_eq!(p.call(SYS_MMAP, &map), Ok(va));
+            assert_eq!(p.call(SYS_MMAP, &[va, PAGE_SIZE, 1, flags, fd]), Ok(va));
         }
+    }
+
+    #[test]
+    fn maps_finds_few_paths_at_a_time() {
+        let mut p = Stepped::boot(&[("/a", &[7; PAGE_SIZE as usize])]);
+        let names = ["/a", "/b", "/c", "/d", "/e"];
+        for (n, name) in names.iter().enumerate().skip(1) {
+            let [old, new] = [p.path(0, "/a"), p.path(n as u64, name)];
+            assert_eq!(p.call(SYS_LINK, &[old, new]), Ok(0));
+        }
+        let fds = names.map(|name| p.open(name, 0));
+        let files = "aab-bacdeea".bytes();
+        let files = files.map(|name| (name != b'-').then(|| fds[usize::from(name - b'a')]));
+        map_in_turn(&mut p, &files.collect::<Vec<_>>());
         let whole = p.text("/proc/self/maps").unwrap();
         let start = whole.find("60000000-").unwrap() as u64;
 
         let record = p.kernel.procs.process(p.task.tid).unwrap();
         let (_, memory, _) = p.kernel.procs.addr_space(record.addr_space).unwrap();
-        // Each line has 73 columns, and `/a` or `/b`.
-        let line = 73 + 3;
         // Returns what is at `range` of the file, and whose paths that took.
-        let read = |range: (u64, usize), last| {
+        let read = |range: (u64, usize), last, is_late| {
             let mut found = Vec::new();
-            let (text, end) = render_maps(memory, range, last, |_, place| {
+            let find = |_, place: &FilePlace| {
                 found.push(place.name.clone());
                 Some([b"/", &place.name[..]].concat())
-            });
-            (text, end, found.concat())
+            };
+            let part = render_maps(memory, range, last, find, || is_late);
+            (part, String::from_utf8(found.concat()).unwrap())
         };
-        let (text, end, found) = read((0, usize::MAX), MapsPosition::default());
+        let begin = MapsPosition::default();
+        let (part, found) = read((0, usize::MAX), begin, false);
+        assert_eq!(part.text, whole.as_bytes());
+        assert!(!part.is_cut);
+        // It remembers four paths.
+        assert!(found.ends_with("abcdea"), "{found}");
+        assert_eq!(read((whole.len() as u64, 10), part.end, false).1, "");
+
+        // A short `read` stops there, and the next one goes on in the same line. A line has 73
+        // columns before the name.
+        let line = 73 + 3;
+        let (part, _) = read((0, start as usize), begin, false);
+        assert!(!part.is_cut);
+        for is_late in [false, true] {
+            let mut end = part.end;
+            for (offset, text, names) in [
+                (0, "60000", "a"),
+                (5, "000-6", "a"),
+                (2 * line, "60004", "ab"),
+                (2 * line + 5, "000-6", "b"),
+            ] {
+                let mut found = String::new();
+                let mut reads = 0;
+                let got = loop {
+                    let (part, name) = read((start + offset, 5), end, is_late);
+                    found += &name;
+                    reads += 1;
+                    assert!(reads < 5, "{found}");
+                    end = part.end;
+                    if !part.is_cut || !part.text.is_empty() {
+                        break part.text;
+                    }
+                };
+                assert_eq!((&got[..], &found[..]), (text.as_bytes(), names));
+                // If there is no time, each looks for one path, and gets further.
+                assert_eq!(reads, if is_late { names.len() } else { 1 });
+            }
+        }
+        let (mut text, mut end, mut cuts) = (Vec::new(), begin, String::new());
+        loop {
+            assert!(cuts.len() < 20, "{cuts}");
+            let (part, found) = read((text.len() as u64, usize::MAX), end, true);
+            assert!(found.len() == 1 || !found.contains(['a', 'b']), "{found}");
+            text.extend(part.text);
+            end = part.end;
+            if !part.is_cut {
+                break;
+            }
+            cuts += &found;
+        }
         assert_eq!(text, whole.as_bytes());
-        // The same file twice in a row takes one lookup.
-        assert!(found.ends_with(b"abba"), "{found:?}");
-        assert_eq!(read((whole.len() as u64, 10), end).2, b"");
-        // A short `read` stops there, and the next one goes on in the same line.
-        let (_, end, _) = read((0, start as usize), MapsPosition::default());
-        let (text, end, found) = read((start, 5), end);
-        assert_eq!((&text[..], &found[..]), (&b"60000"[..], &b"a"[..]));
-        let (text, end, found) = read((start + 5, 5), end);
-        assert_eq!((&text[..], &found[..]), (&b"000-6"[..], &b"a"[..]));
-        let (text, end, found) = read((start + 2 * line, 5), end);
-        assert_eq!((&text[..], &found[..]), (&b"60004"[..], &b"ab"[..]));
-        let (text, _, found) = read((start + 2 * line + 5, 5), end);
-        assert_eq!((&text[..], &found[..]), (&b"000-6"[..], &b"b"[..]));
+        assert!(cuts.ends_with("abacde"), "{cuts}");
 
         // The kernel keeps the position for each open file.
         let (fd, buf) = (p.open_to_read("/proc/self/maps", 0), TEST_SCRATCH_VA + 1024);
@@ -26919,6 +26980,137 @@ mod tests {
             assert!(parts.len() < 160 || position != MapsPosition::default());
         }
         assert_eq!(String::from_utf8(parts), Ok(whole));
+    }
+
+    #[test]
+    fn a_long_read_of_maps_lets_other_tasks_run() {
+        let mut c = Crowd::boot();
+        let pid = c.fork(1);
+        let tid = TaskId::new(pid).unwrap();
+        c.handle(pid, &[SIGUSR1]);
+        for name in ["/a", "/b"] {
+            let fd = c.open(pid, name, O_CREAT).unwrap();
+            assert_eq!(c.write(pid, fd, b"x"), Ok(1));
+        }
+        const MAP: u64 = 0x6000_0000;
+        for index in 0..20 {
+            let va = MAP + index * 2 * PAGE_SIZE;
+            c.set_fifth_arg(pid, 3 + index % 2);
+            let map = [va, PAGE_SIZE, 1, 0x12];
+            assert_eq!(c.call(pid, SYS_MMAP, map), Ok(va));
+        }
+        c.set_fifth_arg(pid, 0);
+        let path = c.store(pid, b"/proc/self/maps\0");
+        let maps = c.call(pid, SYS_OPEN, [path, 0, 0, 0]).unwrap();
+        let read = |len, offset| (SYS_PREAD64, [maps, TEST_SCRATCH_VA, len, offset]);
+        // Finds where the last file is.
+        let (mut whole, mut last) = (Vec::new(), None);
+        while last.is_none() {
+            let (nr, args) = read(256, whole.len() as u64);
+            let len = c.call(pid, nr, args).unwrap() as usize;
+            assert!(len > 0);
+            whole.extend_from_slice(&c.load::<256>(pid)[..len]);
+            last = whole.windows(9).position(|part| part == b"60026000-");
+        }
+
+        c.kernel.frame.ns_per_look = 2 * DEFAULT_QUANTUM_NS;
+        let (nr, args) = read(17, last.unwrap() as u64);
+        c.start(pid, nr, args);
+        let run_until = |c: &mut Crowd, is_done: &mut dyn FnMut(&mut Crowd) -> bool| {
+            for _ in 0..60 {
+                if is_done(c) {
+                    return;
+                }
+                c.kernel.max_steps = Some(1);
+                let _ = c.kernel.run();
+            }
+            panic!("it takes too long");
+        };
+        run_until(&mut c, &mut |c| c.kernel.pending_syscall.contains_key(&tid));
+        // The others can go on. Their signals don't end the read.
+        assert_eq!(c.call(1, SYS_GETPID, [0; 4]), Ok(1));
+        let kill = [pid, SIGUSR1, 0, 0].map(u64::from);
+        assert_eq!(c.call(1, SYS_KILL, kill), Ok(0));
+        run_until(&mut c, &mut |c| !c.handled(pid).is_empty());
+        let asid = c.asid(pid);
+        assert!(c.programs.lock().unwrap()[&asid].is_calling);
+        assert_eq!(c.finish(pid), Some(Ok(17)));
+        assert_eq!(&c.load::<17>(pid), b"60026000-60027000");
+        // At the end of the file, nothing is left.
+        let (nr, args) = read(17, 1 << 20);
+        assert_eq!(c.call(pid, nr, args), Ok(0));
+    }
+
+    #[test]
+    fn an_open_file_shows_no_memory_of_a_later_program() {
+        let mut p = Stepped::boot(&[]);
+        let mut child = p.fork();
+        let exec = |p: &mut Stepped, path: &str, name: &str, var: &str| {
+            let result = p.exec_with_env(path, &[name], &[var]);
+            if result.is_ok() {
+                p.map_scratch();
+            }
+            result
+        };
+        let names = ["environ", "maps", "cmdline", "comm"];
+        let open =
+            |p: &mut Stepped| names.map(|name| p.open_to_read(&format!("/proc/2/{name}"), 0));
+        let at_start = |p: &mut Stepped, fd: u64| {
+            let buf = TEST_SCRATCH_VA + 1024;
+            let len = p.call(SYS_PREAD64, &[fd, buf, 3072, 0]).unwrap();
+            String::from_utf8(p.load(buf, len as usize).unwrap()).unwrap()
+        };
+        let before_exec = open(&mut p);
+        let (own, dir) = p.on(&mut child, |p| {
+            exec(p, "/bin/init", "old", "A=b").unwrap();
+            let own = ["environ", "maps"].map(|name| {
+                let fd = p.open_to_read(&format!("/proc/self/{name}"), 0);
+                assert_ne!(at_start(p, fd), "");
+                fd
+            });
+            (own, p.open_to_read("/proc/thread-self", O_DIRECTORY))
+        });
+        let old = open(&mut p);
+        // The first bytes of the old program are read already.
+        assert_eq!(p.call(SYS_READ, &[old[0], TEST_SCRATCH_VA, 1]), Ok(1));
+        assert_eq!(at_start(&mut p, old[0]), "A=b\0");
+        assert!(at_start(&mut p, old[1]).contains("[stack]"));
+
+        // A program that can't start changes nothing.
+        p.on(&mut child, |p| {
+            assert_eq!(exec(p, "/none", "new", "A=c"), err(Errno::ENOENT));
+        });
+        assert_eq!(at_start(&mut p, old[0]), "A=b\0");
+        // A child has its own memory, and still the same program.
+        let mut grandchild = p.on(&mut child, |p| p.fork());
+        let path = format!("/proc/{}/environ", grandchild.tid.get());
+        let inherited = p.open_to_read(&path, 0);
+
+        p.on(&mut child, |p| {
+            exec(p, "/bin/init", "new", "SECRET=x").unwrap();
+            assert_eq!(p.call(SYS_PRCTL, &[PR_SET_DUMPABLE, 0]), Ok(0));
+            for fd in own {
+                assert_eq!(at_start(p, fd), "");
+            }
+            // It may look at itself again.
+            let name = p.path(0, "environ");
+            let fd = p.call(SYS_OPENAT, &[dir, name, 0, 0]).unwrap();
+            assert_eq!(at_start(p, fd), "SECRET=x\0");
+        });
+        for files in [before_exec, old] {
+            for private in &files[..2] {
+                assert_eq!(p.read_text(*private), Ok(String::new()));
+                assert_eq!(at_start(&mut p, *private), "");
+            }
+            // Everybody may know these.
+            assert_eq!(at_start(&mut p, files[2]), "new\0");
+            assert_eq!(at_start(&mut p, files[3]), "init\n");
+        }
+        assert_eq!(at_start(&mut p, inherited), "A=b\0");
+        p.on(&mut grandchild, |p| p.exit(true));
+        assert_eq!(at_start(&mut p, inherited), "");
+        let new = open(&mut p);
+        assert_eq!(at_start(&mut p, new[0]), "SECRET=x\0");
     }
 
     #[test]

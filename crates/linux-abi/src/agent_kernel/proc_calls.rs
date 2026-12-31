@@ -8,7 +8,7 @@ use super::*;
 use crate::file_syscalls::{Statx, S_IFLNK};
 use crate::misc_syscalls::{render_proc_node, SystemView, PSEUDO_MAX_RENDER_BYTES};
 use crate::proc_files::{
-    render_maps, ProcTask, ProcessFile, ProcessState, ProcessView, Processes, SignalSets,
+    render_maps, MapsPart, ProcTask, ProcessFile, ProcessState, ProcessView, Processes, SignalSets,
     TextWindow,
 };
 use crate::process::{EndedLeader, ProcessRecord};
@@ -38,6 +38,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
 
     /// Reads from the open file `fd` of `/proc` or `/dev`. That is at `offset`, or else at the
     /// position of the descriptor, which moves then.
+    ///
+    /// Returns `None` if other tasks should run now, and the call start over after that.
     pub(super) fn read_pseudo<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
@@ -45,7 +47,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         caller: &Caller<'_>,
         (fd, buf_va, len): (i32, u64, usize),
         offset: Option<u64>,
-    ) -> Result<u64, Errno> {
+    ) -> Result<Option<u64>, Errno> {
         let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
         let ofd = fds.get(fd)?.clone();
         let node = self.pseudo_fs.node_for_ofd(&ofd).ok_or(Errno::EBADF)?;
@@ -53,7 +55,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             return Err(Errno::EBADF);
         }
         if !node.is_proc() {
-            return self.read_device(frame, task, caller, (fd, buf_va, len));
+            let read = self.read_device(frame, task, caller, (fd, buf_va, len));
+            return read.map(Some);
         }
         if node.is_dir() {
             return Err(Errno::EISDIR);
@@ -61,6 +64,14 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         // Who may read this was checked for the process that the file was opened for.
         if !self.pseudo_fs.has_process(self.procs, &ofd) {
             return Err(Errno::ESRCH);
+        }
+        if let (PseudoNode::Process(target, _), Some(memory)) = (node, self.pseudo_fs.memory(&ofd))
+        {
+            // Another program runs there now, whose memory the reader may not know.
+            let now = self.exec_serial(caller, target);
+            if now.is_some_and(|now| now != memory) {
+                return Ok(Some(0));
+            }
         }
         validate_user_range(buf_va, len)?;
         let mut position = match offset {
@@ -72,7 +83,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let len = len.min(PSEUDO_MAX_RENDER_BYTES);
         let text = match node {
             PseudoNode::Process(target, ProcessFile::Maps) => {
-                self.render_maps(caller, target, &ofd, (start, len))?
+                let part = self.render_maps(frame, caller, target, &ofd, (start, len))?;
+                if part.is_cut && part.text.is_empty() {
+                    return Ok(None);
+                }
+                part.text
             }
             node => {
                 let mut text = TextWindow::new(start, len);
@@ -84,7 +99,14 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         if let Some(position) = &mut position {
             position.set(start.saturating_add(text.len() as u64));
         }
-        Ok(text.len() as u64)
+        Ok(Some(text.len() as u64))
+    }
+
+    /// Returns the [`VmMapSet::exec_serial`](crate::vm_mappings::VmMapSet::exec_serial) of `target`.
+    pub(super) fn exec_serial(&self, caller: &Caller<'_>, target: ProcTask) -> Option<u64> {
+        let tid = self.processes(caller).thread_of(target)?;
+        let (_, memory, _) = self.procs.addr_space(self.procs.process(tid)?.addr_space)?;
+        Some(memory.exec_serial())
     }
 
     fn read_device<F: VerifiedFrame>(
@@ -276,25 +298,29 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     }
 
     /// Returns the part `range` (start and length) of `maps`, which is open as `ofd`.
-    fn render_maps(
+    fn render_maps<F: VerifiedFrame>(
         &mut self,
+        frame: &F,
         caller: &Caller<'_>,
         target: ProcTask,
         ofd: &OpenFileDesc,
         range: (u64, usize),
-    ) -> Result<Vec<u8>, Errno> {
+    ) -> Result<MapsPart, Errno> {
         let tid = self.processes(caller).thread_of(target);
         let record = self.procs.process(tid.ok_or(Errno::ESRCH)?);
         let space = record.and_then(|record| self.procs.addr_space(record.addr_space));
         let Some((_, memory, _)) = space else {
             // It has ended.
-            return Ok(Vec::new());
+            return Ok(MapsPart::default());
         };
         let last = self.pseudo_fs.maps_position(ofd);
         let find_path = |file, place: &_| file_path(self.fs, file, place);
-        let (text, position) = render_maps(memory, range, last, find_path);
-        self.pseudo_fs.set_maps_position(ofd, position);
-        Ok(text)
+        // Each path can take many reads from the disk.
+        let sched = &*self.sched;
+        let is_late = || sched.current_quantum_expired(frame.monotonic_ns());
+        let part = render_maps(memory, range, last, find_path, is_late);
+        self.pseudo_fs.set_maps_position(ofd, part.end);
+        Ok(part)
     }
 
     fn system_view<F: VerifiedFrame>(&self, frame: &F) -> SystemView<'_> {
