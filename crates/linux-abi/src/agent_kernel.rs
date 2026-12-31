@@ -78,6 +78,10 @@ use crate::process::{
     Credentials, ExitOutcome, ExitStatus, FdTableId, IdSet, OfdRefHook, ProcessTable,
     CLONE_CLEAR_SIGHAND, CLONE_FS, CLONE_VFORK, CLONE_VM, MAX_GROUPS, SIGSEGV,
 };
+use crate::process_timers::{
+    alarm_seconds, itimerval_from_le_bytes, itimerval_to_le_bytes, ProcessTimers, TimerEvent,
+    ITIMERVAL_SIZE, ITIMER_REAL, SIGEVENT_SIZE,
+};
 use crate::run_loop::{EventDisposition, EventHandler, KernelLoop, PageFaultHandler, StepOutcome};
 use crate::runtime_syscalls::{
     classify_at_path, classify_madvise, decode_sigstack, disabled_sigstack, encode_sigstack,
@@ -93,9 +97,11 @@ use crate::scheduler::{
     DEFAULT_QUANTUM_NS, NSEC_PER_SEC,
 };
 use crate::signals::{
-    deliver_pending_signal_with_xsave_and_hook, kill_with_outcome, sys_rt_sigaction,
-    sys_rt_sigprocmask, sys_rt_sigreturn_with_xsave, tgkill_with_outcome, tkill_with_outcome,
-    SignalDelivery, SignalSendOutcome, SignalTable, SigreturnError, SIGBUS, SIGSET_SIZE,
+    deliver_pending_signal_with_xsave_and_hook, discard_ignored_signals, discard_timer_signals,
+    has_signal_to_take, kill_with_outcome, sys_rt_sigaction, sys_rt_sigprocmask,
+    sys_rt_sigreturn_with_xsave, take_waited_signal, tgkill_with_outcome, tkill_with_outcome,
+    SigInfo, SigSet, SignalDelivery, SignalSendOutcome, SignalTable, SigreturnError, SIGBUS,
+    SIGSET_SIZE,
 };
 use crate::socket_syscalls::{
     BoxedSocketStack, MsgHdr, SockAddrIn, SocketOpOutcome, SocketPollOps, SocketTable, MAX_MSG_IOV,
@@ -103,7 +109,7 @@ use crate::socket_syscalls::{
     SOCKADDR_IN_SIZE,
 };
 use crate::syscall::{
-    SyscallArgs, SyscallHandler, SyscallOutcome, SYS_ACCEPT, SYS_ACCEPT4, SYS_ACCESS,
+    SyscallArgs, SyscallHandler, SyscallOutcome, SYS_ACCEPT, SYS_ACCEPT4, SYS_ACCESS, SYS_ALARM,
     SYS_ARCH_PRCTL, SYS_BIND, SYS_BRK, SYS_CAPGET, SYS_CHDIR, SYS_CHMOD, SYS_CHOWN,
     SYS_CLOCK_GETTIME, SYS_CLOCK_NANOSLEEP, SYS_CLONE, SYS_CLONE3, SYS_CLOSE, SYS_CONNECT,
     SYS_CREAT, SYS_DUP, SYS_DUP2, SYS_DUP3, SYS_EPOLL_CREATE, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL,
@@ -111,23 +117,26 @@ use crate::syscall::{
     SYS_FACCESSAT, SYS_FACCESSAT2, SYS_FCHDIR, SYS_FCHMOD, SYS_FCHMODAT, SYS_FCHOWN, SYS_FCHOWNAT,
     SYS_FCNTL, SYS_FDATASYNC, SYS_FGETXATTR, SYS_FLISTXATTR, SYS_FLOCK, SYS_FORK, SYS_FREMOVEXATTR,
     SYS_FSETXATTR, SYS_FSTAT, SYS_FSYNC, SYS_FTRUNCATE, SYS_FUTEX, SYS_GETCPU, SYS_GETCWD,
-    SYS_GETDENTS64, SYS_GETEGID, SYS_GETEUID, SYS_GETGID, SYS_GETGROUPS, SYS_GETPEERNAME,
-    SYS_GETPGID, SYS_GETPGRP, SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM, SYS_GETRESGID, SYS_GETRESUID,
-    SYS_GETRLIMIT, SYS_GETRUSAGE, SYS_GETSID, SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_GETTID,
-    SYS_GETTIMEOFDAY, SYS_GETUID, SYS_GETXATTR, SYS_IOCTL, SYS_KILL, SYS_LCHOWN, SYS_LGETXATTR,
-    SYS_LINK, SYS_LINKAT, SYS_LISTEN, SYS_LISTXATTR, SYS_LLISTXATTR, SYS_LREMOVEXATTR, SYS_LSEEK,
-    SYS_LSETXATTR, SYS_LSTAT, SYS_MADVISE, SYS_MKDIR, SYS_MKDIRAT, SYS_MMAP, SYS_MPROTECT,
-    SYS_MUNMAP, SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPEN, SYS_OPENAT, SYS_PIPE, SYS_PIPE2, SYS_POLL,
-    SYS_PPOLL, SYS_PRCTL, SYS_PREAD64, SYS_PRLIMIT64, SYS_PSELECT6, SYS_PWRITE64, SYS_READ,
-    SYS_READLINK, SYS_READLINKAT, SYS_READV, SYS_RECVFROM, SYS_RECVMSG, SYS_REMOVEXATTR,
-    SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ, SYS_RT_SIGACTION,
-    SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_SCHED_GETAFFINITY, SYS_SCHED_YIELD, SYS_SELECT,
-    SYS_SENDMSG, SYS_SENDTO, SYS_SETGID, SYS_SETGROUPS, SYS_SETPGID, SYS_SETREGID, SYS_SETRESGID,
+    SYS_GETDENTS64, SYS_GETEGID, SYS_GETEUID, SYS_GETGID, SYS_GETGROUPS, SYS_GETITIMER,
+    SYS_GETPEERNAME, SYS_GETPGID, SYS_GETPGRP, SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM,
+    SYS_GETRESGID, SYS_GETRESUID, SYS_GETRLIMIT, SYS_GETRUSAGE, SYS_GETSID, SYS_GETSOCKNAME,
+    SYS_GETSOCKOPT, SYS_GETTID, SYS_GETTIMEOFDAY, SYS_GETUID, SYS_GETXATTR, SYS_IOCTL, SYS_KILL,
+    SYS_LCHOWN, SYS_LGETXATTR, SYS_LINK, SYS_LINKAT, SYS_LISTEN, SYS_LISTXATTR, SYS_LLISTXATTR,
+    SYS_LREMOVEXATTR, SYS_LSEEK, SYS_LSETXATTR, SYS_LSTAT, SYS_MADVISE, SYS_MKDIR, SYS_MKDIRAT,
+    SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_OPEN, SYS_OPENAT,
+    SYS_PAUSE, SYS_PIPE, SYS_PIPE2, SYS_POLL, SYS_PPOLL, SYS_PRCTL, SYS_PREAD64, SYS_PRLIMIT64,
+    SYS_PSELECT6, SYS_PWRITE64, SYS_READ, SYS_READLINK, SYS_READLINKAT, SYS_READV, SYS_RECVFROM,
+    SYS_RECVMSG, SYS_REMOVEXATTR, SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ,
+    SYS_RT_SIGACTION, SYS_RT_SIGPENDING, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_RT_SIGSUSPEND,
+    SYS_RT_SIGTIMEDWAIT, SYS_SCHED_GETAFFINITY, SYS_SCHED_YIELD, SYS_SELECT, SYS_SENDMSG,
+    SYS_SENDTO, SYS_SETGID, SYS_SETGROUPS, SYS_SETITIMER, SYS_SETPGID, SYS_SETREGID, SYS_SETRESGID,
     SYS_SETRESUID, SYS_SETREUID, SYS_SETRLIMIT, SYS_SETSID, SYS_SETSOCKOPT, SYS_SETUID,
     SYS_SETXATTR, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SIGALTSTACK, SYS_SOCKET, SYS_SOCKETPAIR,
     SYS_STAT, SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT, SYS_SYSINFO, SYS_TGKILL, SYS_TIMERFD_CREATE,
-    SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TKILL, SYS_TRUNCATE, SYS_UMASK, SYS_UNAME,
-    SYS_UNLINK, SYS_UNLINKAT, SYS_UTIMENSAT, SYS_VFORK, SYS_WAIT4, SYS_WRITE, SYS_WRITEV,
+    SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TIMER_CREATE, SYS_TIMER_DELETE,
+    SYS_TIMER_GETOVERRUN, SYS_TIMER_GETTIME, SYS_TIMER_SETTIME, SYS_TKILL, SYS_TRUNCATE, SYS_UMASK,
+    SYS_UNAME, SYS_UNLINK, SYS_UNLINKAT, SYS_UTIMENSAT, SYS_VFORK, SYS_WAIT4, SYS_WRITE,
+    SYS_WRITEV,
 };
 use crate::task::{Task, TaskId, TaskState};
 use crate::timerfd::{ITimerSpec, TimerFdTable, ITIMERSPEC_SIZE};
@@ -690,6 +699,15 @@ enum PendingSyscall {
         deadline_mono_ns: u64,
         rem_va: u64,
     },
+    /// `rt_sigsuspend`, which has replaced `saved_sigmask`, or `pause`, which replaces nothing.
+    SigSuspend {
+        saved_sigmask: Option<u64>,
+    },
+    SigTimedWait {
+        set: SigSet,
+        info_va: u64,
+        deadline_ns: Option<u64>,
+    },
 }
 
 /// Safe guest agent kernel managing the root `SnapFs` volume, processes,
@@ -711,6 +729,7 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     pipes: PipeTable,
     eventfds: EventFdTable,
     timerfds: TimerFdTable,
+    process_timers: ProcessTimers,
     epolls: EpollTable,
     sockets: Option<SocketTable<BoxedSocketStack>>,
     net_poll_deadline_ns: Option<u64>,
@@ -902,6 +921,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             pipes: PipeTable::with_max_total_bytes(config.max_total_pipe_bytes),
             eventfds: EventFdTable::new(),
             timerfds: TimerFdTable::new(),
+            process_timers: ProcessTimers::default(),
             epolls: EpollTable::new(),
             sockets: Some(SocketTable::new(BoxedSocketStack::new(NoNicSocketOps))),
             net_poll_deadline_ns: None,
@@ -946,13 +966,33 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
     }
 
     fn sync_extra_timer_deadline(&mut self) {
-        let dl = match (self.net_poll_deadline_ns, self.timerfds.next_deadline_ns()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        self.sched.set_extra_timer_deadline(dl);
+        self.sched.set_extra_timer_deadline(next_timer_deadline(
+            self.net_poll_deadline_ns,
+            &self.timerfds,
+            &self.process_timers,
+        ));
+    }
+
+    /// Handles the `timerfd` and process timers that have expired by `now_ns`.
+    fn expire_timers(&mut self, now_ns: u64) {
+        let _ = self
+            .timerfds
+            .expire_due_with_hook(now_ns, &mut self.sched, &mut self.epolls);
+        let _ = self.epolls.flush_wakeups(&mut self.sched);
+        let sent = self
+            .process_timers
+            .expire(now_ns, &mut self.procs, &mut self.signals);
+        for outcome in sent {
+            wake_signaled_tasks(
+                &mut self.procs,
+                &self.signals,
+                &mut self.futexes,
+                &mut self.sched,
+                &self.pending_syscall,
+                outcome,
+            );
+        }
+        self.sync_extra_timer_deadline();
     }
 
     /// Borrows the attached [`SocketTable`], if guest networking is configured.
@@ -1479,11 +1519,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             let now_ns = self.frame.monotonic_ns();
             let _ = self.futexes.expire_timeouts(now_ns, &mut self.sched);
             let _ = self.sched.wake_expired(now_ns);
-            let _ = self
-                .timerfds
-                .expire_due_with_hook(now_ns, &mut self.sched, &mut self.epolls);
-            let _ = self.epolls.flush_wakeups(&mut self.sched);
-            self.sync_extra_timer_deadline();
+            self.expire_timers(now_ns);
+            if self.deferred_events.contains(EventMask::TIMER) {
+                // A system call took the event of the armed timer. Without a new one, nothing
+                // would interrupt a program that makes no more calls.
+                self.deferred_events.remove(EventMask::TIMER);
+                if self.sched.current_id().is_some() {
+                    self.sched.reprogram_timer(&mut self.frame);
+                }
+            }
             let net_active = self
                 .sockets
                 .as_ref()
@@ -1537,13 +1581,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                             if pending.contains(EventMask::TIMER) {
                                 let t_now = self.frame.monotonic_ns();
                                 let _ = self.sched.wake_expired(t_now);
-                                let _ = self.timerfds.expire_due_with_hook(
-                                    t_now,
-                                    &mut self.sched,
-                                    &mut self.epolls,
-                                );
-                                let _ = self.epolls.flush_wakeups(&mut self.sched);
-                                self.sync_extra_timer_deadline();
+                                self.expire_timers(t_now);
                             }
                             let _ = self.poll_network();
                             if self.sched.runnable_count() > 0 {
@@ -1572,14 +1610,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                                 let _ = self.service_snap_doorbell();
                             }
                             if events.contains(EventMask::TIMER) {
-                                let t_now = self.frame.monotonic_ns();
-                                let _ = self.timerfds.expire_due_with_hook(
-                                    t_now,
-                                    &mut self.sched,
-                                    &mut self.epolls,
-                                );
-                                let _ = self.epolls.flush_wakeups(&mut self.sched);
-                                self.sync_extra_timer_deadline();
+                                self.expire_timers(self.frame.monotonic_ns());
                             }
                             if events.contains(EventMask::VIRTIO_NET)
                                 || (events.contains(EventMask::TIMER)
@@ -3112,6 +3143,71 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     }
                 }
             }
+            PendingSyscall::SigSuspend { saved_sigmask } => {
+                discard_ignored_signals(&mut self.procs, &mut self.signals, tid);
+                if has_signal_to_take(&self.procs, &self.signals, tid) {
+                    // The mask comes back once the handler has run.
+                    if let Some(rt) = self.task_runtime.get_mut(&tid) {
+                        rt.pending_sigmask_restore = saved_sigmask;
+                    }
+                    return Err(Errno::EINTR);
+                }
+                self.pending_syscall
+                    .insert(tid, PendingSyscall::SigSuspend { saved_sigmask });
+                task.state = TaskState::Blocked;
+                Ok(None)
+            }
+            PendingSyscall::SigTimedWait {
+                set,
+                info_va,
+                deadline_ns,
+            } => {
+                self.signals.set_waited(tid, SigSet::EMPTY);
+                self.sched.cancel_sleep(tid);
+                if let Some(taken) =
+                    take_waited_signal(&mut self.procs, &mut self.signals, tid, set)
+                {
+                    write_siginfo(
+                        &mut self.frame,
+                        &mut self.procs,
+                        &mut self.frame_alloc,
+                        &mut self.file_cache,
+                        &mut self.fs,
+                        as_id,
+                        asid,
+                        info_va,
+                        taken.info,
+                    )?;
+                    return Ok(Some(u64::from(taken.sig)));
+                }
+                let left = deadline_ns.map(|at| at.saturating_sub(self.frame.monotonic_ns()));
+                if left == Some(0) {
+                    return Err(Errno::EAGAIN);
+                }
+                discard_ignored_signals(&mut self.procs, &mut self.signals, tid);
+                if has_signal_to_take(&self.procs, &self.signals, tid) {
+                    return Err(Errno::EINTR);
+                }
+                self.signals.set_waited(tid, set);
+                if let Some(left) = left {
+                    self.sched.sleep_timeout(
+                        &mut self.frame,
+                        tid,
+                        TimeSpec::from_ns(left),
+                        Errno::EAGAIN,
+                    )?;
+                }
+                self.pending_syscall.insert(
+                    tid,
+                    PendingSyscall::SigTimedWait {
+                        set,
+                        info_va,
+                        deadline_ns,
+                    },
+                );
+                task.state = TaskState::Blocked;
+                Ok(None)
+            }
         }
     }
 
@@ -3395,6 +3491,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 self.zombie_cpu_ns.insert(group_tgid, total_group_ns);
             }
             self.misc.remove_thread_group(group_tgid);
+            self.process_timers.remove_group(group_tgid);
             self.signals.release_group(group_tgid);
             if group_tgid == init_tid {
                 let code = match outcome.status {
@@ -3958,6 +4055,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     pipes: &mut self.pipes,
                     eventfds: &mut self.eventfds,
                     timerfds: &mut self.timerfds,
+                    process_timers: &mut self.process_timers,
                     epolls: &mut self.epolls,
                     sockets: self.sockets.as_mut(),
                     net_poll_deadline_ns: &mut self.net_poll_deadline_ns,
@@ -5108,13 +5206,60 @@ fn snapshot_clear_child_tid_keys(
     out
 }
 
-fn is_signal_deliverable_for(procs: &ProcessTable, signals: &SignalTable, tid: TaskId) -> bool {
-    let Some(rec) = procs.process(tid) else {
-        return false;
-    };
-    let pending = signals.pending_mask(tid, rec.task.tgid).bits();
-    let uncatchable = (1u64 << (9 - 1)) | (1u64 << (19 - 1)); // SIGKILL | SIGSTOP
-    (pending & (!rec.sigmask | uncatchable)) != 0
+/// Returns when the next timer expires, apart from those of sleeping tasks.
+fn next_timer_deadline(
+    net_poll_deadline_ns: Option<u64>,
+    timerfds: &TimerFdTable,
+    process_timers: &ProcessTimers,
+) -> Option<u64> {
+    let deadlines = [
+        net_poll_deadline_ns,
+        timerfds.next_deadline_ns(),
+        process_timers.next_deadline_ns(),
+    ];
+    deadlines.into_iter().flatten().min()
+}
+
+/// Returns how far the wall clock is ahead of the monotonic clock, which shows `now_ns`.
+fn wall_clock_offset_ns<F: VerifiedFrame>(frame: &F, now_ns: u64) -> Result<i64, Errno> {
+    let wall_ns = clock_gettime(frame, CLOCK_REALTIME)?
+        .to_ns_u128()
+        .unwrap_or(now_ns as u128);
+    Ok((wall_ns as i128 - now_ns as i128) as i64)
+}
+
+/// Writes `info` to `info_va`, unless that is NULL.
+#[allow(clippy::too_many_arguments)]
+fn write_siginfo<F: VerifiedFrame, B: BlockIo>(
+    frame: &mut F,
+    procs: &mut ProcessTable,
+    frame_alloc: &mut FrameAllocator,
+    file_cache: &mut FilePageCache,
+    fs: &mut SnapFs<B>,
+    as_id: AddrSpaceId,
+    asid: u16,
+    info_va: u64,
+    info: SigInfo,
+) -> Result<(), Errno> {
+    if info_va == 0 {
+        return Ok(());
+    }
+    let raw = info.to_le_bytes();
+    ensure_user_writable_any(
+        frame,
+        procs,
+        frame_alloc,
+        file_cache,
+        fs,
+        as_id,
+        asid,
+        info_va,
+        raw.len(),
+    )?;
+    frame
+        .user_space_mut()
+        .copy_to_user(asid, info_va, &raw)
+        .map_err(Errno::from)
 }
 
 /// Wakes a blocked task for an ordinary deliverable signal (including parent `SIGCHLD`),
@@ -5129,7 +5274,7 @@ fn wake_task_for_deliverable_signal(
     wtid: TaskId,
 ) {
     // N3: Never wake a blocked task for a masked signal.
-    if !is_signal_deliverable_for(procs, signals, wtid) {
+    if !has_signal_to_take(procs, signals, wtid) {
         return;
     }
     // Never wake or inject `-EINTR` into a job-control-stopped task (it is frozen at an
@@ -5181,6 +5326,37 @@ fn wake_task_for_deliverable_signal(
     }
 }
 
+/// Wakes the tasks that a signal resumes or interrupts.
+fn wake_signaled_tasks(
+    procs: &mut ProcessTable,
+    signals: &SignalTable,
+    futexes: &mut FutexTable,
+    sched: &mut Scheduler,
+    pending_syscall: &BTreeMap<TaskId, PendingSyscall>,
+    outcome: SignalSendOutcome,
+) {
+    // Job-control resumes (`SIGCONT`, or `SIGKILL` on a stopped group) must re-enqueue
+    // stopped tasks unconditionally, even when `SIGCONT` is blocked in `sigmask`, without
+    // injecting `-EINTR` or disturbing unrelated waiters.
+    for rtid in outcome.resumed_tids {
+        if let Some(rec) = procs.process_mut(rtid) {
+            if rec.task.state == TaskState::Blocked {
+                rec.task.state = TaskState::Runnable;
+            }
+        }
+        if let Some(st) = sched.task_mut(rtid) {
+            if st.state == TaskState::Blocked {
+                st.state = TaskState::Runnable;
+            }
+        }
+        let _ = sched.enqueue(rtid);
+    }
+    let parents = outcome.parent_notifications.into_iter().map(|(tid, _)| tid);
+    for wtid in outcome.wake_tids.into_iter().chain(parents) {
+        wake_task_for_deliverable_signal(procs, signals, futexes, sched, pending_syscall, wtid);
+    }
+}
+
 type PendingExit = (
     ExitOutcome,
     Option<TaskId>,
@@ -5201,6 +5377,7 @@ struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
     pipes: &'a mut PipeTable,
     eventfds: &'a mut EventFdTable,
     timerfds: &'a mut TimerFdTable,
+    process_timers: &'a mut ProcessTimers,
     epolls: &'a mut EpollTable,
     sockets: Option<&'a mut SocketTable<BoxedSocketStack>>,
     net_poll_deadline_ns: &'a mut Option<u64>,
@@ -5353,46 +5530,81 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     }
 
     fn is_signal_deliverable(&self, tid: TaskId) -> bool {
-        is_signal_deliverable_for(self.procs, self.signals, tid)
+        has_signal_to_take(self.procs, self.signals, tid)
     }
 
     fn apply_signal_send_outcome(&mut self, outcome: SignalSendOutcome) {
-        // Job-control resumes (`SIGCONT`, or `SIGKILL` on a stopped group) must re-enqueue
-        // stopped tasks unconditionally, even when `SIGCONT` is blocked in `sigmask`, without
-        // injecting `-EINTR` or disturbing unrelated waiters.
-        for rtid in outcome.resumed_tids {
-            if let Some(rec) = self.procs.process_mut(rtid) {
-                if rec.task.state == TaskState::Blocked {
-                    rec.task.state = TaskState::Runnable;
-                }
+        wake_signaled_tasks(
+            self.procs,
+            self.signals,
+            self.futexes,
+            self.sched,
+            self.pending_syscall,
+            outcome,
+        );
+    }
+
+    fn sync_extra_timer_deadline(&mut self) {
+        self.sched.set_extra_timer_deadline(next_timer_deadline(
+            *self.net_poll_deadline_ns,
+            self.timerfds,
+            self.process_timers,
+        ));
+    }
+
+    /// Reads `N` bytes of user memory.
+    fn read_user<F: VerifiedFrame, const N: usize>(
+        &mut self,
+        frame: &mut F,
+        as_id: AddrSpaceId,
+        asid: u16,
+        va: u64,
+    ) -> Result<[u8; N], Errno> {
+        let mut raw = [0u8; N];
+        self.ensure_readable(frame, as_id, asid, va, N)?;
+        copy_from_user_chunked(frame, asid, va, &mut raw, |_, _| Ok(()))?;
+        Ok(raw)
+    }
+
+    /// Writes `raw` to user memory.
+    fn write_user<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        as_id: AddrSpaceId,
+        asid: u16,
+        va: u64,
+        raw: &[u8],
+    ) -> Result<(), Errno> {
+        self.ensure_writable(frame, as_id, asid, va, raw.len())?;
+        copy_to_user_chunked(frame, asid, va, raw, |_, _| Ok(()))?;
+        Ok(())
+    }
+
+    /// Waits until a signal ends the program or has a handler, as `pause` does. `mask` replaces
+    /// the signal mask until then, as in `rt_sigsuspend`.
+    fn wait_for_signal(
+        &mut self,
+        task: &mut Task,
+        mask: Option<SigSet>,
+    ) -> Result<SyscallOutcome, Errno> {
+        let tid = task.tid;
+        let saved_sigmask = match mask {
+            Some(mask) => {
+                let old = self.procs.sigmask(tid)?;
+                self.procs.set_sigmask(tid, mask.with_blockable().bits())?;
+                Some(old)
             }
-            if let Some(st) = self.sched.task_mut(rtid) {
-                if st.state == TaskState::Blocked {
-                    st.state = TaskState::Runnable;
-                }
-            }
-            let _ = self.sched.enqueue(rtid);
+            None => None,
+        };
+        discard_ignored_signals(self.procs, self.signals, tid);
+        // A signal that is already pending ends the wait like one that comes later.
+        if !self.is_signal_deliverable(tid) {
+            self.sched.block_task(tid)?;
+            task.state = TaskState::Blocked;
         }
-        for wtid in outcome.wake_tids {
-            wake_task_for_deliverable_signal(
-                self.procs,
-                self.signals,
-                self.futexes,
-                self.sched,
-                self.pending_syscall,
-                wtid,
-            );
-        }
-        for (parent_tgid, _sig) in outcome.parent_notifications {
-            wake_task_for_deliverable_signal(
-                self.procs,
-                self.signals,
-                self.futexes,
-                self.sched,
-                self.pending_syscall,
-                parent_tgid,
-            );
-        }
+        self.pending_syscall
+            .insert(tid, PendingSyscall::SigSuspend { saved_sigmask });
+        Ok(SyscallOutcome::Yield(0))
     }
 
     /// Reads and validates a user `struct iovec[iovcnt]` array.
@@ -5623,13 +5835,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             }
             OfdKind::TimerFd(_) => {
                 let _ = self.timerfds.close_fd(fds, fd)?;
-                let dl = match (*self.net_poll_deadline_ns, self.timerfds.next_deadline_ns()) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
-                self.sched.set_extra_timer_deadline(dl);
+                self.sync_extra_timer_deadline();
             }
             OfdKind::Epoll(_) => {
                 let mut src = CombinedEpollSource {
@@ -5983,14 +6189,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             )?
                         };
                         let _ = self.epolls.flush_wakeups(self.sched);
-                        let dl =
-                            match (*self.net_poll_deadline_ns, self.timerfds.next_deadline_ns()) {
-                                (Some(a), Some(b)) => Some(a.min(b)),
-                                (Some(a), None) => Some(a),
-                                (None, Some(b)) => Some(b),
-                                (None, None) => None,
-                            };
-                        self.sched.set_extra_timer_deadline(dl);
+                        self.sync_extra_timer_deadline();
                         match res.0 {
                             IoResult::Completed(got) => {
                                 copy_to_user_chunked(frame, asid, buf_va, &kbuf[..got], |_, _| {
@@ -8042,10 +8241,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     self.ensure_writable(frame, as_id, asid, old_va, ITIMERSPEC_SIZE)?;
                 }
                 let now_ns = frame.monotonic_ns();
-                let rt_ns = clock_gettime(frame, CLOCK_REALTIME)?
-                    .to_ns_u128()
-                    .unwrap_or(now_ns as u128);
-                let wall_offset_ns = (rt_ns as i128 - now_ns as i128) as i64;
+                let wall_offset_ns = wall_clock_offset_ns(frame, now_ns)?;
                 let (old_spec, _) = {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                     self.timerfds.timerfd_settime_with_hook(
@@ -8060,13 +8256,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     )?
                 };
                 let _ = self.epolls.flush_wakeups(self.sched);
-                let dl = match (*self.net_poll_deadline_ns, self.timerfds.next_deadline_ns()) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
-                self.sched.set_extra_timer_deadline(dl);
+                self.sync_extra_timer_deadline();
                 if old_va != 0 {
                     copy_to_user_chunked(frame, asid, old_va, &old_spec.to_le_bytes(), |_, _| {
                         Ok(())
@@ -9226,6 +9416,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     self.release_ofd(closed_ofd);
                 }
                 self.signals.reset_on_exec(sighand_id);
+                self.process_timers.delete_on_exec(task.tgid);
+                discard_timer_signals(self.procs, self.signals, task.tgid, None);
                 if let Some(tg) = self.procs.thread_group_mut(task.tgid) {
                     tg.has_execed = true;
                 }
@@ -9432,6 +9624,88 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 )?;
                 Ok(SyscallOutcome::Return(ret))
             }
+            SYS_RT_SIGPENDING => {
+                let len = usize::try_from(args.args[1]).map_err(|_| Errno::EINVAL)?;
+                if len > SIGSET_SIZE {
+                    return Err(Errno::EINVAL);
+                }
+                let blocked = SigSet::from_raw(self.procs.sigmask(tid)?);
+                let pending = self.signals.pending_mask(tid, task.tgid);
+                let raw = pending.intersection(blocked).to_le_bytes();
+                self.write_user(frame, as_id, asid, args.args[0], &raw[..len])?;
+                Ok(SyscallOutcome::Return(0))
+            }
+            SYS_PAUSE => self.wait_for_signal(task, None),
+            SYS_RT_SIGSUSPEND => {
+                if args.args[1] != SIGSET_SIZE as u64 {
+                    return Err(Errno::EINVAL);
+                }
+                let mask = self.read_user(frame, as_id, asid, args.args[0])?;
+                self.wait_for_signal(task, Some(SigSet::from_le_bytes(mask)))
+            }
+            SYS_RT_SIGTIMEDWAIT => {
+                let [set_va, info_va, timeout_va, set_len, ..] = args.args;
+                if set_len != SIGSET_SIZE as u64 {
+                    return Err(Errno::EINVAL);
+                }
+                let set = SigSet::from_le_bytes(self.read_user(frame, as_id, asid, set_va)?);
+                let set = set.with_blockable();
+                let timeout = if timeout_va == 0 {
+                    None
+                } else {
+                    let raw = self.read_user(frame, as_id, asid, timeout_va)?;
+                    let timeout = TimeSpec::from_le_bytes(raw);
+                    timeout.validate()?;
+                    Some(timeout)
+                };
+                if let Some(taken) = take_waited_signal(self.procs, self.signals, tid, set) {
+                    write_siginfo(
+                        frame,
+                        self.procs,
+                        self.frame_alloc,
+                        self.file_cache,
+                        self.fs,
+                        as_id,
+                        asid,
+                        info_va,
+                        taken.info,
+                    )?;
+                    return Ok(SyscallOutcome::Return(u64::from(taken.sig)));
+                }
+                if timeout.is_some_and(TimeSpec::is_zero) {
+                    return Err(Errno::EAGAIN);
+                }
+                discard_ignored_signals(self.procs, self.signals, tid);
+                if self.is_signal_deliverable(tid) {
+                    return Err(Errno::EINTR);
+                }
+                let deadline_ns = match timeout {
+                    Some(timeout) => {
+                        let (slept, _) =
+                            self.sched
+                                .sleep_timeout(frame, tid, timeout, Errno::EAGAIN)?;
+                        let SleepOutcome::Sleeping { deadline_ns } = slept else {
+                            return Err(Errno::EAGAIN);
+                        };
+                        Some(deadline_ns)
+                    }
+                    None => {
+                        self.sched.block_task(tid)?;
+                        None
+                    }
+                };
+                self.signals.set_waited(tid, set);
+                self.pending_syscall.insert(
+                    tid,
+                    PendingSyscall::SigTimedWait {
+                        set,
+                        info_va,
+                        deadline_ns,
+                    },
+                );
+                task.state = TaskState::Blocked;
+                Ok(SyscallOutcome::Yield(0))
+            }
             SYS_RT_SIGRETURN => {
                 let group_tgid = task.tgid;
                 let ctid_keys = snapshot_clear_child_tid_keys(self.procs, tid, true);
@@ -9514,6 +9788,104 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             }
 
             // --- Timers / Clocks ---
+            SYS_ALARM => {
+                let timeout = ITimerSpec {
+                    it_interval: TimeSpec::ZERO,
+                    it_value: TimeSpec::new(i64::from(args.args[0] as u32), 0),
+                };
+                let now_ns = frame.monotonic_ns();
+                let old = self.process_timers.set_real(task.tgid, timeout, now_ns)?;
+                self.sync_extra_timer_deadline();
+                Ok(SyscallOutcome::Return(alarm_seconds(old.it_value)))
+            }
+            SYS_GETITIMER => {
+                if args.args[0] as i32 != ITIMER_REAL {
+                    return Err(Errno::EINVAL);
+                }
+                let left = self.process_timers.real(task.tgid, frame.monotonic_ns());
+                let raw = itimerval_to_le_bytes(left);
+                self.write_user(frame, as_id, asid, args.args[1], &raw)?;
+                Ok(SyscallOutcome::Return(0))
+            }
+            SYS_SETITIMER => {
+                let [which, new_va, old_va, ..] = args.args;
+                // Linux disarms the timer if there is no new value.
+                let new = if new_va == 0 {
+                    ITimerSpec::ZERO
+                } else {
+                    let raw: [u8; ITIMERVAL_SIZE] = self.read_user(frame, as_id, asid, new_va)?;
+                    itimerval_from_le_bytes(&raw)?
+                };
+                if which as i32 != ITIMER_REAL {
+                    return Err(Errno::EINVAL);
+                }
+                let now_ns = frame.monotonic_ns();
+                let old = self.process_timers.set_real(task.tgid, new, now_ns)?;
+                self.sync_extra_timer_deadline();
+                if old_va != 0 {
+                    let raw = itimerval_to_le_bytes(old);
+                    self.write_user(frame, as_id, asid, old_va, &raw)?;
+                }
+                Ok(SyscallOutcome::Return(0))
+            }
+            SYS_TIMER_CREATE => {
+                let [clock_id, event_va, id_va, ..] = args.args;
+                let event = if event_va == 0 {
+                    TimerEvent::default_for(task.tgid)
+                } else {
+                    let raw: [u8; SIGEVENT_SIZE] = self.read_user(frame, as_id, asid, event_va)?;
+                    TimerEvent::from_le_bytes(&raw, self.procs, task.tgid)?
+                };
+                let id = self
+                    .process_timers
+                    .create(task.tgid, clock_id as i32, event)?;
+                let written = self.write_user(frame, as_id, asid, id_va, &id.to_le_bytes());
+                if written.is_err() {
+                    self.process_timers.delete(task.tgid, id)?;
+                }
+                written.map(|()| SyscallOutcome::Return(0))
+            }
+            SYS_TIMER_SETTIME => {
+                let [id, flags, new_va, old_va, ..] = args.args;
+                if new_va == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let raw: [u8; ITIMERSPEC_SIZE] = self.read_user(frame, as_id, asid, new_va)?;
+                let now_ns = frame.monotonic_ns();
+                let old = self.process_timers.settime(
+                    task.tgid,
+                    id as i32,
+                    flags as u32,
+                    ITimerSpec::from_le_bytes(&raw),
+                    now_ns,
+                    wall_clock_offset_ns(frame, now_ns)?,
+                )?;
+                discard_timer_signals(self.procs, self.signals, task.tgid, Some(id as i32));
+                self.sync_extra_timer_deadline();
+                if old_va != 0 {
+                    self.write_user(frame, as_id, asid, old_va, &old.to_le_bytes())?;
+                }
+                Ok(SyscallOutcome::Return(0))
+            }
+            SYS_TIMER_GETTIME => {
+                let now_ns = frame.monotonic_ns();
+                let id = args.args[0] as i32;
+                let left = self.process_timers.gettime(task.tgid, id, now_ns)?;
+                self.write_user(frame, as_id, asid, args.args[1], &left.to_le_bytes())?;
+                Ok(SyscallOutcome::Return(0))
+            }
+            SYS_TIMER_GETOVERRUN => {
+                let id = args.args[0] as i32;
+                let count = self.process_timers.overrun(task.tgid, id, self.signals)?;
+                Ok(SyscallOutcome::Return(count as u64))
+            }
+            SYS_TIMER_DELETE => {
+                let id = args.args[0] as i32;
+                self.process_timers.delete(task.tgid, id)?;
+                discard_timer_signals(self.procs, self.signals, task.tgid, Some(id));
+                self.sync_extra_timer_deadline();
+                Ok(SyscallOutcome::Return(0))
+            }
             SYS_CLOCK_GETTIME => {
                 let ts = clock_gettime(frame, args.args[0] as i32)?;
                 self.ensure_writable(frame, as_id, asid, args.args[1], 16)?;
@@ -11215,6 +11587,8 @@ mod tests {
         halt_count: usize,
         inject_ack_error: Option<(FrameError, bool)>,
         preempt_inject: Option<(Arc<std::sync::atomic::AtomicBool>, EventMask)>,
+        /// Set by user code that computes until the armed timer interrupts it.
+        computing: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl TestFrame {
@@ -11239,6 +11613,7 @@ mod tests {
                 halt_count: 0,
                 inject_ack_error: None,
                 preempt_inject: None,
+                computing: Arc::default(),
             }
         }
     }
@@ -11268,7 +11643,12 @@ mod tests {
         }
 
         fn take_pending_events(&mut self) -> EventMask {
+            let is_computing = self.computing.swap(false, Ordering::SeqCst);
+            if is_computing {
+                self.inner.halt_until_event();
+            }
             let mut events = self.inner.take_pending_events();
+            assert!(!is_computing || !events.is_empty(), "nothing interrupts it");
             if let Some((armed, mask)) = &self.preempt_inject {
                 if armed.swap(false, Ordering::SeqCst) {
                     events.insert(*mask);
@@ -19326,5 +19706,427 @@ mod tests {
         assert_eq!(child_handler_ran.load(Ordering::SeqCst), 1);
         assert_eq!(child_saw_eintr.load(Ordering::SeqCst), 1);
         assert_eq!(captured_wstatus, Some(42 << 8));
+    }
+
+    /// Start of the writable data segment of the program that [`run_script`] runs.
+    const SCRIPT_DATA_VA: u64 = 0x40_2000;
+    /// Address of its signal handler, which returns at once.
+    const SCRIPT_HANDLER_VA: u64 = 0x40_5000;
+
+    /// Builds a `struct sigaction` for the handler at [`SCRIPT_HANDLER_VA`].
+    fn script_sigaction() -> [u8; 32] {
+        let mut raw = [0u8; 32];
+        raw[..8].copy_from_slice(&SCRIPT_HANDLER_VA.to_le_bytes());
+        raw[8..16].copy_from_slice(&crate::signals::SA_RESTORER.to_le_bytes());
+        raw[16..24].copy_from_slice(&0x40_6000u64.to_le_bytes());
+        raw
+    }
+
+    /// What [`run_script`] leaves.
+    struct ScriptEnd {
+        /// The data segment after the last call.
+        memory: Vec<u8>,
+        /// The signals that the handler got.
+        handled: Vec<u64>,
+        /// The time on the monotonic clock.
+        now_ns: u64,
+    }
+
+    impl ScriptEnd {
+        fn read(&self, va: u64, len: usize) -> &[u8] {
+            &self.memory[(va - SCRIPT_DATA_VA) as usize..][..len]
+        }
+    }
+
+    /// In place of the number of a call: compute until the handler got as many signals as the
+    /// first argument says.
+    const COMPUTE: u64 = u64::MAX;
+
+    /// Runs an init whose data segment starts with `data`. It makes `calls` one after the other,
+    /// each a number, its arguments and the result that it must have.
+    fn run_script(data: &[u8], calls: Vec<(u64, [u64; 4], Result<u64, Errno>)>) -> ScriptEnd {
+        let elf = make_static_elf64(&[0x90; 16], data, 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &elf)]);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let mut frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+        let handled = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handled_cb = Arc::clone(&handled);
+        let computing = Arc::clone(&frame.computing);
+        let mut step = 0usize;
+        frame
+            .user_space_mut()
+            .set_run_user_callback(Some(Box::new(move |_asid, regs| {
+                if regs.rip == SCRIPT_HANDLER_VA {
+                    handled_cb.lock().unwrap().push(regs.rdi);
+                    regs.rsp += 8;
+                    return syscall_exit(SYS_RT_SIGRETURN, 0, 0, 0, 0, 0, regs);
+                }
+                if let Some(&(nr, _, expected)) = step.checked_sub(1).and_then(|i| calls.get(i)) {
+                    let expected = expected.unwrap_or_else(Errno::to_linux_ret);
+                    assert_eq!(regs.rax, expected, "call {step}, number {nr}");
+                }
+                if let Some(&(COMPUTE, [signals, ..], result)) = calls.get(step) {
+                    if (handled_cb.lock().unwrap().len() as u64) < signals {
+                        computing.store(true, Ordering::SeqCst);
+                        return UserExitInfo {
+                            reason: UserExitReason::PendingEvent as u32,
+                            vector: 0,
+                            fault_addr: 0,
+                            error_code: 0,
+                        };
+                    }
+                    regs.rax = result.unwrap();
+                    step += 1;
+                }
+                let Some(&(nr, [a0, a1, a2, a3], _)) = calls.get(step) else {
+                    return syscall_exit(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, regs);
+                };
+                step += 1;
+                syscall_exit(nr, a0, a1, a2, a3, 0, regs)
+            })));
+        let mut kernel = AgentKernel::boot(
+            frame,
+            blk,
+            test_config(TEST_LOG_BLOCKS, false),
+            DeterministicEntropySource::from_u64(4),
+        )
+        .unwrap();
+        let mut memory = data.to_vec();
+        while kernel.init_exit_code().is_none() {
+            let space = kernel.frame().user_space();
+            let _ = space.copy_from_user(1, SCRIPT_DATA_VA, &mut memory);
+            kernel.max_steps = Some(1);
+            let _ = kernel.run();
+        }
+        assert_eq!(kernel.init_exit_code(), Some(0));
+        let handled = handled.lock().unwrap().clone();
+        ScriptEnd {
+            memory,
+            handled,
+            now_ns: kernel.frame().monotonic_ns(),
+        }
+    }
+
+    /// Puts `parts` one after the other, and returns the address of each in the data segment of
+    /// [`run_script`].
+    fn script_data<const N: usize>(parts: [&[u8]; N]) -> (Vec<u8>, [u64; N]) {
+        let mut data = Vec::new();
+        let vas = parts.map(|part| {
+            let va = SCRIPT_DATA_VA + data.len() as u64;
+            data.extend_from_slice(part);
+            va
+        });
+        (data, vas)
+    }
+
+    #[test]
+    fn alarm_and_setitimer_send_sigalrm() {
+        let period = ITimerSpec {
+            it_interval: TimeSpec::new(0, 7_000),
+            it_value: TimeSpec::new(0, 5_000),
+        };
+        let bad = ITimerSpec {
+            it_interval: TimeSpec::ZERO,
+            it_value: TimeSpec::new(0, 1_000_000),
+        };
+        let (data, [act, period, bad, old]) = script_data([
+            &script_sigaction(),
+            &period.to_le_bytes(),
+            &bad.to_le_bytes(),
+            &[0xAA; 96],
+        ]);
+        let end = run_script(
+            &data,
+            vec![
+                (SYS_RT_SIGACTION, [14, act, 0, 8], Ok(0)),
+                (SYS_ALARM, [10, 0, 0, 0], Ok(0)),
+                (SYS_ALARM, [0, 0, 0, 0], Ok(10)),
+                (SYS_SETITIMER, [0, period, old, 0], Ok(0)),
+                (SYS_PAUSE, [0; 4], Err(Errno::EINTR)),
+                (SYS_PAUSE, [0; 4], Err(Errno::EINTR)),
+                (SYS_GETITIMER, [0, old + 32, 0, 0], Ok(0)),
+                (SYS_SETITIMER, [0, 0, old + 64, 0], Ok(0)),
+                (SYS_ALARM, [0, 0, 0, 0], Ok(0)),
+                (SYS_SETITIMER, [0, bad, 0, 0], Err(Errno::EINVAL)),
+                (SYS_SETITIMER, [0, 8, 0, 0], Err(Errno::EFAULT)),
+                (SYS_SETITIMER, [1, period, 0, 0], Err(Errno::EINVAL)),
+                (SYS_GETITIMER, [2, old, 0, 0], Err(Errno::EINVAL)),
+                (SYS_GETITIMER, [0, 8, 0, 0], Err(Errno::EFAULT)),
+            ],
+        );
+        assert_eq!(end.handled, [14, 14]);
+        let raw = end.read(old, 96);
+        // The timer has fired for the second time just now, so all of the interval is left.
+        let mut left = [0u8; 32];
+        left[8..16].copy_from_slice(&7_000u64.to_le_bytes());
+        left[24..].copy_from_slice(&7_000u64.to_le_bytes());
+        assert_eq!(raw[..32], [0; 32]);
+        assert_eq!(raw[32..64], left);
+        assert_eq!(raw[64..], left);
+        // The two signals came after 5 ms and 7 ms.
+        assert_eq!(end.now_ns, 12_000_000);
+    }
+
+    #[test]
+    fn a_timer_interrupts_a_program_that_makes_no_system_calls() {
+        let period = ITimerSpec {
+            it_interval: TimeSpec::new(0, 30_000),
+            it_value: TimeSpec::new(0, 5_000),
+        };
+        let (data, [act, period]) = script_data([&script_sigaction(), &period.to_le_bytes()]);
+        let end = run_script(
+            &data,
+            vec![
+                (SYS_RT_SIGACTION, [14, act, 0, 8], Ok(0)),
+                (SYS_SETITIMER, [0, period, 0, 0], Ok(0)),
+                (COMPUTE, [3, 0, 0, 0], Ok(0)),
+            ],
+        );
+        assert_eq!(end.handled, [14; 3]);
+        let late_ns = end.now_ns - 65_000_000;
+        assert!(late_ns <= DEFAULT_QUANTUM_NS, "{late_ns} ns late");
+    }
+
+    #[test]
+    fn a_signal_that_does_nothing_leaves_rt_sigtimedwait_alone() {
+        let elf = make_static_elf64(&[0x90; 16], b"", 0);
+        let (disk, _layout) = build_root_snapfs_image(&[("/bin/init", &elf)]);
+        let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+        let frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+        let entropy = DeterministicEntropySource::from_u64(4);
+        let config = test_config(TEST_LOG_BLOCKS, false);
+        let mut kernel = AgentKernel::boot(frame, blk, config, entropy).unwrap();
+        let tid = init_pid();
+        let wait = || PendingSyscall::SigTimedWait {
+            set: SigSet::from_signal(10),
+            info_va: 0,
+            deadline_ns: None,
+        };
+        // `SIGCONT` has no handler. `SIGUSR2` would end the process.
+        for (sig, expected) in [(18, Ok(None)), (12, Err(Errno::EINTR)), (10, Ok(Some(10)))] {
+            let info = SigInfo::for_kernel(sig);
+            assert_eq!(kernel.signals.enqueue_group(tid, sig, info), Ok(true));
+            let act = crate::SigAction {
+                sa_handler: if sig == 12 { SCRIPT_HANDLER_VA } else { 0 },
+                ..crate::SigAction::DEFAULT
+            };
+            let sighand = kernel.procs.process(tid).unwrap().sighand;
+            kernel.signals.set_action(sighand, sig, act).unwrap();
+            let mut task = kernel.procs.task(tid).unwrap().clone();
+            assert_eq!(kernel.resume_pending_syscall(&mut task, wait()), expected);
+            let goes_on = expected == Ok(None);
+            assert_eq!(kernel.pending_syscall.remove(&tid).is_some(), goes_on);
+            assert_eq!(kernel.signals.waited(tid).is_empty(), !goes_on);
+        }
+    }
+
+    #[test]
+    fn posix_timers_queue_signals_with_their_value_and_overruns() {
+        let mut event = [0u8; SIGEVENT_SIZE];
+        event[..8].copy_from_slice(&0x1234_5678_9ABCu64.to_le_bytes());
+        event[8..12].copy_from_slice(&34i32.to_le_bytes());
+        let mut bad_event = event;
+        bad_event[12] = 9;
+        let every_ms = ITimerSpec {
+            it_interval: TimeSpec::from_ns(1_000_000),
+            it_value: TimeSpec::from_ns(1_000_000),
+        };
+        let set = SigSet::from_signal(34).union(SigSet::from_signal(14));
+        let (data, [event, bad_event, spec, set, nap, ids, info, left]) = script_data([
+            &event,
+            &bad_event,
+            &every_ms.to_le_bytes(),
+            &set.to_le_bytes(),
+            &TimeSpec::from_ns(3_500_000).to_le_bytes(),
+            &[0xAA; 8],
+            &[0; 256],
+            &[0; 64],
+        ]);
+        let end = run_script(
+            &data,
+            vec![
+                (SYS_RT_SIGPROCMASK, [0, set, 0, 8], Ok(0)),
+                (SYS_TIMER_CREATE, [1, event, ids, 0], Ok(0)),
+                (SYS_TIMER_CREATE, [0, 0, ids + 4, 0], Ok(0)),
+                (SYS_TIMER_CREATE, [1, bad_event, ids, 0], Err(Errno::EINVAL)),
+                (SYS_TIMER_CREATE, [2, event, ids, 0], Err(Errno::EOPNOTSUPP)),
+                (SYS_TIMER_CREATE, [77, event, ids, 0], Err(Errno::EINVAL)),
+                (SYS_TIMER_CREATE, [1, event, 8, 0], Err(Errno::EFAULT)),
+                (SYS_TIMER_SETTIME, [0, 0, spec, left], Ok(0)),
+                (SYS_TIMER_GETTIME, [0, left + 32, 0, 0], Ok(0)),
+                // It fires at 1, 2 and 3 ms, and one signal stands for all three.
+                (SYS_NANOSLEEP, [nap, 0, 0, 0], Ok(0)),
+                (SYS_RT_SIGTIMEDWAIT, [set, info, 0, 8], Ok(34)),
+                (SYS_TIMER_GETOVERRUN, [0, 0, 0, 0], Ok(2)),
+                // The next one, at 4 ms, ends a wait.
+                (SYS_RT_SIGTIMEDWAIT, [set, info + 128, 0, 8], Ok(34)),
+                (SYS_TIMER_GETOVERRUN, [0, 0, 0, 0], Ok(0)),
+                (SYS_TIMER_DELETE, [0, 0, 0, 0], Ok(0)),
+                (SYS_TIMER_DELETE, [0, 0, 0, 0], Err(Errno::EINVAL)),
+                (SYS_TIMER_GETTIME, [0, left, 0, 0], Err(Errno::EINVAL)),
+                (SYS_TIMER_SETTIME, [0, 0, spec, 0], Err(Errno::EINVAL)),
+                (SYS_TIMER_SETTIME, [1, 0, 0, 0], Err(Errno::EINVAL)),
+                (SYS_TIMER_GETOVERRUN, [5, 0, 0, 0], Err(Errno::EINVAL)),
+                (SYS_RT_SIGTIMEDWAIT, [set, 0, nap, 8], Err(Errno::EAGAIN)),
+            ],
+        );
+        assert!(end.handled.is_empty());
+        assert_eq!(end.now_ns, 7_500_000);
+        assert_eq!(end.read(ids, 8), [0, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(end.read(left, 32), [0; 32]);
+        assert_eq!(end.read(left + 32, 32), every_ms.to_le_bytes());
+        for (va, overrun) in [(info, 2), (info + 128, 0)] {
+            let raw: [u8; 128] = end.read(va, 128).try_into().unwrap();
+            let expected = SigInfo::for_timer(34, 0, overrun, 0x1234_5678_9ABC);
+            assert_eq!(raw, expected.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn timers_with_the_same_signal_each_send_it() {
+        let events = [7u64, 8].map(|value| {
+            let mut event = [0u8; SIGEVENT_SIZE];
+            event[..8].copy_from_slice(&value.to_le_bytes());
+            event[8..12].copy_from_slice(&10i32.to_le_bytes());
+            event
+        });
+        // The interval is more than a `u64` of nanoseconds.
+        let once = ITimerSpec {
+            it_interval: TimeSpec {
+                tv_sec: i64::MAX,
+                tv_nsec: 0,
+            },
+            it_value: TimeSpec::from_ns(1_000_000),
+        };
+        let set = SigSet::from_signal(10);
+        let (data, [event7, event8, once, never, set, nap, id, info, left]) = script_data([
+            &events[0],
+            &events[1],
+            &once.to_le_bytes(),
+            &[0; 32],
+            &set.to_le_bytes(),
+            &TimeSpec::from_ns(1_000_000).to_le_bytes(),
+            &[0xAA; 4],
+            &[0; 512],
+            &[0; 32],
+        ]);
+        let wait = |info| (SYS_RT_SIGTIMEDWAIT, [set, info, never, 8], Ok(10));
+        let none = (SYS_RT_SIGTIMEDWAIT, [set, 0, never, 8], Err(Errno::EAGAIN));
+        let end = run_script(
+            &data,
+            vec![
+                (SYS_RT_SIGPROCMASK, [0, set, 0, 8], Ok(0)),
+                (SYS_TIMER_CREATE, [1, event7, id, 0], Ok(0)),
+                (SYS_TIMER_CREATE, [1, event8, id, 0], Ok(0)),
+                (SYS_TIMER_SETTIME, [0, 0, once, 0], Ok(0)),
+                (SYS_TIMER_SETTIME, [1, 0, once, 0], Ok(0)),
+                (SYS_TIMER_GETTIME, [1, left, 0, 0], Ok(0)),
+                (SYS_NANOSLEEP, [nap, 0, 0, 0], Ok(0)),
+                wait(info),
+                wait(info + 128),
+                none,
+                // One comes after a signal of `kill`, but another `kill` adds nothing.
+                (SYS_TIMER_SETTIME, [0, 0, once, 0], Ok(0)),
+                (SYS_KILL, [1, 10, 0, 0], Ok(0)),
+                (SYS_NANOSLEEP, [nap, 0, 0, 0], Ok(0)),
+                (SYS_KILL, [1, 10, 0, 0], Ok(0)),
+                wait(info + 256),
+                wait(info + 384),
+                none,
+                // Setting or deleting a timer takes its signal back.
+                (SYS_TIMER_SETTIME, [0, 0, once, 0], Ok(0)),
+                (SYS_TIMER_SETTIME, [1, 0, once, 0], Ok(0)),
+                (SYS_NANOSLEEP, [nap, 0, 0, 0], Ok(0)),
+                (SYS_TIMER_SETTIME, [0, 0, never, 0], Ok(0)),
+                (SYS_TIMER_DELETE, [1, 0, 0, 0], Ok(0)),
+                none,
+            ],
+        );
+        assert!(end.handled.is_empty());
+        let spec: [u8; 32] = end.read(left, 32).try_into().unwrap();
+        let interval = ITimerSpec::from_le_bytes(&spec).it_interval;
+        assert_eq!(interval, TimeSpec::from_ns(i64::MAX as u64));
+        for (at, expected) in [
+            (info, SigInfo::for_timer(10, 0, 0, 7)),
+            (info + 128, SigInfo::for_timer(10, 1, 0, 8)),
+            (info + 256, SigInfo::for_kill(10, init_pid(), 0)),
+            (info + 384, SigInfo::for_timer(10, 0, 0, 7)),
+        ] {
+            assert_eq!(end.read(at, 128), expected.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn rt_sigsuspend_ends_only_for_a_signal_that_does_something() {
+        let blocked = SigSet::from_signal(14).union(SigSet::from_signal(17));
+        let (data, [act, blocked, empty, soon, out]) = script_data([
+            &script_sigaction(),
+            &blocked.to_le_bytes(),
+            &[0; 8],
+            &[[0; 24].as_slice(), &5_000u64.to_le_bytes()].concat(),
+            &[0xAA; 32],
+        ]);
+        let end = run_script(
+            &data,
+            vec![
+                (SYS_RT_SIGACTION, [14, act, 0, 8], Ok(0)),
+                (SYS_RT_SIGPROCMASK, [0, blocked, 0, 8], Ok(0)),
+                // SIGCHLD is ignored by default, but it stays pending while it is blocked.
+                (SYS_TKILL, [1, 17, 0, 0], Ok(0)),
+                (SYS_RT_SIGPENDING, [out, 8, 0, 0], Ok(0)),
+                (SYS_SETITIMER, [0, soon, 0, 0], Ok(0)),
+                (SYS_RT_SIGSUSPEND, [empty, 8, 0, 0], Err(Errno::EINTR)),
+                (SYS_RT_SIGPENDING, [out + 8, 8, 0, 0], Ok(0)),
+                (SYS_RT_SIGPROCMASK, [0, 0, out + 16, 8], Ok(0)),
+                // Now SIGALRM is pending before the wait starts.
+                (SYS_TKILL, [1, 14, 0, 0], Ok(0)),
+                (SYS_RT_SIGSUSPEND, [empty, 8, 0, 0], Err(Errno::EINTR)),
+                (SYS_RT_SIGPROCMASK, [0, 0, out + 24, 8], Ok(0)),
+                (SYS_RT_SIGSUSPEND, [empty, 4, 0, 0], Err(Errno::EINVAL)),
+                (SYS_RT_SIGSUSPEND, [8, 8, 0, 0], Err(Errno::EFAULT)),
+                (SYS_RT_SIGPENDING, [out, 9, 0, 0], Err(Errno::EINVAL)),
+                (SYS_RT_SIGTIMEDWAIT, [empty, 0, 0, 4], Err(Errno::EINVAL)),
+            ],
+        );
+        assert_eq!(end.handled, [14, 14]);
+        assert_eq!(end.now_ns, 5_000_000);
+        let masks = end.read(out, 32).as_chunks::<8>().0;
+        let expected = [
+            SigSet::from_signal(17),
+            SigSet::EMPTY,
+            SigSet::from_raw((1 << 13) | (1 << 16)),
+            SigSet::from_raw((1 << 13) | (1 << 16)),
+        ];
+        for (mask, expected) in masks.iter().zip(expected) {
+            assert_eq!(SigSet::from_le_bytes(*mask), expected);
+        }
+    }
+
+    #[test]
+    fn a_handled_signal_interrupts_rt_sigtimedwait() {
+        let soon = [[0; 24].as_slice(), &5_000u64.to_le_bytes()].concat();
+        let (data, [act, set, soon, long]) = script_data([
+            &script_sigaction(),
+            &SigSet::from_signal(10).to_le_bytes(),
+            &soon,
+            &TimeSpec::new(60, 0).to_le_bytes(),
+        ]);
+        let end = run_script(
+            &data,
+            vec![
+                (SYS_RT_SIGACTION, [14, act, 0, 8], Ok(0)),
+                (SYS_SETITIMER, [0, soon, 0, 0], Ok(0)),
+                (SYS_RT_SIGTIMEDWAIT, [set, 0, long, 8], Err(Errno::EINTR)),
+                // One that comes while waiting for it does not go to the handler.
+                (SYS_RT_SIGACTION, [10, act, 0, 8], Ok(0)),
+                (SYS_SETITIMER, [0, soon, 0, 0], Ok(0)),
+                (SYS_RT_SIGPROCMASK, [0, set, 0, 8], Ok(0)),
+                (SYS_TKILL, [1, 10, 0, 0], Ok(0)),
+                (SYS_RT_SIGTIMEDWAIT, [set, 0, long, 8], Ok(10)),
+                (SYS_ALARM, [0, 0, 0, 0], Ok(1)),
+            ],
+        );
+        assert_eq!(end.handled, [14]);
+        assert_eq!(end.now_ns, 5_000_000);
     }
 }

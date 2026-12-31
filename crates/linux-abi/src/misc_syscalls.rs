@@ -997,7 +997,14 @@ pub fn sys_setpgid(
         Err(_) => return Err(Errno::ESRCH),
     };
     let sid = procs.sid(caller).ok_or(Errno::ESRCH)?;
-    let tg = procs.thread_group(target).ok_or(Errno::ESRCH)?;
+    // Only the first thread of a process stands for it.
+    let is_thread = procs.process(target).is_some();
+    let missing = if is_thread {
+        Errno::EINVAL
+    } else {
+        Errno::ESRCH
+    };
+    let tg = procs.thread_group(target).ok_or(missing)?;
     if target != caller {
         if tg.ppid != caller {
             return Err(Errno::ESRCH);
@@ -2811,7 +2818,7 @@ mod tests {
     use super::*;
     use crate::file_syscalls::{STATX_SIZE_BYTES, STAT_SIZE_BYTES, S_IFMT};
     use crate::frame_alloc::FrameAllocator;
-    use crate::process::init_pid;
+    use crate::process::{init_pid, CloneArgs};
 
     fn map_rw(frame: &mut MockFrame, asid: u16, va: u64, gpa: u64) {
         let prot = ProtFlags::READ.union(ProtFlags::WRITE);
@@ -3277,6 +3284,14 @@ mod tests {
         procs.thread_group_mut(c).unwrap().has_execed = true;
         assert_eq!(sys_setpgid(&mut procs, shell, id(c), 0), Err(Errno::EACCES));
         assert_eq!(sys_setpgid(&mut procs, c, 0, 0), Ok(0));
+
+        // Only processes are in a group, not their other threads.
+        let args = CloneArgs::thread(0x5000_0000, 0x4000, 0);
+        let thread = procs
+            .clone3(frame.user_space_mut(), &mut alloc, c, &args)
+            .unwrap();
+        let einval = Err(Errno::EINVAL);
+        assert_eq!(sys_setpgid(&mut procs, c, id(thread), 0), einval);
     }
 
     #[test]

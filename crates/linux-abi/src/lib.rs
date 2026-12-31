@@ -22,6 +22,7 @@ pub mod misc_syscalls;
 pub mod page_fault;
 pub mod pipe;
 pub mod process;
+pub mod process_timers;
 pub mod run_loop;
 pub mod runtime_syscalls;
 pub mod scheduler;

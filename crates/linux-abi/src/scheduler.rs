@@ -845,7 +845,10 @@ impl Scheduler {
             self.current_deadline_ns = None;
             None
         };
-        let extra_dl = self.extra_timer_deadline_ns.filter(|&e| e > now_ns);
+        // One that has just passed still needs a timer event.
+        let extra_dl = self
+            .extra_timer_deadline_ns
+            .map(|e| e.max(now_ns.saturating_add(1)));
         let mut next = match (quantum_dl, sleep_dl) {
             (Some(q), Some(s)) => Some(q.min(s)),
             (Some(q), None) => Some(q),
