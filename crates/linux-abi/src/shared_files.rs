@@ -11,16 +11,17 @@
 //!
 //! A page is mapped without write access until a process writes to it. The fault marks the page as
 //! changed, and saving it takes the write access away again. Pages stay in memory while they are
-//! mapped. Those that no process maps any more are saved and freed after the call that unmapped
-//! them ([`SharedFilePages::release_unmapped`]).
+//! mapped, unless there are too many ([`SharedFilePages::unload`]). Those that no process maps any
+//! more are saved and freed after the call that unmapped them
+//! ([`SharedFilePages::release_unmapped`]).
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
-use core::ops::RangeInclusive;
+use core::ops::{Bound, RangeInclusive};
 
 use frame_api::VmSpaceOps;
 use hv_abi::{MmuOp, ProtFlags, PAGE_SIZE};
-use snapfs_core::{FsOps, ObjHandle, ObjectType};
+use snapfs_core::{FsError, FsOps, ObjHandle, ObjectType, MAX_NLEVELS};
 
 use crate::errno::Errno;
 use crate::file_mmap::{
@@ -35,28 +36,61 @@ use crate::vm_mappings::{effective_pte_prot, run_map_batch_resumable, PageSlot, 
 /// Most pages that one write to SnapFS saves.
 const SAVE_RUN_PAGES: usize = 16;
 
-/// Pages of a file whose block pointers are in one indirect block.
-const PAGES_PER_INDIRECT: u64 = 64;
+/// Levels of indirect blocks above the pages of the largest files.
+const INDIRECT_LEVELS: u32 = MAX_NLEVELS as u32 - 1;
+
+/// Blocks to hold for more than the pages and their indirect blocks. A save writes new copies of
+/// indirect blocks and inodes that an earlier one wrote, and the old ones are free only after a
+/// commit.
+const SAVE_SLACK_BLOCKS: u64 = 32;
 
 /// Most files for which a failed save is remembered.
 const MAX_SAVE_ERRORS: usize = 64;
+
+/// How many pages may be in memory.
+#[derive(Debug)]
+pub(crate) struct Limits {
+    /// With more, [`SharedFilePages::unload`] unmaps all of them. The kernel's heap has up to 200
+    /// bytes for each.
+    pub(crate) loaded: usize,
+    /// Those that no process maps, but for which the disk has no space. More are lost.
+    pub(crate) unsaved: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            loaded: 8192,
+            unsaved: 256,
+        }
+    }
+}
 
 /// The frames of all files with `MAP_SHARED` mappings. It owns one reference to each.
 #[derive(Debug, Default)]
 pub struct SharedFilePages {
     frames: BTreeMap<FileCacheKey, PageFrame>,
-    /// Pages that may differ from what SnapFS has.
+    /// Pages that may differ from what SnapFS has, and for which it keeps
+    /// [`Self::blocks_to_save`] blocks free.
     changed: BTreeSet<FileCacheKey>,
-    /// Indirect blocks that saving `changed` rewrites, not counting the levels above.
+    /// Indirect blocks above `changed`, at all levels.
     changed_indirect: u64,
-    /// Blocks that SnapFS keeps free for `changed`. They are too few if the kernel wrote to a page
-    /// while the disk was full.
-    held_blocks: u64,
+    /// Other pages that may differ. The kernel wrote to them while the disk was full, so there may
+    /// be no space to save them.
+    without_space: BTreeSet<FileCacheKey>,
     /// Files that lost changes because saving them failed, until a process asks.
     errors: BTreeMap<ObjHandle, Errno>,
+    pub(crate) limits: Limits,
     /// Page index at which the next [`Self::reload`] that gets there fails.
     #[cfg(test)]
     pub(crate) fail_reload_at: Option<u64>,
+}
+
+impl FileCacheKey {
+    /// Returns `true` if `next` is the page behind this one in the same file.
+    fn is_before(&self, next: Self) -> bool {
+        self.handle == next.handle && self.page_index + 1 == next.page_index
+    }
 }
 
 fn pages_of(file: ObjHandle, first: u64) -> RangeInclusive<FileCacheKey> {
@@ -69,6 +103,7 @@ fn pages_of(file: ObjHandle, first: u64) -> RangeInclusive<FileCacheKey> {
 
 impl SharedFilePages {
     /// Returns `true` if a process has mapped a page of `file` and it is still in memory.
+    #[cfg(test)]
     pub(crate) fn has_pages_of(&self, file: ObjHandle) -> bool {
         self.frames.range(pages_of(file, 0)).next().is_some()
     }
@@ -83,55 +118,67 @@ impl SharedFilePages {
         self.errors.remove(&file).map_or(Ok(()), Err)
     }
 
-    fn indirect_has_changes(&self, key: FileCacheKey) -> bool {
-        let first = key.page_index / PAGES_PER_INDIRECT * PAGES_PER_INDIRECT;
-        let page = |page_index| FileCacheKey { page_index, ..key };
-        let range = page(first)..=page(first + (PAGES_PER_INDIRECT - 1));
-        self.changed.range(range).next().is_some()
+    /// Returns how many indirect blocks above page `key` are above no page in `changed`.
+    fn indirect_without_changes(&self, key: FileCacheKey) -> u64 {
+        let has_changes = |level: &u32| {
+            let last = (1 << (6 * level)) - 1;
+            let page = |page_index| FileCacheKey { page_index, ..key };
+            let pages = page(key.page_index & !last)..=page(key.page_index | last);
+            self.changed.range(pages).next().is_some()
+        };
+        let level = (1..=INDIRECT_LEVELS).find(has_changes);
+        u64::from(level.unwrap_or(INDIRECT_LEVELS + 1) - 1)
     }
 
-    /// Returns how many blocks saving all changed pages and `more` takes.
-    fn blocks_to_save(&self, more: u64) -> u64 {
-        // Two levels of indirect blocks. Those above that are few.
-        let indirect = 2 * (self.changed_indirect + more);
-        self.changed.len() as u64 + more + indirect
+    /// Returns how many blocks saving all of `changed` can take, in any order and with a commit
+    /// whenever there is too little space.
+    fn blocks_to_save(&self) -> u64 {
+        if self.changed.is_empty() {
+            return 0;
+        }
+        let pages = self.changed.len() as u64;
+        // The blocks that a save frees also make the list of free extents longer.
+        pages + self.changed_indirect + pages / 64 + SAVE_SLACK_BLOCKS
     }
 
-    /// Has SnapFS keep enough free blocks for all changed pages and `more`.
-    fn hold_space<F: FsOps>(&mut self, fs: &mut F, more: u64) -> Result<(), Errno> {
-        self.hold_blocks(fs, self.blocks_to_save(more))
-    }
-
-    fn hold_blocks<F: FsOps>(&mut self, fs: &mut F, blocks: u64) -> Result<(), Errno> {
-        fs.hold_space(blocks).map_err(Errno::from)?;
-        self.held_blocks = blocks;
+    /// Adds a page to `changed`, or fails if SnapFS has no space for it.
+    fn set_changed<F: FsOps>(&mut self, fs: &mut F, key: FileCacheKey) -> Result<(), Errno> {
+        if self.changed.contains(&key) {
+            return Ok(());
+        }
+        self.insert_changed(key);
+        if let Err(err) = fs.hold_space(self.blocks_to_save()) {
+            self.remove_changed(key);
+            return Err(Errno::from(err));
+        }
+        self.without_space.remove(&key);
         Ok(())
     }
 
-    fn set_changed(&mut self, key: FileCacheKey) {
-        if !self.indirect_has_changes(key) {
-            self.changed_indirect += 1;
-        }
+    fn insert_changed(&mut self, key: FileCacheKey) {
+        self.changed_indirect += self.indirect_without_changes(key);
         self.changed.insert(key);
     }
 
-    fn set_saved(&mut self, key: FileCacheKey) {
-        if self.changed.remove(&key) && !self.indirect_has_changes(key) {
-            self.changed_indirect -= 1;
+    fn remove_changed(&mut self, key: FileCacheKey) {
+        if self.changed.remove(&key) {
+            self.changed_indirect -= self.indirect_without_changes(key);
         }
     }
 
-    /// Marks pages that the kernel has written to without access to SnapFS, and holds space for
-    /// them if there is any.
+    fn is_changed(&self, key: &FileCacheKey) -> bool {
+        self.changed.contains(key) || self.without_space.contains(key)
+    }
+
+    /// Marks pages that the kernel has written to without access to SnapFS. Those that found no
+    /// space before get another chance.
     fn collect_changed<F: FsOps>(&mut self, procs: &mut ProcessTable, fs: &mut F) {
-        let before = self.changed.len();
-        for key in procs.take_changed_file_pages() {
-            if self.frames.contains_key(&key) {
-                self.set_changed(key);
+        let mut pages = core::mem::take(&mut self.without_space);
+        pages.extend(procs.take_changed_file_pages());
+        for key in pages {
+            if self.frames.contains_key(&key) && self.set_changed(fs, key).is_err() {
+                self.without_space.insert(key);
             }
-        }
-        if self.changed.len() > before {
-            let _ = self.hold_space(fs, 0);
         }
     }
 
@@ -148,36 +195,49 @@ impl SharedFilePages {
             return Ok(());
         }
         self.collect_changed(procs, fs);
-        let mut next = match file {
-            Some(file) => Some(file),
-            None => self.changed.first().map(|key| key.handle),
-        };
-        while let Some(handle) = next {
-            if self.changed.range(pages_of(handle, 0)).next().is_some() {
-                for (asid, vmas) in procs.addr_spaces_mut() {
-                    vmas.protect_shared_file(space, asid, handle)?;
+        // Those with space first, so that the others can't take it.
+        for has_space in [true, false] {
+            let mut from = None;
+            while let Some(run) = self.next_run(has_space, file, from) {
+                let Some(&FileCacheKey { handle, .. }) = run.last() else {
+                    break;
+                };
+                if from.is_none_or(|last: FileCacheKey| last.handle != handle) {
+                    for (asid, vmas) in procs.addr_spaces_mut() {
+                        vmas.protect_shared_file(space, asid, handle)?;
+                    }
                 }
-                let size = fs.getattr(handle).map_err(Errno::from)?.size;
-                let mut first = 0;
-                while let Some(run) = self.next_run(handle, first) {
-                    first = run.last().map_or(u64::MAX, |key| key.page_index + 1);
-                    self.save_run(space, fs, now_ns, size, &run)?;
-                }
+                self.save_run(space, fs, now_ns, &run)?;
+                from = run.last().copied();
             }
-            next = match file {
-                Some(_) => None,
-                None => self.changed.first().map(|key| key.handle),
-            };
         }
         Ok(())
     }
 
-    /// Returns the first changed pages of `file` from page `first` on that follow each other.
-    fn next_run(&self, file: ObjHandle, first: u64) -> Option<Vec<FileCacheKey>> {
+    /// Returns the first changed pages behind `after` that follow each other, of all files or only
+    /// of `file`. `has_space` tells which of the two sets they are in.
+    fn next_run(
+        &self,
+        has_space: bool,
+        file: Option<ObjHandle>,
+        after: Option<FileCacheKey>,
+    ) -> Option<Vec<FileCacheKey>> {
+        let set = if has_space {
+            &self.changed
+        } else {
+            &self.without_space
+        };
+        let after = match (after, file) {
+            (Some(key), _) => Bound::Excluded(key),
+            (None, Some(file)) => Bound::Included(*pages_of(file, 0).start()),
+            (None, None) => Bound::Unbounded,
+        };
         let mut run: Vec<FileCacheKey> = Vec::new();
-        for &key in self.changed.range(pages_of(file, first)) {
-            let follows = |last: &FileCacheKey| last.page_index + 1 == key.page_index;
-            if run.len() == SAVE_RUN_PAGES || !run.last().is_none_or(follows) {
+        for &key in set.range((after, Bound::Unbounded)) {
+            if file.is_some_and(|file| file != key.handle)
+                || run.len() == SAVE_RUN_PAGES
+                || !run.last().is_none_or(|last| last.is_before(key))
+            {
                 break;
             }
             run.push(key);
@@ -185,18 +245,18 @@ impl SharedFilePages {
         (!run.is_empty()).then_some(run)
     }
 
-    /// Writes a run of changed pages of a file of `size` bytes to SnapFS.
+    /// Writes a run of changed pages of a file to SnapFS. They are all in the same set.
     fn save_run<S: VmSpaceOps, F: FsOps>(
         &mut self,
         space: &S,
         fs: &mut F,
         now_ns: u64,
-        size: u64,
         run: &[FileCacheKey],
     ) -> Result<(), Errno> {
         let Some(&first) = run.first() else {
             return Ok(());
         };
+        let size = fs.getattr(first.handle).map_err(Errno::from)?.size;
         let start = first.page_index.saturating_mul(PAGE_SIZE);
         let mut buf = Vec::new();
         buf.try_reserve_exact(run.len() * PAGE_SIZE as usize)
@@ -212,31 +272,24 @@ impl SharedFilePages {
         // What a process writes behind the end of the file is not part of it.
         let len = size.saturating_sub(start).min(buf.len() as u64) as usize;
 
-        let before = self.blocks_to_save(0);
-        for &key in run {
-            self.set_saved(key);
-        }
-        // The space for this run is free to use now. If there is too little for all changed pages,
-        // the other ones lack it.
-        let rest = self.blocks_to_save(0);
-        let held = self.held_blocks.saturating_sub(before - rest).min(rest);
-        let res = self.hold_blocks(fs, held).and_then(|()| {
-            let mut done = 0;
-            while done < len {
-                match fs.write(first.handle, start + done as u64, &buf[done..len], now_ns) {
-                    Ok(0) => return Err(Errno::EIO),
-                    Ok(n) => done += n,
-                    Err(err) => return Err(Errno::from(err)),
-                }
-            }
-            Ok(())
-        });
-        if res.is_err() {
+        let has_space = self.changed.contains(&first);
+        if has_space {
             for &key in run {
-                self.set_changed(key);
+                self.remove_changed(key);
             }
-            let _ = self.hold_space(fs, 0);
+            // The space for this run is free to use now, and so is the slack until the next
+            // commit.
+            fs.set_held_space(self.changed.len() as u64);
         }
+        let res = write_all(fs, first.handle, start, &buf[..len], now_ns);
+        for &key in run {
+            if !has_space && res.is_ok() {
+                self.without_space.remove(&key);
+            } else if has_space && res.is_err() {
+                self.insert_changed(key);
+            }
+        }
+        fs.set_held_space(self.blocks_to_save());
         res
     }
 
@@ -270,12 +323,15 @@ impl SharedFilePages {
         start: u64,
         end: u64,
     ) -> Result<(), Errno> {
-        let mut scratch = alloc_page_scratch()?;
         let last = (end - 1) / PAGE_SIZE;
-        for (key, frame) in self.frames.range(pages_of(file, start / PAGE_SIZE)) {
-            if key.page_index > last {
-                break;
-            }
+        let is_old = |(key, _): &(&FileCacheKey, _)| key.page_index <= last;
+        let pages = self.frames.range(pages_of(file, start / PAGE_SIZE));
+        let mut pages = pages.take_while(is_old).peekable();
+        if pages.peek().is_none() {
+            return Ok(());
+        }
+        let mut scratch = alloc_page_scratch()?;
+        for (key, frame) in pages {
             #[cfg(test)]
             if self.fail_reload_at == Some(key.page_index) {
                 self.fail_reload_at = None;
@@ -288,6 +344,34 @@ impl SharedFilePages {
                 .map_err(Errno::from)?;
         }
         Ok(())
+    }
+
+    /// Returns `true` if so many pages are in memory that [`Self::unload`] should free them.
+    pub(crate) fn are_too_many(&self) -> bool {
+        self.frames.len() > self.limits.loaded
+    }
+
+    /// Saves all pages, unmaps and frees them. The next access to one of them loads it. Files with
+    /// changes that can't be saved keep their pages.
+    pub(crate) fn unload<S: VmSpaceOps, F: FsOps>(
+        &mut self,
+        procs: &mut ProcessTable,
+        space: &mut S,
+        alloc: &mut FrameAllocator,
+        fs: &mut F,
+        now_ns: u64,
+    ) -> Result<(), Errno> {
+        let saved = self.save(procs, space, fs, now_ns, None);
+        let mut next = self.frames.first_key_value().map(|(key, _)| key.handle);
+        while let Some(file) = next {
+            let has_changes = |set: &BTreeSet<_>| set.range(pages_of(file, 0)).next().is_some();
+            if !has_changes(&self.changed) && !has_changes(&self.without_space) {
+                self.unmap_from(procs, space, alloc, file, 0)?;
+            }
+            let behind = (Bound::Excluded(*pages_of(file, 0).end()), Bound::Unbounded);
+            next = self.frames.range(behind).next().map(|(key, _)| key.handle);
+        }
+        saved
     }
 
     /// Unmaps the pages of `file` from page `first` on, which are saved or not needed any more,
@@ -325,7 +409,7 @@ impl SharedFilePages {
         let first = size.div_ceil(PAGE_SIZE);
         if self.frames.range(pages_of(file, first)).next().is_some() {
             self.unmap_from(procs, space, alloc, file, first)?;
-            let _ = self.hold_space(fs, 0);
+            fs.set_held_space(self.blocks_to_save());
         }
         // Behind the old or the new end, the last page can have bytes that are not in the file.
         let end = size.min(old_size);
@@ -339,7 +423,8 @@ impl SharedFilePages {
         alloc: &mut FrameAllocator,
         key: FileCacheKey,
     ) -> Result<(), Errno> {
-        self.set_saved(key);
+        self.remove_changed(key);
+        self.without_space.remove(&key);
         if let Some(frame) = self.frames.remove(&key) {
             alloc
                 .dec_ref_and_scrub(frame.gpa(), space)
@@ -350,7 +435,8 @@ impl SharedFilePages {
 
     /// Saves and frees the pages that no process maps any more.
     ///
-    /// The program that changed them may be gone, so a failure is kept for the next
+    /// Pages for which there is no space stay until there is some, up to [`Limits::unsaved`]. The
+    /// program that changed them may be gone, so another failure is kept for the next
     /// [`Self::take_error`] of the file.
     pub(crate) fn release_unmapped<S: VmSpaceOps, F: FsOps>(
         &mut self,
@@ -369,10 +455,8 @@ impl SharedFilePages {
             let mut run: Vec<FileCacheKey> = Vec::new();
             next = None;
             for (&key, frame) in self.frames.range(from..) {
-                let follows = |last: &FileCacheKey| {
-                    last.handle == key.handle && last.page_index + 1 == key.page_index
-                };
-                if run.len() == SAVE_RUN_PAGES || !run.last().is_none_or(follows) {
+                if run.len() == SAVE_RUN_PAGES || !run.last().is_none_or(|last| last.is_before(key))
+                {
                     next = Some(key);
                     break;
                 }
@@ -382,7 +466,7 @@ impl SharedFilePages {
             }
             self.save_and_free(space, alloc, fs, now_ns, &run);
         }
-        let _ = self.hold_space(fs, 0);
+        fs.set_held_space(self.blocks_to_save());
     }
 
     fn save_and_free<S: VmSpaceOps, F: FsOps>(
@@ -396,23 +480,21 @@ impl SharedFilePages {
         let Some(file) = run.first().map(|key| key.handle) else {
             return;
         };
-        let changed = |pages: &Self, key: &FileCacheKey| pages.changed.contains(key);
+        let state = |pages: &Self, key: &_| (pages.changed.contains(key), pages.is_changed(key));
+        let parts = run.chunk_by(|a, b| state(self, a) == state(self, b));
+        let parts: Vec<&[FileCacheKey]> = parts.collect();
         let mut res = Ok(());
-        if run.iter().any(|key| changed(self, key)) {
-            let size = fs.getattr(file).map(|attr| attr.size);
-            let same = |a: &_, b: &_| changed(self, a) == changed(self, b);
-            let parts: Vec<&[FileCacheKey]> = run.chunk_by(same).collect();
-            for part in parts {
-                if part.first().is_some_and(|key| changed(self, key)) {
-                    let saved = size
-                        .map_err(Errno::from)
-                        .and_then(|size| self.save_run(space, fs, now_ns, size, part));
-                    res = res.and(saved);
+        for part in parts {
+            if part.first().is_some_and(|key| self.is_changed(key)) {
+                let saved = self.save_run(space, fs, now_ns, part);
+                if saved == Err(Errno::ENOSPC) && self.without_space.len() <= self.limits.unsaved {
+                    continue;
                 }
+                res = res.and(saved);
             }
-        }
-        for &key in run {
-            res = res.and(self.remove(space, alloc, key));
+            for &key in part {
+                res = res.and(self.remove(space, alloc, key));
+            }
         }
         if let Err(err) = res {
             if self.errors.len() >= MAX_SAVE_ERRORS {
@@ -421,6 +503,34 @@ impl SharedFilePages {
             self.errors.insert(file, err);
         }
     }
+}
+
+/// Writes `bytes` to a file. If there is too little space, it commits once, which frees the old
+/// copies of blocks, and tries again.
+fn write_all<F: FsOps>(
+    fs: &mut F,
+    file: ObjHandle,
+    start: u64,
+    bytes: &[u8],
+    now_ns: u64,
+) -> Result<(), Errno> {
+    let mut done = 0;
+    let mut has_committed = false;
+    while done < bytes.len() {
+        match fs.write(file, start + done as u64, &bytes[done..], now_ns) {
+            Ok(0) => return Err(Errno::EIO),
+            Ok(n) => {
+                done += n;
+                has_committed = false;
+            }
+            Err(FsError::NoSpace) if !has_committed => {
+                fs.sync(now_ns).map_err(Errno::from)?;
+                has_committed = true;
+            }
+            Err(err) => return Err(Errno::from(err)),
+        }
+    }
+    Ok(())
 }
 
 /// Returns the frame of a page of a file, and loads it if it is not in memory. Then it adds the page
@@ -487,7 +597,7 @@ pub(crate) fn resolve_shared_page_fault<S: VmSpaceOps, F: FsOps>(
         }
     }
     if res.is_err() {
-        let _ = cache.shared.hold_space(fs, 0);
+        fs.set_held_space(cache.shared.blocks_to_save());
     }
     res
 }
@@ -532,13 +642,11 @@ fn map_shared_page<S: VmSpaceOps, F: FsOps>(
         if matches!(slot, PageSlot::Present { cow: false, .. }) {
             return Err(Errno::EACCES);
         }
-        if !cache.shared.changed.contains(&key) {
-            cache.shared.hold_space(fs, 1)?;
-        }
         let frame = match slot {
             PageSlot::Present { frame, .. } => frame,
             PageSlot::DemandZero => load_page(space, alloc, cache, fs, key, &mut scratch, loaded)?,
         };
+        cache.shared.set_changed(fs, key)?;
         let prot = effective_pte_prot(vma_prot, false);
         if slot.is_present() {
             check_single_mmu_progress(space.protect(asid, page_va, frame.gpa(), prot))
@@ -546,7 +654,6 @@ fn map_shared_page<S: VmSpaceOps, F: FsOps>(
         } else {
             map_pages(space, alloc, vmas, asid, prot, false, &[(page_va, frame)])?;
         }
-        cache.shared.set_changed(key);
         vmas.set_page_slot_unchecked(page_va, PageSlot::Present { frame, cow: false })?;
         return Ok(FileFaultOutcome::SharedAccess { page_va, frame });
     }

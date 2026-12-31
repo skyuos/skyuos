@@ -982,6 +982,10 @@ pub trait FsOps {
         Ok(())
     }
 
+    /// Like [`Self::hold_space`], but if there are not that many, blocks that become
+    /// free later count too.
+    fn set_held_space(&mut self, _blocks: u64) {}
+
     /// Resolves `path` from the dataset root and returns its attributes.
     fn stat_path(&mut self, path: &[u8]) -> Result<FileAttr, FsError> {
         let entry = self.lookup_path(path)?;
@@ -2759,6 +2763,10 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         }
         self.held_blocks = blocks;
         Ok(())
+    }
+
+    fn set_held_space(&mut self, blocks: u64) {
+        self.held_blocks = blocks;
     }
 
     #[inline]
