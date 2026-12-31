@@ -23036,6 +23036,19 @@ mod tests {
             ("/dev/pts/../null", Ok(S_IFCHR)),
             ("/dev/none/../null", Err(Errno::ENOENT)),
             ("/dev/stdin/../null", Err(Errno::ENOTDIR)),
+            // From `/dev/shm`, the way up leads to `/dev` in SnapFS.
+            ("/dev/shm/../null", Ok(S_IFCHR)),
+            ("/dev/shm/../fd/0/..", Err(Errno::ENOTDIR)),
+            ("/dev/shm/../fd/99/..", Err(Errno::ENOENT)),
+            ("/dev/shm/../fd/DIR/../f", Ok(S_IFREG)),
+            ("/dev/shm/../fd/DIR/sub/..", Ok(S_IFDIR)),
+            ("/dev/shm/../fd/DIR/sub/../../f", Ok(S_IFREG)),
+            ("/dev/shm/../fd/DIR/none/..", Err(Errno::ENOENT)),
+            ("/dev/shm/../fd/PROCESS/../version", Ok(S_IFREG)),
+            ("/dev/shm/../fd/../stat", Ok(S_IFREG)),
+            ("/dev/shm/../proc/none/..", Err(Errno::ENOENT)),
+            ("/dev/shm/../shm/dir/..", Ok(S_IFDIR)),
+            ("/dev/shm/../../f", Ok(S_IFREG)),
         ] {
             let path = path.replace("DIR", &format!("{dir}"));
             let path = path.replace("FILE", &format!("{file}"));

@@ -1028,8 +1028,12 @@ fn place_after_ups<S: FsOps>(
             continue;
         }
         while !names.is_empty() {
-            let near_root = path_near_root(fs, top);
-            let abs = near_root.map(|near_root| join_names(near_root, &names));
+            let abs = path_near_root(fs, top).map(|near_root| join_names(near_root, &names));
+            if let Some(abs) = &abs {
+                // From `/dev` in SnapFS, the path goes on as if it had come from `/`.
+                top = fs.root();
+                names = path_names(abs);
+            }
             let found = abs
                 .as_deref()
                 .map_or(Ok(PseudoPathMatch::NotPseudo), |abs| {
