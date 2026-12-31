@@ -5585,7 +5585,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     fn wait_for_signal(
         &mut self,
         task: &mut Task,
-        fs_info_id: FsInfoId,
         mask: Option<SigSet>,
     ) -> Result<SyscallOutcome, Errno> {
         let tid = task.tid;
@@ -5598,17 +5597,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             None => None,
         };
         discard_ignored_signals(self.procs, self.signals, tid);
-        if self.is_signal_deliverable(tid) {
-            self.task_runtime
-                .entry(tid)
-                .or_insert_with(|| TaskRuntimeState::new(b"init", fs_info_id))
-                .pending_sigmask_restore = saved_sigmask;
-            return Err(Errno::EINTR);
+        // A signal that is already pending ends the wait like one that comes later.
+        if !self.is_signal_deliverable(tid) {
+            self.sched.block_task(tid)?;
+            task.state = TaskState::Blocked;
         }
-        self.sched.block_task(tid)?;
         self.pending_syscall
             .insert(tid, PendingSyscall::SigSuspend { saved_sigmask });
-        task.state = TaskState::Blocked;
         Ok(SyscallOutcome::Yield(0))
     }
 
@@ -9640,13 +9635,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 self.write_user(frame, as_id, asid, args.args[0], &raw[..len])?;
                 Ok(SyscallOutcome::Return(0))
             }
-            SYS_PAUSE => self.wait_for_signal(task, fs_info_id, None),
+            SYS_PAUSE => self.wait_for_signal(task, None),
             SYS_RT_SIGSUSPEND => {
                 if args.args[1] != SIGSET_SIZE as u64 {
                     return Err(Errno::EINVAL);
                 }
                 let mask = self.read_user(frame, as_id, asid, args.args[0])?;
-                self.wait_for_signal(task, fs_info_id, Some(SigSet::from_le_bytes(mask)))
+                self.wait_for_signal(task, Some(SigSet::from_le_bytes(mask)))
             }
             SYS_RT_SIGTIMEDWAIT => {
                 let [set_va, info_va, timeout_va, set_len, ..] = args.args;
