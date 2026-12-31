@@ -88,6 +88,9 @@ pub struct HarvesterConfig {
     /// Optional upper bound (in bytes from staging offset `0`) confining
     /// `BlockHarvester` bounce staging (`None` uses the full staging range).
     pub staging_limit: Option<usize>,
+    /// Least time that [`BlockHarvester::read_volume_blocks`] waits for the device, however
+    /// often it polls. The number of polls says little about the time that has passed.
+    pub sync_read_timeout_ns: u64,
 }
 
 impl Default for HarvesterConfig {
@@ -98,6 +101,7 @@ impl Default for HarvesterConfig {
             per_agent_staging_quota: None,
             per_agent_desc_quota: None,
             staging_limit: None,
+            sync_read_timeout_ns: 0,
         }
     }
 }
@@ -1769,6 +1773,9 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
     /// [`UpstreamBlkDriver`], `P0Frame` bounce-I/O path, and shared
     /// [`VolumeCrypto`].
     ///
+    /// Gives up on a request to the device after `max_polls` polls, but not before
+    /// [`HarvesterConfig::sync_read_timeout_ns`] have passed.
+    ///
     /// Any unrelated bounce completions encountered while polling are stashed
     /// in `stashed_bounce_comps` and drained on the next [`Self::harvest_sweep`].
     /// On any error, `buf` and staging bytes are zeroized before returning.
@@ -1927,8 +1934,10 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
             let mut completed: Option<UpstreamBlkCompletion> = None;
             let mut comps = vec![BounceIoComp::default(); 32];
             let mut polls = 0usize;
+            let start_ns = frame.monotonic_ns();
             while completed.is_none() {
-                if polls >= max_polls {
+                let waited_ns = frame.monotonic_ns().saturating_sub(start_ns);
+                if polls >= max_polls && waited_ns >= self.config.sync_read_timeout_ns {
                     // Request is already admitted by submit_batch: retain staging
                     // ownership by (device_id, req_id) until late completion or
                     // reset_device quiescence so another device cannot reuse it.
@@ -6789,6 +6798,37 @@ mod tests {
         assert_eq!(harvester.quarantined_staging_bytes_for(0), 4096);
         harvester.mark_device_quiesced(0, frame.bounce_staging_view());
         assert_eq!(harvester.quarantined_staging_bytes_for(0), 0);
+    }
+
+    #[test]
+    fn read_volume_blocks_waits_for_a_slow_device() {
+        let ext = VolumeExtent::new(0, 0, 128).unwrap();
+        let config = HarvesterConfig {
+            sync_read_timeout_ns: 1_000,
+            ..HarvesterConfig::default()
+        };
+        // The device answers after some time, in which there are many more polls than `max_polls`.
+        for (answer_ns, in_time) in [(990, true), (1_020, false)] {
+            let vt = VolumeTable::new(vec![(1, ext)]).unwrap();
+            let mut harvester = BlockHarvester::new(vt, make_crypto(), config).unwrap();
+            harvester.add_device(make_driver(0, 128)).unwrap();
+            harvester.bind_volume(1, 1).unwrap();
+            let mut frame = MockP0Frame::new(0, 1);
+            let mut buf = [0u8; 4096];
+            let result = harvester.read_volume_blocks(&mut frame, 1, 0, &mut buf, 4, &mut |f| {
+                f.monotonic_ns += 10;
+                if f.monotonic_ns >= answer_ns {
+                    while let Some(desc) = f.submitted_bounce_io.pop() {
+                        complete_ok(f, desc);
+                    }
+                }
+            });
+            assert_eq!(result.is_ok(), in_time, "{result:?}");
+            assert_eq!(
+                harvester.orphaned_read_staging_bytes_for(0),
+                if in_time { 0 } else { 4096 }
+            );
+        }
     }
 
     #[test]

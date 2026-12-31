@@ -359,6 +359,10 @@ mod p0_entry {
 
     const MAX_P0_NET_QUEUE: usize = 64;
     const MAX_P0_NET_QUEUE_BYTES: usize = 256 * 1024;
+    /// How long a checkpoint waits for one read of the disk. A read that fails makes it send
+    /// everything again, which on a slow disk would never end.
+    const CKPT_READ_TIMEOUT_NS: u64 = 5_000_000_000;
+
     /// Bounded P0 staged ciphertext limit so staging fits comfortably in P0's heap.
     #[cfg_attr(not(feature = "test-console"), allow(dead_code))]
     const P0_MAX_STAGED_BYTES: usize = 2 * 1024 * 1024;
@@ -1267,6 +1271,7 @@ mod p0_entry {
             } else {
                 None
             },
+            sync_read_timeout_ns: CKPT_READ_TIMEOUT_NS,
             ..HarvesterConfig::default()
         };
         let mut harvester = BlockHarvester::new(volume_table, crypto, harvester_cfg)
