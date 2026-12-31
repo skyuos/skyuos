@@ -15,6 +15,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::fmt;
+use core::hint::black_box;
 use core::mem::offset_of;
 use path_calls::Caller;
 use unix_calls::{IoBuffers, UnixIo, UserMemory};
@@ -48,7 +49,9 @@ use crate::console::{
 use crate::epoll::{EpollEvent, EpollSource, EpollTable, EpollWaitOutcome, EPOLL_EVENT_SIZE};
 use crate::errno::Errno;
 use crate::event_objects::EventObjects;
-use crate::execve::{execve_elf_file, load_elf_image, ExecveParams, DEFAULT_RFLAGS, MAX_ARGS};
+use crate::execve::{
+    execve_elf_file, load_elf_image, ExecveParams, DEFAULT_RFLAGS, MAX_ARGS, MAX_ARG_STR_LEN,
+};
 use crate::fd_table::{
     FDTable, FdFlags, ObjectId, OfdKind, OpenFileDesc, OpenFlags, DEFAULT_MAX_FDS, O_ACCMODE,
     O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOCTTY, O_TRUNC, O_WRONLY,
@@ -266,6 +269,16 @@ const TIMEVAL_SIZE: usize = 16;
 
 /// Maximum path length accepted when resolving `init` or `execve` paths.
 const MAX_EXEC_PATH_LEN: usize = 4096;
+
+/// How much of the kernel heap the arguments and variables for `execve` can take together.
+const MAX_EXEC_MEMORY: usize = 1024 * 1024;
+
+/// What has to be free in the kernel heap for all other objects of a new program.
+const EXEC_RESERVE: usize = 256 * 1024;
+
+/// What each of them takes in addition to its bytes: a [`Vec`] and its block in the heap, a slice,
+/// and its address on the new stack.
+const EXEC_STRING_COST: usize = 64;
 
 /// Error returned when validating and parsing [`BootInfo::init_cmdline`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5700,6 +5713,7 @@ fn copy_cstr_from_user_faulting<F: VerifiedFrame, B: BlockIo>(
             .user_space()
             .copy_from_user(asid, cur, &mut buf[..take])
             .map_err(Errno::from)?;
+        out.try_reserve(take).map_err(|_| Errno::ENOMEM)?;
         if let Some(nul) = buf[..take].iter().position(|&b| b == 0) {
             out.extend_from_slice(&buf[..nul]);
             return Ok(out);
@@ -5708,6 +5722,26 @@ fn copy_cstr_from_user_faulting<F: VerifiedFrame, B: BlockIo>(
         cur = cur.checked_add(take as u64).ok_or(Errno::EFAULT)?;
     }
     Err(Errno::ENAMETOOLONG)
+}
+
+/// Fails if the kernel heap has no free blocks of these sizes.
+fn check_free_heap<const N: usize>(sizes: [usize; N]) -> Result<(), Errno> {
+    let mut blocks = [const { Vec::<u8>::new() }; N];
+    for (block, size) in blocks.iter_mut().zip(sizes) {
+        let reserved = block.try_reserve_exact(size);
+        reserved.map_err(|_| Errno::ENOMEM)?;
+        // The compiler could leave out memory that nothing uses.
+        black_box(block);
+    }
+    Ok(())
+}
+
+fn as_slices(strings: &[Vec<u8>]) -> Result<Vec<&[u8]>, Errno> {
+    let mut slices: Vec<&[u8]> = Vec::new();
+    let reserved = slices.try_reserve_exact(strings.len());
+    reserved.map_err(|_| Errno::ENOMEM)?;
+    slices.extend(strings.iter().map(Vec::as_slice));
+    Ok(slices)
 }
 
 /// How much is loaded before a system call at each address in its arguments. Calls that use more
@@ -7096,31 +7130,44 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         }
     }
 
-    fn copy_str_vec<F: VerifiedFrame>(
+    /// Copies the arguments or variables for `execve`. They can take `left` bytes of the kernel heap,
+    /// and what they take is subtracted from it.
+    fn copy_exec_strings<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
         as_id: AddrSpaceId,
         asid: u16,
         arr_va: u64,
-        max_items: usize,
+        left: &mut usize,
     ) -> Result<Vec<Vec<u8>>, Errno> {
+        let mut strings = Vec::new();
         if arr_va == 0 {
-            return Ok(Vec::new());
+            return Ok(strings);
         }
-        let mut out = Vec::new();
-        for i in 0..max_items {
-            let entry_va = arr_va
-                .checked_add((i as u64).checked_mul(8).ok_or(Errno::EFAULT)?)
-                .ok_or(Errno::EFAULT)?;
+        let mut entry_va = arr_va;
+        loop {
             self.ensure_readable(frame, as_id, asid, entry_va, 8)?;
-            let ptr = read_user_u64(frame.user_space(), asid, entry_va)?;
-            if ptr == 0 {
-                return Ok(out);
+            let va = read_user_u64(frame.user_space(), asid, entry_va)?;
+            if va == 0 {
+                return Ok(strings);
             }
-            let s = self.copy_cstr_faulting(frame, as_id, asid, ptr, MAX_EXEC_PATH_LEN)?;
-            out.push(s);
+            *left = left.checked_sub(EXEC_STRING_COST).ok_or(Errno::E2BIG)?;
+            // Linux counts the NUL at the end.
+            let max_len = (MAX_ARG_STR_LEN - 1).min(*left);
+            let text = match self.copy_cstr_faulting(frame, as_id, asid, va, max_len) {
+                Err(Errno::ENAMETOOLONG) => return Err(Errno::E2BIG),
+                text => text?,
+            };
+            *left -= text.len();
+            // `text` can have twice the memory that it needs.
+            let mut string = Vec::new();
+            let reserved = string.try_reserve_exact(text.len());
+            let reserved = reserved.and_then(|()| strings.try_reserve(1));
+            reserved.map_err(|_| Errno::ENOMEM)?;
+            string.extend(text);
+            strings.push(string);
+            entry_va = entry_va.checked_add(8).ok_or(Errno::EFAULT)?;
         }
-        Err(Errno::E2BIG)
     }
 
     fn poll_net<F: VerifiedFrame>(&mut self, frame: &mut F) {
@@ -10334,11 +10381,14 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 }
                 let raw_path =
                     self.copy_cstr_faulting(frame, as_id, asid, args.args[0], MAX_EXEC_PATH_LEN)?;
-                let mut argv = self.copy_str_vec(frame, as_id, asid, args.args[1], MAX_ARGS)?;
-                let envp = self.copy_str_vec(frame, as_id, asid, args.args[2], MAX_ARGS)?;
+                let [argv_va, envp_va] = [args.args[1], args.args[2]];
+                let mut left = MAX_EXEC_MEMORY;
+                let mut argv = self.copy_exec_strings(frame, as_id, asid, argv_va, &mut left)?;
+                let envp = self.copy_exec_strings(frame, as_id, asid, envp_va, &mut left)?;
                 let program = self.find_program(&caller, &raw_path, &mut argv)?;
-                let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
-                let envp_refs: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
+                let (argv_refs, envp_refs) = (as_slices(&argv)?, as_slices(&envp)?);
+                // The new stack is made in the heap, with as much as the strings take.
+                check_free_heap([MAX_EXEC_MEMORY - left, EXEC_RESERVE])?;
                 let mut random16 = [0u8; 16];
                 self.entropy
                     .fill_bytes(&mut random16, EntropyMode::NonBlock)
@@ -14056,6 +14106,80 @@ mod tests {
         assert_eq!(p.call(SYS_MPROTECT, &[map, PAGE_SIZE, 3]), Ok(0));
         p.store(map, b"x").unwrap();
         assert_eq!(p.contents("/data")[0], 7);
+    }
+
+    #[test]
+    fn a_full_heap_is_noticed() {
+        assert_eq!(check_free_heap([1000, 1000]), Ok(()));
+        let too_much = isize::MAX as usize;
+        for sizes in [[1000, too_much], [too_much, 1000]] {
+            assert_eq!(check_free_heap(sizes), Err(Errno::ENOMEM));
+        }
+    }
+
+    #[test]
+    fn execve_takes_long_arguments_and_limits_their_memory() {
+        const LONGEST: usize = 128 * 1024 - 1;
+        // With what it takes in addition, this is 4 KiB.
+        const COMMON: usize = 4096 - EXEC_STRING_COST;
+        const COUNT: usize = MAX_EXEC_MEMORY / 4096;
+        const SHORT: usize = MAX_EXEC_MEMORY / EXEC_STRING_COST;
+        for (args, vars, want) in [
+            (vec![LONGEST; 3], vec![LONGEST; 2], Ok(0)),
+            (vec![1, LONGEST + 1], vec![], Err(7)),
+            (vec![1], vec![LONGEST + 1], Err(7)),
+            (vec![COMMON; COUNT - 20], vec![COMMON; 20], Ok(0)),
+            (vec![COMMON; COUNT - 20], vec![COMMON; 21], Err(7)),
+            (vec![COMMON; COUNT + 1], vec![], Err(7)),
+            (vec![0; SHORT], vec![], Ok(0)),
+            (vec![0; SHORT + 1], vec![], Err(7)),
+            (vec![], vec![COMMON; 200_000], Err(7)),
+        ] {
+            let what = std::format!("{} and {} strings", args.len(), vars.len());
+            let mut p = Stepped::boot(&[]);
+            let map = [0, 3 << 20, 3, 0x22, u64::MAX];
+            let map = p.call(SYS_MMAP, &map).unwrap();
+            // All strings end at the same place.
+            let end = map + (1 << 20);
+            for va in (map..end).step_by(PAGE_SIZE as usize) {
+                p.store(va, &[b'x'; PAGE_SIZE as usize]).unwrap();
+            }
+            p.store(end, &[0]).unwrap();
+            let arrays = [end + PAGE_SIZE, end + (1 << 18)];
+            for (lens, array) in [&args, &vars].into_iter().zip(arrays) {
+                let pointers = lens.iter().map(|&len| (end - len as u64).to_le_bytes());
+                let bytes: Vec<u8> = pointers.chain([[0; 8]]).flatten().collect();
+                let pages = bytes.chunks(PAGE_SIZE as usize);
+                for (page, va) in pages.zip((array..).step_by(PAGE_SIZE as usize)) {
+                    p.store(va, page).unwrap();
+                }
+            }
+            p.store(TEST_SCRATCH_VA, b"/bin/init\0").unwrap();
+            let ret = p.call(SYS_EXECVE, &[TEST_SCRATCH_VA, arrays[0], arrays[1]]);
+            assert_eq!(ret, want, "{what}");
+            if ret.is_err() {
+                assert_eq!(p.load(end - 1, 2).unwrap(), b"x\0", "{what}");
+                continue;
+            }
+            let mut va = p.task.regs.rsp;
+            let mut next = |p: &mut Stepped| {
+                let word = p.load(va, 8).unwrap();
+                va += 8;
+                u64::from_le_bytes(word.try_into().unwrap())
+            };
+            assert_eq!(next(&mut p), args.len() as u64, "{what}");
+            for lens in [&args, &vars] {
+                for &len in lens {
+                    let string = next(&mut p);
+                    let string_end = string + len as u64;
+                    assert_eq!(p.load(string_end, 1).unwrap(), [0], "{what}");
+                    for at in (string..string_end).step_by(1000) {
+                        assert_eq!(p.load(at, 1).unwrap(), b"x", "{what}");
+                    }
+                }
+                assert_eq!(next(&mut p), 0, "{what}");
+            }
+        }
     }
 
     #[test]
