@@ -6,8 +6,8 @@
 //!
 //! - saves the changed pages before a call that reads or changes the file
 //!   ([`SharedFilePages::save`]), and
-//! - loads the pages again that a call has changed ([`SharedFilePages::reload`] and
-//!   [`SharedFilePages::resize`]).
+//! - loads the pages again that a call has changed ([`SharedFilePages::refresh`] and
+//!   [`SharedFilePages::resize`]). If that fails, it unmaps them, and the next access loads them.
 //!
 //! A page is mapped without write access until a process writes to it. The fault marks the page as
 //! changed, and saving it takes the write access away again. Pages stay in memory while they are
@@ -51,6 +51,9 @@ pub struct SharedFilePages {
     changed_indirect: u64,
     /// Files that lost changes because saving them failed, until a process asks.
     errors: BTreeMap<ObjHandle, Errno>,
+    /// Page index at which the next [`Self::reload`] that gets there fails.
+    #[cfg(test)]
+    pub(crate) fail_reload_at: Option<u64>,
 }
 
 fn pages_of(file: ObjHandle, first: u64) -> RangeInclusive<FileCacheKey> {
@@ -213,7 +216,27 @@ impl SharedFilePages {
 
     /// Loads bytes `start..end` of `file` again where they are in memory, after a call changed
     /// them in SnapFS. Nothing else may have changed since the last [`Self::save`].
-    pub(crate) fn reload<S: VmSpaceOps, F: FsOps>(
+    ///
+    /// The change can't be undone. So if there is not enough memory or SnapFS can't read the
+    /// file, the pages are unmapped, and the next access to one of them loads it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refresh<S: VmSpaceOps, F: FsOps>(
+        &mut self,
+        procs: &mut ProcessTable,
+        space: &mut S,
+        alloc: &mut FrameAllocator,
+        fs: &mut F,
+        file: ObjHandle,
+        start: u64,
+        end: u64,
+    ) -> Result<(), Errno> {
+        if start >= end || self.reload(space, fs, file, start, end).is_ok() {
+            return Ok(());
+        }
+        self.unmap_from(procs, space, alloc, file, start / PAGE_SIZE)
+    }
+
+    fn reload<S: VmSpaceOps, F: FsOps>(
         &mut self,
         space: &mut S,
         fs: &mut F,
@@ -221,20 +244,41 @@ impl SharedFilePages {
         start: u64,
         end: u64,
     ) -> Result<(), Errno> {
-        if start >= end {
-            return Ok(());
-        }
         let mut scratch = alloc_page_scratch()?;
         let last = (end - 1) / PAGE_SIZE;
         for (key, frame) in self.frames.range(pages_of(file, start / PAGE_SIZE)) {
             if key.page_index > last {
                 break;
             }
+            #[cfg(test)]
+            if self.fail_reload_at == Some(key.page_index) {
+                self.fail_reload_at = None;
+                return Err(Errno::ENOMEM);
+            }
             let offset = key.page_index * PAGE_SIZE;
             read_file_page_zero_filled(fs, file, offset, &mut scratch)?;
             space
                 .write_untyped(frame.gpa(), &scratch)
                 .map_err(Errno::from)?;
+        }
+        Ok(())
+    }
+
+    /// Unmaps the pages of `file` from page `first` on, which are saved or not needed any more,
+    /// and frees them.
+    fn unmap_from<S: VmSpaceOps>(
+        &mut self,
+        procs: &mut ProcessTable,
+        space: &mut S,
+        alloc: &mut FrameAllocator,
+        file: ObjHandle,
+        first: u64,
+    ) -> Result<(), Errno> {
+        for (asid, vmas) in procs.addr_spaces_mut() {
+            vmas.unmap_shared_file(space, alloc, asid, file, first)?;
+        }
+        while let Some((&key, _)) = self.frames.range(pages_of(file, first)).next() {
+            self.remove(space, alloc, key)?;
         }
         Ok(())
     }
@@ -254,17 +298,13 @@ impl SharedFilePages {
     ) -> Result<(), Errno> {
         let first = size.div_ceil(PAGE_SIZE);
         if self.frames.range(pages_of(file, first)).next().is_some() {
-            for (asid, vmas) in procs.addr_spaces_mut() {
-                vmas.unmap_shared_file(space, alloc, asid, file, first)?;
-            }
-            while let Some((&key, _)) = self.frames.range(pages_of(file, first)).next() {
-                self.remove(space, alloc, key)?;
-            }
-            self.hold_space(fs, 0)?;
+            self.unmap_from(procs, space, alloc, file, first)?;
+            let _ = self.hold_space(fs, 0);
         }
         // Behind the old or the new end, the last page can have bytes that are not in the file.
         let end = size.min(old_size);
-        self.reload(space, fs, file, end / PAGE_SIZE * PAGE_SIZE, end)
+        let start = end / PAGE_SIZE * PAGE_SIZE;
+        self.refresh(procs, space, alloc, fs, file, start, end)
     }
 
     fn remove<S: VmSpaceOps>(

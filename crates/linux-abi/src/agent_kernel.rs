@@ -6174,6 +6174,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     }
 
     /// Updates memory after `written` bytes that end at offset `end` were written to `file`.
+    ///
+    /// Fails only if the hypervisor can't unmap a page that is out of date.
     fn finish_file_write<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
@@ -6181,36 +6183,46 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         old_size: Option<u64>,
         written: u64,
         end: u64,
-    ) {
+    ) -> Result<(), Errno> {
         self.invalidate_file_cache_for_handle(frame, file);
-        if let Some(old_size) = old_size {
-            // A write behind the old end also fills the gap with zeros.
-            let start = end.saturating_sub(written).min(old_size);
-            let shared = &mut self.file_cache.shared;
-            let _ = shared.reload(frame.user_space_mut(), self.fs, file, start, end);
-        }
+        let Some(old_size) = old_size else {
+            return Ok(());
+        };
+        // A write behind the old end also fills the gap with zeros.
+        let start = end.saturating_sub(written).min(old_size);
+        self.file_cache.shared.refresh(
+            self.procs,
+            frame.user_space_mut(),
+            self.frame_alloc,
+            self.fs,
+            file,
+            start,
+            end,
+        )
     }
 
-    /// Updates memory after the size of `file` was set.
+    /// Updates memory after the size of `file` was set. Fails like [`Self::finish_file_write`].
     fn finish_file_resize<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
         file: ObjHandle,
         old_size: Option<u64>,
-    ) {
+    ) -> Result<(), Errno> {
         self.invalidate_file_cache_for_handle(frame, file);
-        let Some(old_size) = old_size else { return };
-        if let Ok(attr) = self.fs.getattr(file) {
-            let _ = self.file_cache.shared.resize(
-                self.procs,
-                frame.user_space_mut(),
-                self.frame_alloc,
-                self.fs,
-                file,
-                old_size,
-                attr.size,
-            );
-        }
+        let Some(old_size) = old_size else {
+            return Ok(());
+        };
+        // With an unknown size, all pages are unmapped, and the next access loads them.
+        let size = self.fs.getattr(file).map_or(0, |attr| attr.size);
+        self.file_cache.shared.resize(
+            self.procs,
+            frame.user_space_mut(),
+            self.frame_alloc,
+            self.fs,
+            file,
+            old_size,
+            size,
+        )
     }
 
     /// Saves what processes have written to shared mappings of the file of `fd`. Fails if changes
@@ -6721,7 +6733,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             let written =
                                 sys_write_file(frame, task, fds, self.fs, fd, buf_va, valid_len)?;
                             let end = self.file_offset(fd_id, fd);
-                            self.finish_file_write(frame, handle, old_size, written, end);
+                            self.finish_file_write(frame, handle, old_size, written, end)?;
                             written
                         } else {
                             let old_size = self.prepare_file_write(frame, handle)?;
@@ -6760,7 +6772,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                             }
                             if total > 0 {
                                 let end = self.file_offset(fd_id, fd);
-                                self.finish_file_write(frame, handle, old_size, total, end);
+                                self.finish_file_write(frame, handle, old_size, total, end)?;
                             }
                             total
                         }
@@ -7168,7 +7180,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                         let written =
                             sys_writev_file(frame, task, fds, self.fs, fd, iov_va, iovcnt)?;
                         let end = self.file_offset(fd_id, fd);
-                        self.finish_file_write(frame, handle, old_size, written, end);
+                        self.finish_file_write(frame, handle, old_size, written, end)?;
                         written
                     }
                     OfdKind::Pipe(_) => {
@@ -7429,7 +7441,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     }
                 }
                 if total > 0 {
-                    self.finish_file_write(frame, handle, old_size, total, cur_off);
+                    self.finish_file_write(frame, handle, old_size, total, cur_off)?;
                 }
                 Ok(SyscallOutcome::Return(total))
             }
@@ -7534,7 +7546,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 }
                 if flags & O_TRUNC != 0 {
                     if let Some(file) = self.regular_file(fd_id, fd as i32) {
-                        self.finish_file_resize(frame, file, Some(0));
+                        let res = self.finish_file_resize(frame, file, Some(0));
+                        if res.is_err() {
+                            let _ = self.close_fd_dispatch(fd_id, task.tgid, fd as i32);
+                        }
+                        res?;
                     }
                 }
                 Ok(SyscallOutcome::Return(fd))
@@ -7906,7 +7922,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     args.args[1] as i64,
                 )?;
                 if let Some(h) = maybe_handle {
-                    self.finish_file_resize(frame, h, old_size);
+                    self.finish_file_resize(frame, h, old_size)?;
                 }
                 Ok(SyscallOutcome::Return(n))
             }
@@ -7921,7 +7937,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let n = sys_ftruncate(frame, fds, self.fs, fd, args.args[1] as i64)?;
                 if let Some(file) = file {
-                    self.finish_file_resize(frame, file, old_size);
+                    self.finish_file_resize(frame, file, old_size)?;
                 }
                 Ok(SyscallOutcome::Return(n))
             }
@@ -7943,7 +7959,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
                     self.fs
                         .truncate(file, size, frame.wall_clock_ns())
                         .map_err(Errno::from)?;
-                    self.finish_file_resize(frame, file, old_size);
+                    self.finish_file_resize(frame, file, old_size)?;
                 }
                 Ok(SyscallOutcome::Return(0))
             }
@@ -12952,6 +12968,10 @@ mod tests {
                 let len = len.min(PAGE_SIZE - offset % PAGE_SIZE) as usize;
                 let map = maps[next(2) as usize];
                 let bytes = vec![step as u8; len];
+                if next(8) == 0 {
+                    // The next call that changes this page can't load it again.
+                    p.kernel.file_cache.shared.fail_reload_at = Some(offset / PAGE_SIZE);
+                }
                 match next(25) {
                     // The rest of the last page can be used too, but is not part of the file.
                     0..=7 => {
@@ -13096,6 +13116,62 @@ mod tests {
         let new = p.contents("/new");
         assert_eq!(new.len(), 5000);
         assert_eq!(new[4990..], *b"0123456789");
+    }
+
+    #[test]
+    fn a_call_that_cannot_reload_a_mapped_page_unmaps_it() {
+        let mut p = Stepped::boot(&[("/data", &[7; 3 * BLOCK_SIZE])]);
+        let fd = p.open("/data", 0);
+        let map = p.call(SYS_MMAP, &map_shared(3, fd)).unwrap();
+        let mut other = p.fork();
+        let buf = TEST_SCRATCH_VA;
+        let page = PAGE_SIZE as usize;
+
+        // A write to the second and third page, of which the third can't be loaded again.
+        for i in 0..3 {
+            p.store(map + i * PAGE_SIZE, b"old").unwrap();
+        }
+        p.switch(&mut other);
+        assert_eq!(p.load(map + 2 * PAGE_SIZE, 4).unwrap(), b"old\x07");
+        p.switch(&mut other);
+        p.store(buf, &[b'n'; PAGE_SIZE as usize]).unwrap();
+        p.kernel.file_cache.shared.fail_reload_at = Some(2);
+        let args = [fd, buf, PAGE_SIZE, PAGE_SIZE + 100];
+        assert_eq!(p.call(SYS_PWRITE64, &args), Ok(PAGE_SIZE));
+        assert_eq!(p.kernel.file_cache.shared.fail_reload_at, None);
+        let mut want = vec![7; 3 * page];
+        for i in 0..3 {
+            want[i * page..][..3].copy_from_slice(b"old");
+        }
+        want[page + 100..][..page].fill(b'n');
+
+        // Both processes see it, and what they write now doesn't bring old bytes back.
+        for i in 0..2 {
+            for at in 0..3 {
+                let got = p.load(map + at * PAGE_SIZE, page).unwrap();
+                assert!(got == want[at as usize * page..][..page], "{i}, page {at}");
+            }
+            p.store(map + 2 * PAGE_SIZE + 200 + i, b"!").unwrap();
+            want[2 * page + 200 + i as usize] = b'!';
+            p.switch(&mut other);
+        }
+        let got = p.call(SYS_PREAD64, &[fd, buf, PAGE_SIZE, 2 * PAGE_SIZE]);
+        assert_eq!(got, Ok(PAGE_SIZE));
+        assert!(p.load(buf, page).unwrap() == want[2 * page..]);
+
+        // The last page of a shorter file is cut off at its end, and grows with zeros.
+        p.kernel.file_cache.shared.fail_reload_at = Some(1);
+        assert_eq!(p.call(SYS_FTRUNCATE, &[fd, PAGE_SIZE + 50]), Ok(0));
+        assert_eq!(p.kernel.file_cache.shared.fail_reload_at, None);
+        assert_eq!(p.call(SYS_FTRUNCATE, &[fd, 2 * PAGE_SIZE]), Ok(0));
+        want.truncate(2 * page);
+        want[page + 50..].fill(0);
+        for _ in 0..2 {
+            assert!(p.load(map + PAGE_SIZE, page).unwrap() == want[page..]);
+            p.switch(&mut other);
+        }
+        assert_eq!(p.call(SYS_MSYNC, &[map, 3 * PAGE_SIZE, 4]), Ok(0));
+        assert!(p.contents("/data") == want);
     }
 
     #[test]
