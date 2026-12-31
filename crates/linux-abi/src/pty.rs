@@ -608,6 +608,16 @@ impl PtyTable {
         self.ptys.is_empty() && self.effects.is_empty()
     }
 
+    /// Returns `true` if [`Self::take_effects`] and [`Self::wake`] have done everything.
+    #[cfg(test)]
+    pub(crate) fn is_settled(&self) -> bool {
+        self.effects.is_empty()
+            && self.ptys.values().all(|pty| {
+                let is_open = pty.master_files > 0 || pty.slave_files > 0;
+                is_open && (pty.line.wake_other_side | pty.line.wake_programs).is_empty()
+            })
+    }
+
     /// Wakes the tasks that can go on after the last calls, and forgets terminals that are closed
     /// at both ends.
     pub fn wake<H: ReadinessHook + ?Sized>(&mut self, sched: &mut Scheduler, hook: &mut H) {

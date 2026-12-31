@@ -1198,6 +1198,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
     /// Closes the files of messages that nobody will receive, and wakes the tasks that the last
     /// calls on sockets allow to go on. Returns `true` if it closed files.
+    ///
+    /// If one of the files was the last of a terminal, that hangs up here too, because it is
+    /// possible that no other call follows.
     pub(super) fn settle_unix_sockets(&mut self) -> bool {
         if self.events.unix.is_settled() {
             return false;
@@ -1224,6 +1227,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         }
         self.events.unix.wake(&mut self.sched, &mut self.epolls);
         let _ = self.epolls.flush_wakeups(&mut self.sched);
+        if has_closed {
+            self.settle_terminals();
+        }
         has_closed
     }
 }

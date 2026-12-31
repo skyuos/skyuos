@@ -22205,6 +22205,9 @@ mod tests {
             for _ in 0..60 {
                 self.kernel.max_steps = Some(1);
                 let _ = self.kernel.run();
+                // Nothing waits for a later call to finish the work of this one.
+                assert!(self.kernel.events.ptys.is_settled());
+                assert!(self.kernel.events.unix.is_settled());
                 let mut programs = self.programs.lock().unwrap();
                 match programs.get_mut(&asid).unwrap().result.take() {
                     Some(err) if err as i64 >= -4095 && (err as i64) < 0 => {
@@ -23512,6 +23515,42 @@ mod tests {
                 assert_eq!(c.finish(sender), Some(Err(Errno::EINTR as i64)));
             }
             c.close(1, reader);
+        }
+    }
+
+    #[test]
+    fn a_terminal_hangs_up_if_only_a_message_had_it() {
+        for is_sent in [true, false] {
+            let mut c = Crowd::boot();
+            let master = c.open(1, "/dev/ptmx", O_NOCTTY).unwrap();
+            assert_eq!(c.ioctl(1, master, TIOCSPTLCK, 0), Ok(0));
+            let slave = c.open(1, "/dev/pts/0", O_NOCTTY).unwrap();
+            let [a, b] = c.socket_pair(1, SOCK_STREAM);
+            let child = c.fork(1);
+            for (pid, fd) in [(1, a), (1, b), (child, slave)] {
+                c.close(pid, fd);
+            }
+            if is_sent {
+                assert_eq!(c.send_files(child, a, b"!", &[master]), Ok(1));
+                c.close(child, master);
+            } else {
+                // The message waits for room, until a signal ends the child.
+                let no_wait = u64::from(crate::socket_syscalls::MSG_DONTWAIT);
+                let args = [a, TEST_SCRATCH_VA, PAGE_SIZE, no_wait];
+                while c.call(child, SYS_SENDTO, args).is_ok() {}
+                assert_eq!(c.call(child, SYS_ALARM, [1, 0, 0, 0]), Ok(0));
+                c.start_send_files(child, a, b"!", &[master]);
+            }
+            c.close(1, master);
+            c.start_read(1, slave, 1);
+            if is_sent {
+                assert_eq!(c.finish(1), None);
+                c.start(child, SYS_EXIT_GROUP, [0; 4]);
+            }
+            // Nothing else runs that could wake init.
+            assert_eq!(c.finish_read(1), Some(Ok(std::vec![])), "{is_sent}");
+            let gone = Err(Errno::ENOENT as i64);
+            assert_eq!(c.open(1, "/dev/pts/0", O_NOCTTY), gone);
         }
     }
 
