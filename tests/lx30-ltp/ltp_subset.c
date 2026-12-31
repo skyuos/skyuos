@@ -27,6 +27,7 @@ typedef i64 ssize_t;
 #define SYS_WRITE          1
 #define SYS_CLOSE          3
 #define SYS_FSTAT          5
+#define SYS_POLL           7
 #define SYS_LSEEK          8
 #define SYS_MMAP           9
 #define SYS_MPROTECT       10
@@ -35,6 +36,7 @@ typedef i64 ssize_t;
 #define SYS_RT_SIGACTION   13
 #define SYS_RT_SIGPROCMASK 14
 #define SYS_RT_SIGRETURN   15
+#define SYS_IOCTL          16
 #define SYS_PREAD64        17
 #define SYS_PWRITE64       18
 #define SYS_READV          19
@@ -128,6 +130,7 @@ typedef i64 ssize_t;
 #define ENOENT  2
 #define ESRCH   3
 #define EINTR   4
+#define EIO     5
 #define EBADF   9
 #define ECHILD  10
 #define EAGAIN  11
@@ -138,6 +141,7 @@ typedef i64 ssize_t;
 #define ENOTDIR 20
 #define EISDIR  21
 #define EINVAL  22
+#define ENOSPC  28
 #define EOPNOTSUPP 95
 
 /* ---- Open / fcntl / seek flags ---- */
@@ -151,6 +155,7 @@ typedef i64 ssize_t;
 #define O_RDWR      2
 #define O_CREAT     0100
 #define O_EXCL      0200
+#define O_NOCTTY    0400
 #define O_TRUNC     01000
 #define O_APPEND    02000
 #define O_NONBLOCK  04000
@@ -182,6 +187,7 @@ typedef i64 ssize_t;
 #define EFD_NONBLOCK  O_NONBLOCK
 #define EFD_CLOEXEC   O_CLOEXEC
 
+#define POLLIN        0x001
 #define EPOLL_CLOEXEC 02000000
 #define EPOLL_CTL_ADD 1
 #define EPOLL_CTL_DEL 2
@@ -225,7 +231,9 @@ typedef i64 ssize_t;
 #define FUTEX_WAIT_BITSET  9
 #define FUTEX_PRIVATE_FLAG 128
 
+#define SIGINT     2
 #define SIGBUS     7
+#define SIGKILL    9
 #define SIGUSR1    10
 #define SIGSEGV    11
 #define SIGUSR2    12
@@ -235,6 +243,8 @@ typedef i64 ssize_t;
 #define SIGCONT    18
 #define SIGSTOP    19
 #define SIGTSTP    20
+#define SIGTTIN    21
+#define SIGTTOU    22
 #define SIG_BLOCK  0
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
@@ -253,10 +263,27 @@ typedef i64 ssize_t;
 #define S_IFMT  0170000u
 #define S_IFREG 0100000u
 
+/* ---- Terminals ---- */
+#define TCGETS     0x5401
+#define TCSETS     0x5402
+#define TIOCGPGRP  0x540f
+#define TIOCSPGRP  0x5410
+#define TIOCGWINSZ 0x5413
+#define TIOCSWINSZ 0x5414
+#define TIOCGPTN   0x80045430
+#define TIOCSPTLCK 0x40045431
+#define TIOCGPTPEER 0x5441
+
 /* ---- ABI structs ---- */
 struct iovec {
     void *iov_base;
     size_t iov_len;
+};
+
+struct pollfd {
+    i32 fd;
+    short events;
+    short revents;
 };
 
 struct linux_stat {
@@ -1851,6 +1878,179 @@ out:
     return rc;
 }
 
+/* Reads from the terminal until `want` arrives, as `expect` does. Returns 0 if it does. */
+static long expect(long master, const char *want) {
+    char seen[256];
+    size_t have = 0, len = c_strlen(want);
+    for (;;) {
+        for (size_t i = 0; i + len <= have; i++) {
+            if (c_memcmp(seen + i, want, len) == 0) return 0;
+        }
+        struct pollfd p = { (i32)master, POLLIN, 0 };
+        long r = sc3(SYS_POLL, (long)&p, 1, 60000);
+        if (r != 1) return r < 0 ? r : -ETIMEDOUT;
+        if (have == sizeof(seen)) return -EINVAL;
+        r = sc3(SYS_READ, master, (long)(seen + have), (long)(sizeof(seen) - have));
+        if (r <= 0) return r < 0 ? r : -EINVAL;
+        have += (size_t)r;
+    }
+}
+
+/* Reads a line and answers. Then Ctrl-C ends it. */
+static void __attribute__((noreturn)) pty_job(long tty) {
+    char line[64];
+    long n = sc3(SYS_READ, tty, (long)line, sizeof(line));
+    if (n > 0) {
+        (void)sc3(SYS_WRITE, tty, (long)"got ", 4);
+        (void)sc3(SYS_WRITE, tty, (long)line, n);
+    }
+    (void)sc3(SYS_READ, tty, (long)line, sizeof(line));
+    sc1(SYS_EXIT_GROUP, 1);
+    __builtin_unreachable();
+}
+
+/* Runs a job in the background and then in the foreground, as a shell does. Returns the number of
+ * the step that failed. */
+static int pty_shell(const char *path) {
+    long self = sc0(SYS_GETPID);
+    if (sc0(SYS_SETSID) != self) return 1;
+    long tty = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_RDWR, 0);
+    if (tty < 0) return 2;
+    i32 group = 0;
+    if (sc3(SYS_IOCTL, tty, TIOCGPGRP, (long)&group) != 0 || group != self) return 3;
+    u16 size[4] = { 0 };
+    if (sc3(SYS_IOCTL, tty, TIOCGWINSZ, (long)size) != 0 || size[0] != 30) return 4;
+
+    long job = sc0(SYS_FORK);
+    if (job == 0) {
+        (void)sc2(SYS_SETPGID, 0, 0);
+        pty_job(tty);
+    }
+    if (job < 0) return 5;
+    (void)sc2(SYS_SETPGID, job, job);
+    int status = 0;
+    long r = sc4(SYS_WAIT4, job, (long)&status, WUNTRACED, 0);
+    if (r != job || status != (SIGTTIN << 8 | 0x7f)) return 6;
+
+    /* `fg` */
+    group = (i32)job;
+    if (sc3(SYS_IOCTL, tty, TIOCSPGRP, (long)&group) != 0) return 7;
+    if (sc2(SYS_KILL, -job, SIGCONT) != 0) return 8;
+    r = sc4(SYS_WAIT4, job, (long)&status, WUNTRACED, 0);
+    if (r != job || status != SIGINT) return 9;
+
+    /* The shell is in the background now, and may still take the terminal back. */
+    u64 blocked = 1ULL << (SIGTTOU - 1);
+    if (sc4(SYS_RT_SIGPROCMASK, SIG_BLOCK, (long)&blocked, 0, 8) != 0) return 10;
+    group = (i32)self;
+    if (sc3(SYS_IOCTL, tty, TIOCSPGRP, (long)&group) != 0) return 11;
+
+    /* `cfmakeraw`, as editors do. The flags of `struct termios` come first. */
+    u32 settings[16];
+    if (sc3(SYS_IOCTL, tty, TCGETS, (long)settings) != 0) return 12;
+    settings[0] = settings[1] = settings[3] = 0;
+    if (sc3(SYS_IOCTL, tty, TCSETS, (long)settings) != 0) return 13;
+    if (sc3(SYS_WRITE, tty, (long)"raw\n", 4) != 4) return 14;
+    char keys[2] = { 0 };
+    for (int i = 0; i < 2; i++) {
+        if (sc3(SYS_READ, tty, (long)&keys[i], 1) != 1) return 15;
+    }
+    if (keys[0] != 3 || keys[1] != '\r') return 16;
+    return sc3(SYS_WRITE, tty, (long)"bye", 3) == 3 ? 0 : 17;
+}
+
+static int pty_checks(long master) {
+    i32 locked = 0;
+    u32 index = 0;
+    long r = sc3(SYS_IOCTL, master, TIOCSPTLCK, (long)&locked);
+    if (r != 0) return fail_val("TIOCSPTLCK", r);
+    r = sc3(SYS_IOCTL, master, TIOCGPTN, (long)&index);
+    if (r != 0 || index > 9) return fail_val("TIOCGPTN", r);
+    char path[] = "/dev/pts/0";
+    path[9] = (char)('0' + index);
+    u16 size[4] = { 30, 100, 0, 0 };
+    r = sc3(SYS_IOCTL, master, TIOCSWINSZ, (long)size);
+    if (r != 0) return fail_val("TIOCSWINSZ", r);
+
+    /* Backspace corrects the line, which waits for the job. */
+    r = sc3(SYS_WRITE, master, (long)"helo\177lo\r", 8);
+    if (r != 8) return fail_val("write", r);
+    long shell = sc0(SYS_FORK);
+    if (shell < 0) return fail_val("fork", shell);
+    if (shell == 0) {
+        sc1(SYS_CLOSE, master);
+        sc1(SYS_EXIT_GROUP, pty_shell(path));
+        __builtin_unreachable();
+    }
+    const char *failed = NULL;
+    if ((r = expect(master, "helo\b \blo\r\n")) != 0) failed = "echo";
+    else if ((r = expect(master, "got hello\r\n")) != 0) failed = "answer";
+    else if ((r = sc3(SYS_WRITE, master, (long)"\003", 1)) != 1) failed = "write ^C";
+    else if ((r = expect(master, "raw\n")) != 0) failed = "raw mode";
+    else if ((r = sc3(SYS_WRITE, master, (long)"\003\r", 2)) != 2) failed = "write keys";
+    else if ((r = expect(master, "bye")) != 0) failed = "end";
+    /* The shell was the last one with the other end open. */
+    else if ((r = expect(master, "more")) != -EIO) failed = "read after the end";
+    if (failed) (void)sc2(SYS_KILL, shell, SIGKILL);
+    int status = 0;
+    long waited = sc4(SYS_WAIT4, shell, (long)&status, 0, 0);
+    if (waited != shell) return fail_val("wait4", waited);
+    if (WIFEXITED(status) && status != 0) return fail_val("shell step", WEXITSTATUS(status));
+    return failed ? fail_val(failed, r) : 0;
+}
+
+/* Opens as many terminals as there can be, and fills all of their buffers. The kernel has little
+ * memory, and must not run out of it. */
+static int pty_buffers(void) {
+    static char keys[4096];
+    long masters[64], slaves[64];
+    int count = 0;
+    int rc = 0;
+    const int flags = O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK;
+    for (;;) {
+        long master = sc4(SYS_OPENAT, AT_FDCWD, (long)"/dev/ptmx", flags, 0);
+        if (master < 0 || count == 64) {
+            if (master != -ENOSPC) rc = fail_val("expected -ENOSPC for one more", master);
+            break;
+        }
+        i32 locked = 0;
+        (void)sc3(SYS_IOCTL, master, TIOCSPTLCK, (long)&locked);
+        long slave = sc3(SYS_IOCTL, master, TIOCGPTPEER, flags);
+        masters[count] = master;
+        slaves[count++] = slave;
+        if (slave < 0) {
+            rc = fail_val("TIOCGPTPEER", slave);
+            break;
+        }
+        /* Ctrl-C, a long line that Ctrl-R shows again until its echo has no room left, and many
+         * short lines. */
+        const struct {
+            char key;
+            int times;
+        } typed[] = {
+            { 3, 100 }, { 'a', 3000 }, { 022, 3 }, { 025, 1 }, { '\n', 4096 }, { '\n', 4096 },
+        };
+        for (size_t i = 0; i < sizeof(typed) / sizeof(typed[0]); i++) {
+            memset(keys, typed[i].key, (size_t)typed[i].times);
+            (void)sc3(SYS_WRITE, master, (long)keys, typed[i].times);
+            (void)sc3(SYS_WRITE, slave, (long)keys, typed[i].times);
+        }
+    }
+    while (count-- > 0) {
+        sc1(SYS_CLOSE, slaves[count]);
+        sc1(SYS_CLOSE, masters[count]);
+    }
+    return rc;
+}
+
+static int case_ipc_pty(void) {
+    long master = sc4(SYS_OPENAT, AT_FDCWD, (long)"/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC, 0);
+    if (master < 0) return fail_val("open /dev/ptmx", master);
+    int rc = pty_checks(master);
+    sc1(SYS_CLOSE, master);
+    return rc ? rc : pty_buffers();
+}
+
 /* ============================================================================
  * 4. Processes, threads (clone3 + futex), execve & signals tests
  * ============================================================================ */
@@ -2680,6 +2880,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("ipc_pipe2", case_ipc_pipe2);
     run_case("ipc_eventfd2", case_ipc_eventfd2);
     run_case("ipc_epoll", case_ipc_epoll);
+    run_case("ipc_pty", case_ipc_pty);
 
     /* 4. Processes, threads, futex & signals */
     run_case("proc_fork_cow_wait4", case_proc_fork_cow_wait4);

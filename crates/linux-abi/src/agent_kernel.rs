@@ -42,8 +42,8 @@ use crate::errno::Errno;
 use crate::event_objects::EventObjects;
 use crate::execve::{execve_elf_at, load_elf_image, ExecveParams, DEFAULT_RFLAGS, MAX_ARGS};
 use crate::fd_table::{
-    FDTable, ObjectId, OfdKind, OpenFileDesc, OpenFlags, DEFAULT_MAX_FDS, O_ACCMODE, O_CREAT,
-    O_TRUNC, O_WRONLY,
+    FDTable, FdFlags, ObjectId, OfdKind, OpenFileDesc, OpenFlags, DEFAULT_MAX_FDS, O_ACCMODE,
+    O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOCTTY, O_TRUNC, O_WRONLY,
 };
 use crate::file_locks::{
     flock_from_conflict, FileLockEntry, FileLockTable, FlockArg, FlockError, LockOwner,
@@ -73,6 +73,7 @@ use crate::inotify::{
     FileEvent, IN_ACCESS, IN_ATTRIB, IN_CREATE, IN_DELETE, IN_DONT_FOLLOW, IN_EXCL_UNLINK,
     IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO, IN_MOVE_SELF, IN_ONLYDIR, IN_OPEN,
 };
+use crate::line_discipline::TERMIOS2_SIZE;
 use crate::local_socket::NoNicSocketOps;
 use crate::misc_syscalls::{
     generate_boot_id, sys_getcpu, sys_getegid, sys_geteuid, sys_getgid, sys_getpgid, sys_getpgrp,
@@ -92,15 +93,19 @@ use crate::process_timers::{
     alarm_seconds, itimerval_from_le_bytes, itimerval_to_le_bytes, ProcessTimers, TimerEvent,
     ITIMERVAL_SIZE, ITIMER_REAL, SIGEVENT_SIZE,
 };
+use crate::pty::{
+    clear_terminals, ioctl_sizes, PtyEffect, PtyEnd, PtySide, PtyTable, ReadWait, Readiness,
+    TIOCGPTPEER,
+};
 use crate::run_loop::{EventDisposition, EventHandler, KernelLoop, PageFaultHandler, StepOutcome};
 use crate::runtime_syscalls::{
     classify_at_path, classify_madvise, decode_sigstack, disabled_sigstack, encode_sigstack,
     on_alt_stack, preserve_escape_snapfs_path, sys_capget, sys_faccessat, sys_getrusage, sys_ioctl,
     sys_newfstatat, sys_sched_getaffinity, validate_new_sigstack, FsInfoId, FsInfoTable, PollFd,
-    ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage, FIONREAD, MAX_POLL_FDS,
-    MAX_RUNTIME_PATH_LEN, POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS,
-    PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA, PR_SET_VMA_ANON_NAME,
-    SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
+    ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage, FIOCLEX, FIONBIO, FIONCLEX, FIONREAD,
+    MAX_POLL_FDS, MAX_RUNTIME_PATH_LEN, POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME,
+    PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA,
+    PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
 };
 use crate::scheduler::{
     clock_gettime, IdleResult, Scheduler, SleepOutcome, TimeSpec, CLOCK_MONOTONIC, CLOCK_REALTIME,
@@ -108,10 +113,11 @@ use crate::scheduler::{
 };
 use crate::signals::{
     deliver_pending_signal_with_xsave_and_hook, discard_ignored_signals, discard_timer_signals,
-    has_signal_to_take, kill_with_outcome, rewind_to_syscall, send_signal_process_group,
-    sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn_with_xsave, take_waited_signal,
-    tgkill_with_outcome, tkill_with_outcome, SigInfo, SigSet, SigStack, SignalDelivery,
-    SignalSendOutcome, SignalTable, SigreturnError, SIGBUS, SIGCONT, SIGHUP, SIGSET_SIZE,
+    has_signal_to_take, kill_with_outcome, rewind_to_syscall, send_signal_group,
+    send_signal_process_group, sys_rt_sigaction, sys_rt_sigprocmask, sys_rt_sigreturn_with_xsave,
+    take_waited_signal, tgkill_with_outcome, tkill_with_outcome, SigInfo, SigSet, SigStack,
+    SignalDelivery, SignalSendOutcome, SignalTable, SigreturnError, SIGBUS, SIGCONT, SIGHUP,
+    SIGSET_SIZE,
 };
 use crate::socket_syscalls::{
     BoxedSocketStack, MsgHdr, SockAddrIn, SocketOpOutcome, SocketPollOps, SocketTable, MAX_MSG_IOV,
@@ -668,6 +674,7 @@ enum PendingSyscall {
         fd: i32,
         iov_slices: Vec<(u64, usize)>,
     },
+    TerminalIo(TerminalIo),
     Wait4 {
         pid: i32,
         wstatus_ptr: u64,
@@ -737,6 +744,20 @@ enum PendingSyscall {
         wait: Box<PendingSyscall>,
         sigmask: u64,
     },
+    /// A signal has ended the call, which runs again from its start.
+    Retry,
+}
+
+/// A read from a terminal, or a write to it, that may have to wait.
+#[derive(Clone, Debug)]
+struct TerminalIo {
+    fd: i32,
+    end: PtyEnd,
+    is_read: bool,
+    iovs: Vec<(u64, usize)>,
+    /// Number of bytes that are written already.
+    done: usize,
+    wait: ReadWait,
 }
 
 /// Returns `true` if the system call `nr` runs again after a handler with `SA_RESTART` has
@@ -747,7 +768,8 @@ enum PendingSyscall {
 fn restarts_after_handler(nr: u64, regs: &UserRegs) -> bool {
     match nr {
         SYS_READ | SYS_READV | SYS_WRITE | SYS_WRITEV | SYS_WAIT4 | SYS_ACCEPT | SYS_ACCEPT4
-        | SYS_SENDTO | SYS_RECVFROM | SYS_SENDMSG | SYS_RECVMSG | SYS_FCNTL | SYS_FLOCK => true,
+        | SYS_SENDTO | SYS_RECVFROM | SYS_SENDMSG | SYS_RECVMSG | SYS_FCNTL | SYS_FLOCK
+        | SYS_IOCTL => true,
         SYS_FUTEX => regs.r10 == 0 && restarts_without_handler(nr, regs),
         _ => false,
     }
@@ -1763,8 +1785,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             if let Some(pending) = pending {
                 let sigmask = self.procs.sigmask(tid).unwrap_or(0);
                 let signals = self.signals.pending_mask(tid, group_tgid).bits();
-                let wait = ((signals & !sigmask) != 0).then(|| pending.clone());
+                let wait = match &pending {
+                    // It checks again if the caller is in the foreground.
+                    PendingSyscall::TerminalIo(_) => Some(PendingSyscall::Retry),
+                    _ => ((signals & !sigmask) != 0).then(|| pending.clone()),
+                };
                 let resume_res = self.resume_pending_syscall(&mut task, pending);
+                self.settle_terminals();
                 self.service_deferred_snap_doorbell();
                 self.collect_and_flush_snap_revokes(0);
                 match resume_res {
@@ -1778,12 +1805,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         }
                     }
                     Ok(None) => {
-                        if let Some(rec) = self.procs.process_mut(tid) {
-                            rec.task.state = TaskState::Blocked;
-                        }
-                        if self.sched.current_id() == Some(tid) {
-                            let _ = self.sched.block_current();
-                        }
+                        self.suspend_unfinished(&task);
                         steps += 1;
                         continue;
                     }
@@ -1956,29 +1978,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             // applies to every subsequent lookup and writeback in this iteration.
             let tid = task.tid;
 
-            // P1-A: Preserve `Blocked` set directly on either `ProcessTable` (`wait4`) or
-            // `Scheduler` (`nanosleep`, `FUTEX_WAIT`, blocking pipes/eventfd/epoll) instead
-            // of clobbering it back to `Runnable` from the stale local clone.
-            let proc_blocked = self
-                .procs
-                .process(tid)
-                .is_some_and(|r| r.task.state == TaskState::Blocked);
-            let sched_blocked = self
-                .sched
-                .task(tid)
-                .is_some_and(|t| t.state == TaskState::Blocked);
-            let sched_deselected = self.sched.current_id() != Some(tid);
-            if (proc_blocked || sched_blocked || sched_deselected)
-                && task.state == TaskState::Runnable
-            {
-                task.state = TaskState::Blocked;
-            }
-            if let Some(rec) = self.procs.process_mut(tid) {
-                rec.task = task.clone();
-            }
-            if let Some(st) = self.sched.task_mut(tid) {
-                *st = task.clone();
-            }
+            self.save_stepped(&mut task);
             let was_syscall = matches!(
                 step_outcome,
                 StepOutcome::Syscall { .. } | StepOutcome::Yield
@@ -2026,13 +2026,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     self.handle_task_exit(tid, code, true);
                 }
                 StepOutcome::Yield => {
-                    if self.sched.current_id() == Some(tid) {
-                        if task.state == TaskState::Blocked {
-                            let _ = self.sched.block_current();
-                        } else {
-                            let _ = self.sched.yield_current();
-                        }
-                    }
+                    self.deselect(&task);
                 }
                 StepOutcome::EventsHandled { disposition, .. } => {
                     if disposition == EventDisposition::Preempt {
@@ -2070,6 +2064,53 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let code = self.init_exit_code.unwrap_or(0);
         self.publish_init_exit_once(code);
         Ok(code)
+    }
+
+    /// Stores `task` after one step of it.
+    fn save_stepped(&mut self, task: &mut Task) {
+        let tid = task.tid;
+        // P1-A: Preserve `Blocked` set directly on either `ProcessTable` (`wait4`) or
+        // `Scheduler` (`nanosleep`, `FUTEX_WAIT`, blocking pipes/eventfd/epoll) instead
+        // of clobbering it back to `Runnable` from the stale local clone.
+        let proc_blocked = self
+            .procs
+            .process(tid)
+            .is_some_and(|r| r.task.state == TaskState::Blocked);
+        let sched_blocked = self
+            .sched
+            .task(tid)
+            .is_some_and(|t| t.state == TaskState::Blocked);
+        let sched_deselected = self.sched.current_id() != Some(tid);
+        if (proc_blocked || sched_blocked || sched_deselected) && task.state == TaskState::Runnable
+        {
+            task.state = TaskState::Blocked;
+        }
+        if let Some(rec) = self.procs.process_mut(tid) {
+            rec.task = task.clone();
+        }
+        if let Some(st) = self.sched.task_mut(tid) {
+            *st = task.clone();
+        }
+    }
+
+    /// Suspends `task`, whose pending call has gone on but is not finished. It is still runnable if
+    /// the call only lets other tasks run.
+    fn suspend_unfinished(&mut self, task: &Task) {
+        if let Some(rec) = self.procs.process_mut(task.tid) {
+            rec.task.state = task.state;
+        }
+        self.deselect(task);
+    }
+
+    /// Lets the next task run. `task` comes to the end of the queue, unless it is blocked.
+    fn deselect(&mut self, task: &Task) {
+        if self.sched.current_id() == Some(task.tid) {
+            if task.state == TaskState::Blocked {
+                let _ = self.sched.block_current();
+            } else {
+                let _ = self.sched.yield_current();
+            }
+        }
     }
 
     /// Copies memory of the program for a call that goes on after a wait. Its pages may have been
@@ -2164,6 +2205,29 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         }
         match pending {
             PendingSyscall::Interrupted { .. } => Err(Errno::EINTR),
+            PendingSyscall::Retry if has_signal => Err(Errno::EINTR),
+            PendingSyscall::Retry => {
+                let rt = self.task_runtime.get_mut(&tid).ok_or(Errno::ESRCH)?;
+                let nr = rt.blocked_syscall.take().ok_or(Errno::EINTR)?;
+                rewind_to_syscall(&mut task.regs, nr);
+                Ok(Some(nr))
+            }
+            PendingSyscall::TerminalIo(io) => {
+                let mut latch = EventLatchingFrame {
+                    inner: &mut self.frame,
+                    deferred_events: &mut self.deferred_events,
+                };
+                let kernel = TerminalKernel {
+                    procs: &mut self.procs,
+                    frame_alloc: &mut self.frame_alloc,
+                    file_cache: &mut self.file_cache,
+                    fs: &mut self.fs,
+                    ptys: &mut self.events.ptys,
+                    sched: &mut self.sched,
+                    pending_syscall: &mut self.pending_syscall,
+                };
+                kernel.run_io(&mut latch, task, io, has_signal)
+            }
             PendingSyscall::EpollWait(wait) => {
                 self.resume_pending_epoll(task, as_id, wait, has_signal)
             }
@@ -3563,6 +3627,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
     /// Sends a signal from the kernel itself to all processes of a group.
     fn signal_process_group(&mut self, pgid: TaskId, sig: u32) {
         let sent = send_signal_process_group(&mut self.procs, &mut self.signals, pgid, sig);
+        self.wake_signaled(sent);
+    }
+
+    fn wake_signaled(&mut self, sent: SignalSendOutcome) {
         wake_signaled_tasks(
             &mut self.procs,
             &self.signals,
@@ -3571,6 +3639,47 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             &self.pending_syscall,
             sent,
         );
+    }
+
+    /// Sends the signals and wakes the tasks that the last calls on terminals have caused.
+    fn settle_terminals(&mut self) {
+        if self.events.ptys.is_empty() {
+            return;
+        }
+        for effect in self.events.ptys.take_effects() {
+            match effect {
+                PtyEffect::Signal { group, sig } => self.signal_process_group(group, sig),
+                PtyEffect::HangUp {
+                    index,
+                    session,
+                    foreground,
+                } => {
+                    self.pseudo_fs.remove_terminal(index);
+                    if let Some(sid) = session {
+                        self.hang_up_session(sid, index, foreground);
+                    }
+                }
+            }
+        }
+        self.events.ptys.wake(&mut self.sched, &mut self.epolls);
+        let _ = self.epolls.flush_wakeups(&mut self.sched);
+    }
+
+    /// Takes the controlling terminal `index`, which is gone, away from the session `sid`, and
+    /// tells the leader of that.
+    fn hang_up_session(&mut self, sid: TaskId, index: u32, foreground: Option<TaskId>) {
+        clear_terminals(&mut self.procs, sid, index);
+        let Some(leader) = self.procs.thread_group_mut(sid) else {
+            return;
+        };
+        leader.hung_up_group = foreground;
+        for sig in [SIGHUP, SIGCONT] {
+            let info = SigInfo::for_kernel(sig);
+            let sent = send_signal_group(&mut self.procs, &mut self.signals, sid, sig, info);
+            if let Ok(sent) = sent {
+                self.wake_signaled(sent);
+            }
+        }
     }
 
     fn handle_exit_outcome(
@@ -3669,6 +3778,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     }
                 }
             }
+            // The process has closed its files by now.
+            self.settle_terminals();
+            let ptys = &mut self.events.ptys;
+            ptys.leave_session(&mut self.procs, group_tgid);
+            self.settle_terminals();
             for pgid in outcome.orphaned_groups {
                 let is_stopped = |(&tgid, tg): (&TaskId, &ThreadGroup)| {
                     tg.pgid == pgid && self.signals.is_group_stopped(tgid)
@@ -4474,6 +4588,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             );
         }
 
+        self.settle_terminals();
+
         // Always service any EV_SNAP_DOORBELL latched during PendingEvent or in-syscall
         // preempt points (copy_*_user_chunked, file_syscalls, getrandom, console wait),
         // and flush non-doorbell SnapRevoke notices across all step_task outcomes.
@@ -5019,9 +5135,11 @@ fn eval_poll_fds(
             OfdKind::Pipe(_) => pipes
                 .readiness_for_fd(fds, pfd.fd)
                 .unwrap_or(PollEvents::from_bits_truncate(POLLERR)),
-            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) => events
-                .readiness_for_fd(fds, pfd.fd)
-                .unwrap_or(PollEvents::from_bits_truncate(POLLERR)),
+            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) => {
+                events
+                    .readiness_for_fd(fds, pfd.fd)
+                    .unwrap_or(PollEvents::from_bits_truncate(POLLERR))
+            }
             OfdKind::Epoll(_) => epolls
                 .readiness_for_fd(fds, pfd.fd)
                 .unwrap_or(PollEvents::from_bits_truncate(POLLERR)),
@@ -5068,7 +5186,7 @@ fn attach_poll_waiters(
                     q.add_waiter(tid, interest);
                 }
             }
-            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) => {
+            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) => {
                 if let Ok(q) = events.wait_queue_mut_for_fd(fds, pfd.fd) {
                     q.add_waiter(tid, interest);
                 }
@@ -5120,7 +5238,7 @@ impl OfdRefHook for KernelOfdHook<'_> {
     fn retain_ofd(&mut self, ofd: &OpenFileDesc) -> Result<(), Errno> {
         match ofd.kind {
             OfdKind::Pipe(_) => self.pipes.retain_ofd(ofd),
-            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) => {
+            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) => {
                 self.events.retain_ofd(ofd)
             }
             OfdKind::Epoll(_) => self.epolls.retain_ofd(ofd),
@@ -5145,7 +5263,7 @@ impl OfdRefHook for KernelOfdHook<'_> {
                     .release_ofd_with_hook(ofd, self.sched, self.epolls);
                 let _ = self.epolls.flush_wakeups(self.sched);
             }
-            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) => {
+            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) => {
                 self.events.release_ofd(ofd);
             }
             OfdKind::Epoll(_) => {
@@ -5193,7 +5311,7 @@ impl EpollSource for CombinedEpollSource<'_> {
     fn readiness_for_fd(&self, fds: &FDTable, fd: i32) -> Result<PollEvents, Errno> {
         match fds.get(fd)?.kind {
             OfdKind::Pipe(_) => self.pipes.readiness_for_fd(fds, fd),
-            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) => {
+            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) => {
                 self.events.readiness_for_fd(fds, fd)
             }
             OfdKind::Socket(_) => self
@@ -5214,7 +5332,7 @@ impl EpollSource for CombinedEpollSource<'_> {
     ) -> Result<WaitQueueId, Errno> {
         match fds.get(fd)?.kind {
             OfdKind::Pipe(_) => self.pipes.attach_watcher(fds, fd, watcher_id, interest),
-            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) => {
+            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) => {
                 self.events.attach_watcher(fds, fd, watcher_id, interest)
             }
             OfdKind::Socket(_) => self
@@ -5234,7 +5352,7 @@ impl EpollSource for CombinedEpollSource<'_> {
     ) -> Result<bool, Errno> {
         match fds.get(fd)?.kind {
             OfdKind::Pipe(_) => self.pipes.detach_watcher(fds, fd, watcher_id),
-            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) => {
+            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) => {
                 self.events.detach_watcher(fds, fd, watcher_id)
             }
             OfdKind::Socket(_) => self
@@ -5925,6 +6043,202 @@ fn wake_signaled_tasks(
     }
 }
 
+/// Most bytes that go to a terminal at once.
+const TERMINAL_WRITE_CHUNK: usize = 2048;
+
+/// How far a read from a terminal or a write to it got.
+enum TerminalProgress {
+    Done(u64),
+    /// It has to wait for the other side of the terminal.
+    Wait,
+    /// It can go on, but the time slice of the task is over.
+    Preempted,
+}
+
+/// The parts of the kernel that reading and writing a terminal needs.
+struct TerminalKernel<'a, B: BlockIo> {
+    procs: &'a mut ProcessTable,
+    frame_alloc: &'a mut FrameAllocator,
+    file_cache: &'a mut FilePageCache,
+    fs: &'a mut SnapFs<B>,
+    ptys: &'a mut PtyTable,
+    sched: &'a mut Scheduler,
+    pending_syscall: &'a mut BTreeMap<TaskId, PendingSyscall>,
+}
+
+impl<B: BlockIo> TerminalKernel<'_, B> {
+    /// Goes on with `io`. Returns `None` if it has to wait. `interrupted` is set if a signal ends
+    /// the wait.
+    fn run_io<F: VerifiedFrame>(
+        mut self,
+        frame: &mut F,
+        task: &mut Task,
+        mut io: TerminalIo,
+        interrupted: bool,
+    ) -> Result<Option<u64>, Errno> {
+        let tid = task.tid;
+        let nonblock = {
+            let fd_table = self.procs.process(tid).ok_or(Errno::ESRCH)?.fd_table;
+            let (fds, _) = self.procs.fd_table(fd_table).ok_or(Errno::EBADF)?;
+            let ofd = fds.get(io.fd)?;
+            // Another thread may have closed the file during the wait.
+            if ofd.kind != OfdKind::Pty(io.end) {
+                return Err(Errno::EBADF);
+            }
+            ofd.flags().contains(OpenFlags::NONBLOCK)
+        };
+        self.ptys.wait_queue_mut(io.end)?.remove_waiter(tid);
+        // If the read waits, its deadline is after this time, so that there is a time to sleep for.
+        let now_ns = frame.monotonic_ns();
+        let progress = if io.is_read {
+            self.read(frame, task, &mut io, now_ns, nonblock, interrupted)?
+        } else {
+            self.write(frame, task, &mut io, nonblock, interrupted)?
+        };
+        task.state = match progress {
+            TerminalProgress::Done(count) => return Ok(Some(count)),
+            TerminalProgress::Wait => {
+                self.wait(frame, tid, &io, now_ns)?;
+                TaskState::Blocked
+            }
+            // The main loop lets the next task run.
+            TerminalProgress::Preempted => TaskState::Runnable,
+        };
+        self.pending_syscall
+            .insert(tid, PendingSyscall::TerminalIo(io));
+        Ok(None)
+    }
+
+    /// Blocks the task `tid` until the terminal may be ready for `io`.
+    fn wait<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        tid: TaskId,
+        io: &TerminalIo,
+        now_ns: u64,
+    ) -> Result<(), Errno> {
+        let events = if io.is_read {
+            PollEvents::READABLE
+        } else {
+            PollEvents::WRITABLE
+        };
+        self.ptys
+            .wait_queue_mut(io.end)?
+            .add_waiter(tid, events | PollEvents::HUP);
+        if let Some(deadline_ns) = io.wait.deadline_ns {
+            let ts = TimeSpec::from_ns(deadline_ns.saturating_sub(now_ns));
+            let sched = &mut *self.sched;
+            sched.sleep_timeout(frame, tid, ts, Errno::ETIMEDOUT)?;
+        } else {
+            self.sched.block_task(tid)?;
+        }
+        Ok(())
+    }
+
+    fn read<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        task: &Task,
+        io: &mut TerminalIo,
+        now_ns: u64,
+        nonblock: bool,
+        interrupted: bool,
+    ) -> Result<TerminalProgress, Errno> {
+        let max = io
+            .iovs
+            .iter()
+            .fold(0, |sum: usize, &(_, len)| sum.saturating_add(len));
+        let ptys = &mut *self.ptys;
+        let ready = ptys.prepare_read(io.end, max, &mut io.wait, now_ns, nonblock, interrupted)?;
+        if ready == Readiness::Wait {
+            return Ok(TerminalProgress::Wait);
+        }
+        let as_id = self.procs.process(task.tid).ok_or(Errno::ESRCH)?.addr_space;
+        let mut left = max.min(ptys.readable_len(io.end));
+        for &(va, len) in &io.iovs {
+            let len = len.min(left);
+            ensure_user_writable_any(
+                frame,
+                self.procs,
+                self.frame_alloc,
+                self.file_cache,
+                self.fs,
+                as_id,
+                task.asid(),
+                va,
+                len,
+            )?;
+            left -= len;
+        }
+        let data = self.ptys.read(io.end, max);
+        let mut left = &data[..];
+        for &(va, len) in &io.iovs {
+            let (now, later) = left.split_at(len.min(left.len()));
+            copy_to_user_chunked(frame, task.asid(), va, now, |_, _| Ok(()))?;
+            left = later;
+        }
+        Ok(TerminalProgress::Done(data.len() as u64))
+    }
+
+    fn write<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        task: &Task,
+        io: &mut TerminalIo,
+        nonblock: bool,
+        interrupted: bool,
+    ) -> Result<TerminalProgress, Errno> {
+        let as_id = self.procs.process(task.tid).ok_or(Errno::ESRCH)?.addr_space;
+        let mut buf = [0u8; TERMINAL_WRITE_CHUNK];
+        let old_done = io.done;
+        let stopped = loop {
+            // Find what comes after the bytes that are written already.
+            let mut skip = io.done;
+            let rest = io.iovs.iter().find_map(|&(va, len)| {
+                if skip < len {
+                    return Some((va.saturating_add(skip as u64), len - skip));
+                }
+                skip -= len;
+                None
+            });
+            let Some((va, len)) = rest else {
+                return Ok(TerminalProgress::Done(io.done as u64));
+            };
+            if interrupted && io.done > 0 {
+                break Errno::EINTR;
+            }
+            // There may always be room, for example if a program types a line that is too long.
+            if io.done > old_done && self.sched.current_quantum_expired(frame.monotonic_ns()) {
+                return Ok(TerminalProgress::Preempted);
+            }
+            let chunk = &mut buf[..len.min(TERMINAL_WRITE_CHUNK)];
+            let copied = ensure_user_readable_any(
+                frame,
+                self.procs,
+                self.frame_alloc,
+                self.file_cache,
+                self.fs,
+                as_id,
+                task.asid(),
+                va,
+                chunk.len(),
+            )
+            .and_then(|()| copy_from_user_chunked(frame, task.asid(), va, chunk, |_, _| Ok(())));
+            match copied.and_then(|_| self.ptys.write(io.end, chunk)) {
+                Ok(0) if interrupted => break Errno::EINTR,
+                Ok(0) if nonblock => break Errno::EAGAIN,
+                Ok(0) => return Ok(TerminalProgress::Wait),
+                Ok(count) => io.done += count,
+                Err(err) => break err,
+            }
+        };
+        match io.done {
+            0 => Err(stopped),
+            done => Ok(TerminalProgress::Done(done as u64)),
+        }
+    }
+}
+
 type PendingExit = (
     ExitOutcome,
     Option<TaskId>,
@@ -6509,6 +6823,202 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         Ok(SyscallOutcome::Return(len as u64))
     }
 
+    /// Reads from a terminal, or writes to it.
+    #[allow(clippy::too_many_arguments)]
+    fn start_terminal_io<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        task: &mut Task,
+        fd_id: FdTableId,
+        fd: i32,
+        end: PtyEnd,
+        is_read: bool,
+        iovs: Vec<(u64, usize)>,
+    ) -> Result<SyscallOutcome, Errno> {
+        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+        let flags = fds.get(fd)?.flags();
+        if !(if is_read {
+            flags.is_readable()
+        } else {
+            flags.is_writable()
+        }) {
+            return Err(Errno::EBADF);
+        }
+        let ptys = &mut self.events.ptys;
+        let access = ptys.check_access(self.procs, self.signals, task.tid, end, is_read);
+        self.retry_in_foreground(task.tid, access)?;
+        let io = TerminalIo {
+            fd,
+            end,
+            is_read,
+            iovs,
+            done: 0,
+            wait: ReadWait::default(),
+        };
+        let kernel = TerminalKernel {
+            procs: self.procs,
+            frame_alloc: self.frame_alloc,
+            file_cache: self.file_cache,
+            fs: self.fs,
+            ptys: &mut self.events.ptys,
+            sched: self.sched,
+            pending_syscall: self.pending_syscall,
+        };
+        Ok(match kernel.run_io(frame, task, io, false)? {
+            Some(count) => SyscallOutcome::Return(count),
+            None => SyscallOutcome::Yield(0),
+        })
+    }
+
+    /// Makes the current call start over after the signal that `access` stands for, if it is
+    /// [`Errno::EINTR`]. See [`PtyTable::check_access`].
+    fn retry_in_foreground(&mut self, tid: TaskId, access: Result<(), Errno>) -> Result<(), Errno> {
+        if access == Err(Errno::EINTR) {
+            let retry = PendingSyscall::Interrupted {
+                wait: Box::new(PendingSyscall::Retry),
+                sigmask: self.procs.sigmask(tid)?,
+            };
+            self.pending_syscall.insert(tid, retry);
+            if let Some(rt) = self.task_runtime.get_mut(&tid) {
+                rt.blocked_syscall = Some(*self.last_syscall_nr);
+            }
+        }
+        access
+    }
+
+    /// Returns the file in `/dev/pts` that `fd` refers to, if it does.
+    fn open_terminal_node(&self, fd_id: FdTableId, fd: i32) -> Result<Option<PseudoNode>, Errno> {
+        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+        let node = self.pseudo_fs.node_for_ofd(fds.get(fd)?);
+        Ok(node.filter(|node| matches!(node, PseudoNode::DevPts(_))))
+    }
+
+    /// Returns the file in `/dev/pts` that `path` leads to, if it does.
+    fn find_terminal_node(
+        &mut self,
+        fd_id: FdTableId,
+        dirfd: i32,
+        cwd_path: &[u8],
+        pseudo_cwd: Option<PseudoNode>,
+        path: &[u8],
+    ) -> Result<Option<PseudoNode>, Errno> {
+        Ok(
+            match self.classify_path(fd_id, dirfd, cwd_path, pseudo_cwd, path)? {
+                ResolvedPathKind::Pseudo(node @ PseudoNode::DevPts(_), _) => Some(node),
+                _ => None,
+            },
+        )
+    }
+
+    /// Opens one of the terminal files in `/dev`.
+    fn open_terminal(
+        &mut self,
+        task: &Task,
+        fd_id: FdTableId,
+        node: PseudoNode,
+        flags: u32,
+    ) -> Result<SyscallOutcome, Errno> {
+        if !OpenFlags::from_bits_truncate(flags).is_valid_access_mode() {
+            return Err(Errno::EINVAL);
+        }
+        if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+            return Err(Errno::EEXIST);
+        }
+        if flags & O_DIRECTORY != 0 {
+            return Err(Errno::ENOTDIR);
+        }
+        let index = match node {
+            PseudoNode::DevPts(index) => index,
+            PseudoNode::DevTty => self.terminal_of(task.tgid).ok_or(Errno::ENXIO)?.0,
+            _ => {
+                let index = self.events.ptys.open_master()?;
+                let euid = self.procs.process(task.tid).ok_or(Errno::ESRCH)?.creds.euid;
+                self.pseudo_fs.add_terminal(index, euid);
+                let side = PtySide::Master;
+                return self.add_terminal_fd(fd_id, PtyEnd { index, side }, flags);
+            }
+        };
+        self.open_slave(task, fd_id, index, flags)
+    }
+
+    fn open_slave(
+        &mut self,
+        task: &Task,
+        fd_id: FdTableId,
+        index: u32,
+        flags: u32,
+    ) -> Result<SyscallOutcome, Errno> {
+        let privileged = self.procs.process(task.tid).ok_or(Errno::ESRCH)?.creds.euid == 0;
+        self.events.ptys.open_slave(index, privileged)?;
+        let side = PtySide::Slave;
+        let outcome = self.add_terminal_fd(fd_id, PtyEnd { index, side }, flags)?;
+        if flags & O_NOCTTY == 0 && OpenFlags::from_bits_truncate(flags).is_readable() {
+            let ptys = &mut self.events.ptys;
+            ptys.adopt_opened_slave(self.procs, task.tgid, index);
+        }
+        Ok(outcome)
+    }
+
+    fn add_terminal_fd(
+        &mut self,
+        fd_id: FdTableId,
+        end: PtyEnd,
+        flags: u32,
+    ) -> Result<SyscallOutcome, Errno> {
+        let ofd = OpenFileDesc::new(OfdKind::Pty(end), OpenFlags::from_bits_truncate(flags));
+        let fd_flags = if flags & O_CLOEXEC != 0 {
+            FdFlags::CLOEXEC
+        } else {
+            FdFlags::EMPTY
+        };
+        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+        match fds.alloc(ofd, fd_flags) {
+            Ok(fd) => Ok(SyscallOutcome::Return(fd as u64)),
+            Err(err) => {
+                self.events.ptys.release(end);
+                Err(err)
+            }
+        }
+    }
+
+    /// Runs an ioctl on a terminal.
+    #[allow(clippy::too_many_arguments)]
+    fn terminal_ioctl<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        task: &Task,
+        as_id: AddrSpaceId,
+        fd_id: FdTableId,
+        fd: i32,
+        end: PtyEnd,
+        cmd: u32,
+        arg: u64,
+    ) -> Result<SyscallOutcome, Errno> {
+        if cmd == TIOCGPTPEER && end.side == PtySide::Master {
+            return self.open_slave(task, fd_id, end.index, arg as u32);
+        }
+        let asid = task.asid();
+        let (input, output) = ioctl_sizes(cmd);
+        let mut data = [0u8; TERMIOS2_SIZE];
+        self.ensure_readable(frame, as_id, asid, arg, input)?;
+        copy_from_user_chunked(frame, asid, arg, &mut data[..input], |_, _| Ok(()))?;
+        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+        let readable = fds.get(fd)?.flags().is_readable();
+        let result = self.events.ptys.ioctl(
+            self.procs,
+            self.signals,
+            task.tid,
+            end,
+            readable,
+            cmd,
+            arg,
+            &mut data,
+        );
+        self.retry_in_foreground(task.tid, result)?;
+        self.write_user(frame, as_id, asid, arg, &data[..output])?;
+        Ok(SyscallOutcome::Return(0))
+    }
+
     /// Finds the file that `path` leads to, and its name. `None` if it is in `/proc` or another
     /// file system that the kernel makes up.
     #[allow(clippy::too_many_arguments)]
@@ -6636,7 +7146,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     self.release_ofd(&ofd);
                 }
             }
-            OfdKind::Dir(_) | OfdKind::Inotify(_) => {
+            OfdKind::Dir(_) | OfdKind::Inotify(_) | OfdKind::Pty(_) => {
                 if let Some(ofd) = fds.close(fd)? {
                     self.release_ofd(&ofd);
                 }
@@ -6810,6 +7320,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         (pgid, sid, thread_count, total_mem_bytes, free_mem_bytes)
     }
 
+    /// Returns the number of the controlling terminal of `tgid`, and its foreground process group.
+    fn terminal_of(&self, tgid: TaskId) -> Option<(u32, Option<TaskId>)> {
+        let index = self.procs.thread_group(tgid)?.terminal?;
+        Some((index, self.events.ptys.foreground(index)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_proc_snapshot<'s>(
         &'s self,
@@ -6836,6 +7352,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             vmas,
             fds,
             fd_targets: None,
+            terminal: self.terminal_of(task.tgid),
             total_mem_bytes,
             free_mem_bytes,
             monotonic_ns,
@@ -7165,6 +7682,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             vmas: None,
                             fds: None,
                             fd_targets: None,
+                            terminal: self.terminal_of(task.tgid),
                             total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
                             free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
                             monotonic_ns: now,
@@ -7228,6 +7746,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                                 return Ok(SyscallOutcome::Yield(0));
                             }
                         }
+                    }
+                    OfdKind::Pty(end) => {
+                        let iovs = vec![(buf_va, len)];
+                        return self.start_terminal_io(frame, task, fd_id, fd, end, true, iovs);
                     }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
                     OfdKind::Stdout | OfdKind::Stderr | OfdKind::Epoll(_) => {
@@ -7427,6 +7949,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             }
                         }
                     }
+                    OfdKind::Pty(end) => {
+                        let iovs = vec![(buf_va, len)];
+                        return self.start_terminal_io(frame, task, fd_id, fd, end, false, iovs);
+                    }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
                     OfdKind::Stdin
                     | OfdKind::Epoll(_)
@@ -7620,6 +8146,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             vmas: None,
                             fds: None,
                             fd_targets: None,
+                            terminal: self.terminal_of(task.tgid),
                             total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
                             free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
                             monotonic_ns: now,
@@ -7724,6 +8251,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             }
                         }
                     }
+                    OfdKind::Pty(end) => {
+                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                        let iovs = iovs.iter().map(|v| (v.iov_base, v.iov_len as usize));
+                        let iovs = iovs.collect();
+                        return self.start_terminal_io(frame, task, fd_id, fd, end, true, iovs);
+                    }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
                     OfdKind::Stdout | OfdKind::Stderr | OfdKind::Epoll(_) => {
                         return Err(Errno::EBADF)
@@ -7753,6 +8286,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     for iov in &iovs {
                         let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
                         let l = match kind {
+                            // This loads the buffers when it gets to them.
+                            OfdKind::Pty(_) => break,
                             OfdKind::Pipe(_) => l.min(MAX_IO_CHUNK),
                             OfdKind::Socket(_) => l.min(MAX_SOCKET_IO_BYTES),
                             _ => l,
@@ -7899,6 +8434,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                                 return Ok(SyscallOutcome::Yield(0));
                             }
                         }
+                    }
+                    OfdKind::Pty(end) => {
+                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                        let iovs = iovs.iter().map(|v| (v.iov_base, v.iov_len as usize));
+                        let iovs = iovs.collect();
+                        return self.start_terminal_io(frame, task, fd_id, fd, end, false, iovs);
                     }
                     OfdKind::Dir(_) => return Err(Errno::EISDIR),
                     OfdKind::Stdin
@@ -8074,6 +8615,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
                 match self.classify_path(fd_id, dirfd, &cwd_path, pseudo_cwd, &path)? {
                     ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
+                    ResolvedPathKind::Pseudo(node, _) if node.is_terminal() => {
+                        return self.open_terminal(task, fd_id, node, flags);
+                    }
                     ResolvedPathKind::Pseudo(_node, pseudo_lookup_path) => {
                         let now = frame.monotonic_ns();
                         let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
@@ -8096,6 +8640,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             vmas: None,
                             fds: None,
                             fd_targets: None,
+                            terminal: self.terminal_of(task.tgid),
                             total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
                             free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
                             monotonic_ns: now,
@@ -8195,6 +8740,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             vmas: None,
                             fds: None,
                             fd_targets: None,
+                            terminal: self.terminal_of(task.tgid),
                             total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
                             free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
                             monotonic_ns: now,
@@ -8225,7 +8771,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     .get(fd)?
                     .kind;
                 let n = match kind {
-                    OfdKind::Custom(_) => {
+                    OfdKind::Custom(_) | OfdKind::Pty(_) => {
                         let len = crate::file_syscalls::STAT_SIZE_BYTES;
                         self.ensure_writable(frame, as_id, asid, stat_va, len)?;
                         let now = frame.monotonic_ns();
@@ -8363,7 +8909,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         None
                     };
                     if let Some(node) = pseudo_hit {
-                        let statx = crate::misc_syscalls::statx_for_pseudo_node(node, None);
+                        let statx = self.pseudo_fs.statx(node, None);
                         validate_user_range(args.args[4], crate::file_syscalls::STATX_SIZE_BYTES)?;
                         self.ensure_writable(
                             frame,
@@ -8440,6 +8986,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             vmas: None,
                             fds: None,
                             fd_targets: None,
+                            terminal: self.terminal_of(task.tgid),
                             total_mem_bytes,
                             free_mem_bytes,
                             monotonic_ns: now,
@@ -11159,9 +11706,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 Ok(SyscallOutcome::Return(old))
             }
             SYS_FCHMOD => {
-                self.check_rw()?;
                 let fd = args.args[0] as i32;
                 let mode = args.args[1] as u32;
+                if let Some(node) = self.open_terminal_node(fd_id, fd)? {
+                    self.pseudo_fs.set_mode(node, mode);
+                    return Ok(SyscallOutcome::Return(0));
+                }
+                self.check_rw()?;
                 let handle = {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                     match fds.get(fd)?.kind {
@@ -11183,7 +11734,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 Ok(SyscallOutcome::Return(0))
             }
             SYS_CHMOD | SYS_FCHMODAT => {
-                self.check_rw()?;
                 let (dirfd, path_va, mode) = if args.nr == SYS_CHMOD {
                     (AT_FDCWD, args.args[0], args.args[1] as u32)
                 } else {
@@ -11191,6 +11741,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 };
                 let raw =
                     self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
+                if let Some(node) =
+                    self.find_terminal_node(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw)?
+                {
+                    self.pseudo_fs.set_mode(node, mode);
+                    return Ok(SyscallOutcome::Return(0));
+                }
+                self.check_rw()?;
                 let (entry, place) = self
                     .find_snapfs_file(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw, true)?
                     .ok_or(Errno::EROFS)?;
@@ -11211,10 +11768,14 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 Ok(SyscallOutcome::Return(0))
             }
             SYS_FCHOWN => {
-                self.check_rw()?;
                 let fd = args.args[0] as i32;
                 let uid = args.args[1] as u32;
                 let gid = args.args[2] as u32;
+                if let Some(node) = self.open_terminal_node(fd_id, fd)? {
+                    self.pseudo_fs.set_owner(node, uid, gid);
+                    return Ok(SyscallOutcome::Return(0));
+                }
+                self.check_rw()?;
                 let handle = {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                     match fds.get(fd)?.kind {
@@ -11235,7 +11796,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 Ok(SyscallOutcome::Return(0))
             }
             SYS_CHOWN | SYS_LCHOWN | SYS_FCHOWNAT => {
-                self.check_rw()?;
                 let (dirfd, path_va, uid, gid, flags) = if args.nr == SYS_FCHOWNAT {
                     (
                         args.args[0] as i32,
@@ -11259,8 +11819,21 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 };
                 let raw =
                     self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
-                let event = if raw.is_empty() && (flags & crate::file_syscalls::AT_EMPTY_PATH) != 0
-                {
+                let of_open_file =
+                    raw.is_empty() && (flags & crate::file_syscalls::AT_EMPTY_PATH) != 0;
+                let terminal = if !of_open_file {
+                    self.find_terminal_node(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw)?
+                } else if dirfd != AT_FDCWD {
+                    self.open_terminal_node(fd_id, dirfd)?
+                } else {
+                    None
+                };
+                if let Some(node) = terminal {
+                    self.pseudo_fs.set_owner(node, uid, gid);
+                    return Ok(SyscallOutcome::Return(0));
+                }
+                self.check_rw()?;
+                let event = if of_open_file {
                     if dirfd == AT_FDCWD {
                         FileEvent::new(IN_ATTRIB, self.fs_ctx.cwd(), None, true)
                     } else {
@@ -11571,6 +12144,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     vmas: None,
                     fds: None,
                     fd_targets: None,
+                    terminal: self.terminal_of(task.tgid),
                     total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
                     free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
                     monotonic_ns: now,
@@ -11732,6 +12306,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             vmas: None,
                             fds: Some(fds),
                             fd_targets: None,
+                            terminal: self.terminal_of(task.tgid),
                             total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
                             free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
                             monotonic_ns: now,
@@ -11769,6 +12344,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     let bytes = unread.to_le_bytes();
                     copy_to_user_chunked(frame, asid, args.args[2], &bytes, |_, _| Ok(()))?;
                     return Ok(SyscallOutcome::Return(0));
+                }
+                if let OfdKind::Pty(end) = kind {
+                    let (fd, cmd, arg) = (args.args[0] as i32, args.args[1], args.args[2]);
+                    if ![FIOCLEX, FIONCLEX, FIONBIO].contains(&cmd) {
+                        return self
+                            .terminal_ioctl(frame, task, as_id, fd_id, fd, end, cmd as u32, arg);
+                    }
                 }
                 let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
                 let ret = sys_ioctl(
@@ -12455,14 +13037,23 @@ mod tests {
         PT_LOAD,
     };
     use crate::fd_table::{O_APPEND, O_CREAT, O_RDONLY, O_RDWR};
-    use crate::file_syscalls::{SEEK_SET, STATX_BASIC_STATS, STATX_SIZE_BYTES, STAT_SIZE_BYTES};
+    use crate::file_syscalls::{
+        AT_EMPTY_PATH, SEEK_SET, STATX_BASIC_STATS, STATX_SIZE_BYTES, STAT_SIZE_BYTES,
+    };
     use crate::inotify::{
         INOTIFY_EVENT_SIZE, IN_ALL_EVENTS, IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_DELETE_SELF,
         IN_IGNORED, IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_NONBLOCK, MAX_MAPPED_FILES,
     };
     use crate::misc_syscalls::{DeterministicEntropySource, UTSNAME_SIZE};
     use crate::process::{wexitstatus, wifexited};
+    use crate::pty::{
+        MAX_PTYS, TCFLSH, TCGETS, TCSETS, TCXONC, TIOCEXCL, TIOCGDEV, TIOCGETD, TIOCGEXCL,
+        TIOCGPGRP, TIOCGPKT, TIOCGPTLCK, TIOCGPTN, TIOCGSID, TIOCGWINSZ, TIOCINQ, TIOCNOTTY,
+        TIOCNXCL, TIOCPKT, TIOCSCTTY, TIOCSETD, TIOCSIG, TIOCSPGRP, TIOCSPTLCK, TIOCSTI,
+        TIOCSWINSZ,
+    };
     use crate::scheduler::CLOCK_MONOTONIC;
+    use crate::signals::{SIGINT, SIGTTIN, SIGTTOU, SIGWINCH};
 
     const TEST_LOG_BLOCKS: u64 = 8;
     const TEST_TOTAL_BLOCKS: u64 = 256;
@@ -12618,6 +13209,9 @@ mod tests {
         preempt_inject: Option<(Arc<std::sync::atomic::AtomicBool>, EventMask)>,
         /// Set by user code that computes until the armed timer interrupts it.
         computing: Arc<std::sync::atomic::AtomicBool>,
+        /// How far the clock moves on each time that the kernel reads it.
+        ns_per_look: u64,
+        looked_ns: std::sync::atomic::AtomicU64,
     }
 
     impl TestFrame {
@@ -12643,6 +13237,8 @@ mod tests {
                 inject_ack_error: None,
                 preempt_inject: None,
                 computing: Arc::default(),
+                ns_per_look: 0,
+                looked_ns: Default::default(),
             }
         }
     }
@@ -12699,7 +13295,8 @@ mod tests {
         }
 
         fn monotonic_ns(&self) -> u64 {
-            self.inner.monotonic_ns()
+            let step = self.ns_per_look;
+            self.inner.monotonic_ns() + self.looked_ns.fetch_add(step, Ordering::SeqCst)
         }
 
         fn wall_clock_ns(&self) -> u64 {
@@ -13594,9 +14191,13 @@ mod tests {
         /// Makes the scheduler run the current process, so that its calls can block.
         fn schedule(&mut self) {
             let k = &mut self.kernel;
-            while k.sched.pick_next(&mut k.frame) != Some(self.task.tid) {
+            for _ in 0..100 {
+                if k.sched.pick_next(&mut k.frame) == Some(self.task.tid) {
+                    return;
+                }
                 assert!(k.sched.yield_current().is_some());
             }
+            panic!("the current process is not runnable");
         }
 
         /// Watches `path` for all events and `flags`.
@@ -14763,6 +15364,28 @@ mod tests {
             .take(24)
         {
             assert_eq!(page[8..16], 24u64.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn a_terminal_loads_no_more_than_it_takes() {
+        const PAGES: u64 = 60;
+        let mut p = Stepped::boot(&[("/data", &[b'a'; PAGES as usize * BLOCK_SIZE])]);
+        let fd = p.open("/data", 0);
+        let map = p.call(SYS_MMAP, &map_shared(PAGES, fd)).unwrap();
+        let limits = &mut p.kernel.file_cache.shared.limits;
+        (limits.loaded, limits.most) = (20, 40);
+        let len = PAGES * PAGE_SIZE;
+        for nr in [SYS_WRITE, SYS_WRITEV] {
+            let master = p.open("/dev/ptmx", crate::inotify::IN_NONBLOCK);
+            let parts = [map, 100, map + 100, len - 100].map(u64::to_le_bytes);
+            p.store(TEST_SCRATCH_VA, &parts.concat()).unwrap();
+            let args = match nr {
+                SYS_WRITEV => [master, TEST_SCRATCH_VA, 2],
+                _ => [master, map, len],
+            };
+            assert!((101..len).contains(&p.call(nr, &args).unwrap()));
+            assert!(p.kernel.file_cache.shared.len() <= 40);
         }
     }
 
@@ -23195,6 +23818,913 @@ mod tests {
         assert_eq!(raw[64..], left);
         // The two signals came after 5 ms and 7 ms.
         assert_eq!(end.now_ns, 12_000_000);
+    }
+
+    /// The result of a call that fails with `errno`.
+    fn err<T>(errno: Errno) -> Result<T, i64> {
+        Err(errno as i64)
+    }
+
+    /// What a program in a [`Crowd`] does.
+    #[derive(Default)]
+    struct Program {
+        /// The call to make next.
+        next: Option<(u64, [u64; 4])>,
+        /// Set while a call runs that the test wants the result of.
+        is_calling: bool,
+        /// The result of the last call.
+        result: Option<u64>,
+        /// The signals that the handler got.
+        handled: Vec<u64>,
+    }
+
+    type Programs = Arc<std::sync::Mutex<BTreeMap<u16, Program>>>;
+
+    /// Processes that take turns, and make the calls that a test gives them. The first one is
+    /// init.
+    struct Crowd {
+        kernel: TestKernel,
+        programs: Programs,
+    }
+
+    impl Crowd {
+        fn boot() -> Self {
+            let elf = make_static_elf64(&[0x90; 16], &[], 0);
+            let (disk, _) = build_root_snapfs_image(&[("/bin/init", &elf)]);
+            let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+            let mut frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
+            let programs = Programs::default();
+            let all = Arc::clone(&programs);
+            frame
+                .user_space_mut()
+                .set_run_user_callback(Some(Box::new(move |asid, regs| {
+                    let mut all = all.lock().unwrap();
+                    let program = all.entry(asid).or_default();
+                    if regs.rip == SCRIPT_HANDLER_VA {
+                        program.handled.push(regs.rdi);
+                        regs.rsp += 8;
+                        return syscall_exit(SYS_RT_SIGRETURN, 0, 0, 0, 0, 0, regs);
+                    }
+                    let mut call = (SYS_SCHED_YIELD, [0; 4]);
+                    if regs.rip == 0x40_1000 - 2 {
+                        // The call starts over.
+                        regs.rip += 2;
+                        call = (regs.rax, [regs.rdi, regs.rsi, regs.rdx, regs.r10]);
+                    } else {
+                        if core::mem::take(&mut program.is_calling) {
+                            program.result = Some(regs.rax);
+                        }
+                        if let Some(next) = program.next.take() {
+                            program.is_calling = true;
+                            call = next;
+                        }
+                    }
+                    let (nr, [a0, a1, a2, a3]) = call;
+                    syscall_exit(nr, a0, a1, a2, a3, 0, regs)
+                })));
+            let config = test_config(TEST_LOG_BLOCKS, false);
+            let rng = DeterministicEntropySource::from_u64(5);
+            let kernel = AgentKernel::boot(frame, blk, config, rng).unwrap();
+            let mut this = Self { kernel, programs };
+            this.map_scratch(1);
+            this
+        }
+
+        /// Gives the process `pid` a page of its own at [`TEST_SCRATCH_VA`].
+        fn map_scratch(&mut self, pid: u32) {
+            let map = [TEST_SCRATCH_VA, PAGE_SIZE, 3, MAP_PRIVATE_ANON_FIXED];
+            assert_eq!(self.call(pid, SYS_MMAP, map), Ok(TEST_SCRATCH_VA));
+            let fill = [TEST_SCRATCH_VA, 1, 0, 0];
+            assert_eq!(self.call(pid, SYS_GETRANDOM, fill), Ok(1));
+        }
+
+        fn asid(&self, pid: u32) -> u16 {
+            let tid = TaskId::new(pid).unwrap();
+            self.kernel.procs.process(tid).unwrap().task.asid()
+        }
+
+        /// Makes `pid` start a call.
+        fn start(&mut self, pid: u32, nr: u64, args: [u64; 4]) {
+            let asid = self.asid(pid);
+            let mut programs = self.programs.lock().unwrap();
+            let program = programs.entry(asid).or_default();
+            assert!(program.next.is_none() && !program.is_calling);
+            program.next = Some((nr, args));
+        }
+
+        /// Returns the result of the call that `pid` has started, or `None` if that waits.
+        fn finish(&mut self, pid: u32) -> Option<Result<u64, i64>> {
+            let asid = self.asid(pid);
+            for _ in 0..60 {
+                self.kernel.max_steps = Some(1);
+                let _ = self.kernel.run();
+                let mut programs = self.programs.lock().unwrap();
+                match programs.get_mut(&asid).unwrap().result.take() {
+                    Some(err) if err as i64 >= -4095 && (err as i64) < 0 => {
+                        return Some(Err(-(err as i64)))
+                    }
+                    Some(ret) => return Some(Ok(ret)),
+                    None => {}
+                }
+            }
+            None
+        }
+
+        /// Makes a call that doesn't wait.
+        fn call(&mut self, pid: u32, nr: u64, args: [u64; 4]) -> Result<u64, i64> {
+            self.start(pid, nr, args);
+            self.finish(pid).unwrap()
+        }
+
+        fn fork(&mut self, pid: u32) -> u32 {
+            let child = self.call(pid, SYS_FORK, [0; 4]).unwrap() as u32;
+            self.map_scratch(child);
+            child
+        }
+
+        /// Stores `bytes` in the memory of `pid`, and returns the address.
+        fn store(&mut self, pid: u32, bytes: &[u8]) -> u64 {
+            let asid = self.asid(pid);
+            let space = self.kernel.frame_mut().user_space_mut();
+            if space.copy_to_user(asid, TEST_SCRATCH_VA, bytes).is_err() {
+                // The process shares the page with a child until it writes to it.
+                let fill = [TEST_SCRATCH_VA, 1, 0, 0];
+                assert_eq!(self.call(pid, SYS_GETRANDOM, fill), Ok(1));
+                let space = self.kernel.frame_mut().user_space_mut();
+                space.copy_to_user(asid, TEST_SCRATCH_VA, bytes).unwrap();
+            }
+            TEST_SCRATCH_VA
+        }
+
+        fn load<const N: usize>(&mut self, pid: u32) -> [u8; N] {
+            let asid = self.asid(pid);
+            let mut bytes = [0; N];
+            let space = self.kernel.frame().user_space();
+            space
+                .copy_from_user(asid, TEST_SCRATCH_VA, &mut bytes)
+                .unwrap();
+            bytes
+        }
+
+        /// Opens `path` for reading and writing, with more `flags`.
+        fn open(&mut self, pid: u32, path: &str, flags: u32) -> Result<u64, i64> {
+            let path = self.store(pid, &[path.as_bytes(), b"\0"].concat());
+            self.call(pid, SYS_OPEN, [path, u64::from(O_RDWR | flags), 0, 0])
+        }
+
+        fn write(&mut self, pid: u32, fd: u64, data: &[u8]) -> Result<u64, i64> {
+            let va = self.store(pid, data);
+            self.call(pid, SYS_WRITE, [fd, va, data.len() as u64, 0])
+        }
+
+        /// Starts to read up to `N` bytes.
+        fn start_read(&mut self, pid: u32, fd: u64, max: u64) {
+            self.start(pid, SYS_READ, [fd, TEST_SCRATCH_VA, max, 0]);
+        }
+
+        /// Returns what the read of `pid` got.
+        fn finish_read(&mut self, pid: u32) -> Option<Result<Vec<u8>, i64>> {
+            let len = match self.finish(pid)? {
+                Ok(len) => len as usize,
+                Err(err) => return Some(Err(err)),
+            };
+            Some(Ok(self.load::<256>(pid)[..len].to_vec()))
+        }
+
+        fn read(&mut self, pid: u32, fd: u64) -> Option<Result<Vec<u8>, i64>> {
+            self.start_read(pid, fd, 256);
+            self.finish_read(pid)
+        }
+
+        /// Runs an ioctl that takes a pointer to a number, and returns that.
+        fn ioctl(&mut self, pid: u32, fd: u64, cmd: u32, arg: u32) -> Result<u32, i64> {
+            let va = self.store(pid, &arg.to_le_bytes());
+            self.call(pid, SYS_IOCTL, [fd, u64::from(cmd), va, 0])?;
+            Ok(u32::from_le_bytes(self.load(pid)))
+        }
+
+        /// Makes the handler get `signals`.
+        fn handle(&mut self, pid: u32, signals: &[u32]) {
+            let va = self.store(pid, &script_sigaction());
+            for &sig in signals {
+                let args = [u64::from(sig), va, 0, 8];
+                assert_eq!(self.call(pid, SYS_RT_SIGACTION, args), Ok(0));
+            }
+        }
+
+        fn ignore(&mut self, pid: u32, sig: u32) {
+            let mut action = [0; 32];
+            action[0] = 1;
+            let va = self.store(pid, &action);
+            let args = [u64::from(sig), va, 0, 8];
+            assert_eq!(self.call(pid, SYS_RT_SIGACTION, args), Ok(0));
+        }
+
+        /// Takes the signals that the handler of `pid` got.
+        fn handled(&mut self, pid: u32) -> Vec<u64> {
+            let asid = self.asid(pid);
+            let mut programs = self.programs.lock().unwrap();
+            core::mem::take(&mut programs.get_mut(&asid).unwrap().handled)
+        }
+
+        /// Returns what `wait4` reports for the children of `pid`, if there is something.
+        fn wait(&mut self, pid: u32) -> Option<(u32, u32)> {
+            let options = crate::process::WNOHANG | crate::process::WUNTRACED;
+            let args = [u64::MAX, TEST_SCRATCH_VA, u64::from(options), 0];
+            match self.call(pid, SYS_WAIT4, args).unwrap() as u32 {
+                0 => None,
+                child => Some((child, u32::from_le_bytes(self.load(pid)))),
+            }
+        }
+
+        /// Opens a pseudo-terminal in init. Returns its master, and a shell that has the other
+        /// end as controlling terminal, and descriptor 4 for it.
+        fn open_shell(&mut self) -> (u64, u32) {
+            let master = self.open(1, "/dev/ptmx", O_NOCTTY).unwrap();
+            assert_eq!(self.ioctl(1, master, TIOCSPTLCK, 0), Ok(0));
+            let index = self.ioctl(1, master, TIOCGPTN, 9).unwrap();
+            let shell = self.fork(1);
+            assert_eq!(self.call(shell, SYS_CLOSE, [master, 0, 0, 0]), Ok(0));
+            assert_eq!(self.call(shell, SYS_SETSID, [0; 4]), Ok(shell.into()));
+            let path = std::format!("/dev/pts/{index}");
+            let slave = self.open(shell, &path, 0).unwrap();
+            assert_eq!(self.call(shell, SYS_DUP2, [slave, 4, 0, 0]), Ok(4));
+            if slave != 4 {
+                assert_eq!(self.call(shell, SYS_CLOSE, [slave, 0, 0, 0]), Ok(0));
+            }
+            (master, shell)
+        }
+
+        /// Forks `shell`, and puts the child in a process group of its own.
+        fn fork_job(&mut self, shell: u32) -> u32 {
+            let job = self.fork(shell);
+            assert_eq!(self.call(job, SYS_SETPGID, [0; 4]), Ok(0));
+            job
+        }
+    }
+
+    #[test]
+    fn a_shell_and_its_jobs_share_a_terminal() {
+        let mut c = Crowd::boot();
+        let (master, shell) = c.open_shell();
+        assert_eq!(c.ioctl(shell, 4, TIOCGPGRP, 0), Ok(shell));
+        assert_eq!(c.ioctl(shell, 4, TIOCGSID, 0), Ok(shell));
+        c.ignore(shell, SIGTTOU);
+        let job = c.fork_job(shell);
+
+        // A job in the background can't read.
+        c.start_read(job, 4, 100);
+        assert_eq!(c.finish_read(job), None);
+        assert_eq!(c.wait(shell), Some((job, SIGTTIN << 8 | 0x7f)));
+        assert_eq!(c.write(1, master, b"hi\n"), Ok(3));
+        assert_eq!(c.read(1, master), Some(Ok(b"hi\r\n".to_vec())));
+
+        // In the foreground, its read starts over.
+        assert_eq!(c.ioctl(shell, 4, TIOCSPGRP, job), Ok(job));
+        let kill = [u64::from(job).wrapping_neg(), u64::from(SIGCONT), 0, 0];
+        assert_eq!(c.call(shell, SYS_KILL, kill), Ok(0));
+        assert_eq!(c.finish_read(job), Some(Ok(b"hi\n".to_vec())));
+        c.start_read(job, 4, 100);
+        assert_eq!(c.finish_read(job), None);
+        assert_eq!(c.wait(shell), None);
+
+        // The background can write.
+        assert_eq!(c.write(shell, 4, b"hello\n"), Ok(6));
+        assert_eq!(c.read(1, master), Some(Ok(b"hello\r\n".to_vec())));
+
+        // Ctrl-C ends it.
+        assert_eq!(c.write(1, master, b"\x03"), Ok(1));
+        assert_eq!(c.finish(job), None);
+        assert_eq!(c.wait(shell), Some((job, SIGINT)));
+        assert_eq!(c.read(1, master), Some(Ok(b"^C".to_vec())));
+        assert_eq!(c.ioctl(shell, 4, TIOCSPGRP, shell), Ok(shell));
+
+        // A read that waits goes on when there is input.
+        c.start_read(shell, 4, 100);
+        assert_eq!(c.finish_read(shell), None);
+        assert_eq!(c.write(1, master, b"ls"), Ok(2));
+        assert_eq!(c.finish_read(shell), None);
+        assert_eq!(c.write(1, master, b"\n\x04"), Ok(2));
+        assert_eq!(c.finish_read(shell), Some(Ok(b"ls\n".to_vec())));
+        assert_eq!(c.read(shell, 4), Some(Ok(Vec::new())));
+    }
+
+    #[test]
+    fn jobs_in_the_background_stop_if_they_change_the_terminal() {
+        let mut c = Crowd::boot();
+        let (_, shell) = c.open_shell();
+        let (tcgets, tcsets) = (u64::from(TCGETS), u64::from(TCSETS));
+        let job = c.fork_job(shell);
+        let args = [4, tcgets, TEST_SCRATCH_VA, 0];
+        assert_eq!(c.call(job, SYS_IOCTL, args), Ok(0));
+        c.start(job, SYS_IOCTL, [4, tcsets, TEST_SCRATCH_VA, 0]);
+        assert_eq!(c.finish(job), None);
+        assert_eq!(c.wait(shell), Some((job, SIGTTOU << 8 | 0x7f)));
+        // It still has no right to do so after SIGCONT.
+        let cont = [job.into(), SIGCONT.into(), 0, 0];
+        assert_eq!(c.call(shell, SYS_KILL, cont), Ok(0));
+        assert_eq!(c.finish(job), None);
+        assert_eq!(c.wait(shell), Some((job, SIGTTOU << 8 | 0x7f)));
+        assert_eq!(c.ioctl(shell, 4, TIOCSPGRP, job), Ok(job));
+        assert_eq!(c.call(shell, SYS_KILL, cont), Ok(0));
+        assert_eq!(c.finish(job), Some(Ok(0)));
+
+        // A handler interrupts the call.
+        c.ignore(shell, SIGTTOU);
+        assert_eq!(c.ioctl(shell, 4, TIOCSPGRP, shell), Ok(shell));
+        c.handle(job, &[SIGTTOU, SIGTTIN]);
+        assert_eq!(c.read(job, 4), Some(Err(Errno::EINTR as i64)));
+        assert_eq!(c.handled(job), [u64::from(SIGTTIN)]);
+        assert_eq!(c.ioctl(job, 4, TIOCSPGRP, job), Err(Errno::EINTR as i64));
+        assert_eq!(c.handled(job), [u64::from(SIGTTOU)]);
+        // Writing counts as a change only with this setting.
+        assert_eq!(c.write(job, 4, b"x"), Ok(1));
+        let mut settings = crate::line_discipline::Termios::default();
+        settings.lflag |= crate::line_discipline::TOSTOP;
+        let va = c.store(shell, &settings.to_bytes());
+        assert_eq!(c.call(shell, SYS_IOCTL, [4, tcsets, va, 0]), Ok(0));
+        assert_eq!(c.write(job, 4, b"x"), Err(Errno::EINTR as i64));
+        assert_eq!(c.handled(job), [u64::from(SIGTTOU)]);
+        // If the signal has no effect, a read fails, and a change happens.
+        c.ignore(job, SIGTTIN);
+        c.ignore(job, SIGTTOU);
+        assert_eq!(c.read(job, 4), Some(Err(Errno::EIO as i64)));
+        assert_eq!(c.ioctl(job, 4, TIOCSPGRP, job), Ok(job));
+        // The shell has no parent in its session, so nobody could continue it.
+        assert_eq!(c.read(shell, 4), Some(Err(Errno::EIO as i64)));
+        assert_eq!(c.wait(shell), None);
+    }
+
+    #[test]
+    fn closing_the_master_hangs_up() {
+        let mut c = Crowd::boot();
+        let (master, shell) = c.open_shell();
+        c.handle(shell, &[SIGHUP, SIGCONT, SIGTTOU]);
+        let job = c.fork_job(shell);
+        assert_eq!(c.ioctl(shell, 4, TIOCSPGRP, job), Ok(job));
+        c.start_read(job, 4, 100);
+        assert_eq!(c.finish(job), None);
+        assert_eq!(c.open(1, "/dev/pts/0", O_NOCTTY).map(|_| ()), Ok(()));
+        assert_eq!(c.call(1, SYS_CLOSE, [master, 0, 0, 0]), Ok(0));
+
+        // Only the leader of the session gets signals.
+        assert_eq!(c.finish_read(job), Some(Ok(Vec::new())));
+        assert!(c.handled(job).is_empty());
+        let (hup, cont) = (u64::from(SIGHUP), u64::from(SIGCONT));
+        assert_eq!(c.handled(shell), [hup, cont]);
+        let eio = Err(Errno::EIO as i64);
+        for pid in [shell, job] {
+            assert_eq!(c.read(pid, 4), Some(Ok(Vec::new())));
+            assert_eq!(c.write(pid, 4, b"x"), eio);
+            assert_eq!(c.write(pid, 4, b""), eio);
+            assert_eq!(c.ioctl(pid, 4, TIOCGPGRP, 0), Err(Errno::EIO as i64));
+            let gone = Err(Errno::ENXIO as i64);
+            assert_eq!(c.open(pid, "/dev/tty", 0), gone);
+        }
+        let gone = Err(Errno::ENOENT as i64);
+        assert_eq!(c.open(shell, "/dev/pts/0", 0), gone);
+
+        // The number is in use as long as there are open files.
+        let other = c.open(1, "/dev/ptmx", 0).unwrap();
+        assert_eq!(c.ioctl(1, other, TIOCGPTN, 0), Ok(1));
+        // The end of the leader tells the group that was in the foreground.
+        c.start(shell, SYS_EXIT_GROUP, [0; 4]);
+        c.finish(1);
+        assert_eq!(c.wait(1), Some((shell, 0)));
+        assert_eq!(c.handled(job), [hup, cont]);
+        c.start(job, SYS_EXIT_GROUP, [0; 4]);
+        c.finish(1);
+        assert_eq!(c.wait(1), Some((job, 0)));
+        assert!(!c.kernel.events.ptys.is_empty());
+    }
+
+    #[test]
+    fn the_end_of_a_session_frees_its_terminal() {
+        let mut c = Crowd::boot();
+        let (master, shell) = c.open_shell();
+        c.ignore(shell, SIGTTOU);
+        let job = c.fork_job(shell);
+        c.handle(job, &[SIGHUP]);
+        assert_eq!(c.ioctl(shell, 4, TIOCSPGRP, job), Ok(job));
+        let other = c.fork(1);
+        assert_eq!(c.call(other, SYS_CLOSE, [master, 0, 0, 0]), Ok(0));
+        assert_eq!(c.call(other, SYS_SETSID, [0; 4]), Ok(other.into()));
+
+        // The terminal of one session is not available to another one, except by force.
+        let slave = c.open(other, "/dev/pts/0", 0).unwrap();
+        let enotty = Err(Errno::ENOTTY as i64);
+        assert_eq!(c.ioctl(other, slave, TIOCGPGRP, 0), enotty);
+        let set = |arg| [slave, u64::from(TIOCSCTTY), arg, 0];
+        let eperm = Err(Errno::EPERM as i64);
+        assert_eq!(c.call(other, SYS_IOCTL, set(0)), eperm);
+
+        c.start(shell, SYS_EXIT_GROUP, [0; 4]);
+        c.finish(1);
+        assert_eq!(c.wait(1), Some((shell, 0)));
+        assert_eq!(c.handled(job), [u64::from(SIGHUP)]);
+        assert_eq!(c.ioctl(job, 4, TIOCGPGRP, 0), enotty);
+        assert_eq!(c.ioctl(1, master, TIOCGPGRP, 9), Ok(0));
+        assert_eq!(c.call(other, SYS_IOCTL, set(0)), Ok(0));
+        assert_eq!(c.ioctl(other, slave, TIOCGPGRP, 0), Ok(other));
+        // Files stay open, but others can't use the terminal any more after TIOCNOTTY.
+        let give_up = [slave, u64::from(TIOCNOTTY), 0, 0];
+        c.handle(other, &[SIGHUP, SIGCONT]);
+        assert_eq!(c.call(other, SYS_IOCTL, give_up), Ok(0));
+        assert_eq!(c.handled(other), [SIGHUP, SIGCONT].map(u64::from));
+        assert_eq!(c.ioctl(other, slave, TIOCGPGRP, 0), enotty);
+        assert_eq!(c.write(other, slave, b"x"), Ok(1));
+    }
+
+    #[test]
+    fn terminals_wake_those_who_wait() {
+        let mut c = Crowd::boot();
+        let (master, shell) = c.open_shell();
+        c.handle(shell, &[SIGINT]);
+        let pollfd = |fd: u64, events: u8| {
+            let mut raw = [0; 8];
+            raw[0] = fd as u8;
+            raw[4] = events;
+            raw
+        };
+        let poll = [TEST_SCRATCH_VA, 1, u64::MAX, 0];
+
+        // The shell waits for input, and init for output.
+        c.store(shell, &pollfd(4, 1));
+        c.start(shell, SYS_POLL, poll);
+        assert_eq!(c.finish(shell), None);
+        assert_eq!(c.write(1, master, b"a"), Ok(1));
+        assert_eq!(c.finish(shell), None);
+        assert_eq!(c.write(1, master, b"\n"), Ok(1));
+        assert_eq!(c.finish(shell), Some(Ok(1)));
+        assert_eq!(c.load::<8>(shell)[6..], [1, 0]);
+        assert_eq!(c.read(1, master), Some(Ok(b"a\r\n".to_vec())));
+        c.start_read(1, master, 100);
+        assert_eq!(c.finish_read(1), None);
+        assert_eq!(c.write(shell, 4, b"b"), Ok(1));
+        assert_eq!(c.finish_read(1), Some(Ok(b"b".to_vec())));
+
+        // A write waits for room, and says how much it has written when a signal comes.
+        assert_eq!(c.read(shell, 4), Some(Ok(b"a\n".to_vec())));
+        let big = 3 * PAGE_SIZE;
+        let map = [0, 2 * big, 3, 0x22];
+        let va = c.call(shell, SYS_MMAP, map).unwrap();
+        assert_eq!(c.call(shell, SYS_WRITE, [4, va, 4096, 0]), Ok(4096));
+        c.start(shell, SYS_WRITE, [4, va, big, 0]);
+        assert_eq!(c.finish(shell), None);
+        let mut total = 0;
+        while c.finish(shell).is_none() {
+            total += c.read(1, master).unwrap().unwrap().len();
+        }
+        assert!(total > 200);
+        c.start(shell, SYS_WRITE, [4, va, big, 0]);
+        assert_eq!(c.finish(shell), None);
+        assert_eq!(c.write(1, master, b"\x03"), Ok(1));
+        let written = c.finish(shell).unwrap().unwrap();
+        assert!(written > 0 && written < big, "{written}");
+        assert_eq!(c.handled(shell), [u64::from(SIGINT)]);
+
+        // The last slave closes while init waits.
+        loop {
+            c.start_read(1, master, 256);
+            match c.finish_read(1) {
+                Some(read) => drop(read.unwrap()),
+                None => break,
+            }
+        }
+        c.call(shell, SYS_CLOSE, [4, 0, 0, 0]).unwrap();
+        assert_eq!(c.finish_read(1), Some(Err(Errno::EIO as i64)));
+        c.store(1, &pollfd(master, 1));
+        assert_eq!(c.call(1, SYS_POLL, poll), Ok(1));
+        assert_eq!(c.load::<8>(1)[6..], [0x10, 0]);
+        let slave = c.open(shell, "/dev/pts/0", 0).unwrap();
+        c.store(1, &pollfd(master, 1));
+        c.start(1, SYS_POLL, poll);
+        assert_eq!(c.finish(1), None);
+        assert_eq!(c.write(shell, slave, b"x"), Ok(1));
+        assert_eq!(c.finish(1), Some(Ok(1)));
+    }
+
+    #[test]
+    fn terminals_are_files_in_dev() {
+        let mut p = Stepped::boot(&[]);
+        let open = |p: &mut Stepped, path: &str, flags: u32| {
+            let path = p.path(0, path);
+            p.call(SYS_OPEN, &[path, u64::from(flags), 0])
+        };
+        let ioctl = |p: &mut Stepped, fd: u64, cmd: u32, arg: u32| {
+            p.store(TEST_SCRATCH_VA + 512, &arg.to_le_bytes()).unwrap();
+            p.call(SYS_IOCTL, &[fd, cmd.into(), TEST_SCRATCH_VA + 512])?;
+            let word = p.load(TEST_SCRATCH_VA + 512, 4).unwrap();
+            Ok::<u32, i64>(u32::from_le_bytes(word.try_into().unwrap()))
+        };
+        assert_eq!(open(&mut p, "/dev/tty", O_RDWR), err(Errno::ENXIO));
+        assert_eq!(open(&mut p, "/dev/pts/0", O_RDWR), err(Errno::ENOENT));
+        for (flags, errno) in [
+            (3, Errno::EINVAL),
+            (O_CREAT | O_EXCL, Errno::EEXIST),
+            (O_DIRECTORY, Errno::ENOTDIR),
+        ] {
+            assert_eq!(open(&mut p, "/dev/ptmx", flags), err(errno));
+        }
+        let master = open(&mut p, "/dev/ptmx", O_RDWR | O_NOCTTY).unwrap();
+        assert_eq!(ioctl(&mut p, master, TIOCGPTN, 9), Ok(0));
+
+        // Nobody can open the slave until the master allows that.
+        assert_eq!(ioctl(&mut p, master, TIOCGPTLCK, 9), Ok(1));
+        assert_eq!(open(&mut p, "/dev/pts/0", O_RDWR), err(Errno::EIO));
+        let peer = [master, TIOCGPTPEER.into(), O_RDWR.into()];
+        assert_eq!(p.call(SYS_IOCTL, &peer), err(Errno::EIO));
+        assert_eq!(ioctl(&mut p, master, TIOCSPTLCK, 0), Ok(0));
+        let flags = O_RDWR | O_NOCTTY | O_CLOEXEC;
+        let slave = open(&mut p, "/dev/pts/0", flags).unwrap();
+        assert_eq!(p.call(SYS_FCNTL, &[slave, 1]), Ok(1));
+        assert_eq!(p.call(SYS_IOCTL, &peer), Ok(slave + 1));
+        assert_eq!(p.call(SYS_CLOSE, &[slave + 1]), Ok(0));
+
+        // `ttyname` compares the files that it finds with the open one.
+        let stat = TEST_SCRATCH_VA + 1024;
+        let stats = |p: &mut Stepped, nr: u64, file: u64| {
+            assert_eq!(p.call(nr, &[file, stat]), Ok(0));
+            p.load(stat, STAT_SIZE_BYTES).unwrap()
+        };
+        let link = p.path(0, "/proc/self/fd/4");
+        assert_eq!(slave, 4);
+        let target = TEST_SCRATCH_VA + 512;
+        assert_eq!(p.call(SYS_READLINK, &[link, target, 64]), Ok(10));
+        assert_eq!(p.load(target, 10).unwrap(), b"/dev/pts/0");
+        let of_file = stats(&mut p, SYS_FSTAT, slave);
+        let path = p.path(0, "/dev/pts/0");
+        assert_eq!(stats(&mut p, SYS_STAT, path), of_file);
+        let word =
+            |stat: &[u8], at: usize| u32::from_le_bytes(stat[at..at + 4].try_into().unwrap());
+        assert_eq!(word(&of_file, 24), 0o020_620);
+        assert_eq!(word(&of_file, 40), 136 << 8);
+        let of_master = stats(&mut p, SYS_FSTAT, master);
+        assert_eq!(word(&of_master, 40), 5 << 8 | 2);
+        assert_eq!(p.call(SYS_LSEEK, &[slave, 0, 0]), err(Errno::ESPIPE));
+
+        // `grantpt`, `mesg` and `sudo` change who can use it.
+        assert_eq!(p.call(SYS_CHMOD, &[path, 0o600]), Ok(0));
+        assert_eq!(p.call(SYS_CHOWN, &[path, 7, 8]), Ok(0));
+        let changed = stats(&mut p, SYS_FSTAT, slave);
+        assert_eq!([24, 28, 32].map(|at| word(&changed, at)), [0o020_600, 7, 8]);
+        assert_eq!(p.call(SYS_FCHMOD, &[slave, 0o622]), Ok(0));
+        let same = u64::from(u32::MAX);
+        assert_eq!(p.call(SYS_FCHOWN, &[slave, 9, same]), Ok(0));
+        let empty = p.path(1, "");
+        let args = [slave, empty, same, 5, AT_EMPTY_PATH.into()];
+        assert_eq!(p.call(SYS_FCHOWNAT, &args), Ok(0));
+        let statx = [
+            slave,
+            empty,
+            AT_EMPTY_PATH.into(),
+            STATX_BASIC_STATS.into(),
+            stat,
+        ];
+        assert_eq!(p.call(SYS_STATX, &statx), Ok(0));
+        let changed = p.load(stat, STATX_SIZE_BYTES).unwrap();
+        let (uid, gid, mode) = (word(&changed, 20), word(&changed, 24), word(&changed, 28));
+        assert_eq!((uid, gid, mode & 0xffff), (9, 5, 0o020_622));
+        // The mode of the other files stays.
+        let ptmx = p.path(0, "/dev/ptmx");
+        assert!(p.call(SYS_CHMOD, &[ptmx, 0]).is_err());
+
+        // The list shows the terminals that there are.
+        let list = |p: &mut Stepped| {
+            let dir = open(p, "/dev/pts", O_DIRECTORY).unwrap();
+            let len = p.call(SYS_GETDENTS64, &[dir, stat, 1024]).unwrap() as usize;
+            assert_eq!(p.call(SYS_CLOSE, &[dir]), Ok(0));
+            let entries = p.load(stat, len).unwrap();
+            let mut names = Vec::new();
+            let mut rest = &entries[..];
+            while !rest.is_empty() {
+                let len = usize::from(rest[16]);
+                let name = rest[19..len].split(|&b| b == 0).next().unwrap();
+                names.push(std::string::String::from_utf8(name.into()).unwrap());
+                rest = &rest[len..];
+            }
+            names
+        };
+        assert_eq!(list(&mut p), [".", "..", "ptmx", "0"]);
+
+        // There are at most as many as `MAX_PTYS`, and a failed open leaves nothing behind.
+        let mut last = slave;
+        for _ in 1..MAX_PTYS {
+            last = open(&mut p, "/dev/ptmx", O_RDWR).unwrap();
+        }
+        assert_eq!(open(&mut p, "/dev/ptmx", O_RDWR), err(Errno::ENOSPC));
+        assert_eq!(p.call(SYS_CLOSE, &[last]), Ok(0));
+        while p.call(SYS_DUP, &[0]).is_ok() {}
+        assert_eq!(open(&mut p, "/dev/ptmx", O_RDWR), err(Errno::EMFILE));
+        assert_eq!(open(&mut p, "/dev/pts/0", O_RDWR), err(Errno::EMFILE));
+        for fd in slave..last {
+            assert_eq!(p.call(SYS_CLOSE, &[fd]), Ok(0));
+        }
+        assert_eq!(list(&mut p), [".", "..", "ptmx", "0"]);
+        assert_eq!(p.call(SYS_CLOSE, &[master]), Ok(0));
+        assert_eq!(list(&mut p), [".", "..", "ptmx"]);
+        assert!(p.kernel.events.ptys.is_empty());
+    }
+
+    #[test]
+    fn a_long_write_to_a_terminal_lets_other_tasks_run() {
+        let mut p = Stepped::boot(&[]);
+        let path = p.path(0, "/dev/ptmx");
+        let master = p.call(SYS_OPEN, &[path, O_RDWR.into(), 0]).unwrap();
+        let keys = TEST_SCRATCH_VA + 1024;
+        p.store(keys, &[b'a'; 1024]).unwrap();
+        const PARTS: u64 = 60;
+        const LEN: u64 = PARTS * 1024;
+        let iov = [keys, 1024].map(u64::to_le_bytes).concat();
+        p.store(TEST_SCRATCH_VA, &iov.repeat(PARTS as usize))
+            .unwrap();
+        // The first process gets no signals without a handler.
+        let mut other = p.fork();
+        p.switch(&mut other);
+        let tid = p.task.tid;
+        p.kernel.frame.ns_per_look = DEFAULT_QUANTUM_NS / 10;
+        for is_killed in [false, true] {
+            // The line is too long, so all of this is dropped, and the write never has to wait.
+            p.schedule();
+            let args = [master, TEST_SCRATCH_VA, PARTS];
+            assert!(p.call(SYS_WRITEV, &args).is_ok());
+            // The main loop does this after a call that is not finished.
+            p.kernel.save_stepped(&mut p.task);
+            p.kernel.deselect(&p.task);
+            let mut turns = 1;
+            let written = loop {
+                // The other task comes first.
+                let k = &mut p.kernel;
+                assert_eq!(k.sched.pick_next(&mut k.frame), Some(other.tid));
+                if is_killed {
+                    p.switch(&mut other);
+                    assert_eq!(p.call(SYS_KILL, &[tid.get().into(), 10]), Ok(0));
+                    p.switch(&mut other);
+                }
+                p.schedule();
+                let pending = p.kernel.pending_syscall.remove(&tid).unwrap();
+                let result = p.kernel.resume_pending_syscall(&mut p.task, pending);
+                turns += 1;
+                if let Some(written) = result.unwrap() {
+                    break written;
+                }
+                p.kernel.suspend_unfinished(&p.task);
+            };
+            if is_killed {
+                assert!(turns == 2 && (1..LEN).contains(&written), "{written}");
+            } else {
+                assert!(turns > 3 && written == LEN, "{turns} {written}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_that_is_typed_often_sends_one_signal() {
+        let mut c = Crowd::boot();
+        let (_, shell) = c.open_shell();
+        let master = PtyEnd {
+            index: 0,
+            side: PtySide::Master,
+        };
+        let ptys = &mut c.kernel.events.ptys;
+        for _ in 0..100 {
+            assert_eq!(ptys.write(master, &[3; 2048]), Ok(2048));
+        }
+        assert_eq!(ptys.write(master, &[0x1c]), Ok(1));
+        let group = TaskId::new(shell).unwrap();
+        let signal = |sig| PtyEffect::Signal { group, sig };
+        assert_eq!(
+            ptys.take_effects(),
+            [signal(SIGINT), signal(crate::signals::SIGQUIT)]
+        );
+    }
+
+    #[test]
+    fn processes_can_find_out_their_terminal() {
+        let mut c = Crowd::boot();
+        let (master, shell) = c.open_shell();
+        let stat = |c: &mut Crowd, pid: u32| {
+            let path = c.store(pid, b"/proc/self/stat\0");
+            let fd = c.call(pid, SYS_OPEN, [path, 0, 0, 0]).unwrap();
+            let text = c.read(pid, fd).unwrap().unwrap();
+            c.call(pid, SYS_CLOSE, [fd, 0, 0, 0]).unwrap();
+            let text = std::string::String::from_utf8(text).unwrap();
+            let fields = text.rsplit(") ").next().unwrap().split(' ');
+            let numbers = fields.skip(4).take(2).map(|n| n.parse::<i32>().unwrap());
+            numbers.collect::<Vec<_>>()
+        };
+        assert_eq!(stat(&mut c, 1), [0, -1]);
+        assert_eq!(stat(&mut c, shell), [136 << 8, shell as i32]);
+        let job = c.fork_job(shell);
+        assert_eq!(c.ioctl(shell, 4, TIOCSPGRP, job), Ok(job));
+        assert_eq!(stat(&mut c, job), [136 << 8, job as i32]);
+
+        let tty = c.open(job, "/dev/tty", 0).unwrap();
+        assert_eq!(c.write(job, tty, b"x"), Ok(1));
+        assert_eq!(c.read(1, master), Some(Ok(b"x".to_vec())));
+        // A new session has none.
+        let other = c.fork(job);
+        assert_eq!(c.call(other, SYS_SETSID, [0; 4]), Ok(other.into()));
+        assert_eq!(c.open(other, "/dev/tty", 0), Err(Errno::ENXIO as i64));
+        assert_eq!(stat(&mut c, other), [0, -1]);
+        assert_eq!(c.ioctl(other, 4, TIOCGPGRP, 0), Err(Errno::ENOTTY as i64));
+        // The open files still work.
+        assert_eq!(c.write(other, tty, b"y"), Ok(1));
+        assert_eq!(c.read(1, master), Some(Ok(b"y".to_vec())));
+    }
+
+    #[test]
+    fn a_read_ends_after_the_time_between_bytes() {
+        let mut settings = crate::line_discipline::Termios {
+            lflag: 0,
+            ..Default::default()
+        };
+        // VTIME and VMIN
+        settings.cc[5] = 2;
+        settings.cc[6] = 0;
+        let timed = settings.to_bytes();
+        settings.cc[6] = 3;
+        let between = settings.to_bytes();
+        let (data, [ptmx, pts, unlock, timed, between, buf]) = script_data([
+            b"/dev/ptmx\0",
+            b"/dev/pts/0\0",
+            &[0; 4],
+            &timed,
+            &between,
+            b"abcd",
+        ]);
+        let set = u64::from(TCSETS);
+        let end = run_script(
+            &data,
+            vec![
+                (SYS_OPEN, [ptmx, 2, 0, 0], Ok(3)),
+                (SYS_IOCTL, [3, TIOCSPTLCK.into(), unlock, 0], Ok(0)),
+                (SYS_OPEN, [pts, 2, 0, 0], Ok(4)),
+                // The time runs from the start of the read.
+                (SYS_IOCTL, [4, set, timed, 0], Ok(0)),
+                (SYS_READ, [4, buf, 4, 0], Ok(0)),
+                (SYS_WRITE, [3, buf, 2, 0], Ok(2)),
+                (SYS_READ, [4, buf, 4, 0], Ok(2)),
+                // With a minimum, it runs from each byte. This read asks for less than that.
+                (SYS_IOCTL, [4, set, between, 0], Ok(0)),
+                (SYS_WRITE, [3, buf, 2, 0], Ok(2)),
+                (SYS_READ, [4, buf, 4, 0], Ok(2)),
+                (SYS_WRITE, [3, buf, 4, 0], Ok(4)),
+                (SYS_READ, [4, buf, 4, 0], Ok(4)),
+                (SYS_WRITE, [3, buf, 2, 0], Ok(2)),
+                (SYS_READ, [4, buf, 1, 0], Ok(1)),
+            ],
+        );
+        assert_eq!(end.now_ns, 400_000_000);
+    }
+
+    #[test]
+    fn a_timed_read_ends_even_if_its_time_is_over_before_it_waits() {
+        let mut c = Crowd::boot();
+        let (_, shell) = c.open_shell();
+        let mut settings = crate::line_discipline::Termios {
+            lflag: 0,
+            ..Default::default()
+        };
+        // VTIME and VMIN
+        settings.cc[5] = 2;
+        settings.cc[6] = 0;
+        let va = c.store(shell, &settings.to_bytes());
+        let args = [4, TCSETS.into(), va, 0];
+        assert_eq!(c.call(shell, SYS_IOCTL, args), Ok(0));
+        for ns_per_look in [100_000_000, 200_000_000, 300_000_000] {
+            c.kernel.frame.ns_per_look = ns_per_look;
+            assert_eq!(c.read(shell, 4), Some(Ok(vec![])), "{ns_per_look}");
+        }
+    }
+
+    #[test]
+    fn a_full_terminal_drops_simulated_input() {
+        let mut c = Crowd::boot();
+        let (master, shell) = c.open_shell();
+        let raw = crate::line_discipline::Termios {
+            lflag: 0,
+            iflag: 0,
+            ..Default::default()
+        };
+        let va = c.store(shell, &raw.to_bytes());
+        let args = [4, TCSETS.into(), va, 0];
+        assert_eq!(c.call(shell, SYS_IOCTL, args), Ok(0));
+        const SET_FLAGS: u64 = 4;
+        let nonblock = (O_RDWR | crate::O_NONBLOCK).into();
+        for (pid, fd) in [(1, master), (shell, 4)] {
+            let args = [fd, SET_FLAGS, nonblock, 0];
+            assert_eq!(c.call(pid, SYS_FCNTL, args), Ok(0));
+        }
+        let mut typed = 0;
+        while let Ok(count) = c.write(1, master, &[b'x'; 1000]) {
+            typed += count as usize;
+        }
+        // Neither of these calls can use up more memory of the kernel.
+        for _ in 0..3 {
+            assert_eq!(c.ioctl(shell, 4, TIOCSTI, b'y'.into()), Ok(b'y'.into()));
+            assert_eq!(c.call(1, SYS_IOCTL, [master, TCXONC.into(), 2, 0]), Ok(0));
+        }
+        let mut input = Vec::new();
+        while let Some(Ok(more)) = c.read(shell, 4) {
+            input.extend(more);
+        }
+        assert_eq!(input.len(), typed);
+        assert!(input.iter().all(|&byte| byte == b'x'));
+        assert_eq!(c.ioctl(shell, 4, TIOCSTI, b'y'.into()), Ok(b'y'.into()));
+        assert_eq!(c.read(shell, 4), Some(Ok(b"y".to_vec())));
+    }
+
+    #[test]
+    fn calls_on_terminals_check_their_arguments() {
+        let mut c = Crowd::boot();
+        let (master, shell) = c.open_shell();
+        let call = |c: &mut Crowd, pid: u32, fd: u64, cmd: u32, arg: u64| {
+            c.call(pid, SYS_IOCTL, [fd, cmd.into(), arg, 0])
+        };
+        // The numbers of groups and of the terminal.
+        for (group, errno) in [
+            (u32::MAX, Errno::EINVAL),
+            (0, Errno::ESRCH),
+            (999, Errno::ESRCH),
+            (1, Errno::EPERM),
+        ] {
+            assert_eq!(c.ioctl(shell, 4, TIOCSPGRP, group), err(errno));
+        }
+        assert_eq!(c.ioctl(1, master, TIOCSPGRP, 1), err(Errno::ENOTTY));
+        assert_eq!(c.ioctl(1, master, TIOCGPGRP, 0), Ok(shell));
+        assert_eq!(c.ioctl(1, master, TIOCGDEV, 0), Ok(136 << 8));
+        for cmd in [TIOCGPTN, TIOCSPTLCK, TIOCGPTLCK, TIOCPKT, TIOCGPKT] {
+            assert_eq!(c.ioctl(shell, 4, cmd, 0), err(Errno::ENOTTY));
+        }
+        assert_eq!(c.ioctl(shell, 4, 0x5499, 0), err(Errno::ENOTTY));
+        assert_eq!(call(&mut c, shell, 4, TCGETS, 8), err(Errno::EFAULT));
+        assert_eq!(call(&mut c, shell, 4, TCFLSH, 3), err(Errno::EINVAL));
+        assert_eq!(call(&mut c, shell, 4, TCXONC, 4), err(Errno::EINVAL));
+        assert_eq!(c.ioctl(shell, 4, TIOCSETD, 1), err(Errno::EINVAL));
+        assert_eq!(c.ioctl(shell, 4, TIOCGETD, 1), Ok(0));
+
+        // A change of the window size reaches the foreground group.
+        c.handle(shell, &[SIGWINCH, SIGINT]);
+        let size = [24u16, 80, 0, 0].map(u16::to_le_bytes).concat();
+        let va = c.store(1, &size);
+        for _ in 0..2 {
+            assert_eq!(call(&mut c, 1, master, TIOCSWINSZ, va), Ok(0));
+        }
+        c.finish(1);
+        assert_eq!(c.handled(shell), [u64::from(SIGWINCH)]);
+        assert_eq!(call(&mut c, shell, 4, TIOCGWINSZ, va), Ok(0));
+        assert_eq!(c.load::<8>(shell)[..], size);
+        assert_eq!(call(&mut c, 1, master, TIOCSIG, 9), err(Errno::EINVAL));
+        assert_eq!(call(&mut c, 1, master, TIOCSIG, SIGINT.into()), Ok(0));
+        c.finish(1);
+        assert_eq!(c.handled(shell), [u64::from(SIGINT)]);
+
+        // Input and output.
+        assert_eq!(c.write(1, master, b"ab\ncd"), Ok(5));
+        assert_eq!(c.ioctl(shell, 4, TIOCINQ, 0), Ok(3));
+        assert_eq!(c.ioctl(1, master, TIOCINQ, 0), Ok(6));
+        assert_eq!(call(&mut c, shell, 4, TCFLSH, 2), Ok(0));
+        assert_eq!(c.ioctl(shell, 4, TIOCINQ, 0), Ok(0));
+        assert_eq!(call(&mut c, 1, master, TCFLSH, 0), Ok(0));
+        assert_eq!(c.ioctl(1, master, TIOCINQ, 0), Ok(0));
+        assert_eq!(c.ioctl(shell, 4, TIOCSTI, b'\n'.into()), Ok(b'\n'.into()));
+        assert_eq!(c.read(shell, 4), Some(Ok(b"\n".to_vec())));
+        assert_eq!(c.read(1, master), Some(Ok(b"\r\n".to_vec())));
+
+        // While the output is stopped, a write waits.
+        assert_eq!(call(&mut c, shell, 4, TCXONC, 0), Ok(0));
+        c.store(shell, b"x");
+        c.start(shell, SYS_WRITE, [4, TEST_SCRATCH_VA, 1, 0]);
+        assert_eq!(c.finish(shell), None);
+        assert_eq!(c.write(1, master, b"\x03"), Ok(1));
+        assert_eq!(c.finish(shell), Some(err(Errno::EINTR)));
+        assert_eq!(c.handled(shell), [u64::from(SIGINT)]);
+        assert_eq!(call(&mut c, shell, 4, TCXONC, 1), Ok(0));
+        // The echo of the key goes out with the next output.
+        assert_eq!(c.write(shell, 4, b"x"), Ok(1));
+        assert_eq!(c.read(1, master), Some(Ok(b"^Cx".to_vec())));
+        // The master can stop its own output too.
+        assert_eq!(call(&mut c, 1, master, TCXONC, 0), Ok(0));
+        c.store(1, b"y\n");
+        c.start(1, SYS_WRITE, [master, TEST_SCRATCH_VA, 2, 0]);
+        assert_eq!(c.finish(1), None);
+        let child = c.fork(shell);
+        assert_eq!(c.open(child, "/dev/ptmx", 0), Ok(3));
+        // Two programs with the same end: only one gets the status of `TIOCPKT`.
+        assert_eq!(c.ioctl(child, 3, TIOCPKT, 1), Ok(1));
+        assert_eq!(c.ioctl(child, 3, TIOCGPKT, 0), Ok(1));
+
+        // Only privileged processes can open an exclusive terminal again.
+        assert_eq!(call(&mut c, shell, 4, TIOCEXCL, 0), Ok(0));
+        assert_eq!(c.ioctl(shell, 4, TIOCGEXCL, 0), Ok(1));
+        assert!(c.open(shell, "/dev/pts/0", 0).is_ok());
+        let ids = [1000; 4];
+        assert_eq!(c.call(child, SYS_SETRESUID, ids), Ok(0));
+        assert_eq!(c.open(child, "/dev/pts/0", 0), err(Errno::EBUSY));
+        assert_eq!(call(&mut c, shell, 4, TIOCNXCL, 0), Ok(0));
+        assert!(c.open(child, "/dev/pts/0", 0).is_ok());
+        assert_eq!(c.ioctl(child, 4, TIOCSTI, 0), err(Errno::EIO));
     }
 
     #[test]

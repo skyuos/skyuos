@@ -757,8 +757,9 @@ fn create_file_at<S: FsOps>(
 /// Returns whether `name` in the SnapFS directory `dir` is the name of a device, or
 /// of anything in `/proc`: whether `dir` is a directory that `/dev` or `/proc` hides.
 fn is_pseudo_name<S: FsOps>(fs: &mut S, dir: ObjHandle, name: &[u8]) -> Result<bool, Errno> {
-    const PSEUDO_DIRS: [&[u8]; 8] = [
+    const PSEUDO_DIRS: [&[u8]; 9] = [
         b"/dev",
+        b"/dev/pts",
         b"/proc",
         b"/proc/self",
         b"/proc/self/fd",

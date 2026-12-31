@@ -9,6 +9,7 @@ use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 use snapfs_core::FilePlace;
 
 use crate::errno::Errno;
+use crate::pty::PtyEnd;
 
 /// Linux x86-64 open access mode mask (`<asm-generic/fcntl.h>`).
 pub const O_ACCMODE: u32 = 0o3;
@@ -22,6 +23,8 @@ pub const O_RDWR: u32 = 2;
 pub const O_CREAT: u32 = 0o100;
 /// Exclusive use flag when combined with [`O_CREAT`].
 pub const O_EXCL: u32 = 0o200;
+/// Don't make the opened terminal the controlling terminal.
+pub const O_NOCTTY: u32 = 0o400;
 /// Truncate existing regular file to length 0 on open.
 pub const O_TRUNC: u32 = 0o1000;
 /// Append writes to the end of the file.
@@ -379,6 +382,8 @@ pub enum OfdKind {
     TimerFd(ObjectId),
     /// Linux `inotify` object managed by [`crate::inotify::InotifyTable`].
     Inotify(ObjectId),
+    /// One end of a pseudo-terminal managed by [`crate::pty::PtyTable`].
+    Pty(PtyEnd),
     /// Linux `epoll` instance managed by [`crate::epoll::EpollTable`].
     Epoll(ObjectId),
     /// Network socket managed by [`crate::socket_syscalls::SocketTable`].

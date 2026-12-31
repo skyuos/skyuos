@@ -794,6 +794,11 @@ pub struct ThreadGroup {
     pub pgid: TaskId,
     /// Session ID.
     pub sid: TaskId,
+    /// Number of the controlling terminal in the [`PtyTable`](crate::pty::PtyTable).
+    pub terminal: Option<u32>,
+    /// The foreground process group of a session leader's terminal, if the terminal has gone
+    /// away. It gets `SIGHUP` when the session leader exits.
+    pub hung_up_group: Option<TaskId>,
     /// `true` once the process has run `execve`. Its parent can no longer move it to another
     /// process group then.
     pub has_execed: bool,
@@ -1202,6 +1207,11 @@ impl ProcessTable {
         self.thread_groups.iter()
     }
 
+    /// Iterates over all thread groups to change them.
+    pub(crate) fn thread_groups_mut(&mut self) -> impl Iterator<Item = &mut ThreadGroup> {
+        self.thread_groups.values_mut()
+    }
+
     /// Returns the process group of `tgid`, also when that is a zombie.
     pub fn pgid(&self, tgid: TaskId) -> Option<TaskId> {
         self.thread_groups.get(&tgid).map(|tg| tg.pgid)
@@ -1500,6 +1510,8 @@ impl ProcessTable {
                 ppid,
                 pgid: pid,
                 sid: pid,
+                terminal: None,
+                hung_up_group: None,
                 has_execed: false,
                 leader_tid: pid,
                 exit_signal: SIGCHLD,
@@ -1651,6 +1663,7 @@ impl ProcessTable {
 
         let parent_tg = self.thread_groups.get(&parent_tgid).ok_or(Errno::ESRCH)?;
         let (parent_pgid, parent_sid) = (parent_tg.pgid, parent_tg.sid);
+        let parent_terminal = parent_tg.terminal;
         if parent_tg.exiting || parent_tg.zombie {
             return Err(Errno::EAGAIN);
         }
@@ -1956,6 +1969,8 @@ impl ProcessTable {
                     ppid: parent_tgid,
                     pgid: parent_pgid,
                     sid: parent_sid,
+                    terminal: parent_terminal,
+                    hung_up_group: None,
                     has_execed: false,
                     leader_tid: child_tid,
                     exit_signal: child_exit_signal,

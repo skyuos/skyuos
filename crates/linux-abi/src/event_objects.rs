@@ -1,4 +1,5 @@
-//! The objects behind descriptors that report events: `eventfd`, `timerfd` and `inotify`.
+//! The objects behind descriptors that report events: `eventfd`, `timerfd`, `inotify` and
+//! pseudo-terminals.
 //!
 //! `poll`, `epoll`, `fork` and `close` treat them alike, so they go through [`EventObjects`]
 //! without asking which kind a descriptor is.
@@ -7,16 +8,18 @@ use crate::errno::Errno;
 use crate::eventfd::EventFdTable;
 use crate::fd_table::{FDTable, OfdKind, OpenFileDesc};
 use crate::inotify::InotifyTable;
+use crate::pty::PtyTable;
 use crate::task::TaskId;
 use crate::timerfd::TimerFdTable;
 use crate::wait_queue::{PollEvents, WaitQueue, WaitQueueId, WatcherId};
 
-/// Every `eventfd`, `timerfd` and `inotify` object.
+/// Every `eventfd`, `timerfd` and `inotify` object, and every pseudo-terminal.
 #[derive(Debug, Default)]
 pub(crate) struct EventObjects {
     pub eventfds: EventFdTable,
     pub timerfds: TimerFdTable,
     pub inotify: InotifyTable,
+    pub ptys: PtyTable,
 }
 
 impl EventObjects {
@@ -25,7 +28,7 @@ impl EventObjects {
     pub const fn owns_kind(kind: OfdKind) -> bool {
         matches!(
             kind,
-            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_)
+            OfdKind::EventFd(_) | OfdKind::TimerFd(_) | OfdKind::Inotify(_) | OfdKind::Pty(_)
         )
     }
 
@@ -35,6 +38,7 @@ impl EventObjects {
             OfdKind::EventFd(_) => self.eventfds.retain_ofd(ofd),
             OfdKind::TimerFd(_) => self.timerfds.retain_ofd(ofd),
             OfdKind::Inotify(_) => self.inotify.retain_ofd(ofd),
+            OfdKind::Pty(end) => self.ptys.retain(end),
             _ => Err(Errno::EINVAL),
         }
     }
@@ -50,6 +54,7 @@ impl EventObjects {
                 self.timerfds.release_ofd(ofd);
             }
             OfdKind::Inotify(_) => self.inotify.release_ofd(ofd),
+            OfdKind::Pty(end) => self.ptys.release(end),
             _ => {}
         }
     }
@@ -60,6 +65,7 @@ impl EventObjects {
             OfdKind::EventFd(_) => self.eventfds.readiness_for_fd(fds, fd),
             OfdKind::TimerFd(_) => self.timerfds.readiness_for_fd(fds, fd),
             OfdKind::Inotify(id) => self.inotify.readiness(id),
+            OfdKind::Pty(end) => self.ptys.readiness(end),
             _ => Err(Errno::EINVAL),
         }
     }
@@ -74,6 +80,7 @@ impl EventObjects {
             OfdKind::EventFd(_) => self.eventfds.wait_queue_mut_for_fd(fds, fd),
             OfdKind::TimerFd(_) => self.timerfds.wait_queue_mut_for_fd(fds, fd),
             OfdKind::Inotify(id) => self.inotify.wait_queue_mut(id),
+            OfdKind::Pty(end) => self.ptys.wait_queue_mut(end),
             _ => Err(Errno::EINVAL),
         }
     }
@@ -111,6 +118,7 @@ impl EventObjects {
         self.eventfds.detach_watcher_by_queue(queue_id, watcher_id)
             || self.timerfds.detach_watcher_by_queue(queue_id, watcher_id)
             || self.inotify.detach_watcher_by_queue(queue_id, watcher_id)
+            || self.ptys.detach_watcher_by_queue(queue_id, watcher_id)
     }
 
     /// Makes the task `tid` stop waiting for any of these objects.
@@ -118,5 +126,6 @@ impl EventObjects {
         self.eventfds.remove_waiter(tid);
         self.timerfds.remove_waiter(tid);
         self.inotify.remove_waiter(tid);
+        self.ptys.remove_waiter(tid);
     }
 }
