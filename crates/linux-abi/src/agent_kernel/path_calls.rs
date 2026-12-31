@@ -254,6 +254,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
             return Ok(match caller.pseudo_cwd {
                 _ if dirfd != AT_FDCWD => FoundFile::Descriptor(caller.fd_place(dirfd)),
+                Some(_) if self.processes(caller).has_lost_cwd() => return Err(Errno::ENOENT),
                 Some(node) => FoundFile::Node(node),
                 None => FoundFile::SnapFs(self.fs_ctx.cwd()),
             });
@@ -745,6 +746,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         } else {
             let node = self.pseudo_fs.node_for_ofd(ofd).ok_or(Errno::ENOTDIR)?;
             let path = node.dir_path().ok_or(Errno::ENOTDIR)?;
+            if !self.pseudo_fs.has_process(self.procs, ofd) {
+                return Err(Errno::ESRCH);
+            }
             self.set_pseudo_cwd(fs_info_id, node, path);
         }
         Ok(SyscallOutcome::Return(0))

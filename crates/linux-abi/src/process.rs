@@ -1237,6 +1237,13 @@ impl ProcessTable {
         self.thread_groups.get(&tgid)
     }
 
+    /// Returns `true` if the process `tgid` is the one with this [`ThreadGroup::serial`], and not a
+    /// later one that has got its number.
+    pub fn has_process(&self, tgid: TaskId, serial: u64) -> bool {
+        let group = self.thread_group(tgid);
+        group.is_some_and(|group| group.serial == serial)
+    }
+
     /// Iterates over all live and unreaped zombie thread groups in TGID order.
     pub fn thread_groups(&self) -> impl Iterator<Item = (&TaskId, &ThreadGroup)> {
         self.thread_groups.iter()

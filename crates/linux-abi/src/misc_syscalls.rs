@@ -2374,8 +2374,7 @@ impl PseudoFs {
     pub fn has_process(&self, procs: &ProcessTable, desc: &OpenFileDesc) -> bool {
         match self.open_file(desc).map(|open| (open.node, open.process)) {
             Some((PseudoNode::Process(task, _), Some(serial))) => {
-                let group = procs.thread_group(task.tgid);
-                group.is_some_and(|group| group.serial == serial)
+                procs.has_process(task.tgid, serial)
             }
             _ => true,
         }

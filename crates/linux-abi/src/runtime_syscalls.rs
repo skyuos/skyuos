@@ -148,6 +148,9 @@ pub struct FsInfo {
     /// Populated when `chdir` targeted a pseudo-directory (`/dev`, `/proc`, `/proc/self`,
     /// `/proc/self/fd`).
     pub pseudo_cwd: Option<PseudoNode>,
+    /// [`ThreadGroup::serial`](crate::process::ThreadGroup::serial) of the process that
+    /// `pseudo_cwd` is about.
+    pub cwd_process: Option<u64>,
     /// File mode creation mask.
     pub umask: u32,
 }
@@ -179,6 +182,7 @@ impl FsInfoTable {
                     cwd_handle: root_handle,
                     cwd_path: vec![b'/'],
                     pseudo_cwd: None,
+                    cwd_process: None,
                     umask: DEFAULT_UMASK,
                 },
                 refs: 1,
@@ -905,6 +909,7 @@ fn classify_as_written<S: FsOps>(
         (fs.root(), Vec::new())
     } else if dirfd == AT_FDCWD {
         match context.pseudo_cwd {
+            Some(_) if context.processes.has_lost_cwd() => return Err(Errno::ENOENT),
             Some(_) => (fs.root(), context.cwd_path.to_vec()),
             None => (context.cwd, Vec::new()),
         }
