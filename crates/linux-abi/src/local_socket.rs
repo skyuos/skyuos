@@ -1524,6 +1524,9 @@ impl LocalSocketState {
             SocketOption::Type => SocketOptionValue::Int(s.sock_type),
             SocketOption::Error => {
                 let error = s.so_error.take();
+                if error.is_some() {
+                    self.mark_dirty(handle);
+                }
                 SocketOptionValue::Int(error.map_or(0, SocketError::to_errno))
             }
             SocketOption::Linger => SocketOptionValue::Linger {

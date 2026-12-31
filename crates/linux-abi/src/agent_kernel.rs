@@ -2121,6 +2121,74 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         Ok(code)
     }
 
+    /// Copies memory of the program for a call that goes on after a wait. Its pages may have been
+    /// unloaded since the call began.
+    fn read_again(
+        &mut self,
+        as_id: AddrSpaceId,
+        asid: u16,
+        va: u64,
+        buf: &mut [u8],
+    ) -> Result<(), Errno> {
+        ensure_user_readable_any(
+            &mut self.frame,
+            &mut self.procs,
+            &mut self.frame_alloc,
+            &mut self.file_cache,
+            &mut self.fs,
+            as_id,
+            asid,
+            va,
+            buf.len(),
+        )?;
+        let mut latch = EventLatchingFrame {
+            inner: &mut self.frame,
+            deferred_events: &mut self.deferred_events,
+        };
+        copy_from_user_chunked(&mut latch, asid, va, buf, |_, _| Ok(()))
+    }
+
+    /// Like [`Self::read_again`], for an array of `struct iovec`.
+    fn read_iovecs_again(
+        &mut self,
+        as_id: AddrSpaceId,
+        asid: u16,
+        va: u64,
+        count: u64,
+    ) -> Result<Vec<IoVec>, Errno> {
+        let count = usize::try_from(count).map_err(|_| Errno::EINVAL)?;
+        if count > MAX_MSG_IOV {
+            return Err(Errno::EINVAL);
+        }
+        let mut raw = vec![0; count * 16];
+        self.read_again(as_id, asid, va, &mut raw)?;
+        let word = |raw: &[u8]| u64::from_le_bytes(*raw.first_chunk().unwrap_or(&[0; 8]));
+        let parts = raw.as_chunks::<16>().0.iter().map(|raw| IoVec {
+            iov_base: word(raw),
+            iov_len: word(&raw[8..]),
+        });
+        Ok(parts.collect())
+    }
+
+    /// Like [`Self::read_again`], for the data of a message in several parts.
+    fn gather_again(
+        &mut self,
+        as_id: AddrSpaceId,
+        asid: u16,
+        iov_va: u64,
+        iovcnt: u64,
+    ) -> Result<Vec<u8>, Errno> {
+        let mut payload = Vec::new();
+        for iov in self.read_iovecs_again(as_id, asid, iov_va, iovcnt)? {
+            let start = payload.len();
+            let len = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
+            let len = len.min(MAX_SOCKET_IO_BYTES - start);
+            payload.resize(start + len, 0);
+            self.read_again(as_id, asid, iov.iov_base, &mut payload[start..])?;
+        }
+        Ok(payload)
+    }
+
     fn resume_pending_syscall(
         &mut self,
         task: &mut Task,
@@ -2220,13 +2288,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             }
             PendingSyscall::PipeWrite { fd, buf_va, len } => {
                 let mut kbuf = vec![0u8; len];
-                {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    copy_from_user_chunked(&mut latch, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
-                }
+                self.read_again(as_id, asid, buf_va, &mut kbuf)?;
                 let res = {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                     self.pipes
@@ -2643,19 +2705,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         return Err(Errno::EFAULT);
                     }
                     let mut len_bytes = [0u8; 4];
-                    {
-                        let mut latch = EventLatchingFrame {
-                            inner: &mut self.frame,
-                            deferred_events: &mut self.deferred_events,
-                        };
-                        copy_from_user_chunked(
-                            &mut latch,
-                            asid,
-                            addrlen_va,
-                            &mut len_bytes,
-                            |_, _| Ok(()),
-                        )?;
-                    }
+                    self.read_again(as_id, asid, addrlen_va, &mut len_bytes)?;
                     let user_cap = i32::from_le_bytes(len_bytes);
                     if user_cap < 0 {
                         return Err(Errno::EINVAL);
@@ -2764,13 +2814,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 dest,
             } => {
                 let mut kbuf = vec![0u8; len];
-                {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    copy_from_user_chunked(&mut latch, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
-                }
+                self.read_again(as_id, asid, buf_va, &mut kbuf)?;
                 // P1-2: Poll before attempting/parking; never poll AFTER parking.
                 let _ = self.poll_network();
                 let res = {
@@ -2836,19 +2880,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         return Err(Errno::EFAULT);
                     }
                     let mut len_bytes = [0u8; 4];
-                    {
-                        let mut latch = EventLatchingFrame {
-                            inner: &mut self.frame,
-                            deferred_events: &mut self.deferred_events,
-                        };
-                        copy_from_user_chunked(
-                            &mut latch,
-                            asid,
-                            srclen_va,
-                            &mut len_bytes,
-                            |_, _| Ok(()),
-                        )?;
-                    }
+                    self.read_again(as_id, asid, srclen_va, &mut len_bytes)?;
                     let user_cap = i32::from_le_bytes(len_bytes);
                     if user_cap < 0 {
                         return Err(Errno::EINVAL);
@@ -2938,70 +2970,16 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 msg_flags,
             } => {
                 let mut raw_msg = [0u8; MSGHDR_SIZE];
-                {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    copy_from_user_chunked(&mut latch, asid, msg_va, &mut raw_msg, |_, _| Ok(()))?;
-                }
+                self.read_again(as_id, asid, msg_va, &mut raw_msg)?;
                 let hdr = MsgHdr::from_le_bytes(raw_msg);
-                {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    validate_msg_control(&mut latch, asid, hdr.msg_control, hdr.msg_controllen)?;
-                }
                 let dest = if hdr.msg_name != 0 {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    Some(read_sockaddr_from_user(
-                        &mut latch,
-                        asid,
-                        hdr.msg_name,
-                        hdr.msg_namelen,
-                    )?)
+                    let mut raw = [0u8; SOCKADDR_IN_SIZE];
+                    self.read_again(as_id, asid, hdr.msg_name, &mut raw)?;
+                    Some(SockAddrIn::from_bytes(&raw)?.to_v4()?)
                 } else {
                     None
                 };
-                let iovs = {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    read_msg_iovecs(&mut latch, asid, hdr.msg_iov, hdr.msg_iovlen)?
-                };
-                let mut payload = Vec::new();
-                {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    for iov in &iovs {
-                        let avail = MAX_SOCKET_IO_BYTES.saturating_sub(payload.len());
-                        if avail == 0 {
-                            break;
-                        }
-                        let l = usize::try_from(iov.iov_len)
-                            .map_err(|_| Errno::EINVAL)?
-                            .min(avail);
-                        if l == 0 {
-                            continue;
-                        }
-                        let start = payload.len();
-                        payload.resize(start + l, 0);
-                        copy_from_user_chunked(
-                            &mut latch,
-                            asid,
-                            iov.iov_base,
-                            &mut payload[start..],
-                            |_, _| Ok(()),
-                        )?;
-                    }
-                }
+                let payload = self.gather_again(as_id, asid, hdr.msg_iov, hdr.msg_iovlen)?;
                 // P1-2: Poll before attempting/parking; never poll AFTER parking.
                 let _ = self.poll_network();
                 let res = {
@@ -3080,13 +3058,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         )?;
                     }
                 }
-                let iovs = {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    read_msg_iovecs(&mut latch, asid, hdr.msg_iov, hdr.msg_iovlen)?
-                };
+                let iovs = self.read_iovecs_again(as_id, asid, hdr.msg_iov, hdr.msg_iovlen)?;
                 // P2-9: Cap faulted/validated iovec bytes at MAX_SOCKET_IO_BYTES.
                 let mut total_cap = 0usize;
                 for iov in &iovs {
@@ -3192,13 +3164,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 }
             }
             PendingSyscall::SocketReadV { fd, iov_va, iovcnt } => {
-                let iovs = {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    read_msg_iovecs(&mut latch, asid, iov_va, iovcnt.max(0) as u64)?
-                };
+                let iovs = self.read_iovecs_again(as_id, asid, iov_va, iovcnt.max(0) as u64)?;
                 let mut total_cap = 0usize;
                 for iov in &iovs {
                     let avail = MAX_SOCKET_IO_BYTES.saturating_sub(total_cap);
@@ -3277,41 +3243,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 }
             }
             PendingSyscall::SocketWriteV { fd, iov_va, iovcnt } => {
-                let iovs = {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    read_msg_iovecs(&mut latch, asid, iov_va, iovcnt.max(0) as u64)?
-                };
-                let mut payload = Vec::new();
-                {
-                    let mut latch = EventLatchingFrame {
-                        inner: &mut self.frame,
-                        deferred_events: &mut self.deferred_events,
-                    };
-                    for iov in &iovs {
-                        let avail = MAX_SOCKET_IO_BYTES.saturating_sub(payload.len());
-                        if avail == 0 {
-                            break;
-                        }
-                        let l = usize::try_from(iov.iov_len)
-                            .map_err(|_| Errno::EINVAL)?
-                            .min(avail);
-                        if l == 0 {
-                            continue;
-                        }
-                        let start = payload.len();
-                        payload.resize(start + l, 0);
-                        copy_from_user_chunked(
-                            &mut latch,
-                            asid,
-                            iov.iov_base,
-                            &mut payload[start..],
-                            |_, _| Ok(()),
-                        )?;
-                    }
-                }
+                let payload = self.gather_again(as_id, asid, iov_va, iovcnt.max(0) as u64)?;
                 if payload.is_empty() {
                     return Ok(Some(0));
                 }
@@ -6255,6 +6187,20 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         )
     }
 
+    /// Reads the `struct sockaddr_in` at `va`.
+    fn read_socket_address<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        as_id: AddrSpaceId,
+        asid: u16,
+        va: u64,
+        len: u32,
+    ) -> Result<net_core::SocketAddrV4, Errno> {
+        let used = (len as usize).min(SOCKADDR_IN_SIZE);
+        self.ensure_readable(frame, as_id, asid, va, used)?;
+        read_sockaddr_from_user(frame, asid, va, len)
+    }
+
     /// Runs [`classify_at_path`] with the descriptors in table `fd_id`.
     fn classify_path(
         &mut self,
@@ -6915,6 +6861,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             return Err(Errno::EFAULT);
         }
         let mut len_bytes = [0u8; 4];
+        self.ensure_readable(frame, as_id, asid, addrlen_va, 4)?;
         copy_from_user_chunked(frame, asid, addrlen_va, &mut len_bytes, |_, _| Ok(()))?;
         let user_cap = i32::from_le_bytes(len_bytes);
         if user_cap < 0 {
@@ -7752,6 +7699,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     .0
                     .get(fd)?
                     .kind;
+                let iovs_len = iovcnt.clamp(0, UIO_MAXIOV as i32) as usize * IOVEC_SIZE;
+                self.ensure_readable(frame, as_id, asid, iov_va, iovs_len)?;
                 let n = match kind {
                     OfdKind::Stdin => {
                         let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
@@ -7764,6 +7713,21 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     }
                     OfdKind::File(handle) => {
                         self.save_shared_pages(frame, Some(handle))?;
+                        let size = self.fs.getattr(handle).map_err(Errno::from)?.size;
+                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                        let mut left = size.saturating_sub(fds.get(fd)?.offset());
+                        for iov in Self::read_iovecs(frame, asid, iov_va, iovcnt)? {
+                            let len = iov.iov_len.min(left);
+                            left -= len;
+                            // The read ends at a buffer that can't be loaded.
+                            let _ = self.ensure_writable(
+                                frame,
+                                as_id,
+                                asid,
+                                iov.iov_base,
+                                len as usize,
+                            );
+                        }
                         let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
                         sys_readv_file(frame, task, fds, self.fs, fd, iov_va, iovcnt)?
                     }
@@ -9896,7 +9860,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let fd = args.args[0] as i32;
                 let addr_va = args.args[1];
                 let addrlen = args.args[2] as u32;
-                let addr = read_sockaddr_from_user(frame, asid, addr_va, addrlen)?;
+                let addr = self.read_socket_address(frame, as_id, asid, addr_va, addrlen)?;
                 let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 sockets.sys_bind(fds, fd, addr)?;
@@ -9914,7 +9878,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let fd = args.args[0] as i32;
                 let addr_va = args.args[1];
                 let addrlen = args.args[2] as u32;
-                let addr = read_sockaddr_from_user(frame, asid, addr_va, addrlen)?;
+                let addr = self.read_socket_address(frame, as_id, asid, addr_va, addrlen)?;
                 // P1-2: Poll BEFORE attempting/parking; never poll after parking so a wakeup
                 // from the trailing poll cannot be overwritten by the stale Blocked task clone.
                 self.poll_net(frame);
@@ -10000,8 +9964,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let dest_va = args.args[4];
                 let dest_len = args.args[5] as u32;
                 let dest = if dest_va != 0 {
-                    self.ensure_readable(frame, as_id, asid, dest_va, dest_len as usize)?;
-                    Some(read_sockaddr_from_user(frame, asid, dest_va, dest_len)?)
+                    Some(self.read_socket_address(frame, as_id, asid, dest_va, dest_len)?)
                 } else {
                     None
                 };
@@ -10123,10 +10086,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 }
                 let raw_msg = self.read_user(frame, as_id, asid, msg_va)?;
                 let hdr = MsgHdr::from_le_bytes(raw_msg);
+                let control_len = hdr.msg_controllen.min(MAX_SOCKET_IO_BYTES as u64) as usize;
+                self.ensure_readable(frame, as_id, asid, hdr.msg_control, control_len)?;
                 validate_msg_control(frame, asid, hdr.msg_control, hdr.msg_controllen)?;
                 let dest = if hdr.msg_name != 0 {
-                    Some(read_sockaddr_from_user(
+                    Some(self.read_socket_address(
                         frame,
+                        as_id,
                         asid,
                         hdr.msg_name,
                         hdr.msg_namelen,
@@ -10378,6 +10344,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     return Err(Errno::EFAULT);
                 }
                 let mut len_bytes = [0u8; 4];
+                self.ensure_readable(frame, as_id, asid, optlen_va, 4)?;
                 copy_from_user_chunked(frame, asid, optlen_va, &mut len_bytes, |_, _| Ok(()))?;
                 let user_cap = i32::from_le_bytes(len_bytes);
                 if user_cap < 0 {
@@ -22336,39 +22303,28 @@ mod tests {
             assert_eq!(self.call(pid, SYS_CLOSE, [fd, 0, 0, 0]), Ok(0));
         }
 
+        /// Sets the fifth argument of the calls that `pid` makes from now on.
+        fn set_fifth_arg(&mut self, pid: u32, arg: u64) {
+            let asid = self.asid(pid);
+            let mut programs = self.programs.lock().unwrap();
+            programs.get_mut(&asid).unwrap().fifth_arg = arg;
+        }
+
         fn set_option(&mut self, pid: u32, fd: u64, option: i32, value: &[u8]) {
             let va = self.store(pid, value);
-            let asid = self.asid(pid);
-            let set_fifth = |this: &Self, arg| {
-                this.programs
-                    .lock()
-                    .unwrap()
-                    .get_mut(&asid)
-                    .unwrap()
-                    .fifth_arg = arg;
-            };
-            set_fifth(self, value.len() as u64);
+            self.set_fifth_arg(pid, value.len() as u64);
             let args = [fd, 1, option as u64, va];
             assert_eq!(self.call(pid, SYS_SETSOCKOPT, args), Ok(0));
-            set_fifth(self, 0);
+            self.set_fifth_arg(pid, 0);
         }
 
         /// Returns the value of an option with `len` bytes.
         fn option(&mut self, pid: u32, fd: u64, option: i32, len: u32) -> Vec<u8> {
             let va = self.store(pid, &len.to_le_bytes());
-            let asid = self.asid(pid);
-            let set_fifth = |this: &Self, arg| {
-                this.programs
-                    .lock()
-                    .unwrap()
-                    .get_mut(&asid)
-                    .unwrap()
-                    .fifth_arg = arg;
-            };
-            set_fifth(self, va);
+            self.set_fifth_arg(pid, va);
             let args = [fd, 1, option as u64, va + 8];
             assert_eq!(self.call(pid, SYS_GETSOCKOPT, args), Ok(0));
-            set_fifth(self, 0);
+            self.set_fifth_arg(pid, 0);
             self.load::<64>(pid)[8..8 + len as usize].to_vec()
         }
 
@@ -22400,6 +22356,22 @@ mod tests {
                 Ok(0)
             );
             ends
+        }
+
+        /// Returns a connected TCP socket and the other end, and the socket that has accepted it.
+        fn tcp_pair(&mut self, pid: u32) -> [u64; 3] {
+            let args = [2, SOCK_STREAM as u64, 0, 0];
+            let [client, server] = [0; 2].map(|_| self.call(pid, SYS_SOCKET, args).unwrap());
+            let raw = [16, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 127, 0, 0, 1];
+            let len = self.store(pid, &[&raw[..], &[0; 8]].concat());
+            assert_eq!(self.call(pid, SYS_BIND, [server, len + 8, 16, 0]), Ok(0));
+            assert_eq!(self.call(pid, SYS_LISTEN, [server, 4, 0, 0]), Ok(0));
+            let args = [server, len + 8, len, 0];
+            assert_eq!(self.call(pid, SYS_GETSOCKNAME, args), Ok(0));
+            let args = [client, len + 8, 16, 0];
+            assert_eq!(self.call(pid, SYS_CONNECT, args), Ok(0));
+            let accepted = self.call(pid, SYS_ACCEPT, [server, 0, 0, 0]).unwrap();
+            [client, accepted, server]
         }
 
         /// Stores four `struct mmsghdr`, each with a buffer of up to 128 bytes. The first ones have
@@ -23503,6 +23475,210 @@ mod tests {
                 assert_eq!(c.call(1, nr, [fd, va, 0, 0]), Err(err as i64));
             }
         }
+    }
+
+    #[test]
+    fn calls_for_several_messages_check_their_arguments() {
+        let mut c = Crowd::boot();
+        let again = Err(Errno::EAGAIN as i64);
+        let [a, b] = c.udp_pair(1);
+        let va = c.store_batch(1, &[&[0; 4][..]; 4]);
+        let time = va + 1024;
+        for (nanos, result) in [
+            (999_999_999, Ok(1)),
+            (1_000_000_000, Err(Errno::EINVAL as i64)),
+        ] {
+            assert_eq!(c.write(1, a, b"x"), Ok(1));
+            let mut raw = [0; 1040];
+            c.store_batch(1, &[&[0; 4][..]; 4]);
+            raw[..1024].copy_from_slice(&c.load::<1024>(1));
+            raw[1032..].copy_from_slice(&u64::to_le_bytes(nanos));
+            c.store(1, &raw);
+            c.set_fifth_arg(1, time);
+            assert_eq!(c.call(1, SYS_RECVMMSG, [b, va, 4, 0]), result);
+        }
+        c.set_fifth_arg(1, 16);
+        let fault = Err(Errno::EFAULT as i64);
+        assert_eq!(c.call(1, SYS_RECVMMSG, [b, va, 4, 0]), fault);
+        c.set_fifth_arg(1, 0);
+
+        // The message is still there, but not in the queue for errors, which is always empty.
+        let errors = u64::from(crate::socket_syscalls::MSG_ERRQUEUE);
+        assert_eq!(c.call(1, SYS_RECVMMSG, [b, va, 4, errors]), again);
+        assert_eq!(c.call(1, SYS_RECVMSG, [b, va, errors, 0]), again);
+        assert_eq!(c.call(1, SYS_RECVMMSG, [b, va, 4, 0]), Ok(1));
+    }
+
+    /// A file with the arguments of socket calls, so far from each other that a fault loads only
+    /// one of them. All processes have mapped it.
+    struct ArgumentFile {
+        fd: u64,
+        arguments: [Vec<u8>; 6],
+    }
+
+    impl ArgumentFile {
+        const VA: u64 = TEST_SCRATCH_VA + 0x10_0000;
+        const DISTANCE: u64 = 2 * crate::file_mmap::FAULT_AROUND_PAGES as u64 * PAGE_SIZE;
+
+        fn vas() -> [u64; 6] {
+            core::array::from_fn(|index| Self::VA + index as u64 * Self::DISTANCE)
+        }
+
+        fn new(c: &mut Crowd, port: [u8; 2]) -> Self {
+            let [_, name, control, iov, data, _] = Self::vas();
+            let words = |words: &[u64]| words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let fd = c.open(1, "/arguments", O_CREAT).unwrap();
+            let arguments = [
+                words(&[name, 16, iov, 1, control, 8, 0, 0]),
+                [&[2, 0], &port[..], &[127, 0, 0, 1], &[0; 8]].concat(),
+                std::vec![0; 8],
+                words(&[data, 3]),
+                b"abc".to_vec(),
+                16u32.to_le_bytes().to_vec(),
+            ];
+            c.set_fifth_arg(1, fd);
+            let args = [Self::VA, 6 * Self::DISTANCE, 3, 0x11];
+            assert_eq!(c.call(1, SYS_MMAP, args), Ok(Self::VA));
+            c.set_fifth_arg(1, 0);
+            Self { fd, arguments }
+        }
+
+        /// Writes the file again, so that no page of it is loaded.
+        fn unload(&self, c: &mut Crowd, pids: &[u32]) {
+            for size in [0, 6 * Self::DISTANCE] {
+                assert_eq!(c.call(1, SYS_FTRUNCATE, [self.fd, size, 0, 0]), Ok(0));
+            }
+            for (index, argument) in self.arguments.iter().enumerate() {
+                let va = c.store(1, argument);
+                let len = argument.len() as u64;
+                let args = [self.fd, va, len, index as u64 * Self::DISTANCE];
+                assert_eq!(c.call(1, SYS_PWRITE64, args), Ok(len));
+            }
+            for &pid in pids {
+                let asid = c.asid(pid);
+                let space = c.kernel.frame().user_space();
+                for va in Self::vas() {
+                    assert!(space.copy_from_user(asid, va, &mut [0]).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn socket_calls_load_their_arguments() {
+        let mut c = Crowd::boot();
+        let [a, b] = c.udp_pair(1);
+        let address = c.store(1, &16u32.to_le_bytes());
+        let args = [b, address + 8, address, 0];
+        assert_eq!(c.call(1, SYS_GETSOCKNAME, args), Ok(0));
+        let raw = c.load::<16>(1);
+        let file = ArgumentFile::new(&mut c, [raw[10], raw[11]]);
+        let [message, name, _, iov, _, len] = ArgumentFile::vas();
+
+        for (nr, sent) in [(SYS_SENDMSG, 3), (SYS_SENDMMSG, 1)] {
+            file.unload(&mut c, &[1]);
+            assert_eq!(
+                c.call(1, nr, [a, message, u64::from(sent == 1), 0]),
+                Ok(sent)
+            );
+            assert_eq!(c.read(1, b), Some(Ok(b"abc".to_vec())));
+        }
+        // `readv` does so for every kind of file.
+        let text = c.open(1, "/text", O_CREAT).unwrap();
+        assert_eq!(c.write(1, text, b"text"), Ok(4));
+        let [reader, writer] = c.pipe(1);
+        assert_eq!(c.write(1, writer, b"text"), Ok(4));
+        assert_eq!(c.call(1, SYS_LSEEK, [text, 0, 0, 0]), Ok(0));
+        for fd in [text, reader] {
+            file.unload(&mut c, &[1]);
+            assert_eq!(c.call(1, SYS_READV, [fd, iov, 1, 0]), Ok(3));
+            assert_eq!(c.call(1, SYS_READV, [fd, iov, 1, 0]), Ok(1));
+        }
+
+        let other = c.call(1, SYS_SOCKET, [2, SOCK_DGRAM as u64, 0, 0]).unwrap();
+        let in_use = Err(Errno::EADDRINUSE as i64);
+        for (nr, args, result) in [
+            (SYS_BIND, [other, name, 16, 0], in_use),
+            (SYS_CONNECT, [other, name, 16, 0], Ok(0)),
+            (SYS_GETSOCKNAME, [other, name, len, 0], Ok(0)),
+            (SYS_GETPEERNAME, [other, name, len, 0], Ok(0)),
+            (SYS_GETSOCKOPT, [other, 1, 3, name], Ok(0)),
+        ] {
+            file.unload(&mut c, &[1]);
+            c.set_fifth_arg(1, len);
+            assert_eq!(c.call(1, nr, args), result, "call {nr}");
+            c.set_fifth_arg(1, 0);
+        }
+    }
+
+    #[test]
+    fn socket_calls_load_their_arguments_again_after_a_wait() {
+        let mut c = Crowd::boot();
+        let [client, end, server] = c.tcp_pair(1);
+        let pipe = c.pipe(1);
+        let file = ArgumentFile::new(&mut c, [0; 2]);
+        let [message, name, _, iov, data, len] = ArgumentFile::vas();
+        let child = c.fork(1);
+        let dont_wait = u64::from(crate::socket_syscalls::MSG_DONTWAIT);
+        let page = [0; PAGE_SIZE as usize];
+
+        for (nr, args, result) in [
+            (SYS_SENDMSG, [client, message, 0, 0], 3),
+            (SYS_SENDMMSG, [client, message, 1, 0], 1),
+            (SYS_WRITEV, [client, iov, 1, 0], 3),
+            (SYS_WRITE, [client, data, 3, 0], 3),
+            (SYS_WRITE, [pipe[1], data, 3, 0], 3),
+        ] {
+            let is_pipe = args[0] == pipe[1];
+            let va = c.store(1, &page);
+            if is_pipe {
+                for _ in 0..16 {
+                    assert_eq!(c.write(1, pipe[1], &page), Ok(PAGE_SIZE));
+                }
+            } else {
+                let fill = [client, va, PAGE_SIZE, dont_wait];
+                while c.call(1, SYS_SENDTO, fill).is_ok() {}
+            }
+            file.unload(&mut c, &[1, child]);
+            c.start(child, nr, args);
+            assert_eq!(c.finish(child), None, "call {nr}");
+            file.unload(&mut c, &[1, child]);
+
+            let reader = if is_pipe { pipe[0] } else { end };
+            let mut last = Vec::new();
+            let mut sent = None;
+            while sent.is_none() || !last.ends_with(b"abc") {
+                let read = c.call(1, SYS_READ, [reader, TEST_SCRATCH_VA, PAGE_SIZE, 0]);
+                let read = read.unwrap() as usize;
+                last = c.load::<{ PAGE_SIZE as usize }>(1)[..read].to_vec();
+                sent = sent.or_else(|| c.finish(child));
+            }
+            assert_eq!(sent, Some(Ok(result)), "call {nr}");
+        }
+
+        for (nr, args, result) in [
+            (SYS_RECVMSG, [end, message, 0, 0], 3),
+            (SYS_RECVMMSG, [end, message, 1, 0], 1),
+            (SYS_READV, [end, iov, 1, 0], 3),
+        ] {
+            file.unload(&mut c, &[1, child]);
+            c.start(child, nr, args);
+            assert_eq!(c.finish(child), None, "call {nr}");
+            file.unload(&mut c, &[1, child]);
+            assert_eq!(c.write(1, client, b"xyz"), Ok(3));
+            assert_eq!(c.finish(child), Some(Ok(result)), "call {nr}");
+        }
+
+        c.start(child, SYS_ACCEPT, [server, name, len, 0]);
+        assert_eq!(c.finish(child), None);
+        file.unload(&mut c, &[1, child]);
+        let address = c.store(1, &16u32.to_le_bytes());
+        let args = [server, address + 8, address, 0];
+        assert_eq!(c.call(1, SYS_GETSOCKNAME, args), Ok(0));
+        let other = c.call(1, SYS_SOCKET, [2, SOCK_STREAM as u64, 0, 0]);
+        let args = [other.unwrap(), address + 8, 16, 0];
+        assert_eq!(c.call(1, SYS_CONNECT, args), Ok(0));
+        assert!(matches!(c.finish(child), Some(Ok(_))));
     }
 
     #[test]
