@@ -50,7 +50,8 @@ use crate::epoll::{EpollEvent, EpollSource, EpollTable, EpollWaitOutcome, EPOLL_
 use crate::errno::Errno;
 use crate::event_objects::EventObjects;
 use crate::execve::{
-    execve_elf_file, load_elf_image, ExecveParams, DEFAULT_RFLAGS, MAX_ARGS, MAX_ARG_STR_LEN,
+    execve_elf_file, load_elf_image, ExecveParams, DEFAULT_RFLAGS, EXEC_STRING_COST, MAX_ARGS,
+    MAX_ARG_STR_LEN, MAX_EXEC_MEMORY,
 };
 use crate::fd_table::{
     FDTable, FdFlags, ObjectId, OfdKind, OpenFileDesc, OpenFlags, DEFAULT_MAX_FDS, O_ACCMODE,
@@ -270,15 +271,8 @@ const TIMEVAL_SIZE: usize = 16;
 /// Maximum path length accepted when resolving `init` or `execve` paths.
 const MAX_EXEC_PATH_LEN: usize = 4096;
 
-/// How much of the kernel heap the arguments and variables for `execve` can take together.
-const MAX_EXEC_MEMORY: usize = 1024 * 1024;
-
 /// Blocks that have to be free in the kernel heap for all other objects of a new program.
 const EXEC_RESERVE: [usize; 8] = [32 * 1024; 8];
-
-/// What each of them takes in addition to its bytes: a [`Vec`], a slice, and the rounding of its block
-/// in the heap.
-const EXEC_STRING_COST: usize = 64;
 
 /// Error returned when validating and parsing [`BootInfo::init_cmdline`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -917,7 +911,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let fs_ctx = FsContext::from_fs(&fs);
         let root_handle = fs_ctx.root();
         let mut init_argv = cmdline.argv.clone();
-        let init_file = find_program(&cmdline.path, &mut init_argv, |path| {
+        let mut left = MAX_EXEC_MEMORY;
+        let init_file = find_program(&cmdline.path, &mut init_argv, &mut left, |path| {
             if !path.starts_with(b"/") {
                 return Err(Errno::EINVAL);
             }
@@ -10385,7 +10380,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let mut left = MAX_EXEC_MEMORY;
                 let mut argv = self.copy_exec_strings(frame, as_id, asid, argv_va, &mut left)?;
                 let envp = self.copy_exec_strings(frame, as_id, asid, envp_va, &mut left)?;
-                let program = self.find_program(&caller, &raw_path, &mut argv)?;
+                // The arguments can have filled the heap, and finding the program takes memory too.
+                check_free_heap(EXEC_RESERVE)?;
+                let program = self.find_program(&caller, &raw_path, &mut argv, &mut left)?;
                 let (argv_refs, envp_refs) = (as_slices(&argv)?, as_slices(&envp)?);
                 check_free_heap(EXEC_RESERVE)?;
                 let mut random16 = [0u8; 16];
@@ -14118,24 +14115,31 @@ mod tests {
 
     #[test]
     fn execve_takes_long_arguments_and_limits_their_memory() {
+        const INIT: &str = "/bin/init";
         const LONGEST: usize = 128 * 1024 - 1;
         // With what it takes in addition, this is 4 KiB.
         const COMMON: usize = 4096 - EXEC_STRING_COST;
         const COUNT: usize = MAX_EXEC_MEMORY / 4096;
         const SHORT: usize = MAX_EXEC_MEMORY / EXEC_STRING_COST;
-        for (args, vars, want) in [
-            (vec![LONGEST; 3], vec![LONGEST; 2], Ok(0)),
-            (vec![1, LONGEST + 1], vec![], Err(7)),
-            (vec![1], vec![LONGEST + 1], Err(7)),
-            (vec![COMMON; COUNT - 20], vec![COMMON; 20], Ok(0)),
-            (vec![COMMON; COUNT - 20], vec![COMMON; 21], Err(7)),
-            (vec![COMMON; COUNT + 1], vec![], Err(7)),
-            (vec![0; SHORT], vec![], Ok(0)),
-            (vec![0; SHORT + 1], vec![], Err(7)),
-            (vec![], vec![COMMON; 200_000], Err(7)),
+        const SCRIPT: &str = "/script";
+        // These take the place of the first argument, and need 146 bytes more.
+        const FROM_SCRIPT: [&[u8]; 3] = [b"/bin/init", b"-c", SCRIPT.as_bytes()];
+        for (path, args, vars, want) in [
+            (INIT, vec![LONGEST; 3], vec![LONGEST; 2], Ok(0)),
+            (INIT, vec![1, LONGEST + 1], vec![], Err(7)),
+            (INIT, vec![1], vec![LONGEST + 1], Err(7)),
+            (INIT, vec![COMMON; COUNT - 20], vec![COMMON; 20], Ok(0)),
+            (INIT, vec![COMMON; COUNT - 20], vec![COMMON; 21], Err(7)),
+            (INIT, vec![COMMON; COUNT + 1], vec![], Err(7)),
+            (INIT, vec![0; SHORT], vec![], Ok(0)),
+            (INIT, vec![0; SHORT + 1], vec![], Err(7)),
+            (INIT, vec![], vec![COMMON; 200_000], Err(7)),
+            (SCRIPT, vec![0; SHORT - 3], vec![], Ok(0)),
+            (SCRIPT, vec![0; SHORT - 2], vec![], Err(7)),
+            (SCRIPT, vec![0; SHORT], vec![], Err(7)),
         ] {
-            let what = std::format!("{} and {} strings", args.len(), vars.len());
-            let mut p = Stepped::boot(&[]);
+            let what = std::format!("{path}, {} and {} strings", args.len(), vars.len());
+            let mut p = Stepped::boot(&[(SCRIPT, b"#!/bin/init -c\n")]);
             let map = [0, 3 << 20, 3, 0x22, u64::MAX];
             let map = p.call(SYS_MMAP, &map).unwrap();
             // All strings end at the same place.
@@ -14153,8 +14157,8 @@ mod tests {
                     p.store(va, page).unwrap();
                 }
             }
-            p.store(TEST_SCRATCH_VA, b"/bin/init\0").unwrap();
-            let ret = p.call(SYS_EXECVE, &[TEST_SCRATCH_VA, arrays[0], arrays[1]]);
+            let path_va = p.path(0, path);
+            let ret = p.call(SYS_EXECVE, &[path_va, arrays[0], arrays[1]]);
             assert_eq!(ret, want, "{what}");
             if ret.is_err() {
                 assert_eq!(p.load(end - 1, 2).unwrap(), b"x\0", "{what}");
@@ -14166,8 +14170,20 @@ mod tests {
                 va += 8;
                 u64::from_le_bytes(word.try_into().unwrap())
             };
-            assert_eq!(next(&mut p), args.len() as u64, "{what}");
-            for lens in [&args, &vars] {
+            let mut args = &args[..];
+            let mut argc = args.len() as u64;
+            if path == SCRIPT {
+                args = &args[1..];
+                argc += 2;
+            }
+            assert_eq!(next(&mut p), argc, "{what}");
+            if path == SCRIPT {
+                for arg in FROM_SCRIPT {
+                    let string = next(&mut p);
+                    assert_eq!(p.load(string, arg.len()).unwrap(), arg);
+                }
+            }
+            for lens in [args, &vars[..]] {
                 for &len in lens {
                     let string = next(&mut p);
                     let string_end = string + len as u64;

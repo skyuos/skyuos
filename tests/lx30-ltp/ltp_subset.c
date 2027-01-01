@@ -954,11 +954,12 @@ static int case_fs_dir_rename_unlink_rmdir(void) {
     return 0;
 }
 
-/* Returns the wait status of `/bin/echo_exit`, started through `path`. */
-static int run_echo(const char *path) {
+/* Returns the wait status of `/bin/echo_exit`, started through `path` with the argument `arg`.
+ * It is 73 if the first argument that arrives is "skyuos". */
+static int run_echo(const char *path, const char *arg) {
     long pid = sc0(SYS_FORK);
     if (pid == 0) {
-        const char *argv[] = { "/bin/echo_exit", "skyuos", NULL };
+        const char *argv[] = { "/bin/echo_exit", arg, NULL };
         const char *envp[] = { "LX30_ENV=ok", NULL };
         (void)sc3(SYS_EXECVE, (long)path, (long)argv, (long)envp);
         sc1(SYS_EXIT_GROUP, 99);
@@ -1023,7 +1024,7 @@ static int parent_dir_checks(void) {
     if (r != 0) return fail_val("statx .. after a move", r);
     if (up.stx_ino != dot.stx_ino) return fail(".. is still the old parent");
 
-    int status = run_echo("../../bin/echo_exit");
+    int status = run_echo("../../bin/echo_exit", "skyuos");
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 73) {
         return fail_val("execve ../../bin/echo_exit", status);
     }
@@ -1311,7 +1312,7 @@ static int dev_link_checks(void) {
     fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/bin/echo_exit", O_RDONLY, 0);
     if (fd < 0 || fd > 9) return fail_val("open echo_exit", fd);
     path[14] = (char)('0' + fd);
-    int status = run_echo(path);
+    int status = run_echo(path, "skyuos");
     sc1(SYS_CLOSE, fd);
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 73) {
         return fail_val("execve /proc/self/fd/N", status);
@@ -2743,10 +2744,10 @@ static long make_file(const char *path, const char *text, long mode) {
 }
 
 static int script_checks(void) {
-    /* `echo_exit` checks that its first argument is the one in the script. */
-    int status = run_echo("/ltp_script");
+    /* The first argument has to come from the script. */
+    int status = run_echo("/ltp_script", "other");
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 73) return fail_val("script", status);
-    status = run_echo("/ltp_nested");
+    status = run_echo("/ltp_nested", "other");
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 73) return fail_val("nested script", status);
 
     static const struct { const char *path; long want; } bad[] = {

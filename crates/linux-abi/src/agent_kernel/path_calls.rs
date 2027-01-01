@@ -675,10 +675,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         caller: &Caller<'_>,
         path: &[u8],
         argv: &mut Vec<Vec<u8>>,
+        left: &mut usize,
     ) -> Result<Program, Errno> {
         let process = self.procs.process(caller.tid).ok_or(Errno::ESRCH)?;
         let (creds, groups) = (process.creds, process.groups.clone());
-        let (file, place) = find_program(path, argv, |path| {
+        let (file, place) = find_program(path, argv, left, |path| {
             let found = self.find_snapfs_file(caller, AT_FDCWD, path, true)?;
             let (entry, place) = found.ok_or(Errno::EACCES)?;
             let attr = self.fs.getattr(entry.handle)?;

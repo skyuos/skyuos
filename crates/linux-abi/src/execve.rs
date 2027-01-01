@@ -152,6 +152,11 @@ pub const MAX_INTERP_LEN: usize = 256;
 /// Maximum length of a single `argv`, `envp`, or `execfn` string (128 KiB, matching Linux
 /// `MAX_ARG_STRLEN`, excluding trailing NUL).
 pub const MAX_ARG_STR_LEN: usize = 128 * 1024;
+/// How much of the kernel heap the arguments and variables for `execve` can take together.
+pub const MAX_EXEC_MEMORY: usize = 1024 * 1024;
+/// What each of them takes in addition to its bytes: a slice, and a [`Vec`] in a list that can have
+/// space for twice as many.
+pub const EXEC_STRING_COST: usize = 64;
 /// Maximum total bytes consumed by the initial stack argument/environment/auxv block (2 MiB,
 /// matching Linux default `ARG_MAX` budget).
 pub const MAX_STACK_BYTES: usize = 2 * 1024 * 1024;
