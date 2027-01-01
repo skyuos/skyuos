@@ -17,10 +17,11 @@ use net_core::{
     DEFAULT_EPHEMERAL_PORT_START, DEFAULT_PENDING_CLOSE_TIMEOUT_NS,
     DEFAULT_TCP_HANDSHAKE_TIMEOUT_NS, DEFAULT_TCP_TIMEOUT_NS, EPOLLERR, EPOLLHUP, EPOLLIN,
     EPOLLOUT, EPOLLRDHUP, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, IPV4_UDP_BASE_HDR_LEN,
-    IP_PROTO_TCP, IP_TTL, MAX_CONFIG_LISTEN_BACKLOG, MAX_CONFIG_SOCKETS, MIN_TCP_MSS, SHUT_RD,
-    SHUT_RDWR, SHUT_WR, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_SEQPACKET,
-    SOCK_STREAM, SOL_SOCKET, SO_BROADCAST, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_RCVBUF,
-    SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_TYPE, TCP_KEEPIDLE, TCP_MAXSEG, TCP_NODELAY,
+    IP_MTU_DISCOVER, IP_PROTO_TCP, IP_RECVERR, IP_TOS, IP_TTL, MAX_CONFIG_LISTEN_BACKLOG,
+    MAX_CONFIG_SOCKETS, MIN_TCP_MSS, SHUT_RD, SHUT_RDWR, SHUT_WR, SOCK_CLOEXEC, SOCK_DGRAM,
+    SOCK_NONBLOCK, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, SO_BROADCAST, SO_ERROR,
+    SO_KEEPALIVE, SO_LINGER, SO_RCVBUF, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_TYPE,
+    TCP_KEEPIDLE, TCP_MAXSEG, TCP_NODELAY,
 };
 use virtio_guest::net::{VirtioNetHdr, NET_MAX_PAYLOAD_LEN, NET_RX_SLOTS, NET_TX_SLOTS};
 
@@ -1073,6 +1074,30 @@ fn sockopts_config_validation_and_ephemeral_port_range() {
         a.setsockopt(tcp_id, SocketOption::IpTtl, SocketOptionValue::U32(256)),
         Err(SocketError::InvalidArgument)
     );
+    // Only kept, as Linux would keep them.
+    let kept = [
+        (IP_TOS, SocketOption::IpTos, 0),
+        (IP_MTU_DISCOVER, SocketOption::IpMtuDiscover, 1),
+        (IP_RECVERR, SocketOption::IpRecvErr, 0),
+    ];
+    for (number, option, default) in kept {
+        assert_eq!(SocketOption::from_linux(IPPROTO_IP, number), Some(option));
+        let value = Ok(SocketOptionValue::Int(default));
+        assert_eq!(a.getsockopt(udp_id, option), value);
+    }
+    let invalid = Err(SocketError::InvalidArgument);
+    for (id, option, value, kept) in [
+        (tcp_id, SocketOption::IpTos, 0x1_13, Ok(0x10)),
+        (udp_id, SocketOption::IpTos, 0x1_13, Ok(0x13)),
+        (udp_id, SocketOption::IpMtuDiscover, 5, Ok(5)),
+        (udp_id, SocketOption::IpMtuDiscover, 6, invalid),
+        (udp_id, SocketOption::IpMtuDiscover, -1, invalid),
+        (tcp_id, SocketOption::IpRecvErr, -1, Ok(1)),
+    ] {
+        let set = a.setsockopt(id, option, SocketOptionValue::Int(value));
+        let result = set.and_then(|()| a.getsockopt(id, option));
+        assert_eq!(result, kept.map(SocketOptionValue::Int));
+    }
     assert_eq!(
         a.setsockopt(
             udp_id,

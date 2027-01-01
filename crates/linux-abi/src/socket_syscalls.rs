@@ -19,10 +19,11 @@ use net_core::{
 };
 
 pub use net_core::{
-    AF_INET, AF_INET6, AF_UNSPEC, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, IP_TTL, SHUT_RD, SHUT_RDWR,
-    SHUT_WR, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
-    SOCK_TYPE_MASK, SOL_SOCKET, SO_BROADCAST, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_RCVBUF,
-    SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_TYPE, TCP_KEEPIDLE, TCP_MAXSEG, TCP_NODELAY,
+    AF_INET, AF_INET6, AF_UNSPEC, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, IP_MTU_DISCOVER,
+    IP_RECVERR, IP_TOS, IP_TTL, SHUT_RD, SHUT_RDWR, SHUT_WR, SOCK_CLOEXEC, SOCK_DGRAM,
+    SOCK_NONBLOCK, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM, SOCK_TYPE_MASK, SOL_SOCKET, SO_BROADCAST,
+    SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_RCVBUF, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_TYPE,
+    TCP_KEEPIDLE, TCP_MAXSEG, TCP_NODELAY,
 };
 
 use crate::epoll::EpollSource;
@@ -42,18 +43,26 @@ pub const MSG_PEEK: u32 = 0x0002;
 pub const MSG_TRUNC: u32 = 0x0020;
 /// Linux `MSG_DONTWAIT`: request non-blocking operation for this call only.
 pub const MSG_DONTWAIT: u32 = 0x0040;
+/// Linux `MSG_ERRQUEUE`: receive an error from the queue that `IP_RECVERR` turns on.
+pub const MSG_ERRQUEUE: u32 = 0x2000;
 /// Linux `MSG_NOSIGNAL`: suppress `SIGPIPE` on broken stream writes.
 pub const MSG_NOSIGNAL: u32 = 0x4000;
 
 /// Valid flags accepted by `sendto`/`sendmsg`.
 pub const MSG_VALID_SEND_MASK: u32 = MSG_DONTWAIT | MSG_NOSIGNAL;
 /// Valid flags accepted by `recvfrom`/`recvmsg`.
-pub const MSG_VALID_RECV_MASK: u32 = MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT;
+pub const MSG_VALID_RECV_MASK: u32 = MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT | MSG_ERRQUEUE;
 
 /// Byte length of Linux x86-64 `struct sockaddr_in`.
 pub const SOCKADDR_IN_SIZE: usize = 16;
 /// Byte length of Linux x86-64 `struct msghdr`.
 pub const MSGHDR_SIZE: usize = 56;
+/// Byte length of Linux x86-64 `struct mmsghdr`, a `struct msghdr` with the bytes transferred.
+pub const MMSGHDR_SIZE: usize = 64;
+/// Most messages that one `sendmmsg` or `recvmmsg` transfers (`UIO_MAXIOV`).
+pub const MAX_MMSG: usize = 1_024;
+/// `IP_TTL` of a new socket.
+pub const DEFAULT_IP_TTL: u32 = 64;
 /// Byte length of Linux `struct linger`.
 pub const LINGER_SIZE: usize = 8;
 
@@ -509,9 +518,22 @@ pub fn decode_sockopt_value(opt: SocketOption, raw: &[u8]) -> Result<SocketOptio
             Ok(SocketOptionValue::Int(v))
         }
         SocketOption::IpTtl
-        | SocketOption::TcpKeepIdle
-        | SocketOption::TcpKeepIntvl
-        | SocketOption::TcpKeepCnt => {
+        | SocketOption::IpTos
+        | SocketOption::IpMtuDiscover
+        | SocketOption::IpRecvErr => {
+            // These options may also be a single byte.
+            let value = match *raw {
+                [a, b, c, d, ..] => i32::from_le_bytes([a, b, c, d]),
+                [byte, ..] => i32::from(byte),
+                [] => 0,
+            };
+            Ok(match (opt, value) {
+                (SocketOption::IpTtl, -1) => SocketOptionValue::U32(DEFAULT_IP_TTL),
+                (SocketOption::IpTtl, _) => SocketOptionValue::U32(value as u32),
+                _ => SocketOptionValue::Int(value),
+            })
+        }
+        SocketOption::TcpKeepIdle | SocketOption::TcpKeepIntvl | SocketOption::TcpKeepCnt => {
             if raw.len() < 4 {
                 return Err(Errno::EINVAL);
             }
@@ -685,9 +707,11 @@ impl<S: SocketOps> SocketTable<S> {
                     .connected_peers
                     .get(&obj_id)
                     .is_some_and(|p| p.ip != [127, 0, 0, 1]);
-                if !external_peer {
-                    if let Ok(mr) = self.local.poll_readiness(mirror_h) {
+                if let Ok(mr) = self.local.poll_readiness(mirror_h) {
+                    if !external_peer {
                         sr |= mr;
+                    } else if mr.contains(SocketReadiness::ERR) {
+                        sr |= SocketReadiness::ERR;
                     }
                 }
             } else if self.local.is_listening(mirror_h) {
@@ -790,7 +814,7 @@ impl<S: SocketOps> SocketTable<S> {
                 }
             };
             for (opt, val) in &opts {
-                if matches!(opt, SocketOption::ReuseAddr | SocketOption::ReusePort) {
+                if is_for_mirror(*opt) {
                     if let Err(err) = self.local.setsockopt(mh, *opt, *val) {
                         let _ = self.local.close(mh);
                         let _ = self.ops.close(new_handle);
@@ -820,6 +844,13 @@ impl<S: SocketOps> SocketTable<S> {
             entry.handle = new_handle;
         }
         Ok(new_handle)
+    }
+
+    /// Returns the error that the next call on a socket on all addresses has to return because of a
+    /// datagram to 127.0.0.1, and forgets it. `ops` doesn't know about it.
+    fn take_local_error(&mut self, id: ObjectId) -> Option<SocketError> {
+        let mirror = *self.wildcard_mirrors.get(&id)?;
+        self.local.take_error(mirror)
     }
 
     fn insert_entry(&mut self, handle: SocketHandleId, sock_type: i32) -> Result<ObjectId, Errno> {
@@ -1309,6 +1340,11 @@ impl<S: SocketOps> SocketTable<S> {
         {
             self.local.sendto(mirror_h, data, send_flags, dest)
         } else {
+            if effective_dest.is_some() {
+                if let Some(error) = self.take_local_error(obj_id) {
+                    return Err(Errno::from(error));
+                }
+            }
             self.ops.sendto(handle, data, send_flags, dest)
         };
         match res {
@@ -1340,6 +1376,10 @@ impl<S: SocketOps> SocketTable<S> {
         sched: Option<&mut Scheduler>,
     ) -> Result<SocketOpOutcome<SocketRecvResult>, Errno> {
         let (obj_id, ofd_flags) = self.lookup_fd(fds, fd)?;
+        if msg_flags & MSG_ERRQUEUE != 0 {
+            // No errors are ever queued, and this never waits for one.
+            return Err(Errno::EAGAIN);
+        }
         let nonblock = ofd_flags.contains(OpenFlags::NONBLOCK) || (msg_flags & MSG_DONTWAIT) != 0;
         let caller_trunc = (msg_flags & MSG_TRUNC) != 0;
         let (handle, is_dgram, is_record) = {
@@ -1359,6 +1399,8 @@ impl<S: SocketOps> SocketTable<S> {
         };
         let res = if is_local_handle(handle) {
             self.local.recvfrom(handle, buf, recv_flags)
+        } else if let Some(error) = self.take_local_error(obj_id) {
+            Err(error)
         } else if is_dgram {
             let external_peer = self
                 .connected_peers
@@ -1512,10 +1554,21 @@ impl<S: SocketOps> SocketTable<S> {
         let opt = SocketOption::from_linux(level, optname).ok_or(Errno::ENOPROTOOPT)?;
         let val = decode_sockopt_value(opt, raw_val)?;
         if is_local_handle(handle) {
-            self.local.setsockopt(handle, opt, val).map_err(Errno::from)
-        } else {
-            self.ops.setsockopt(handle, opt, val).map_err(Errno::from)
+            return self.local.setsockopt(handle, opt, val).map_err(Errno::from);
         }
+        self.ops.setsockopt(handle, opt, val).map_err(Errno::from)?;
+        match self.mirror_for_fd(fds, fd)? {
+            Some(mirror) if opt == SocketOption::IpRecvErr => {
+                self.local.setsockopt(mirror, opt, val).map_err(Errno::from)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Returns the socket on 127.0.0.1 that belongs to a socket on all addresses.
+    fn mirror_for_fd(&self, fds: &FDTable, fd: i32) -> Result<Option<SocketHandleId>, Errno> {
+        let (id, _) = self.lookup_fd(fds, fd)?;
+        Ok(self.wildcard_mirrors.get(&id).copied())
     }
 
     /// Implements Linux `getsockopt(fd, level, optname)` returning encoded Linux option bytes.
@@ -1528,12 +1581,17 @@ impl<S: SocketOps> SocketTable<S> {
     ) -> Result<Vec<u8>, Errno> {
         let handle = self.handle_for_fd(fds, fd)?;
         let opt = SocketOption::from_linux(level, optname).ok_or(Errno::ENOPROTOOPT)?;
-        let val = if is_local_handle(handle) {
+        let mut val = if is_local_handle(handle) {
             self.local.getsockopt(handle, opt)
         } else {
             self.ops.getsockopt(handle, opt)
         }
         .map_err(Errno::from)?;
+        if opt == SocketOption::Error && val == SocketOptionValue::Int(0) {
+            if let Some(mirror) = self.mirror_for_fd(fds, fd)? {
+                val = self.local.getsockopt(mirror, opt).map_err(Errno::from)?;
+            }
+        }
         Ok(encode_sockopt_value(val))
     }
 
@@ -1547,6 +1605,14 @@ impl<S: SocketOps> SocketTable<S> {
     pub fn allocate_io_buf(len: usize) -> Vec<u8> {
         vec![0u8; len.min(MAX_SOCKET_IO_BYTES)]
     }
+}
+
+/// Returns `true` for the options that change what a socket on 127.0.0.1 does.
+fn is_for_mirror(option: SocketOption) -> bool {
+    matches!(
+        option,
+        SocketOption::ReuseAddr | SocketOption::ReusePort | SocketOption::IpRecvErr
+    )
 }
 
 impl<S: SocketPollOps> SocketTable<S> {

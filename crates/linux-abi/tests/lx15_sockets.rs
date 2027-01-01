@@ -15,8 +15,8 @@ use frame_mock::{MockConfig, MockFrame};
 use hv_abi::{BootInfo, UserExitInfo, UserExitReason, UserRegs, INIT_CMDLINE_MAX, PAGE_SIZE};
 use linux_abi::agent_kernel::{AgentKernel, AgentKernelConfig};
 use linux_abi::epoll::{
-    EpollEvent, EpollTable, EpollWaitOutcome, EPOLLERR, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLONESHOT,
-    EPOLLOUT, EPOLLRDHUP, EPOLL_CTL_ADD,
+    EpollEvent, EpollSource, EpollTable, EpollWaitOutcome, EPOLLERR, EPOLLET, EPOLLHUP, EPOLLIN,
+    EPOLLONESHOT, EPOLLOUT, EPOLLRDHUP, EPOLL_CTL_ADD,
 };
 use linux_abi::errno::Errno;
 use linux_abi::fd_table::{
@@ -27,10 +27,10 @@ use linux_abi::scheduler::Scheduler;
 use linux_abi::socket_syscalls::{
     decode_sockopt_value, encode_sockopt_value, parse_accept4_flags, parse_socket_type_flags,
     MsgHdr, SockAddrIn, SocketOpOutcome, SocketTable, AF_INET, AF_INET6, IPPROTO_IP, IPPROTO_TCP,
-    IP_TTL, LINGER_SIZE, MSGHDR_SIZE, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, SHUT_RD,
-    SHUT_RDWR, SHUT_WR, SOCKADDR_IN_SIZE, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW,
-    SOCK_STREAM, SOL_SOCKET, SO_ERROR, SO_KEEPALIVE, SO_RCVBUF, SO_REUSEADDR, SO_SNDBUF, SO_TYPE,
-    TCP_KEEPIDLE, TCP_MAXSEG, TCP_NODELAY,
+    IP_RECVERR, IP_TTL, LINGER_SIZE, MSGHDR_SIZE, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC,
+    SHUT_RD, SHUT_RDWR, SHUT_WR, SOCKADDR_IN_SIZE, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK,
+    SOCK_RAW, SOCK_STREAM, SOL_SOCKET, SO_ERROR, SO_KEEPALIVE, SO_RCVBUF, SO_REUSEADDR, SO_SNDBUF,
+    SO_TYPE, TCP_KEEPIDLE, TCP_MAXSEG, TCP_NODELAY,
 };
 use linux_abi::syscall::{
     SYS_ACCEPT, SYS_ACCEPT4, SYS_BIND, SYS_CLOSE, SYS_DUP, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL,
@@ -38,7 +38,7 @@ use linux_abi::syscall::{
     SYS_RECVMSG, SYS_SENDMSG, SYS_SENDTO, SYS_SETSOCKOPT, SYS_SHUTDOWN, SYS_SOCKET,
 };
 use linux_abi::task::{Task, TaskId, TaskState};
-use linux_abi::wait_queue::NoopReadinessHook;
+use linux_abi::wait_queue::{NoopReadinessHook, PollEvents};
 use net_core::{
     instant_from_nanos, L3Config, L3Interface, NetDevice, NetTokenTransport, RxFillStatus,
     SocketAddrV4, SocketOption, SocketOptionValue, SocketStack, TransportError,
@@ -591,6 +591,13 @@ fn tcp_nonblocking_connect_epoll_data_and_shutdown_end_to_end() {
             .unwrap(),
         42u32.to_le_bytes().to_vec()
     );
+    // It may also be a byte, and -1 is the default.
+    for (raw, ttl) in [(&[9][..], 9u32), (&[0xff; 4], 64)] {
+        let set = server.sys_setsockopt(&s_fds, acc_fd, IPPROTO_IP, IP_TTL, raw);
+        assert_eq!(set, Ok(()));
+        let kept = server.sys_getsockopt(&s_fds, acc_fd, IPPROTO_IP, IP_TTL);
+        assert_eq!(kept, Ok(ttl.to_le_bytes().to_vec()));
+    }
     assert_eq!(
         server
             .sys_getsockopt(&s_fds, acc_fd, SOL_SOCKET, SO_RCVBUF)
@@ -716,6 +723,112 @@ fn udp_sendto_recvfrom_peek_trunc_and_dontwait() {
         server.sys_recvfrom_for_task(&s_fds, s_fd, &mut buf, MSG_DONTWAIT, None),
         Err(Errno::EAGAIN)
     );
+}
+
+#[test]
+fn a_udp_socket_on_all_addresses_hears_of_refused_datagrams() {
+    let (mut table, _) = make_pair();
+    let mut fds = FDTable::default();
+    let nobody = SocketAddrV4::new([127, 0, 0, 1], 9);
+    let ask = |table: &mut SocketTable<_>, fds: &FDTable, fd, on: i32| {
+        table.sys_setsockopt(fds, fd, IPPROTO_IP, IP_RECVERR, &on.to_le_bytes())
+    };
+    // The program connects the socket, or sets the option before or after `bind`.
+    for (connects, early, late) in [(true, 0, 0), (false, 1, 1), (false, 0, 1), (false, 1, 0)] {
+        let kind = SOCK_DGRAM | SOCK_NONBLOCK;
+        let fd = table.sys_socket(&mut fds, AF_INET, kind, 0).unwrap();
+        ask(&mut table, &fds, fd, early).unwrap();
+        let everywhere = SocketAddrV4::new([0; 4], 0);
+        table.sys_bind(&fds, fd, everywhere).unwrap();
+        if early != late {
+            ask(&mut table, &fds, fd, late).unwrap();
+        }
+        let dest = (!connects).then_some(nobody);
+        if connects {
+            let done = table.sys_connect_for_task(&fds, fd, nobody, None);
+            assert_eq!(done, Ok(SocketOpOutcome::Ready(())));
+        }
+        let hears = connects || late == 1;
+        for receives in [false, true] {
+            let sent = table.sys_sendto_for_task(&fds, fd, b"x", 0, dest, None);
+            assert_eq!(sent, Ok(SocketOpOutcome::Ready(1)));
+            let has_error = |table: &SocketTable<_>| {
+                let ready = table.readiness_for_fd(&fds, fd).unwrap();
+                ready.contains(PollEvents::ERR)
+            };
+            let error = |table: &mut SocketTable<_>| {
+                let raw = table.sys_getsockopt(&fds, fd, SOL_SOCKET, SO_ERROR);
+                i32::from_le_bytes(raw.unwrap().try_into().unwrap())
+            };
+            assert_eq!(has_error(&table), hears);
+            if receives {
+                let received = table.sys_recvfrom_for_task(&fds, fd, &mut [0; 4], 0, None);
+                let (refused, nothing) = (Errno::ECONNREFUSED, Errno::EAGAIN);
+                assert_eq!(received, Err(if hears { refused } else { nothing }));
+            } else {
+                assert_eq!(error(&mut table), if hears { 111 } else { 0 });
+            }
+            assert!(!has_error(&table));
+            assert_eq!(error(&mut table), 0);
+        }
+    }
+}
+
+#[test]
+fn a_refused_datagram_fails_the_next_call_also_for_another_host() {
+    let (mut table, _) = make_pair();
+    let mut fds = FDTable::default();
+    let nobody = SocketAddrV4::new([127, 0, 0, 1], 9);
+    let server = SocketAddrV4::new(SERVER_IP, 9);
+    let refused = Err(Errno::ECONNREFUSED);
+    for (connects, next) in [
+        (false, "sendto"),
+        (true, "sendto"),
+        (true, "recvfrom"),
+        (true, "SO_ERROR"),
+    ] {
+        let what = format!("connect {connects}, {next}");
+        let kind = SOCK_DGRAM | SOCK_NONBLOCK;
+        let fd = table.sys_socket(&mut fds, AF_INET, kind, 0).unwrap();
+        let on = 1i32.to_le_bytes();
+        table
+            .sys_setsockopt(&fds, fd, IPPROTO_IP, IP_RECVERR, &on)
+            .unwrap();
+        let everywhere = SocketAddrV4::new([0; 4], 0);
+        table.sys_bind(&fds, fd, everywhere).unwrap();
+        let send = |table: &mut SocketTable<_>, dest| {
+            let sent = table.sys_sendto_for_task(&fds, fd, b"x", 0, dest, None);
+            sent.map(|sent| assert_eq!(sent, SocketOpOutcome::Ready(1)))
+        };
+        let error = |table: &mut SocketTable<_>| {
+            let raw = table.sys_getsockopt(&fds, fd, SOL_SOCKET, SO_ERROR);
+            i32::from_le_bytes(raw.unwrap().try_into().unwrap())
+        };
+        let has_error = |table: &SocketTable<_>| {
+            let ready = table.readiness_for_fd(&fds, fd).unwrap();
+            ready.contains(PollEvents::ERR)
+        };
+        assert_eq!(send(&mut table, Some(nobody)), Ok(()));
+        // A call that fails for another reason leaves the error for the next one.
+        assert_eq!(send(&mut table, None), Err(Errno::EDESTADDRREQ), "{what}");
+        let dest = (!connects).then_some(server);
+        if connects {
+            let done = table.sys_connect_for_task(&fds, fd, server, None);
+            assert_eq!(done, Ok(SocketOpOutcome::Ready(())), "{what}");
+        }
+        assert!(has_error(&table), "{what}");
+        match next {
+            "sendto" => assert_eq!(send(&mut table, dest), refused, "{what}"),
+            "recvfrom" => {
+                let received = table.sys_recvfrom_for_task(&fds, fd, &mut [0; 4], 0, None);
+                assert_eq!(received.map(|_| ()), refused, "{what}");
+            }
+            _ => assert_eq!(error(&mut table), 111, "{what}"),
+        }
+        assert!(!has_error(&table), "{what}");
+        assert_eq!(error(&mut table), 0, "{what}");
+        assert_eq!(send(&mut table, dest), Ok(()), "{what}");
+    }
 }
 
 #[test]

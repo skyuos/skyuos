@@ -61,6 +61,8 @@ typedef i64 ssize_t;
 #define SYS_RECVMSG        47
 #define SYS_BIND           49
 #define SYS_LISTEN         50
+#define SYS_GETSOCKNAME    51
+#define SYS_SETSOCKOPT     54
 #define SYS_GETSOCKOPT     55
 #define SYS_FORK           57
 #define SYS_EXECVE         59
@@ -133,6 +135,8 @@ typedef i64 ssize_t;
 #define SYS_PIPE2          293
 #define SYS_INOTIFY_INIT1  294
 #define SYS_PRLIMIT64      302
+#define SYS_RECVMMSG       299
+#define SYS_SENDMMSG       307
 #define SYS_RENAMEAT2      316
 #define SYS_GETRANDOM      318
 #define SYS_STATX          332
@@ -2299,6 +2303,121 @@ static int case_ipc_unix_socket(void) {
     return rc;
 }
 
+#define AF_INET          2
+#define SOL_IP           0
+#define IP_RECVERR       11
+#define MSG_NOSIGNAL     0x4000
+#define MSG_WAITFORONE   0x10000
+
+struct sockaddr_in {
+    u16 family, port;
+    u32 addr;
+    u64 zero;
+};
+
+struct mmsghdr {
+    struct msghdr hdr;
+    u32 len, pad;
+};
+
+/* Up to four messages, with an address and 16 bytes each. */
+struct batch {
+    struct mmsghdr msgs[4];
+    struct iovec iov[4];
+    struct sockaddr_in addr[4];
+    char data[4][16];
+};
+
+static void batch_init(struct batch *b) {
+    memset(b, 0, sizeof(*b));
+    for (int i = 0; i < 4; i++) {
+        b->iov[i] = (struct iovec){b->data[i], sizeof(b->data[i])};
+        b->msgs[i].hdr = (struct msghdr){
+            .name = &b->addr[i], .namelen = sizeof(b->addr[i]), .iov = &b->iov[i], .iovlen = 1};
+    }
+}
+
+/* Answers two queries. */
+static int name_server(long sock) {
+    static struct batch b;
+    for (long done = 0; done < 2;) {
+        batch_init(&b);
+        long n = sc5(SYS_RECVMMSG, sock, (long)b.msgs, 4, MSG_WAITFORONE, 0);
+        if (n < 1 || done + n > 2) return 1;
+        for (long i = 0; i < n; i++) {
+            if (b.msgs[i].len != 2 || b.data[i][0] != 'q') return 2;
+            b.data[i][0] = 'a';
+            b.iov[i].iov_len = 2;
+        }
+        if (sc4(SYS_SENDMMSG, sock, (long)b.msgs, n, 0) != n) return 3;
+        done += n;
+    }
+    return 0;
+}
+
+/* Asks for two records at once, as getaddrinfo() of glibc does. */
+static int resolve(const struct sockaddr_in *server) {
+    static struct batch b;
+    int on = 1, seen = 0;
+    char buf[16];
+    long sock = sc3(SYS_SOCKET, AF_INET, SOCK_DGRAM | O_CLOEXEC | O_NONBLOCK, 0);
+    long r = sc5(SYS_SETSOCKOPT, sock, SOL_IP, IP_RECVERR, (long)&on, sizeof(on));
+    if (r != 0) return fail_val("IP_RECVERR", r);
+    r = sc3(SYS_CONNECT, sock, (long)server, sizeof(*server));
+    if (r != 0) return fail_val("connect", r);
+    batch_init(&b);
+    for (int i = 0; i < 2; i++) {
+        b.msgs[i].hdr.name = NULL;
+        b.msgs[i].hdr.namelen = 0;
+        b.iov[i].iov_len = 2;
+        b.data[i][0] = 'q';
+        b.data[i][1] = (char)i;
+    }
+    r = sc4(SYS_SENDMMSG, sock, (long)b.msgs, 2, MSG_NOSIGNAL);
+    if (r != 2 || b.msgs[0].len != 2 || b.msgs[1].len != 2) return fail_val("sendmmsg", r);
+    while (seen != 3) {
+        struct pollfd p = {(i32)sock, POLLIN, 0};
+        r = sc3(SYS_POLL, (long)&p, 1, 5000);
+        if (r != 1 || p.revents != POLLIN) return fail_val("poll", p.revents);
+        r = sc6(SYS_RECVFROM, sock, (long)buf, sizeof(buf), 0, 0, 0);
+        if (r != 2 || buf[0] != 'a' || buf[1] > 1) return fail_val("answer", r);
+        seen |= 1 << buf[1];
+    }
+    sc1(SYS_CLOSE, sock);
+    return 0;
+}
+
+static int case_ipc_udp_batch(void) {
+    struct sockaddr_in addr = {.family = AF_INET, .addr = 0x0100007f};
+    u32 len = sizeof(addr);
+    long sock = sc3(SYS_SOCKET, AF_INET, SOCK_DGRAM | O_CLOEXEC, 0);
+    long r = sc3(SYS_BIND, sock, (long)&addr, sizeof(addr));
+    if (r != 0) return fail_val("bind", r);
+    if (sc3(SYS_GETSOCKNAME, sock, (long)&addr, (long)&len) != 0) return fail("getsockname");
+    long pid = sc0(SYS_FORK);
+    if (pid == 0) sc1(SYS_EXIT_GROUP, name_server(sock));
+    sc1(SYS_CLOSE, sock);
+    int rc = resolve(&addr);
+    int status = -1;
+    if (rc != 0) sc2(SYS_KILL, pid, SIGKILL);
+    if (sc4(SYS_WAIT4, pid, (long)&status, 0, 0) != pid) return fail("wait4");
+    if (rc != 0) return rc;
+    if (status != 0) return fail_val("the server failed", status >> 8);
+
+    /* Nobody listens now. A connected socket gets to know with its next call. */
+    char byte = 'q';
+    sock = sc3(SYS_SOCKET, AF_INET, SOCK_DGRAM | O_CLOEXEC, 0);
+    r = sc6(SYS_SENDTO, sock, (long)&byte, 1, 0, (long)&addr, sizeof(addr));
+    if (r != 1) return fail_val("sendto without a listener", r);
+    r = sc3(SYS_CONNECT, sock, (long)&addr, sizeof(addr));
+    if (r == 0) r = sc3(SYS_WRITE, sock, (long)&byte, 1);
+    if (r != 1) return fail_val("write without a listener", r);
+    r = sc3(SYS_READ, sock, (long)&byte, 1);
+    if (r != -ECONNREFUSED) return fail_val("read without a listener", r);
+    sc1(SYS_CLOSE, sock);
+    return 0;
+}
+
 static int case_proc_fork_cow_wait4(void) {
     /* Verify ECHILD when no children exist. */
     int st0 = 0;
@@ -3138,6 +3257,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("ipc_epoll", case_ipc_epoll);
     run_case("ipc_pty", case_ipc_pty);
     run_case("ipc_unix_socket", case_ipc_unix_socket);
+    run_case("ipc_udp_batch", case_ipc_udp_batch);
 
     /* 4. Processes, threads, futex & signals */
     run_case("proc_fork_cow_wait4", case_proc_fork_cow_wait4);
