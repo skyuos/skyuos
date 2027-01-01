@@ -1186,7 +1186,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             UnixAddress::Path(path) => path,
         };
         self.check_rw()?;
-        self.guard_pseudo_mut_path(
+        let place = self.find_name_to_change(
             caller,
             AT_FDCWD,
             &path,
@@ -1197,7 +1197,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let table = &mut self.events.unix;
         let is_bound = table.is_bound(id)?;
         let (mode, now_ns) = (table.mode(id)?, frame.wall_clock_ns());
-        let file = create_socket_file(self.fs, self.fs_ctx, &path, mode, is_bound, now_ns)?;
+        let file = create_socket_file(self.fs, self.fs_ctx, &place, mode, is_bound, now_ns)?;
         table.bind_file(id, file, &path)
     }
 
