@@ -71,7 +71,7 @@
 |---|---|---|
 | `misc_ids_session_umask` | `getpid01`, `getuid01`, `setsid01`, `umask01` | `getpid`/`getppid`/`gettid`/`getuid`/`geteuid`/`getgid`/`getegid` (noting SkyuOS `LX16` PID 1 `getppid() == 1`), `umask` round-trip, forked child `getppid() == 1` and `setsid()` |
 | `misc_uname_prlimit_sysinfo` | `uname01`, `prlimit01`, `sysinfo01` | `uname`, `prlimit64(RLIMIT_NOFILE)`, `sysinfo` |
-| `misc_clock_getrandom` | `clock_gettime01`, `getrandom01` | `CLOCK_MONOTONIC` non-decreasing with valid `tv_nsec`, `CLOCK_REALTIME` with `0 <= tv_nsec < 1_000_000_000`, `getrandom` non-all-zero |
+| `misc_clock_getrandom` | `clock_gettime01`, `clock_getres01`, `getrandom01` | `CLOCK_MONOTONIC` non-decreasing with valid `tv_nsec`, `CLOCK_REALTIME` with `0 <= tv_nsec < 1_000_000_000`, `clock_getres`, `CLOCK_PROCESS_CPUTIME_ID` grows in a loop, `getrandom` non-all-zero |
 | `misc_pseudofs` | `openat01`, `read01`, `write01`, `getdents02` | `/dev/null`, `/dev/zero`, `/dev/urandom`, `/proc/self/stat`, `/proc/self/fd` `getdents64` |
 
 ## Excluded LTP Syscall Categories
