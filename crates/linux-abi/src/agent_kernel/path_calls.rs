@@ -50,11 +50,6 @@ pub(super) fn file_path<S: FsOps>(
 }
 
 impl Caller<'_> {
-    /// Returns `true` if `path` starts in a working directory in `/dev` or `/proc`.
-    fn starts_in_pseudo_cwd(&self, dirfd: i32, path: &[u8]) -> bool {
-        self.pseudo_cwd.is_some() && dirfd == AT_FDCWD && !path.starts_with(b"/")
-    }
-
     fn fd_place(&self, fd: i32) -> FdPlace {
         FdPlace {
             table: self.fd_table,
@@ -96,82 +91,50 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         classify_at_path(self.fs, &context, dirfd, path, follow)
     }
 
-    /// Makes sure that a call may change the name `raw`, which it may not in `/dev` and `/proc`. The
-    /// error is `pseudo_err` for a file there, and `missing_err` for a name that isn't there.
-    pub(super) fn guard_pseudo_mut_path(
+    /// Returns the path in SnapFS of the name `raw`, which a call is to make, change or remove.
+    ///
+    /// No call can do that in `/dev` and `/proc`. The error is `pseudo_err` for a file there, and
+    /// `missing_err` for a name that isn't there. Only the directory `/dev` itself can be made with
+    /// `makes_dir`, if SnapFS has none yet.
+    pub(super) fn find_name_to_change(
         &mut self,
         caller: &Caller<'_>,
         dirfd: i32,
         raw: &[u8],
         pseudo_err: Errno,
         missing_err: Errno,
-        allow_mkdir_missing_dev: bool,
-    ) -> Result<(), Errno> {
+        makes_dir: bool,
+    ) -> Result<Vec<u8>, Errno> {
         match self.classify_path(caller, dirfd, raw, false)? {
             ResolvedPathKind::Descriptor(_) | ResolvedPathKind::Program(_) => Err(pseudo_err),
             ResolvedPathKind::Pseudo(node) => {
                 let root = self.fs_ctx.root();
-                if allow_mkdir_missing_dev
+                if makes_dir
                     && node == PseudoNode::DevDir
                     && self.fs.lookup_path_at(root, b"/dev").is_err()
                 {
-                    return Ok(());
+                    return Ok(b"/dev".to_vec());
                 }
                 Err(pseudo_err)
             }
             ResolvedPathKind::MissingInPseudo => Err(missing_err),
-            ResolvedPathKind::SnapFs(path) => {
-                if caller.starts_in_pseudo_cwd(dirfd, raw) {
-                    if self.is_dev_without_dir(caller, &path) {
-                        return Err(Errno::ENOENT);
-                    }
-                    if !path.starts_with(b"/dev/") {
-                        self.fs_ctx.set_cwd(self.fs_ctx.root());
+            ResolvedPathKind::SnapFs(mut path) => {
+                let end = raw.iter().rposition(|&byte| byte != b'/');
+                let (name, slashes) = raw.split_at(end.map_or(0, |last| last + 1));
+                if !name.is_empty() && !slashes.is_empty() {
+                    // No call follows a link at the end, also if a slash comes after it.
+                    let kind = self.classify_path(caller, dirfd, name, false)?;
+                    if matches!(kind, ResolvedPathKind::Pseudo(..)) {
+                        return Err(pseudo_err);
                     }
                 }
-                Ok(())
+                if let Some(b"." | b"..") = name.rsplit(|&byte| byte == b'/').next() {
+                    // `path` can be without it, but every call refuses such a name.
+                    path.extend_from_slice(b"/.");
+                }
+                Ok(path)
             }
         }
-    }
-
-    /// Returns the name that `renameat2` is to change or to use, and the directory that it starts in.
-    pub(super) fn find_name_to_change(
-        &mut self,
-        caller: &Caller<'_>,
-        dirfd: i32,
-        raw: Vec<u8>,
-    ) -> Result<(ObjHandle, Vec<u8>), Errno> {
-        let path = match self.classify_path(caller, dirfd, &raw, false)? {
-            ResolvedPathKind::Pseudo(_)
-            | ResolvedPathKind::Descriptor(_)
-            | ResolvedPathKind::Program(_) => return Err(Errno::EROFS),
-            ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-            ResolvedPathKind::SnapFs(path) => path,
-        };
-        let mut name = raw.as_slice();
-        while name.len() > 1 && name.ends_with(b"/") {
-            name = &name[..name.len() - 1];
-        }
-        if let Some(b"." | b"..") = name.rsplit(|&byte| byte == b'/').next() {
-            return Err(Errno::EINVAL);
-        }
-        if caller.starts_in_pseudo_cwd(dirfd, &raw) {
-            let escaped = preserve_escape_snapfs_path(caller.cwd_path, &raw)?;
-            if self.is_dev_without_dir(caller, &path) {
-                return Err(Errno::ENOENT);
-            }
-            return Ok((self.fs_ctx.root(), escaped));
-        }
-        let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
-        let base = resolve_base_dir(self.fs, fds, self.fs_ctx, dirfd, &raw)?;
-        Ok((base, raw))
-    }
-
-    /// Returns `true` if `path` is in `/dev`, which is the working directory, but SnapFS has no `/dev`.
-    fn is_dev_without_dir(&self, caller: &Caller<'_>, path: &[u8]) -> bool {
-        caller.pseudo_cwd == Some(PseudoNode::DevDir)
-            && path.starts_with(b"/dev/")
-            && self.fs_ctx.cwd() == self.fs_ctx.root()
     }
 
     /// Finds the file that `path` leads to, and its name. `None` if it is no file of SnapFS.
