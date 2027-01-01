@@ -63,6 +63,52 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         })
     }
 
+    /// Returns the path in SnapFS of the name `raw`, which a call is to make, change or remove.
+    ///
+    /// No call can do that in `/dev` and `/proc`. The error is `pseudo_err` for a file there, and
+    /// `missing_err` for a name that isn't there. Only the directory `/dev` itself can be made with
+    /// `makes_dir`, if SnapFS has none yet.
+    pub(super) fn find_name_to_change(
+        &mut self,
+        caller: &Caller<'_>,
+        dirfd: i32,
+        raw: &[u8],
+        pseudo_err: Errno,
+        missing_err: Errno,
+        makes_dir: bool,
+    ) -> Result<Vec<u8>, Errno> {
+        match self.classify_path(caller, dirfd, raw, false)? {
+            ResolvedPathKind::Descriptor(_) | ResolvedPathKind::Program(_) => Err(pseudo_err),
+            ResolvedPathKind::Pseudo(node, _) => {
+                let root = self.fs_ctx.root();
+                if makes_dir
+                    && node == PseudoNode::DevDir
+                    && self.fs.lookup_path_at(root, b"/dev").is_err()
+                {
+                    return Ok(b"/dev".to_vec());
+                }
+                Err(pseudo_err)
+            }
+            ResolvedPathKind::MissingInPseudo => Err(missing_err),
+            ResolvedPathKind::SnapFs(mut path) => {
+                let end = raw.iter().rposition(|&byte| byte != b'/');
+                let (name, slashes) = raw.split_at(end.map_or(0, |last| last + 1));
+                if !name.is_empty() && !slashes.is_empty() {
+                    // No call follows a link at the end, also if a slash comes after it.
+                    let kind = self.classify_path(caller, dirfd, name, false)?;
+                    if matches!(kind, ResolvedPathKind::Pseudo(..)) {
+                        return Err(pseudo_err);
+                    }
+                }
+                if let Some(b"." | b"..") = name.rsplit(|&byte| byte == b'/').next() {
+                    // `path` can be without it, but every call refuses such a name.
+                    path.extend_from_slice(b"/.");
+                }
+                Ok(path)
+            }
+        }
+    }
+
     /// Returns the program that `caller` runs.
     fn program(&self, caller: &Caller<'_>) -> Result<Program, Errno> {
         let process = self.procs.process(caller.tid).ok_or(Errno::ESRCH)?;
