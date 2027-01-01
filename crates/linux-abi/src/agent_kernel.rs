@@ -26586,6 +26586,37 @@ mod tests {
     }
 
     #[test]
+    fn paths_from_a_directory_descriptor_reach_dev_and_proc() {
+        let mut p = Stepped::boot(&[]);
+        let root = p.open_as("/", 0);
+        let bin = p.open_as("/bin", 0);
+        let openat = |p: &mut Stepped, dir: u64, path: &str, flags: u32| {
+            let path = p.path(3, path);
+            p.call(SYS_OPENAT, &[dir, path, flags.into(), 0o644])
+        };
+        for (dir, path) in [
+            (root, "dev/null"),
+            (bin, "../dev/null"),
+            (bin, "../../dev/./null"),
+        ] {
+            for flags in [2, 2 | O_CREAT] {
+                let fd = openat(&mut p, dir, path, flags).unwrap();
+                assert_eq!(p.call(SYS_WRITE, &[fd, TEST_SCRATCH_VA, 9]), Ok(9));
+                assert_eq!(p.call(SYS_PREAD64, &[fd, TEST_SCRATCH_VA, 9, 0]), Ok(0));
+                assert_eq!(
+                    p.link(&std::format!("/proc/self/fd/{fd}")),
+                    Ok("/dev/null".into())
+                );
+            }
+        }
+        for (dir, path) in [(root, "proc/self/comm"), (bin, "../proc/1/comm")] {
+            let fd = openat(&mut p, dir, path, 0).unwrap();
+            assert_eq!(p.read_text(fd), Ok("init\n".into()));
+        }
+        assert!(p.kernel.fs.lookup_path(b"/dev/null").is_err());
+    }
+
+    #[test]
     fn processes_see_each_other_in_proc() {
         let mut p = Stepped::boot(&[]);
         p.make_dir("/dir", "f");
