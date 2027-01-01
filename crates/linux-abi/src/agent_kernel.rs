@@ -64,7 +64,7 @@ use crate::file_syscalls::{
     renameat2_with_bases, resolve_base_dir, sys_fdatasync, sys_fsync, sys_ftruncate,
     sys_getdents64, sys_linkat, sys_lseek, sys_mkdirat, sys_pread64, sys_pwrite64, sys_read_file,
     sys_readv_file, sys_symlinkat, sys_unlinkat, sys_write_file, sys_writev_file, FsContext,
-    AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, MAX_IO_CHUNK,
+    AT_FDCWD, AT_REMOVEDIR, MAX_IO_CHUNK,
 };
 use crate::frame_alloc::FrameAllocator;
 use crate::futex_rseq::{
@@ -8879,18 +8879,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         args.args[4] as u32,
                     )
                 };
-                let mut oldpath =
+                let oldpath =
                     self.copy_cstr_faulting(frame, as_id, asid, oldpath_va, MAX_EXEC_PATH_LEN)?;
                 let newpath =
                     self.copy_cstr_faulting(frame, as_id, asid, newpath_va, MAX_EXEC_PATH_LEN)?;
-                if !oldpath.is_empty() {
-                    let follow = flags & AT_SYMLINK_FOLLOW != 0;
-                    oldpath = match self.classify_path(&caller, olddirfd, &oldpath, follow)? {
-                        ResolvedPathKind::SnapFs(path) => path,
-                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                        _ => return Err(Errno::EXDEV),
-                    };
-                }
+                let file = self.find_file_to_link(&caller, olddirfd, &oldpath, flags)?;
                 let newpath = self.find_name_to_change(
                     &caller,
                     newdirfd,
@@ -8905,11 +8898,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     fds,
                     self.fs,
                     self.fs_ctx,
-                    olddirfd,
-                    &oldpath,
+                    file,
                     newdirfd,
                     &newpath,
-                    flags,
                     now_ns,
                 )?))
             }
@@ -25333,30 +25324,78 @@ mod tests {
     }
 
     #[test]
-    fn linkat_can_follow_a_link_that_leads_through_dev_fd() {
+    fn linkat_finds_its_file() {
         const CWD: u64 = AT_FDCWD as u64;
+        const FOLLOW: u32 = crate::AT_SYMLINK_FOLLOW;
         let mut p = Stepped::boot(&[]);
         p.make_dir("/d", "f");
-        let dir = p.open_as("/d", 0);
+        let [file, dir] = ["/d/f", "/d"].map(|path| p.open_as(path, 0));
+        let gone = p.open("/d/gone", O_CREAT);
+        let name = p.path(0, "/d/gone");
+        assert_eq!(p.call(SYS_UNLINK, &[name]), Ok(0));
+        let ends = TEST_SCRATCH_VA + 1024;
+        assert_eq!(p.call(SYS_PIPE2, &[ends, 0]), Ok(0));
+        let pipe = p.load(ends, 1).unwrap()[0];
         let links = [
-            (format!("/dev/fd/{dir}/f"), "/d/link"),
-            ("/dev/fd".into(), "/fds"),
+            ("f", "/d/s"),
+            ("missing", "/broken"),
+            ("/dev/fd", "/fds"),
+            (&format!("/dev/fd/{dir}/f"), "/d/through"),
         ];
         for (target, link) in links {
-            let names = [p.path(0, &target), p.path(1, link)];
+            let names = [p.path(0, target), p.path(1, link)];
             assert_eq!(p.call(SYS_SYMLINK, &names), Ok(0));
         }
-        for (i, link) in ["/d/link", &format!("/fds/{dir}/link")]
-            .into_iter()
-            .enumerate()
-        {
-            // Without the flag, this is a second name for the link.
-            for (flags, opened) in [(AT_SYMLINK_FOLLOW, Ok(())), (0, err(Errno::ELOOP))] {
-                let [link, new] = [p.path(0, link), p.path(1, &format!("/new{i}{flags}"))];
-                let linked = p.call(SYS_LINKAT, &[CWD, link, CWD, new, flags.into()]);
-                assert_eq!(linked, Ok(0));
-                let fd = p.call(SYS_OPEN, &[new, O_NOFOLLOW.into(), 0]);
-                assert_eq!(fd.map(|_| ()), opened, "{i} {flags}");
+        assert_eq!(p.call(SYS_FCHDIR, &[dir]), Ok(0));
+        let find = |p: &mut Stepped, path: &str| {
+            let fs = &mut p.kernel.fs;
+            let found = fs.lookup_path_at_nofollow(fs.root(), path.as_bytes());
+            found.map(|entry| entry.handle)
+        };
+        for (dirfd, old, flags, found) in [
+            (CWD, "f", 0, Ok("/d/f")),
+            (dir, "f", 0, Ok("/d/f")),
+            (file, "", AT_EMPTY_PATH, Ok("/d/f")),
+            // A link gets a second name itself, unless told to follow it.
+            (CWD, "s", 0, Ok("/d/s")),
+            (CWD, "s", FOLLOW, Ok("/d/f")),
+            (CWD, "through", 0, Ok("/d/through")),
+            (CWD, "through", FOLLOW, Ok("/d/f")),
+            (CWD, &format!("/fds/{dir}/through"), 0, Ok("/d/through")),
+            (CWD, &format!("/fds/{dir}/through"), FOLLOW, Ok("/d/f")),
+            (CWD, &format!("/dev/fd/{dir}/s"), 0, Ok("/d/s")),
+            (CWD, &format!("/proc/self/fd/{file}"), FOLLOW, Ok("/d/f")),
+            (CWD, &format!("/fds/{file}"), FOLLOW, Ok("/d/f")),
+            (CWD, "/proc/self/exe", FOLLOW, Ok("/bin/init")),
+            (CWD, &format!("/proc/self/fd/{file}"), 0, Err(Errno::EXDEV)),
+            (CWD, "/proc/self/exe", 0, Err(Errno::EXDEV)),
+            (CWD, &format!("/dev/fd/{pipe}"), FOLLOW, Err(Errno::EXDEV)),
+            (CWD, &format!("/dev/fd/{gone}"), FOLLOW, Err(Errno::ENOENT)),
+            (CWD, &format!("/dev/fd/{dir}"), FOLLOW, Err(Errno::EPERM)),
+            (CWD, "/dev/fd/999", FOLLOW, Err(Errno::ENOENT)),
+            (CWD, "/dev/null", FOLLOW, Err(Errno::EXDEV)),
+            (CWD, "f/", 0, Err(Errno::ENOTDIR)),
+            (CWD, "no", 0, Err(Errno::ENOENT)),
+            (CWD, "/broken", FOLLOW, Err(Errno::ENOENT)),
+            (CWD, ".", 0, Err(Errno::EPERM)),
+            (CWD, "", 0, Err(Errno::ENOENT)),
+            (CWD, "", AT_EMPTY_PATH, Err(Errno::EPERM)),
+            (dir, "", 0, Err(Errno::ENOENT)),
+            (dir, "", AT_EMPTY_PATH, Err(Errno::EPERM)),
+            (0, "", AT_EMPTY_PATH, Err(Errno::EXDEV)),
+            (999, "f", 0, Err(Errno::EBADF)),
+            (CWD, "f", crate::AT_SYMLINK_NOFOLLOW, Err(Errno::EINVAL)),
+        ] {
+            let what = format!("{old} {flags:#x}");
+            let [old, new] = [p.path(0, old), p.path(1, "/new")];
+            let linked = p.call(SYS_LINKAT, &[dirfd, old, CWD, new, flags.into()]);
+            match found {
+                Ok(path) => {
+                    assert_eq!(linked, Ok(0), "{what}");
+                    assert_eq!(find(&mut p, "/new"), find(&mut p, path), "{what}");
+                    assert_eq!(p.call(SYS_UNLINK, &[new]), Ok(0));
+                }
+                Err(errno) => assert_eq!(linked, err(errno), "{what}"),
             }
         }
     }

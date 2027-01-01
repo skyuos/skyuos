@@ -8,8 +8,8 @@ use super::*;
 use crate::fd_table::O_RDONLY;
 use crate::file_syscalls::{
     is_socket_file, new_fd_flags, open_file_at, open_found_file, resolve_base_dir,
-    validate_statx_flags, LinuxStat, Statx, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW,
-    STATX_BASIC_STATS, S_IFDIR, S_IFMT, S_IFREG, S_IFSOCK,
+    validate_statx_flags, LinuxStat, Statx, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_SYMLINK_FOLLOW,
+    AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS, S_IFDIR, S_IFMT, S_IFREG, S_IFSOCK,
 };
 use crate::misc_syscalls::{default_fd_target, fixed_link_target, O_NOFOLLOW, S_IFCHR};
 use crate::runtime_syscalls::{
@@ -157,6 +157,32 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 Ok(Some(found.map_err(Errno::from)?))
             }
         }
+    }
+
+    /// Finds the file to which `linkat` is to give another name.
+    pub(super) fn find_file_to_link(
+        &mut self,
+        caller: &Caller<'_>,
+        dirfd: i32,
+        path: &[u8],
+        flags: u32,
+    ) -> Result<ObjHandle, Errno> {
+        if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            if dirfd == AT_FDCWD {
+                return Ok(self.fs_ctx.cwd());
+            }
+            let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
+            return match fds.get(dirfd)?.kind {
+                OfdKind::File(file) | OfdKind::Dir(file) => Ok(file),
+                _ => Err(Errno::EXDEV),
+            };
+        }
+        let follow = flags & AT_SYMLINK_FOLLOW != 0;
+        let found = self.find_snapfs_file(caller, dirfd, path, follow)?;
+        Ok(found.ok_or(Errno::EXDEV)?.0.handle)
     }
 
     /// Returns the file in `/dev/pts` that `path` leads to, if it does.
