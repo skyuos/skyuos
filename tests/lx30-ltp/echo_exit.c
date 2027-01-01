@@ -42,6 +42,12 @@ void __attribute__((noreturn)) echo_exit_main(unsigned long *sp) {
     const char **envp = argv + argc + 1;
 
     int arg_ok = (argc >= 2 && c_streq(argv[1], "skyuos"));
+    /* These arguments are the longest that there can be. */
+    for (unsigned long i = 2; i < argc; i++) {
+        if (argv[i][0] == 'x' && c_strlen(argv[i]) != 128 * 1024 - 1) {
+            arg_ok = 0;
+        }
+    }
     int env_ok = 0;
     for (unsigned long i = 0; envp[i] != (const char *)0; i++) {
         if (c_streq(envp[i], "LX30_ENV=ok")) {

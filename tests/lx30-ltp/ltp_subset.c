@@ -151,9 +151,11 @@ typedef i64 ssize_t;
 #define EINTR   4
 #define EIO     5
 #define ENXIO   6
+#define E2BIG   7
 #define EBADF   9
 #define ECHILD  10
 #define EAGAIN  11
+#define ENOMEM  12
 #define ETIMEDOUT 110
 #define ENOEXEC 8
 #define EACCES  13
@@ -952,11 +954,12 @@ static int case_fs_dir_rename_unlink_rmdir(void) {
     return 0;
 }
 
-/* Returns the wait status of `/bin/echo_exit`, started through `path`. */
-static int run_echo(const char *path) {
+/* Returns the wait status of `/bin/echo_exit`, started through `path` with the argument `arg`.
+ * It is 73 if the first argument that arrives is "skyuos". */
+static int run_echo(const char *path, const char *arg) {
     long pid = sc0(SYS_FORK);
     if (pid == 0) {
-        const char *argv[] = { "/bin/echo_exit", "skyuos", NULL };
+        const char *argv[] = { "/bin/echo_exit", arg, NULL };
         const char *envp[] = { "LX30_ENV=ok", NULL };
         (void)sc3(SYS_EXECVE, (long)path, (long)argv, (long)envp);
         sc1(SYS_EXIT_GROUP, 99);
@@ -1021,7 +1024,7 @@ static int parent_dir_checks(void) {
     if (r != 0) return fail_val("statx .. after a move", r);
     if (up.stx_ino != dot.stx_ino) return fail(".. is still the old parent");
 
-    int status = run_echo("../../bin/echo_exit");
+    int status = run_echo("../../bin/echo_exit", "skyuos");
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 73) {
         return fail_val("execve ../../bin/echo_exit", status);
     }
@@ -1309,7 +1312,7 @@ static int dev_link_checks(void) {
     fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/bin/echo_exit", O_RDONLY, 0);
     if (fd < 0 || fd > 9) return fail_val("open echo_exit", fd);
     path[14] = (char)('0' + fd);
-    int status = run_echo(path);
+    int status = run_echo(path, "skyuos");
     sc1(SYS_CLOSE, fd);
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 73) {
         return fail_val("execve /proc/self/fd/N", status);
@@ -2653,6 +2656,84 @@ static int case_proc_execve_helper(void) {
     return 0;
 }
 
+/* The longest argument that Linux takes, without the NUL at its end. */
+#define LONGEST_ARG (128 * 1024 - 1L)
+
+/* Runs a program with `size` bytes of arguments, whose text is `text`. The result is its exit status
+ * or the error of `execve`. */
+static long run_with_long_args(const char *text, long size) {
+    const char *args[12] = { "/bin/echo_exit", "skyuos" };
+    const char *env[] = { "LX30_ENV=ok", NULL, NULL };
+    int count = 2;
+    for (; size >= LONGEST_ARG; size -= LONGEST_ARG) args[count++] = text;
+    if (size > 0) env[1] = text + LONGEST_ARG - size;
+    long pid = sc0(SYS_FORK);
+    if (pid < 0) return pid;
+    if (pid == 0) {
+        long r = sc3(SYS_EXECVE, (long)args[0], (long)args, (long)env);
+        sc1(SYS_EXIT_GROUP, -r);
+        __builtin_unreachable();
+    }
+    int status = -1;
+    long w = sc4(SYS_WAIT4, pid, (long)&status, 0, 0);
+    if (w != pid) return w;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -status;
+}
+
+static int long_args_checks(char *text) {
+    enum { MANY = 2048, OTHERS = 56, STEP = 28, MOST = 7 * LONGEST_ARG };
+    const char *args[] = { "/bin/echo_exit", "skyuos", text, NULL };
+    const char *env[] = { "LX30_ENV=ok", NULL };
+    for (long i = 0; i <= LONGEST_ARG; i++) text[i] = 'x';
+    long r = sc3(SYS_EXECVE, (long)args[0], (long)args, (long)env);
+    if (r != -E2BIG) return fail_val("execve with a string of 128 KiB", r);
+
+    /* 8 MiB in all, which is more than the memory of the kernel. */
+    static const char *many[MANY];
+    text[LONGEST_ARG] = '\0';
+    for (int i = 0; i < MANY - 1; i++) many[i] = text + LONGEST_ARG - 4095;
+    r = sc3(SYS_EXECVE, (long)args[0], (long)many, (long)env);
+    if (r != -E2BIG) return fail_val("execve with 8 MiB", r);
+    r = sc3(SYS_EXECVE, (long)args[0], (long)args, (long)many);
+    if (r != -E2BIG) return fail_val("execve with an environment of 8 MiB", r);
+
+    r = run_with_long_args(text, MOST);
+    if (r != 73) return fail_val("execve with long arguments", r);
+
+    /* More and more processes leave less memory. Get close to the largest size that fits. The kernel
+     * must not run out of memory. */
+    long pids[OTHERS];
+    int rc = 0;
+    for (int i = 0; i < OTHERS; i++) {
+        pids[i] = sc0(SYS_FORK);
+        if (pids[i] < 0) return fail_val("fork of a waiting process", pids[i]);
+        while (pids[i] == 0) sc0(SYS_PAUSE);
+        long fits = 0, too_big = MOST + 1;
+        while (i % STEP == STEP - 1 && too_big - fits > 4096) {
+            long size = (fits + too_big) / 2;
+            r = run_with_long_args(text, size);
+            if (r != 73 && r != ENOMEM) rc = fail_val("execve with many processes", r);
+            if (r == 73) fits = size;
+            else too_big = size;
+        }
+    }
+    for (int i = 0; i < OTHERS; i++) {
+        sc2(SYS_KILL, pids[i], SIGKILL);
+        sc4(SYS_WAIT4, pids[i], 0, 0, 0);
+    }
+    return rc;
+}
+
+static int case_proc_execve_long_args(void) {
+    const long size = LONGEST_ARG + 1;
+    long text = sc6(SYS_MMAP, 0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (text < 0) return fail_val("mmap", text);
+    int rc = long_args_checks((char *)text);
+    long r = sc2(SYS_MUNMAP, text, size);
+    if (rc == 0 && r != 0) return fail_val("munmap", r);
+    return rc;
+}
+
 static long make_file(const char *path, const char *text, long mode) {
     long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_CREAT | O_EXCL | O_WRONLY, mode);
     if (fd < 0) return fd;
@@ -2663,10 +2744,10 @@ static long make_file(const char *path, const char *text, long mode) {
 }
 
 static int script_checks(void) {
-    /* `echo_exit` checks that its first argument is the one in the script. */
-    int status = run_echo("/ltp_script");
+    /* The first argument has to come from the script. */
+    int status = run_echo("/ltp_script", "other");
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 73) return fail_val("script", status);
-    status = run_echo("/ltp_nested");
+    status = run_echo("/ltp_nested", "other");
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 73) return fail_val("nested script", status);
 
     static const struct { const char *path; long want; } bad[] = {
@@ -3562,6 +3643,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("proc_clone3_futex", case_proc_clone3_futex);
     run_case("proc_execve_helper", case_proc_execve_helper);
     run_case("proc_execve_script", case_proc_execve_script);
+    run_case("proc_execve_long_args", case_proc_execve_long_args);
     run_case("proc_fork_shared_offset", case_proc_fork_shared_offset);
     run_case("proc_job_control", case_proc_job_control);
     run_case("proc_ids_and_umask", case_proc_ids_and_umask);

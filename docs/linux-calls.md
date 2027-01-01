@@ -134,7 +134,8 @@ These fail with `ENOSYS`. Many programs use something else then, as the last col
   fail with `ECONNREFUSED`. If its socket isn't connected, that needs `IP_RECVERR`, as on Linux.
   There are no ICMP errors for sockets that talk to other hosts, and there is no error queue, so
   `MSG_ERRQUEUE` finds nothing.
-- `sendmmsg` and `recvmmsg` wait only for the first message.
+- `sendmmsg` and `recvmmsg` wait only for the first message. `recvmmsg` ignores its timeout, which
+  on Linux has no effect on that wait either. To limit it, call `poll` first.
 
 ## `/proc`, `/dev` and `/sys`
 
@@ -153,7 +154,7 @@ These fail with `ENOSYS`. Many programs use something else then, as the last col
 |---|---|
 | Processes and threads | 64 in an agent. Chrome needs 50 to 130 |
 | Open files | 1,024 in a process |
-| Arguments and variables for `execve` | 4,096 bytes each, not 128 KiB as on Linux |
+| Arguments and variables for `execve` | 128 KiB each, as on Linux, and 1 MiB in all. Each counts 64 bytes more than its length. Those from `#!` lines count too |
 | Paths | 4,096 bytes, as on Linux. Through symbolic links, a path can lead at most 2,048 directories below its start |
 | TCP and UDP sockets | 32 that talk to other hosts, with 8 KiB for each direction. All others share 1 MiB |
 | Unix sockets | 1,024, with 1 MiB of unread messages in all. These can carry 1,024 descriptors in all |

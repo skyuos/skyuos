@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use snapfs_core::{FsOps, ObjHandle};
 
 use crate::errno::Errno;
+use crate::execve::EXEC_STRING_COST;
 
 /// Bytes at the start of a file that are searched for the line. The rest of a longer line is lost.
 pub const SCRIPT_HEAD_LEN: usize = 256;
@@ -89,10 +90,14 @@ pub fn read_script_head<F: FsOps>(fs: &mut F, file: ObjHandle) -> Result<ScriptH
 /// Finds the program that has to be loaded to run the file at `path`: that file, or the
 /// interpreter if it is a script. Then `argv` becomes the arguments of the interpreter.
 ///
+/// `left` is what the arguments can still take of [`MAX_EXEC_MEMORY`](crate::execve::MAX_EXEC_MEMORY).
+/// What the new ones take is subtracted from it.
+///
 /// `find` looks up a path, checks that the caller may execute the file, and reads its start.
 pub fn find_program<T>(
     path: &[u8],
     argv: &mut Vec<Vec<u8>>,
+    left: &mut usize,
     mut find: impl FnMut(&[u8]) -> Result<(T, ScriptHead), Errno>,
 ) -> Result<T, Errno> {
     let mut path = path.to_vec();
@@ -105,7 +110,19 @@ pub fn find_program<T>(
         let interpreter = line.interpreter.to_vec();
         let argument = line.argument.map(<[u8]>::to_vec);
         let args = [Some(interpreter.clone()), argument, Some(path)];
-        argv.splice(..argv.len().min(1), args.into_iter().flatten());
+        let replaced = argv.len().min(1);
+        for arg in &argv[..replaced] {
+            *left += EXEC_STRING_COST + arg.len();
+        }
+        for arg in args.iter().flatten() {
+            let rest = left.checked_sub(EXEC_STRING_COST + arg.len());
+            *left = rest.ok_or(Errno::E2BIG)?;
+        }
+        // `argv` can be so long that it must not double its size here.
+        let added = args.iter().flatten().count() - replaced;
+        let reserved = argv.try_reserve_exact(added);
+        reserved.map_err(|_| Errno::ENOMEM)?;
+        argv.splice(..replaced, args.into_iter().flatten());
         path = interpreter;
     }
     Err(Errno::ELOOP)
@@ -180,11 +197,52 @@ mod tests {
     }
 
     #[test]
+    fn the_arguments_from_scripts_are_limited() {
+        // `s` adds "/bin/sh", "-e" and "s", and `t` adds "s" and "t".
+        let find = |path: &[u8]| match path {
+            b"/bin/sh" => Ok(((), head(b"\x7fELF"))),
+            b"s" => Ok(((), head(b"#!/bin/sh -e\n"))),
+            _ => Ok(((), head(b"#!s\n"))),
+        };
+        let cost = |args: &[&[u8]]| args.iter().map(|arg| EXEC_STRING_COST + arg.len()).sum();
+        for (path, name, added) in [
+            (
+                &b"s"[..],
+                Some(b"name".to_vec()),
+                &[&b"/bin/sh"[..], b"-e", b"s"][..],
+            ),
+            (b"s", None, &[b"/bin/sh", b"-e", b"s"]),
+            (b"t", Some(vec![]), &[b"/bin/sh", b"-e", b"s", b"t"]),
+        ] {
+            let mut argv = Vec::with_capacity(1000);
+            argv.extend(name);
+            let removed = argv
+                .iter()
+                .map(|arg: &Vec<u8>| EXEC_STRING_COST + arg.len());
+            let need: usize = cost(added);
+            let need = need - removed.sum::<usize>();
+            let (argc, count) = (argv.len(), if argv.is_empty() { 0 } else { 1000 });
+            argv.resize(count, vec![]);
+
+            let mut left = need + 10;
+            let mut full = argv.clone();
+            assert_eq!(find_program(path, &mut full, &mut left, find), Ok(()));
+            assert_eq!(left, 10);
+            assert_eq!(full[..added.len()], *added);
+            assert_eq!(full.len(), count - argc + added.len());
+            assert!(full.capacity() < 1010, "{}", full.capacity());
+
+            let found = find_program(path, &mut argv, &mut (need - 1), find);
+            assert_eq!(found, Err(Errno::E2BIG));
+        }
+    }
+
+    #[test]
     fn interpreters_get_the_path_of_the_script() {
         // `s<n>` is run by `s<n-1>`, and `s0` by a program.
         let run = |path: &[u8], argv: &[&[u8]]| {
             let mut argv = argv.iter().map(|arg| arg.to_vec()).collect();
-            let found = find_program(path, &mut argv, |path| match path {
+            let found = find_program(path, &mut argv, &mut 10_000, |path| match path {
                 b"/bin/sh" => Ok(("sh", head(b"\x7fELF"))),
                 b"s0" => Ok(("s0", head(b"#!/bin/sh -e\n"))),
                 [b's', n] => Ok(("s", head(&[b"#!s", &[n - 1][..], b"\n"].concat()))),
