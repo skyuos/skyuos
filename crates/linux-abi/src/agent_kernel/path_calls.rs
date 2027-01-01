@@ -63,7 +63,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         })
     }
 
-    /// Returns the path in SnapFS of the name `raw`, which a call is to make, change or remove.
+    /// Returns the path in SnapFS of the name `raw`, which a call is to make, change or remove. If the
+    /// name is a link, that is the path of the link.
     ///
     /// No call can do that in `/dev` and `/proc`. The error is `pseudo_err` for a file there, and
     /// `missing_err` for a name that isn't there. Only the directory `/dev` itself can be made with
@@ -77,7 +78,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         missing_err: Errno,
         makes_dir: bool,
     ) -> Result<Vec<u8>, Errno> {
-        match self.classify_path(caller, dirfd, raw, false)? {
+        // A lookup follows a link that has a slash after it, but these calls don't.
+        let end = raw.iter().rposition(|&byte| byte != b'/');
+        let (name, slashes) = raw.split_at(end.map_or(raw.len(), |last| last + 1));
+        match self.classify_path(caller, dirfd, name, false)? {
             ResolvedPathKind::Descriptor(_) | ResolvedPathKind::Program(_) => Err(pseudo_err),
             ResolvedPathKind::Pseudo(node, _) => {
                 let root = self.fs_ctx.root();
@@ -91,18 +95,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             }
             ResolvedPathKind::MissingInPseudo => Err(missing_err),
             ResolvedPathKind::SnapFs(mut path) => {
-                let end = raw.iter().rposition(|&byte| byte != b'/');
-                let (name, slashes) = raw.split_at(end.map_or(0, |last| last + 1));
-                if !name.is_empty() && !slashes.is_empty() {
-                    // No call follows a link at the end, also if a slash comes after it.
-                    let kind = self.classify_path(caller, dirfd, name, false)?;
-                    if matches!(kind, ResolvedPathKind::Pseudo(..)) {
-                        return Err(pseudo_err);
-                    }
-                }
                 if let Some(b"." | b"..") = name.rsplit(|&byte| byte == b'/').next() {
                     // `path` can be without it, but every call refuses such a name.
                     path.extend_from_slice(b"/.");
+                }
+                if !slashes.is_empty() {
+                    path.push(b'/');
                 }
                 Ok(path)
             }
