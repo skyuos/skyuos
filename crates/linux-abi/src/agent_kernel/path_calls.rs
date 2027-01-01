@@ -8,8 +8,8 @@ use super::*;
 use crate::fd_table::O_RDONLY;
 use crate::file_syscalls::{
     is_socket_file, new_fd_flags, open_file_at, open_found_file, resolve_base_dir,
-    validate_statx_flags, LinuxStat, Statx, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW,
-    STATX_BASIC_STATS, S_IFDIR, S_IFMT, S_IFREG, S_IFSOCK,
+    validate_statx_flags, LinuxStat, Statx, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_SYMLINK_FOLLOW,
+    AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS, S_IFDIR, S_IFMT, S_IFREG, S_IFSOCK,
 };
 use crate::misc_syscalls::{default_fd_target, fixed_link_target, O_NOFOLLOW, S_IFCHR};
 use crate::proc_files::{FdPlace, LinkTarget, ProcTask, ProcessFile, Processes};
@@ -91,7 +91,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         classify_at_path(self.fs, &context, dirfd, path, follow)
     }
 
-    /// Returns the path in SnapFS of the name `raw`, which a call is to make, change or remove.
+    /// Returns the path in SnapFS of the name `raw`, which a call is to make, change or remove. If the
+    /// name is a link, that is the path of the link.
     ///
     /// No call can do that in `/dev` and `/proc`. The error is `pseudo_err` for a file there, and
     /// `missing_err` for a name that isn't there. Only the directory `/dev` itself can be made with
@@ -105,7 +106,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         missing_err: Errno,
         makes_dir: bool,
     ) -> Result<Vec<u8>, Errno> {
-        match self.classify_path(caller, dirfd, raw, false)? {
+        // A lookup follows a link that has a slash after it, but these calls don't.
+        let end = raw.iter().rposition(|&byte| byte != b'/');
+        let (name, slashes) = raw.split_at(end.map_or(raw.len(), |last| last + 1));
+        match self.classify_path(caller, dirfd, name, false)? {
             ResolvedPathKind::Descriptor(_) | ResolvedPathKind::Program(_) => Err(pseudo_err),
             ResolvedPathKind::Pseudo(node) => {
                 let root = self.fs_ctx.root();
@@ -119,18 +123,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             }
             ResolvedPathKind::MissingInPseudo => Err(missing_err),
             ResolvedPathKind::SnapFs(mut path) => {
-                let end = raw.iter().rposition(|&byte| byte != b'/');
-                let (name, slashes) = raw.split_at(end.map_or(0, |last| last + 1));
-                if !name.is_empty() && !slashes.is_empty() {
-                    // No call follows a link at the end, also if a slash comes after it.
-                    let kind = self.classify_path(caller, dirfd, name, false)?;
-                    if matches!(kind, ResolvedPathKind::Pseudo(..)) {
-                        return Err(pseudo_err);
-                    }
-                }
                 if let Some(b"." | b"..") = name.rsplit(|&byte| byte == b'/').next() {
                     // `path` can be without it, but every call refuses such a name.
                     path.extend_from_slice(b"/.");
+                }
+                if !slashes.is_empty() {
+                    path.push(b'/');
                 }
                 Ok(path)
             }
@@ -182,6 +180,32 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
 
     fn open_file(&self, FdPlace { table, fd }: FdPlace) -> Result<&OpenFileDesc<OfdKind>, Errno> {
         self.procs.fd_table(table).ok_or(Errno::EBADF)?.0.get(fd)
+    }
+
+    /// Finds the file to which `linkat` is to give another name.
+    pub(super) fn find_file_to_link(
+        &mut self,
+        caller: &Caller<'_>,
+        dirfd: i32,
+        path: &[u8],
+        flags: u32,
+    ) -> Result<ObjHandle, Errno> {
+        if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            if dirfd == AT_FDCWD {
+                return Ok(self.fs_ctx.cwd());
+            }
+            let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
+            return match fds.get(dirfd)?.kind {
+                OfdKind::File(file) | OfdKind::Dir(file) => Ok(file),
+                _ => Err(Errno::EXDEV),
+            };
+        }
+        let follow = flags & AT_SYMLINK_FOLLOW != 0;
+        let found = self.find_snapfs_file(caller, dirfd, path, follow)?;
+        Ok(found.ok_or(Errno::EXDEV)?.0.handle)
     }
 
     /// Returns the file in `/dev/pts` that `path` leads to, if it does.
