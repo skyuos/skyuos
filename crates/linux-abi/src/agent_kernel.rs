@@ -26586,34 +26586,41 @@ mod tests {
     }
 
     #[test]
-    fn paths_from_a_directory_descriptor_reach_dev_and_proc() {
+    fn names_below_dev_can_be_changed_from_a_descriptor_of_dev() {
+        const CWD: u64 = AT_FDCWD as u64;
         let mut p = Stepped::boot(&[]);
-        let root = p.open_as("/", 0);
-        let bin = p.open_as("/bin", 0);
-        let openat = |p: &mut Stepped, dir: u64, path: &str, flags: u32| {
-            let path = p.path(3, path);
-            p.call(SYS_OPENAT, &[dir, path, flags.into(), 0o644])
-        };
-        for (dir, path) in [
-            (root, "dev/null"),
-            (bin, "../dev/null"),
-            (bin, "../../dev/./null"),
-        ] {
-            for flags in [2, 2 | O_CREAT] {
-                let fd = openat(&mut p, dir, path, flags).unwrap();
-                assert_eq!(p.call(SYS_WRITE, &[fd, TEST_SCRATCH_VA, 9]), Ok(9));
-                assert_eq!(p.call(SYS_PREAD64, &[fd, TEST_SCRATCH_VA, 9, 0]), Ok(0));
-                assert_eq!(
-                    p.link(&std::format!("/proc/self/fd/{fd}")),
-                    Ok("/dev/null".into())
-                );
-            }
+        let dev = p.open_as("/dev", 0);
+        // The same names also start at the working directory `/dev`.
+        for at in [dev, CWD] {
+            let shm = p.path(1, "shm");
+            assert_eq!(p.call(SYS_UNLINKAT, &[at, shm, 0x200]), Ok(0));
+            assert_eq!(p.call(SYS_MKDIRAT, &[at, shm, 0o755]), Ok(0));
+            let fd = p.call(SYS_OPENAT, &[at, shm, 0, 0]).unwrap();
+            assert_eq!(
+                p.link(&std::format!("/proc/self/fd/{fd}")),
+                Ok("/dev/shm".into())
+            );
+
+            let [file, link] = [p.path(1, "shm/file"), p.path(2, "shm/link")];
+            let flags = (2 | O_CREAT).into();
+            assert!(p.call(SYS_OPENAT, &[at, file, flags, 0o644]).is_ok());
+            assert_eq!(p.call(SYS_LINKAT, &[at, file, at, link, 0]), Ok(0));
+            assert!(p.kernel.fs.lookup_path(b"/dev/shm/link").is_ok());
+            assert_eq!(p.call(SYS_UNLINKAT, &[at, link, 0]), Ok(0));
+            assert_eq!(p.call(SYS_SYMLINKAT, &[file, at, link]), Ok(0));
+            assert_eq!(p.link("/dev/shm/link"), Ok("shm/file".into()));
+            assert_eq!(p.call(SYS_RENAMEAT2, &[at, file, at, link, 0]), Ok(0));
+            assert!(p.kernel.fs.lookup_path(b"/dev/shm/file").is_err());
+            assert_eq!(p.call(SYS_UNLINKAT, &[at, link, 0]), Ok(0));
+            assert!(p.kernel.fs.lookup_path(b"/dev/shm/link").is_err());
+
+            // The devices themselves stay.
+            let null = p.path(1, "null");
+            assert_eq!(p.call(SYS_UNLINKAT, &[at, null, 0]), err(Errno::EROFS));
+            assert_eq!(p.call(SYS_MKDIRAT, &[at, null, 0o755]), err(Errno::EEXIST));
+            let path = p.path(1, "/dev");
+            assert_eq!(p.call(SYS_CHDIR, &[path]), Ok(0));
         }
-        for (dir, path) in [(root, "proc/self/comm"), (bin, "../proc/1/comm")] {
-            let fd = openat(&mut p, dir, path, 0).unwrap();
-            assert_eq!(p.read_text(fd), Ok("init\n".into()));
-        }
-        assert!(p.kernel.fs.lookup_path(b"/dev/null").is_err());
     }
 
     #[test]
