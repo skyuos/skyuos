@@ -2260,7 +2260,7 @@ pub struct PseudoFs {
 struct OpenNode {
     node: PseudoNode,
     refs: usize,
-    /// [`ThreadGroup::serial`](crate::process::ThreadGroup::serial) of the process that `node` is about.
+    /// [`ProcessTable::serial`] of the process or thread that `node` is about.
     process: Option<u64>,
     /// [`VmMapSet::exec_serial`](crate::vm_mappings::VmMapSet::exec_serial) of the memory that this
     /// process had when the file was opened, if it had any.
@@ -2372,20 +2372,17 @@ impl PseudoFs {
         }
     }
 
-    /// Returns `false` if `desc` is a file of a process that `procs` no longer has. That is so, too,
-    /// if another process has got its number.
+    /// Returns `false` if `desc` is a file of a process or thread that `procs` no longer has. That
+    /// is so, too, if another one has got its number.
     pub fn has_process(&self, procs: &ProcessTable, desc: &OpenFileDesc) -> bool {
         match self.open_file(desc).map(|open| (open.node, open.process)) {
-            Some((PseudoNode::Process(task, _), Some(serial))) => {
-                procs.has_process(task.tgid, serial)
-            }
+            Some((PseudoNode::Process(task, _), serial @ Some(_))) => procs.serial(task) == serial,
             _ => true,
         }
     }
 
-    /// Ties `desc` to the process with this
-    /// [`ThreadGroup::serial`](crate::process::ThreadGroup::serial), and to its `memory`: see
-    /// [`Self::memory`].
+    /// Ties `desc` to the process or thread with this [`ProcessTable::serial`], and to its `memory`:
+    /// see [`Self::memory`].
     pub fn set_process(&mut self, desc: &OpenFileDesc, serial: u64, memory: Option<u64>) {
         if let Some(open) = self.open_file_mut(desc) {
             open.process = Some(serial);

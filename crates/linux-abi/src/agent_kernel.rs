@@ -6594,7 +6594,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         if let Some(fi) = self.fs_infos.get_mut(fs_info_id) {
             fi.pseudo_cwd = Some(node);
             if let PseudoNode::Process(task, _) = node {
-                fi.cwd_process = self.procs.thread_group(task.tgid).map(|group| group.serial);
+                fi.cwd_process = self.procs.serial(task);
             }
         }
     }
@@ -25252,6 +25252,7 @@ mod tests {
             ("/", format!("/dev/../proc/self/fd/{dir}/.")),
             ("/", format!("/fds/{dir}")),
             ("/", "/link".into()),
+            ("/d", "/proc/self/cwd".into()),
             ("/proc", format!("self/fd/{dir}")),
             ("/dev", format!("fd/{dir}")),
             ("/dev/fd", format!("{dir}")),
@@ -26812,6 +26813,70 @@ mod tests {
             assert_eq!(p.call(SYS_CHDIR, &[new]), Ok(0));
             assert!(inside(p, CWD, "stat").is_ok());
         });
+    }
+
+    #[test]
+    fn an_open_file_stays_with_its_thread() {
+        const CWD: u64 = AT_FDCWD as u64;
+        let mut p = Stepped::boot(&[]);
+        let mut thread = p.thread();
+        assert_eq!(thread.tid.get(), 2);
+        let names = ["stat", "comm", "cmdline", "environ", "maps"];
+        let files = names.map(|name| p.open_to_read(&format!("/proc/self/task/2/{name}"), 0));
+        let dirs = ["", "/fd"]
+            .map(|name| p.open_to_read(&format!("/proc/self/task/2{name}"), O_DIRECTORY));
+        // The first thread and the process as a whole go on.
+        let others = ["/proc/1/task/1/comm", "/proc/1/comm"].map(|path| p.open(path, 0));
+        let others_dir = p.open_to_read("/proc/1/task", O_DIRECTORY);
+        let inside = |p: &mut Stepped, dir: u64, name: &str| {
+            let name = p.path(0, name);
+            p.call(SYS_OPENAT, &[dir, name, 0, 0])
+        };
+        let dir = p.path(0, "/proc/self/task/2");
+        assert_eq!(p.call(SYS_CHDIR, &[dir]), Ok(0));
+        let comm = p.open("/proc/self/task/2/comm", 0);
+        p.on(&mut thread, |p| {
+            let name = p.path(0, "worker");
+            assert_eq!(p.call(SYS_WRITE, &[comm, name, 6]), Ok(6));
+            assert_eq!(p.text("/proc/1/task/2/comm"), Ok("worker\n".into()));
+        });
+        for dir in [dirs[0], CWD] {
+            let fd = inside(&mut p, dir, "stat").unwrap();
+            assert_eq!(p.call(SYS_CLOSE, &[fd]), Ok(0));
+        }
+
+        // Another thread gets the number of the one that has ended.
+        p.on(&mut thread, |p| p.exit(false));
+        for reused in [false, true] {
+            if reused {
+                p.kernel.procs.set_next_id(2);
+                assert_eq!(p.thread().tid.get(), 2);
+                assert_eq!(p.text("/proc/1/task/2/comm"), Ok("init\n".into()));
+            }
+            let name = p.path(0, "old");
+            assert_eq!(p.call(SYS_WRITE, &[comm, name, 3]), err(Errno::ESRCH));
+            for (fd, name) in files.into_iter().zip(names) {
+                assert_eq!(p.read_text(fd), err(Errno::ESRCH), "{name}");
+            }
+            for dir in dirs {
+                assert_eq!(p.numbers_at(dir), err(Errno::ENOENT));
+                assert_eq!(p.call(SYS_FCHDIR, &[dir]), err(Errno::ESRCH));
+            }
+            for dir in [dirs[0], CWD] {
+                assert_eq!(inside(&mut p, dir, "stat"), err(Errno::ENOENT));
+            }
+            let path = p.path(0, &format!("/proc/self/fd/{}/stat", dirs[0]));
+            assert_eq!(p.call(SYS_OPEN, &[path, 0, 0]), err(Errno::ENOENT));
+            let out = TEST_SCRATCH_VA + 1024;
+            assert_eq!(p.call(SYS_GETCWD, &[out, 100]), err(Errno::ENOENT));
+        }
+        assert_eq!(p.text("/proc/1/task/2/comm"), Ok("init\n".into()));
+        assert_eq!(p.numbers_at(others_dir), Ok(vec![1, 2]));
+        for (fd, name) in others.into_iter().zip(["one", "two"]) {
+            let va = p.path(0, name);
+            assert_eq!(p.call(SYS_WRITE, &[fd, va, 3]), Ok(3));
+            assert_eq!(p.text("/proc/1/comm"), Ok(format!("{name}\n")));
+        }
     }
 
     #[test]

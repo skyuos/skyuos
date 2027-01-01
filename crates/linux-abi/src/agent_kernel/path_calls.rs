@@ -445,8 +445,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             if (file.is_private() || writes) && !self.processes(caller).may_inspect(target) {
                 return Err(Errno::EACCES);
             }
-            let group = self.procs.thread_group(target.tgid).ok_or(Errno::ENOENT)?;
-            process = Some((group.serial, self.exec_serial(caller, target)));
+            let serial = self.procs.serial(target).ok_or(Errno::ENOENT)?;
+            process = Some((serial, self.exec_serial(caller, target)));
         }
         let (fds, _) = self
             .procs

@@ -675,7 +675,7 @@ impl<'a> Processes<'a> {
     }
 
     /// Returns `true` if the current directory of the reader is in `/proc/<pid>`, and that process
-    /// is gone.
+    /// or thread is gone.
     pub fn has_lost_cwd(&self) -> bool {
         let runtime = self
             .thread_of(self.reader)
@@ -684,12 +684,12 @@ impl<'a> Processes<'a> {
         info.is_some_and(|info| !self.has_cwd(info))
     }
 
-    /// Returns `false` if the current directory `info` is in `/proc/<pid>`, and that process is gone.
-    /// Another process can have got its number.
+    /// Returns `false` if the current directory `info` is in `/proc/<pid>`, and that process or thread
+    /// is gone. Another one can have got its number.
     fn has_cwd(&self, info: &FsInfo) -> bool {
         match (info.pseudo_cwd, info.cwd_process) {
-            (Some(PseudoNode::Process(task, _)), Some(serial)) => {
-                self.table.has_process(task.tgid, serial)
+            (Some(PseudoNode::Process(task, _)), serial @ Some(_)) => {
+                self.table.serial(task) == serial
             }
             _ => true,
         }
