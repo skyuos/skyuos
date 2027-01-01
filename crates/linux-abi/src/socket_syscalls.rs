@@ -707,9 +707,11 @@ impl<S: SocketOps> SocketTable<S> {
                     .connected_peers
                     .get(&obj_id)
                     .is_some_and(|p| p.ip != [127, 0, 0, 1]);
-                if !external_peer {
-                    if let Ok(mr) = self.local.poll_readiness(mirror_h) {
+                if let Ok(mr) = self.local.poll_readiness(mirror_h) {
+                    if !external_peer {
                         sr |= mr;
+                    } else if mr.contains(SocketReadiness::ERR) {
+                        sr |= SocketReadiness::ERR;
                     }
                 }
             } else if self.local.is_listening(mirror_h) {
@@ -842,6 +844,13 @@ impl<S: SocketOps> SocketTable<S> {
             entry.handle = new_handle;
         }
         Ok(new_handle)
+    }
+
+    /// Returns the error that the next call on a socket on all addresses has to return because of a
+    /// datagram to 127.0.0.1, and forgets it. `ops` doesn't know about it.
+    fn take_local_error(&mut self, id: ObjectId) -> Option<SocketError> {
+        let mirror = *self.wildcard_mirrors.get(&id)?;
+        self.local.take_error(mirror)
     }
 
     fn insert_entry(&mut self, handle: SocketHandleId, sock_type: i32) -> Result<ObjectId, Errno> {
@@ -1331,6 +1340,11 @@ impl<S: SocketOps> SocketTable<S> {
         {
             self.local.sendto(mirror_h, data, send_flags, dest)
         } else {
+            if effective_dest.is_some() {
+                if let Some(error) = self.take_local_error(obj_id) {
+                    return Err(Errno::from(error));
+                }
+            }
             self.ops.sendto(handle, data, send_flags, dest)
         };
         match res {
@@ -1385,6 +1399,8 @@ impl<S: SocketOps> SocketTable<S> {
         };
         let res = if is_local_handle(handle) {
             self.local.recvfrom(handle, buf, recv_flags)
+        } else if let Some(error) = self.take_local_error(obj_id) {
+            Err(error)
         } else if is_dgram {
             let external_peer = self
                 .connected_peers

@@ -148,7 +148,7 @@ pub struct FsInfo {
     /// Populated when `chdir` targeted a pseudo-directory (`/dev`, `/proc`, `/proc/self`,
     /// `/proc/self/fd`).
     pub pseudo_cwd: Option<PseudoNode>,
-    /// [`ThreadGroup::serial`](crate::process::ThreadGroup::serial) of the process that
+    /// [`ProcessTable::serial`](crate::process::ProcessTable::serial) of the process or thread that
     /// `pseudo_cwd` is about.
     pub cwd_process: Option<u64>,
     /// File mode creation mask.

@@ -28,6 +28,7 @@ use crate::frame_alloc::FrameAllocator;
 use crate::page_fault::{
     resolve_page_fault, PageFaultOutcome, PF_ERR_PRESENT, PF_ERR_USER, PF_ERR_WRITE,
 };
+use crate::proc_files::ProcTask;
 use crate::runtime_syscalls::TASK_COMM_LEN;
 use crate::scheduler::Scheduler;
 use crate::syscall::SyscallOutcome;
@@ -786,6 +787,9 @@ pub struct ProcessRecord {
     pub sigmask: u64,
     /// Per-thread pending signal bitmask (`LX11-signals`; cleared on `fork`/`clone3`).
     pub pending_signals: u64,
+    /// A number that no other thread has had. The ID of the thread can go to another one after this
+    /// has ended.
+    pub serial: u64,
 }
 
 /// Thread-group (POSIX process) lifecycle tracking inside [`ProcessTable`].
@@ -823,7 +827,7 @@ pub struct ThreadGroup {
     pub exiting: bool,
     /// `true` once all threads have exited and the group awaits `wait4` reaping.
     pub zombie: bool,
-    /// A number that no other process has had. `tgid` can go to another one after this has ended.
+    /// [`ProcessRecord::serial`] of the first thread. No other process has had it.
     pub serial: u64,
     /// When the process started, in nanoseconds since the kernel did.
     pub start_ns: u64,
@@ -1237,11 +1241,17 @@ impl ProcessTable {
         self.thread_groups.get(&tgid)
     }
 
-    /// Returns `true` if the process `tgid` is the one with this [`ThreadGroup::serial`], and not a
-    /// later one that has got its number.
-    pub fn has_process(&self, tgid: TaskId, serial: u64) -> bool {
-        let group = self.thread_group(tgid);
-        group.is_some_and(|group| group.serial == serial)
+    /// Returns a number that only this process or thread in `/proc` has ever had, unlike its ID.
+    /// `/proc` shows the first thread of a process until that is gone.
+    pub fn serial(&self, task: ProcTask) -> Option<u64> {
+        let group = self.thread_group(task.tgid)?;
+        match task.tid {
+            Some(tid) if tid != group.leader_tid => {
+                let thread = self.process(tid)?;
+                (thread.task.tgid == task.tgid).then_some(thread.serial)
+            }
+            _ => Some(group.serial),
+        }
     }
 
     /// Iterates over all live and unreaped zombie thread groups in TGID order.
@@ -1537,6 +1547,7 @@ impl ProcessTable {
         let fd_table = self.insert_fd_table(fds);
         let sighand = self.insert_sighand();
 
+        let serial = self.next_serial();
         let rec = ProcessRecord {
             task,
             ppid,
@@ -1548,9 +1559,9 @@ impl ProcessTable {
             groups: Arc::default(),
             sigmask: 0,
             pending_signals: 0,
+            serial,
         };
         self.tasks.insert(pid, rec);
-        let serial = self.next_serial();
         self.thread_groups.insert(
             pid,
             ThreadGroup {
@@ -1994,6 +2005,7 @@ impl ProcessTable {
             }
         }
 
+        let serial = self.next_serial();
         let child_rec = ProcessRecord {
             task: child_task,
             ppid: child_ppid,
@@ -2005,6 +2017,7 @@ impl ProcessTable {
             groups: parent_groups,
             sigmask: parent_sigmask,
             pending_signals: 0,
+            serial,
         };
         self.tasks.insert(child_tid, child_rec);
 
@@ -2013,7 +2026,6 @@ impl ProcessTable {
                 tg.threads.insert(child_tid);
             }
         } else {
-            let serial = self.next_serial();
             self.thread_groups.insert(
                 child_tgid,
                 ThreadGroup {

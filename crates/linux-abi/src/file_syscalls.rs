@@ -1793,19 +1793,17 @@ fn collapse_dotdot_at_root(base: ObjHandle, root: ObjHandle, path: Vec<u8>) -> V
 
 /// Handles Linux `mkdirat(dirfd, path_va, mode)` over [`FsOps::mkdir`].
 #[allow(clippy::too_many_arguments)]
-pub fn sys_mkdirat<F: VerifiedFrame, S: FsOps>(
-    frame: &F,
-    task: &Task,
+pub fn sys_mkdirat<S: FsOps>(
     fds: &FDTable,
     fs: &mut S,
     ctx: &FsContext,
     dirfd: i32,
-    path_va: u64,
+    path: &[u8],
     mode: u32,
+    now_ns: u64,
 ) -> Result<u64, Errno> {
-    let raw_path = copy_path_from_user(frame, task, path_va)?;
-    let base = resolve_base_dir(fs, fds, ctx, dirfd, &raw_path)?;
-    let path = collapse_dotdot_at_root(base, ctx.root(), raw_path);
+    let base = resolve_base_dir(fs, fds, ctx, dirfd, path)?;
+    let path = collapse_dotdot_at_root(base, ctx.root(), path.to_vec());
     let split = split_parent_and_leaf(&path)?;
     let leaf = split.leaf.ok_or(Errno::EEXIST)?;
     if leaf == b"." || leaf == b".." {
@@ -1818,7 +1816,7 @@ pub fn sys_mkdirat<F: VerifiedFrame, S: FsOps>(
         return Err(Errno::ENOTDIR);
     }
     let dir_mode = S_IFDIR | (mode & 0o7777 & !ctx.umask());
-    let attrs = CreateAttrs::new(dir_mode, ctx.uid(), ctx.gid(), frame.wall_clock_ns());
+    let attrs = CreateAttrs::new(dir_mode, ctx.uid(), ctx.gid(), now_ns);
     fs.mkdir(parent.handle, leaf, attrs).map_err(Errno::from)?;
     Ok(0)
 }
@@ -1970,24 +1968,20 @@ pub fn sys_linkat<S: FsOps>(
 }
 
 /// Handles Linux `unlinkat(dirfd, path_va, flags)` over [`FsOps::unlink`] / [`FsOps::rmdir`].
-#[allow(clippy::too_many_arguments)]
-pub fn sys_unlinkat<F: VerifiedFrame, S: FsOps>(
-    frame: &F,
-    task: &Task,
+pub fn sys_unlinkat<S: FsOps>(
     fds: &FDTable,
     fs: &mut S,
     ctx: &FsContext,
     dirfd: i32,
-    path_va: u64,
+    path: &[u8],
     flags: u32,
+    now_ns: u64,
 ) -> Result<u64, Errno> {
     if (flags & !UNLINKAT_VALID_FLAGS) != 0 {
         return Err(Errno::EINVAL);
     }
-    let path = copy_path_from_user(frame, task, path_va)?;
-    let split = split_parent_and_leaf(&path)?;
-    let base = resolve_base_dir(fs, fds, ctx, dirfd, &path)?;
-    let now_ns = frame.wall_clock_ns();
+    let split = split_parent_and_leaf(path)?;
+    let base = resolve_base_dir(fs, fds, ctx, dirfd, path)?;
 
     if (flags & AT_REMOVEDIR) != 0 {
         let leaf = split.leaf.ok_or(Errno::EINVAL)?;
@@ -3059,10 +3053,7 @@ mod tests {
         let unmapped = USER_BASE + USER_PAGES * PAGE_SIZE;
 
         h.put_cstr(path_va, b"/sub");
-        sys_mkdirat(
-            &h.frame, &h.task, &h.fds, &mut h.fs, &h.ctx, AT_FDCWD, path_va, 0o755,
-        )
-        .unwrap();
+        sys_mkdirat(&h.fds, &mut h.fs, &h.ctx, AT_FDCWD, b"/sub", 0o755, 1).unwrap();
         let dirfd = sys_openat(
             &mut h.frame,
             &h.task,
@@ -3095,9 +3086,14 @@ mod tests {
             .unwrap() as i32;
             h.fds.close(f).unwrap();
         }
-        h.put_cstr(path_va, b"/sub/nested");
         sys_mkdirat(
-            &h.frame, &h.task, &h.fds, &mut h.fs, &h.ctx, AT_FDCWD, path_va, 0o755,
+            &h.fds,
+            &mut h.fs,
+            &h.ctx,
+            AT_FDCWD,
+            b"/sub/nested",
+            0o755,
+            1,
         )
         .unwrap();
 
@@ -3250,11 +3246,7 @@ mod tests {
         open(&mut h, b"../../f", O_CREAT | O_EXCL | O_RDWR).unwrap();
         assert!(h.fs.lookup_path(b"/f").is_ok());
         assert_eq!(open(&mut h, b"../f", O_RDONLY), Err(Errno::ENOENT));
-        h.put_cstr(USER_BASE, b"../made");
-        sys_mkdirat(
-            &h.frame, &h.task, &h.fds, &mut h.fs, &h.ctx, AT_FDCWD, USER_BASE, 0o755,
-        )
-        .unwrap();
+        sys_mkdirat(&h.fds, &mut h.fs, &h.ctx, AT_FDCWD, b"../made", 0o755, 1).unwrap();
         assert!(h.fs.lookup_path(b"/old/made").is_ok());
 
         // `getdents64` reports the current parent, also after the directory moved.
@@ -3458,10 +3450,7 @@ mod tests {
 
         // mkdirat + nested openat via dirfd.
         h.put_cstr(p1, b"/dir");
-        sys_mkdirat(
-            &h.frame, &h.task, &h.fds, &mut h.fs, &h.ctx, AT_FDCWD, p1, 0o755,
-        )
-        .unwrap();
+        sys_mkdirat(&h.fds, &mut h.fs, &h.ctx, AT_FDCWD, b"/dir", 0o755, 1).unwrap();
         let dirfd = sys_openat(
             &mut h.frame,
             &h.task,
@@ -3600,37 +3589,31 @@ mod tests {
         .unwrap();
 
         // Removing non-empty dir -> ENOTEMPTY; after unlink, AT_REMOVEDIR succeeds.
-        h.put_cstr(p1, b"/dir");
         assert_eq!(
             sys_unlinkat(
-                &h.frame,
-                &h.task,
                 &h.fds,
                 &mut h.fs,
                 &h.ctx,
                 AT_FDCWD,
-                p1,
-                AT_REMOVEDIR
+                b"/dir",
+                AT_REMOVEDIR,
+                1
             ),
             Err(Errno::ENOTEMPTY)
         );
         assert_eq!(
-            sys_unlinkat(&h.frame, &h.task, &h.fds, &mut h.fs, &h.ctx, AT_FDCWD, p1, 0),
+            sys_unlinkat(&h.fds, &mut h.fs, &h.ctx, AT_FDCWD, b"/dir", 0, 1),
             Err(Errno::EISDIR)
         );
+        sys_unlinkat(&h.fds, &mut h.fs, &h.ctx, AT_FDCWD, b"/dir/other.txt", 0, 1).unwrap();
         sys_unlinkat(
-            &h.frame, &h.task, &h.fds, &mut h.fs, &h.ctx, AT_FDCWD, p2, 0,
-        )
-        .unwrap();
-        sys_unlinkat(
-            &h.frame,
-            &h.task,
             &h.fds,
             &mut h.fs,
             &h.ctx,
             AT_FDCWD,
-            p1,
+            b"/dir",
             AT_REMOVEDIR,
+            1,
         )
         .unwrap();
 

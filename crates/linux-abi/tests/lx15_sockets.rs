@@ -775,6 +775,63 @@ fn a_udp_socket_on_all_addresses_hears_of_refused_datagrams() {
 }
 
 #[test]
+fn a_refused_datagram_fails_the_next_call_also_for_another_host() {
+    let (mut table, _) = make_pair();
+    let mut fds = FDTable::default();
+    let nobody = SocketAddrV4::new([127, 0, 0, 1], 9);
+    let server = SocketAddrV4::new(SERVER_IP, 9);
+    let refused = Err(Errno::ECONNREFUSED);
+    for (connects, next) in [
+        (false, "sendto"),
+        (true, "sendto"),
+        (true, "recvfrom"),
+        (true, "SO_ERROR"),
+    ] {
+        let what = format!("connect {connects}, {next}");
+        let kind = SOCK_DGRAM | SOCK_NONBLOCK;
+        let fd = table.sys_socket(&mut fds, AF_INET, kind, 0).unwrap();
+        let on = 1i32.to_le_bytes();
+        table
+            .sys_setsockopt(&fds, fd, IPPROTO_IP, IP_RECVERR, &on)
+            .unwrap();
+        let everywhere = SocketAddrV4::new([0; 4], 0);
+        table.sys_bind(&fds, fd, everywhere).unwrap();
+        let send = |table: &mut SocketTable<_>, dest| {
+            let sent = table.sys_sendto_for_task(&fds, fd, b"x", 0, dest, None);
+            sent.map(|sent| assert_eq!(sent, SocketOpOutcome::Ready(1)))
+        };
+        let error = |table: &mut SocketTable<_>| {
+            let raw = table.sys_getsockopt(&fds, fd, SOL_SOCKET, SO_ERROR);
+            i32::from_le_bytes(raw.unwrap().try_into().unwrap())
+        };
+        let has_error = |table: &SocketTable<_>| {
+            let ready = table.readiness_for_fd(&fds, fd).unwrap();
+            ready.contains(PollEvents::ERR)
+        };
+        assert_eq!(send(&mut table, Some(nobody)), Ok(()));
+        // A call that fails for another reason leaves the error for the next one.
+        assert_eq!(send(&mut table, None), Err(Errno::EDESTADDRREQ), "{what}");
+        let dest = (!connects).then_some(server);
+        if connects {
+            let done = table.sys_connect_for_task(&fds, fd, server, None);
+            assert_eq!(done, Ok(SocketOpOutcome::Ready(())), "{what}");
+        }
+        assert!(has_error(&table), "{what}");
+        match next {
+            "sendto" => assert_eq!(send(&mut table, dest), refused, "{what}"),
+            "recvfrom" => {
+                let received = table.sys_recvfrom_for_task(&fds, fd, &mut [0; 4], 0, None);
+                assert_eq!(received.map(|_| ()), refused, "{what}");
+            }
+            _ => assert_eq!(error(&mut table), 111, "{what}"),
+        }
+        assert!(!has_error(&table), "{what}");
+        assert_eq!(error(&mut table), 0, "{what}");
+        assert_eq!(send(&mut table, dest), Ok(()), "{what}");
+    }
+}
+
+#[test]
 fn blocking_accept_and_recv_wakeup_and_dup_fork_cloexec_refcounting() {
     let (mut client, mut server) = make_pair();
     let mut c_fds = FDTable::default();

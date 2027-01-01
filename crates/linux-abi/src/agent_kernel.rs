@@ -62,9 +62,10 @@ use crate::file_mmap::{
     DEFAULT_FILE_PAGE_CACHE_CAPACITY,
 };
 use crate::file_syscalls::{
-    sys_fdatasync, sys_fsync, sys_ftruncate, sys_getdents64, sys_linkat, sys_lseek, sys_mkdirat,
-    sys_pread64, sys_pwrite64, sys_read_file, sys_readv_file, sys_symlinkat, sys_unlinkat,
-    sys_write_file, sys_writev_file, FsContext, AT_FDCWD, AT_REMOVEDIR, MAX_IO_CHUNK,
+    renameat2_with_bases, resolve_base_dir, sys_fdatasync, sys_fsync, sys_ftruncate,
+    sys_getdents64, sys_linkat, sys_lseek, sys_mkdirat, sys_pread64, sys_pwrite64, sys_read_file,
+    sys_readv_file, sys_symlinkat, sys_unlinkat, sys_write_file, sys_writev_file, FsContext,
+    AT_FDCWD, AT_REMOVEDIR, MAX_IO_CHUNK,
 };
 use crate::frame_alloc::FrameAllocator;
 use crate::futex_rseq::{
@@ -108,12 +109,11 @@ use crate::pty::{
 use crate::run_loop::{EventDisposition, EventHandler, KernelLoop, PageFaultHandler, StepOutcome};
 use crate::runtime_syscalls::{
     classify_madvise, decode_sigstack, disabled_sigstack, encode_sigstack, on_alt_stack,
-    preserve_escape_snapfs_path, sys_capget, sys_getrusage, sys_ioctl, sys_sched_getaffinity,
-    validate_new_sigstack, FsInfoId, FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState,
-    ThreadGroupRusage, FIOCLEX, FIONBIO, FIONCLEX, FIONREAD, MAX_POLL_FDS, POLLFD_SIZE,
-    PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME,
-    PR_SET_NO_NEW_PRIVS, PR_SET_VMA, PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK,
-    TASK_COMM_LEN,
+    sys_capget, sys_getrusage, sys_ioctl, sys_sched_getaffinity, validate_new_sigstack, FsInfoId,
+    FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage, FIOCLEX, FIONBIO,
+    FIONCLEX, FIONREAD, MAX_POLL_FDS, POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME,
+    PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA,
+    PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
 };
 use crate::scheduler::{
     clock_gettime, IdleResult, Scheduler, SleepOutcome, TimeSpec, CLOCK_MONOTONIC,
@@ -169,9 +169,7 @@ use crate::syscall::{
 use crate::task::{Task, TaskId, TaskState};
 use crate::timerfd::{ITimerSpec, TimerFdTable, ITIMERSPEC_SIZE};
 use crate::unix_socket::AF_UNIX;
-use crate::user_copy::{
-    copy_cstr_from_user, copy_from_user_chunked, copy_to_user_chunked, validate_user_range,
-};
+use crate::user_copy::{copy_from_user_chunked, copy_to_user_chunked, validate_user_range};
 use crate::vm_mappings::{MmapFlags, Program, VmMapSet, VmMapping};
 use crate::wait_queue::{
     IoResult, PollEvents, WaitQueueId, WatcherId, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT,
@@ -6596,7 +6594,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         if let Some(fi) = self.fs_infos.get_mut(fs_info_id) {
             fi.pseudo_cwd = Some(node);
             if let PseudoNode::Process(task, _) = node {
-                fi.cwd_process = self.procs.thread_group(task.tgid).map(|group| group.serial);
+                fi.cwd_process = self.procs.serial(task);
             }
         }
     }
@@ -8647,159 +8645,62 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 }
                 Ok(SyscallOutcome::Return(0))
             }
-            SYS_MKDIR => {
+            SYS_MKDIR | SYS_MKDIRAT => {
                 self.check_rw()?;
-                {
-                    let raw = self.copy_cstr_faulting(
-                        frame,
-                        as_id,
-                        asid,
-                        args.args[0],
-                        MAX_EXEC_PATH_LEN,
-                    )?;
-                    self.guard_pseudo_mut_path(
-                        &caller,
-                        AT_FDCWD,
-                        &raw,
-                        Errno::EEXIST,
-                        Errno::EROFS,
-                        true,
-                    )?;
-                }
+                let (dirfd, path_va, mode) = if args.nr == SYS_MKDIR {
+                    (AT_FDCWD, args.args[0], args.args[1])
+                } else {
+                    (args.args[0] as i32, args.args[1], args.args[2])
+                };
+                let raw =
+                    self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
+                let path = self.find_name_to_change(
+                    &caller,
+                    dirfd,
+                    &raw,
+                    Errno::EEXIST,
+                    Errno::EROFS,
+                    true,
+                )?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                let now_ns = frame.wall_clock_ns();
                 Ok(SyscallOutcome::Return(sys_mkdirat(
-                    frame,
-                    task,
                     fds,
                     self.fs,
                     self.fs_ctx,
-                    AT_FDCWD,
-                    args.args[0],
-                    args.args[1] as u32,
+                    dirfd,
+                    &path,
+                    mode as u32,
+                    now_ns,
                 )?))
             }
-            SYS_MKDIRAT => {
+            SYS_UNLINK | SYS_RMDIR | SYS_UNLINKAT => {
                 self.check_rw()?;
-                {
-                    let raw = self.copy_cstr_faulting(
-                        frame,
-                        as_id,
-                        asid,
-                        args.args[1],
-                        MAX_EXEC_PATH_LEN,
-                    )?;
-                    self.guard_pseudo_mut_path(
-                        &caller,
-                        args.args[0] as i32,
-                        &raw,
-                        Errno::EEXIST,
-                        Errno::EROFS,
-                        true,
-                    )?;
-                }
+                let (dirfd, path_va, flags) = match args.nr {
+                    SYS_UNLINK => (AT_FDCWD, args.args[0], 0),
+                    SYS_RMDIR => (AT_FDCWD, args.args[0], AT_REMOVEDIR),
+                    _ => (args.args[0] as i32, args.args[1], args.args[2] as u32),
+                };
+                let raw =
+                    self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
+                let path = self.find_name_to_change(
+                    &caller,
+                    dirfd,
+                    &raw,
+                    Errno::EROFS,
+                    Errno::ENOENT,
+                    false,
+                )?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                Ok(SyscallOutcome::Return(sys_mkdirat(
-                    frame,
-                    task,
-                    fds,
-                    self.fs,
-                    self.fs_ctx,
-                    args.args[0] as i32,
-                    args.args[1],
-                    args.args[2] as u32,
-                )?))
-            }
-            SYS_UNLINK => {
-                self.check_rw()?;
-                {
-                    let raw = self.copy_cstr_faulting(
-                        frame,
-                        as_id,
-                        asid,
-                        args.args[0],
-                        MAX_EXEC_PATH_LEN,
-                    )?;
-                    self.guard_pseudo_mut_path(
-                        &caller,
-                        AT_FDCWD,
-                        &raw,
-                        Errno::EROFS,
-                        Errno::ENOENT,
-                        false,
-                    )?;
-                }
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                let now_ns = frame.wall_clock_ns();
                 Ok(SyscallOutcome::Return(sys_unlinkat(
-                    frame,
-                    task,
                     fds,
                     self.fs,
                     self.fs_ctx,
-                    AT_FDCWD,
-                    args.args[0],
-                    0,
-                )?))
-            }
-            SYS_RMDIR => {
-                self.check_rw()?;
-                {
-                    let raw = self.copy_cstr_faulting(
-                        frame,
-                        as_id,
-                        asid,
-                        args.args[0],
-                        MAX_EXEC_PATH_LEN,
-                    )?;
-                    self.guard_pseudo_mut_path(
-                        &caller,
-                        AT_FDCWD,
-                        &raw,
-                        Errno::EROFS,
-                        Errno::ENOENT,
-                        false,
-                    )?;
-                }
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                Ok(SyscallOutcome::Return(sys_unlinkat(
-                    frame,
-                    task,
-                    fds,
-                    self.fs,
-                    self.fs_ctx,
-                    AT_FDCWD,
-                    args.args[0],
-                    AT_REMOVEDIR,
-                )?))
-            }
-            SYS_UNLINKAT => {
-                self.check_rw()?;
-                {
-                    let raw = self.copy_cstr_faulting(
-                        frame,
-                        as_id,
-                        asid,
-                        args.args[1],
-                        MAX_EXEC_PATH_LEN,
-                    )?;
-                    self.guard_pseudo_mut_path(
-                        &caller,
-                        args.args[0] as i32,
-                        &raw,
-                        Errno::EROFS,
-                        Errno::ENOENT,
-                        false,
-                    )?;
-                }
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                Ok(SyscallOutcome::Return(sys_unlinkat(
-                    frame,
-                    task,
-                    fds,
-                    self.fs,
-                    self.fs_ctx,
-                    args.args[0] as i32,
-                    args.args[1],
-                    args.args[2] as u32,
+                    dirfd,
+                    &path,
+                    flags,
+                    now_ns,
                 )?))
             }
             SYS_SYMLINK | SYS_SYMLINKAT => {
@@ -8811,12 +8712,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 };
                 let target =
                     self.copy_cstr_faulting(frame, as_id, asid, target_va, MAX_EXEC_PATH_LEN)?;
-                let path =
+                let raw =
                     self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
-                self.guard_pseudo_mut_path(
+                let path = self.find_name_to_change(
                     &caller,
                     dirfd,
-                    &path,
+                    &raw,
                     Errno::EEXIST,
                     Errno::EROFS,
                     false,
@@ -8846,25 +8747,28 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         args.args[4] as u32,
                     )
                 };
-                let oldpath =
+                let mut oldpath =
                     self.copy_cstr_faulting(frame, as_id, asid, oldpath_va, MAX_EXEC_PATH_LEN)?;
                 let newpath =
                     self.copy_cstr_faulting(frame, as_id, asid, newpath_va, MAX_EXEC_PATH_LEN)?;
-                for (dirfd, path, pseudo_err, missing_err) in [
-                    (olddirfd, &oldpath, Errno::EXDEV, Errno::ENOENT),
-                    (newdirfd, &newpath, Errno::EEXIST, Errno::EROFS),
-                ] {
-                    if !path.is_empty() {
-                        self.guard_pseudo_mut_path(
-                            &caller,
-                            dirfd,
-                            path,
-                            pseudo_err,
-                            missing_err,
-                            false,
-                        )?;
-                    }
+                if !oldpath.is_empty() {
+                    oldpath = self.find_name_to_change(
+                        &caller,
+                        olddirfd,
+                        &oldpath,
+                        Errno::EXDEV,
+                        Errno::ENOENT,
+                        false,
+                    )?;
                 }
+                let newpath = self.find_name_to_change(
+                    &caller,
+                    newdirfd,
+                    &newpath,
+                    Errno::EEXIST,
+                    Errno::EROFS,
+                    false,
+                )?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let now_ns = frame.wall_clock_ns();
                 Ok(SyscallOutcome::Return(sys_linkat(
@@ -8943,23 +8847,29 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         },
                     )
                 };
-                let _ =
+                let oldpath =
                     self.copy_cstr_faulting(frame, as_id, asid, oldpath_va, MAX_EXEC_PATH_LEN)?;
-                let _ =
+                let newpath =
                     self.copy_cstr_faulting(frame, as_id, asid, newpath_va, MAX_EXEC_PATH_LEN)?;
-                let mut resolve_operand = |dfd, path_va| {
-                    let path =
-                        copy_cstr_from_user(frame.user_space(), asid, path_va, MAX_EXEC_PATH_LEN)?;
-                    self.find_name_to_change(&caller, dfd, path)
+                let mut find = |dirfd, raw: &[u8]| {
+                    let path = self.find_name_to_change(
+                        &caller,
+                        dirfd,
+                        raw,
+                        Errno::EROFS,
+                        Errno::ENOENT,
+                        false,
+                    )?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    let base = resolve_base_dir(self.fs, fds, self.fs_ctx, dirfd, &path)?;
+                    Ok::<_, Errno>((base, path))
                 };
-                let (old_base, old_path) = resolve_operand(olddirfd, oldpath_va)?;
-                let (new_base, new_path) = resolve_operand(newdirfd, newpath_va)?;
-                let now_wall = frame.wall_clock_ns();
-                Ok(SyscallOutcome::Return(
-                    crate::file_syscalls::renameat2_with_bases(
-                        self.fs, old_base, &old_path, new_base, &new_path, rflags, now_wall,
-                    )?,
-                ))
+                let (old_base, oldpath) = find(olddirfd, &oldpath)?;
+                let (new_base, newpath) = find(newdirfd, &newpath)?;
+                let now_ns = frame.wall_clock_ns();
+                Ok(SyscallOutcome::Return(renameat2_with_bases(
+                    self.fs, old_base, &oldpath, new_base, &newpath, rflags, now_ns,
+                )?))
             }
             // --- dup / fcntl ---
             SYS_DUP => {
@@ -25329,6 +25239,129 @@ mod tests {
     }
 
     #[test]
+    fn names_behind_a_descriptor_can_be_changed() {
+        const DIR: [u64; 4] = [0, 0o755, 0, 0];
+        let mut c = Crowd::boot();
+        assert_eq!(c.call_at_path(SYS_MKDIR, 0, "/d", DIR), 0);
+        c.symlink("/dev/fd", "/fds");
+        let dir = c.call_at_path(SYS_OPEN, 0, "/d", [0; 4]);
+        c.symlink(&format!("/dev/fd/{dir}"), "/link");
+        for (cwd, start) in [
+            ("/", format!("/dev/fd/{dir}")),
+            ("/", format!("/proc/self/fd/{dir}")),
+            ("/", format!("/dev/../proc/self/fd/{dir}/.")),
+            ("/", format!("/fds/{dir}")),
+            ("/", "/link".into()),
+            ("/d", "/proc/self/cwd".into()),
+            ("/proc", format!("self/fd/{dir}")),
+            ("/dev", format!("fd/{dir}")),
+            ("/dev/fd", format!("{dir}")),
+        ] {
+            assert_eq!(c.call_at_path(SYS_CHDIR, 0, cwd, [0; 4]), 0);
+            let in_dir = |name: &str| format!("{start}/{name}");
+            let kind = |c: &mut Crowd, name: &str| {
+                let mode = c.mode(SYS_LSTAT, &format!("/d/{name}"));
+                mode.map(|mode| mode & S_IFMT)
+            };
+            let gone = Err(Errno::ENOENT as i64);
+            let two_paths = |c: &mut Crowd, nr: u64, old: &str, new: &str| {
+                let names = c.store(1, &[old.as_bytes(), b"\0", new.as_bytes(), b"\0"].concat());
+                let new = names + old.len() as u64 + 1;
+                c.call(1, nr, [names, new, 0, 0])
+            };
+
+            assert_eq!(c.call_at_path(SYS_MKDIR, 0, &in_dir("sub"), DIR), 0);
+            assert_eq!(c.call_at_path(SYS_MKDIR, 0, &in_dir("slash/"), DIR), 0);
+            assert_eq!(kind(&mut c, "sub"), Ok(S_IFDIR), "{start}");
+            assert_eq!(kind(&mut c, "slash"), Ok(S_IFDIR), "{start}");
+            c.symlink("nowhere", &in_dir("link"));
+            assert_eq!(c.read_link("/d/link"), Ok(b"nowhere".to_vec()));
+            let file = c.open(1, &in_dir("file"), O_CREAT).unwrap();
+            c.close(1, file);
+            for (nr, old, new) in [
+                (SYS_LINK, "file", "file2"),
+                (SYS_RENAME, "file2", "file3"),
+                (SYS_RENAME, "link", "sub/link"),
+            ] {
+                assert_eq!(two_paths(&mut c, nr, &in_dir(old), &in_dir(new)), Ok(0));
+            }
+            assert_eq!(kind(&mut c, "file"), Ok(S_IFREG));
+            assert_eq!(kind(&mut c, "file2"), gone);
+            assert_eq!(kind(&mut c, "file3"), Ok(S_IFREG));
+            assert_eq!(kind(&mut c, "sub/link"), Ok(S_IFLNK));
+            let server = c.call(1, SYS_SOCKET, [1, 1, 0, 0]).unwrap();
+            let name = [in_dir("socket").as_bytes(), b"\0"].concat();
+            assert_eq!(c.call_with_name(1, SYS_BIND, server, &name), Ok(0));
+            c.close(1, server);
+            assert_eq!(kind(&mut c, "socket"), Ok(0o140000));
+
+            // These names can't be changed, and neither can what they lead to.
+            for (nr, name, args, errno) in [
+                (SYS_MKDIR, "sub/.", DIR, Errno::EEXIST),
+                (SYS_MKDIR, "sub/..", DIR, Errno::EEXIST),
+                (SYS_RMDIR, "sub/.", [0; 4], Errno::EINVAL),
+                (SYS_UNLINK, "sub/./", [0; 4], Errno::EISDIR),
+            ] {
+                let err = c.call_at_path(nr, 0, &in_dir(name), args);
+                assert_eq!(err, -(errno as i64), "{start} {name}");
+            }
+            for (old, new) in [("sub/.", "new"), ("slash", "sub/.")] {
+                let err = two_paths(&mut c, SYS_RENAME, &in_dir(old), &in_dir(new));
+                assert_eq!(err, Err(Errno::EINVAL as i64), "{start}");
+            }
+
+            for (nr, name) in [
+                (SYS_UNLINK, "sub/link"),
+                (SYS_RMDIR, "sub"),
+                (SYS_RMDIR, "slash/"),
+                (SYS_UNLINK, "file"),
+                (SYS_UNLINK, "file3"),
+                (SYS_UNLINK, "socket"),
+            ] {
+                assert_eq!(c.call_at_path(nr, 0, &in_dir(name), [0; 4]), 0, "{name}");
+                assert_eq!(kind(&mut c, name.trim_end_matches('/')), gone);
+            }
+            // The last name is the link, also with a slash.
+            for name in ["", "/"] {
+                let err = c.call_at_path(SYS_MKDIR, 0, &format!("{start}{name}"), DIR);
+                assert_eq!(err, -(Errno::EEXIST as i64), "{start}{name}");
+                let err = c.call_at_path(SYS_RMDIR, 0, &format!("{start}{name}"), [0; 4]);
+                assert!(err < 0, "{start}{name}");
+                let err = two_paths(&mut c, SYS_RENAME, &format!("{start}{name}"), "/new");
+                assert!(err.is_err() || start == "/link", "{start}{name}");
+                if err.is_ok() {
+                    assert_eq!(two_paths(&mut c, SYS_RENAME, "/new", "/link"), Ok(0));
+                }
+                assert_eq!(c.mode(SYS_LSTAT, "/d").unwrap() & S_IFMT, S_IFDIR);
+            }
+        }
+
+        // The directory of the descriptor is gone.
+        assert_eq!(c.call_at_path(SYS_RMDIR, 0, "/d", [0; 4]), 0);
+        let path = format!("/dev/fd/{dir}/sub");
+        let err = c.call_at_path(SYS_MKDIR, 0, &path, DIR);
+        assert_eq!(err, -(Errno::ENOENT as i64));
+    }
+
+    #[test]
+    fn mkdir_can_give_snapfs_the_directory_dev() {
+        let mut c = Crowd::boot();
+        for (parent, name) in [("/dev", "shm"), ("/", "dev")] {
+            let fs = &mut c.kernel.fs;
+            let parent = fs.lookup_path(parent.as_bytes()).unwrap().handle;
+            fs.rmdir(parent, name.as_bytes(), 1).unwrap();
+        }
+        let in_use = -(Errno::EEXIST as i64);
+        let names = c.store(1, b"/target\0/dev\0");
+        let linked = c.call(1, SYS_SYMLINK, [names, names + 8, 0, 0]);
+        assert_eq!(linked, Err(-in_use));
+        for made in [0, in_use] {
+            assert_eq!(c.call_at_path(SYS_MKDIR, 0, "/dev", [0; 4]), made);
+        }
+        assert_eq!(c.call_at_path(SYS_MKDIR, 0, "/dev/shm", [0; 4]), 0);
+    }
+
+    #[test]
     fn a_reopened_pipe_keeps_the_pipe_open() {
         let mut c = Crowd::boot();
         let [reader, writer] = c.pipe(1);
@@ -26780,6 +26813,70 @@ mod tests {
             assert_eq!(p.call(SYS_CHDIR, &[new]), Ok(0));
             assert!(inside(p, CWD, "stat").is_ok());
         });
+    }
+
+    #[test]
+    fn an_open_file_stays_with_its_thread() {
+        const CWD: u64 = AT_FDCWD as u64;
+        let mut p = Stepped::boot(&[]);
+        let mut thread = p.thread();
+        assert_eq!(thread.tid.get(), 2);
+        let names = ["stat", "comm", "cmdline", "environ", "maps"];
+        let files = names.map(|name| p.open_to_read(&format!("/proc/self/task/2/{name}"), 0));
+        let dirs = ["", "/fd"]
+            .map(|name| p.open_to_read(&format!("/proc/self/task/2{name}"), O_DIRECTORY));
+        // The first thread and the process as a whole go on.
+        let others = ["/proc/1/task/1/comm", "/proc/1/comm"].map(|path| p.open(path, 0));
+        let others_dir = p.open_to_read("/proc/1/task", O_DIRECTORY);
+        let inside = |p: &mut Stepped, dir: u64, name: &str| {
+            let name = p.path(0, name);
+            p.call(SYS_OPENAT, &[dir, name, 0, 0])
+        };
+        let dir = p.path(0, "/proc/self/task/2");
+        assert_eq!(p.call(SYS_CHDIR, &[dir]), Ok(0));
+        let comm = p.open("/proc/self/task/2/comm", 0);
+        p.on(&mut thread, |p| {
+            let name = p.path(0, "worker");
+            assert_eq!(p.call(SYS_WRITE, &[comm, name, 6]), Ok(6));
+            assert_eq!(p.text("/proc/1/task/2/comm"), Ok("worker\n".into()));
+        });
+        for dir in [dirs[0], CWD] {
+            let fd = inside(&mut p, dir, "stat").unwrap();
+            assert_eq!(p.call(SYS_CLOSE, &[fd]), Ok(0));
+        }
+
+        // Another thread gets the number of the one that has ended.
+        p.on(&mut thread, |p| p.exit(false));
+        for reused in [false, true] {
+            if reused {
+                p.kernel.procs.set_next_id(2);
+                assert_eq!(p.thread().tid.get(), 2);
+                assert_eq!(p.text("/proc/1/task/2/comm"), Ok("init\n".into()));
+            }
+            let name = p.path(0, "old");
+            assert_eq!(p.call(SYS_WRITE, &[comm, name, 3]), err(Errno::ESRCH));
+            for (fd, name) in files.into_iter().zip(names) {
+                assert_eq!(p.read_text(fd), err(Errno::ESRCH), "{name}");
+            }
+            for dir in dirs {
+                assert_eq!(p.numbers_at(dir), err(Errno::ENOENT));
+                assert_eq!(p.call(SYS_FCHDIR, &[dir]), err(Errno::ESRCH));
+            }
+            for dir in [dirs[0], CWD] {
+                assert_eq!(inside(&mut p, dir, "stat"), err(Errno::ENOENT));
+            }
+            let path = p.path(0, &format!("/proc/self/fd/{}/stat", dirs[0]));
+            assert_eq!(p.call(SYS_OPEN, &[path, 0, 0]), err(Errno::ENOENT));
+            let out = TEST_SCRATCH_VA + 1024;
+            assert_eq!(p.call(SYS_GETCWD, &[out, 100]), err(Errno::ENOENT));
+        }
+        assert_eq!(p.text("/proc/1/task/2/comm"), Ok("init\n".into()));
+        assert_eq!(p.numbers_at(others_dir), Ok(vec![1, 2]));
+        for (fd, name) in others.into_iter().zip(["one", "two"]) {
+            let va = p.path(0, name);
+            assert_eq!(p.call(SYS_WRITE, &[fd, va, 3]), Ok(3));
+            assert_eq!(p.text("/proc/1/comm"), Ok(format!("{name}\n")));
+        }
     }
 
     #[test]
