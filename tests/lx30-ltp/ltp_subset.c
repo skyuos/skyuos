@@ -99,11 +99,13 @@ typedef i64 ssize_t;
 #define SYS_RT_SIGPENDING  127
 #define SYS_RT_SIGTIMEDWAIT 128
 #define SYS_RT_SIGSUSPEND  130
+#define SYS_PRCTL          157
 #define SYS_GETTID         186
 #define SYS_GETXATTR       191
 #define SYS_LISTXATTR      194
 #define SYS_LLISTXATTR     195
 #define SYS_FLISTXATTR     196
+#define SYS_TIME           201
 #define SYS_FUTEX          202
 #define SYS_EPOLL_CREATE   213
 #define SYS_GETDENTS64     217
@@ -3286,6 +3288,10 @@ static int case_misc_clock_getrandom(void) {
     if (r != 0 || res.tv_sec != 0 || res.tv_nsec <= 0) return fail_val("clock_getres", r);
     r = sc2(SYS_CLOCK_GETRES, 99, (long)&res);
     if (r != -EINVAL) return fail_val("clock_getres of no clock", r);
+    /* The C library calls this for time() if there is no vDSO. */
+    long now = 0;
+    r = sc1(SYS_TIME, (long)&now);
+    if (r < 0 || r != now) return fail_val("time", r);
     r = sc2(SYS_CLOCK_GETTIME, CLOCK_PROCESS_CPUTIME_ID, (long)&c1);
     if (r != 0) return fail_val("CLOCK_PROCESS_CPUTIME_ID", r);
     for (volatile int i = 0; i < 1000000; i++) {}
@@ -3371,6 +3377,151 @@ static int case_misc_pseudofs(void) {
     return 0;
 }
 
+#define PR_SET_NAME 15
+
+/* Reads the small file `name` in the directory of the process `pid`, or follows it if it is a
+ * link. Returns the length. */
+static long read_proc(long pid, const char *name, int is_link, char *buf, size_t size) {
+    char path[64] = "/proc/";
+    char digits[24];
+    size_t len = c_strlen(path), count = 0;
+    for (long left = pid; left > 0; left /= 10) digits[count++] = (char)('0' + left % 10);
+    while (count > 0) path[len++] = digits[--count];
+    path[len++] = '/';
+    memcpy(path + len, name, c_strlen(name) + 1);
+
+    memset(buf, 0, size);
+    if (is_link) return sc4(SYS_READLINKAT, AT_FDCWD, (long)path, (long)buf, (long)size - 1);
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_RDONLY, 0);
+    if (fd < 0) return fd;
+    long r = sc3(SYS_READ, fd, (long)buf, (long)size - 1);
+    sc1(SYS_CLOSE, fd);
+    return r;
+}
+
+/* Returns 1 if `text` has `part` in it. */
+static int has_text(const char *text, const char *part) {
+    size_t len = c_strlen(part);
+    for (; *text; text++) {
+        size_t i = 0;
+        while (i < len && text[i] == part[i]) i++;
+        if (i == len) return 1;
+    }
+    return 0;
+}
+
+/* Returns the state of a process in `stat`, behind its name in parentheses, or an error. */
+static long state_of(long pid, char *buf, size_t size) {
+    long r = read_proc(pid, "stat", 0, buf, size);
+    if (r < 0) return r;
+    long state = 0;
+    for (long i = 0; i + 2 < r; i++) {
+        if (buf[i] == ')') state = buf[i + 2];
+    }
+    return state;
+}
+
+/* Returns 1 if `/proc` lists the process `pid`. */
+static long is_listed(long pid) {
+    u8 buf[512];
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/proc", O_RDONLY | O_DIRECTORY, 0);
+    if (fd < 0) return fd;
+    long found = 0, len;
+    while ((len = sc3(SYS_GETDENTS64, fd, (long)buf, sizeof(buf))) > 0) {
+        for (long off = 0; off < len;) {
+            struct linux_dirent64_hdr hdr;
+            memcpy(&hdr, buf + off, sizeof(hdr));
+            const char *name = (const char *)(buf + off + DIRENT64_NAME_OFF);
+            long number = 0;
+            while (*name >= '0' && *name <= '9') number = number * 10 + (*name++ - '0');
+            if (*name == 0 && number == pid) found = 1;
+            off += hdr.d_reclen;
+        }
+    }
+    sc1(SYS_CLOSE, fd);
+    return len < 0 ? len : found;
+}
+
+static int proc_process_checks(long pid) {
+    static char buf[2048], own[256];
+    /* The child sleeps in `read` before long. */
+    struct timespec soon = { 0, 1000000 };
+    long state = 0;
+    for (int i = 0; i < 1000 && state != 'S'; i++) {
+        sc2(SYS_NANOSLEEP, (long)&soon, 0);
+        state = state_of(pid, buf, sizeof(buf));
+    }
+    if (state != 'S') return fail_val("state of the child", state);
+    if (!has_text(buf, " (sky) worker) S ")) return fail("stat does not show the new name");
+    if (is_listed(pid) != 1) return fail("/proc does not list the child");
+
+    long r = read_proc(pid, "comm", 0, buf, sizeof(buf));
+    if (r < 0 || !c_streq(buf, "sky) worker\n")) return fail_val("comm", r);
+    r = read_proc(pid, "status", 0, buf, sizeof(buf));
+    if (r < 0 || !has_text(buf, "Name:\tsky) worker\n") || !has_text(buf, "\nThreads:\t1\n")) {
+        return fail_val("status", r);
+    }
+    r = read_proc(pid, "cwd", 1, buf, sizeof(buf));
+    if (r != 4 || !c_streq(buf, "/bin")) return fail_val("cwd", r);
+
+    /* The child is a copy of this process, with the same program and arguments. */
+    static const struct { const char *name; int is_link; } same[] = {
+        { "cmdline", 0 }, { "environ", 0 }, { "exe", 1 }, { "root", 1 },
+    };
+    long self = sc0(SYS_GETPID);
+    for (size_t i = 0; i < sizeof(same) / sizeof(same[0]); i++) {
+        long want = read_proc(self, same[i].name, same[i].is_link, own, sizeof(own));
+        r = read_proc(pid, same[i].name, same[i].is_link, buf, sizeof(own));
+        if (want < 0 || r != want || c_memcmp(buf, own, sizeof(own)) != 0) {
+            return fail_val(same[i].name, r);
+        }
+    }
+
+    /* It stays in `/proc` after its end, until `wait4` reports it. */
+    if (sc2(SYS_KILL, pid, SIGTERM) != 0) return fail("kill the child");
+    for (int i = 0; i < 1000 && state != 'Z'; i++) {
+        sc2(SYS_NANOSLEEP, (long)&soon, 0);
+        state = state_of(pid, buf, sizeof(buf));
+    }
+    if (state != 'Z') return fail_val("state of the ended child", state);
+    r = read_proc(pid, "cmdline", 0, buf, sizeof(buf));
+    if (r != 0) return fail_val("cmdline of the ended child", r);
+    r = read_proc(pid, "exe", 1, buf, sizeof(buf));
+    if (r != -ENOENT) return fail_val("exe of the ended child", r);
+    int status = 0;
+    if (sc4(SYS_WAIT4, pid, (long)&status, 0, 0) != pid || status != SIGTERM) {
+        return fail_val("wait4", status);
+    }
+    r = read_proc(pid, "stat", 0, buf, sizeof(buf));
+    if (r != -ENOENT) return fail_val("stat after wait4", r);
+    if (is_listed(pid) != 0) return fail("/proc still lists the child");
+    return 0;
+}
+
+static int case_misc_proc_processes(void) {
+    int fds[2];
+    long r = sc2(SYS_PIPE2, (long)fds, 0);
+    if (r != 0) return fail_val("pipe2", r);
+    long pid = sc0(SYS_FORK);
+    if (pid == 0) {
+        char byte;
+        if (sc5(SYS_PRCTL, PR_SET_NAME, (long)"sky) worker", 0, 0, 0) == 0
+            && sc1(SYS_CHDIR, (long)"/bin") == 0) {
+            (void)sc3(SYS_READ, fds[0], (long)&byte, 1);
+        }
+        sc1(SYS_EXIT_GROUP, 99);
+        __builtin_unreachable();
+    }
+    int rc = pid > 0 ? proc_process_checks(pid) : fail_val("fork", pid);
+    sc1(SYS_CLOSE, fds[0]);
+    sc1(SYS_CLOSE, fds[1]);
+    if (rc != 0 && pid > 0) {
+        (void)sc2(SYS_KILL, pid, SIGKILL);
+        (void)sc4(SYS_WAIT4, pid, 0, 0, 0);
+    }
+    return rc;
+}
+
 void __attribute__((noreturn)) ltp_main(void) {
     print_str("LX30_BOOT_OK\n");
 
@@ -3423,6 +3574,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("misc_uname_prlimit_sysinfo", case_misc_uname_prlimit_sysinfo);
     run_case("misc_clock_getrandom", case_misc_clock_getrandom);
     run_case("misc_pseudofs", case_misc_pseudofs);
+    run_case("misc_proc_processes", case_misc_proc_processes);
 
     print_str("LX30_LTP_SUMMARY: ");
     print_u64(g_passed);

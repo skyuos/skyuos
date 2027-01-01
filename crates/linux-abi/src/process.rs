@@ -28,6 +28,8 @@ use crate::frame_alloc::FrameAllocator;
 use crate::page_fault::{
     resolve_page_fault, PageFaultOutcome, PF_ERR_PRESENT, PF_ERR_USER, PF_ERR_WRITE,
 };
+use crate::proc_files::ProcTask;
+use crate::runtime_syscalls::TASK_COMM_LEN;
 use crate::scheduler::Scheduler;
 use crate::syscall::SyscallOutcome;
 use crate::task::{is_valid_user_asid, Task, TaskId, TaskState};
@@ -472,6 +474,10 @@ impl AsidAllocator {
     }
 }
 
+/// One more than the highest ID of a process or thread, as `/proc/sys/kernel/pid_max` shows it. It is
+/// the highest limit that Linux has.
+pub const PID_MAX: u32 = 4 * 1024 * 1024;
+
 /// Allocator issuing unique nonzero Linux PID/TID values without reusing live or zombie IDs.
 #[derive(Clone, Debug)]
 struct PidAllocator {
@@ -510,14 +516,14 @@ impl PidAllocator {
             if cursor >= INIT_PID_RAW && !self.active.contains(&cursor) {
                 let tid = TaskId::new(cursor).ok_or(Errno::EAGAIN)?;
                 self.active.insert(cursor);
-                self.next = if cursor == i32::MAX as u32 {
+                self.next = if cursor >= PID_MAX - 1 {
                     INIT_PID_RAW + 1
                 } else {
                     cursor + 1
                 };
                 return Ok(tid);
             }
-            cursor = if cursor >= i32::MAX as u32 {
+            cursor = if cursor >= PID_MAX - 1 {
                 INIT_PID_RAW + 1
             } else {
                 cursor + 1
@@ -781,6 +787,9 @@ pub struct ProcessRecord {
     pub sigmask: u64,
     /// Per-thread pending signal bitmask (`LX11-signals`; cleared on `fork`/`clone3`).
     pub pending_signals: u64,
+    /// A number that no other thread has had. The ID of the thread can go to another one after this
+    /// has ended.
+    pub serial: u64,
 }
 
 /// Thread-group (POSIX process) lifecycle tracking inside [`ProcessTable`].
@@ -818,6 +827,34 @@ pub struct ThreadGroup {
     pub exiting: bool,
     /// `true` once all threads have exited and the group awaits `wait4` reaping.
     pub zombie: bool,
+    /// [`ProcessRecord::serial`] of the first thread. No other process has had it.
+    pub serial: u64,
+    /// When the process started, in nanoseconds since the kernel did.
+    pub start_ns: u64,
+    /// What stays of the first thread, `leader_tid`, once that has ended.
+    pub ended_leader: Option<EndedLeader>,
+}
+
+/// What `/proc` still shows of the first thread of a process after it has ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EndedLeader {
+    /// Name of the thread, with NUL bytes at the end.
+    pub comm: [u8; TASK_COMM_LEN],
+    /// User and groups of the thread.
+    pub creds: Credentials,
+}
+
+impl ThreadGroup {
+    /// Takes a thread that has ended off the list.
+    fn remove_thread(&mut self, thread: &ProcessRecord) {
+        self.threads.remove(&thread.task.tid);
+        if thread.task.tid == self.leader_tid {
+            self.ended_leader = Some(EndedLeader {
+                creds: thread.creds,
+                ..EndedLeader::default()
+            });
+        }
+    }
 }
 
 /// Summary returned by `exit`, `exit_group`, and `terminate_by_signal`.
@@ -1106,6 +1143,8 @@ pub struct ProcessTable {
     free_sighands: Vec<usize>,
     tasks: BTreeMap<TaskId, ProcessRecord>,
     thread_groups: BTreeMap<TaskId, ThreadGroup>,
+    /// The highest [`ThreadGroup::serial`] so far.
+    last_serial: u64,
     waiters: BTreeMap<TaskId, WaiterEntry>,
     pending_teardowns: VecDeque<PendingTeardown>,
 }
@@ -1200,6 +1239,19 @@ impl ProcessTable {
     /// Borrows a [`ThreadGroup`] by TGID.
     pub fn thread_group(&self, tgid: TaskId) -> Option<&ThreadGroup> {
         self.thread_groups.get(&tgid)
+    }
+
+    /// Returns a number that only this process or thread in `/proc` has ever had, unlike its ID.
+    /// `/proc` shows the first thread of a process until that is gone.
+    pub fn serial(&self, task: ProcTask) -> Option<u64> {
+        let group = self.thread_group(task.tgid)?;
+        match task.tid {
+            Some(tid) if tid != group.leader_tid => {
+                let thread = self.process(tid)?;
+                (thread.task.tgid == task.tgid).then_some(thread.serial)
+            }
+            _ => Some(group.serial),
+        }
     }
 
     /// Iterates over all live and unreaped zombie thread groups in TGID order.
@@ -1495,6 +1547,7 @@ impl ProcessTable {
         let fd_table = self.insert_fd_table(fds);
         let sighand = self.insert_sighand();
 
+        let serial = self.next_serial();
         let rec = ProcessRecord {
             task,
             ppid,
@@ -1506,6 +1559,7 @@ impl ProcessTable {
             groups: Arc::default(),
             sigmask: 0,
             pending_signals: 0,
+            serial,
         };
         self.tasks.insert(pid, rec);
         self.thread_groups.insert(
@@ -1526,6 +1580,9 @@ impl ProcessTable {
                 job_event: None,
                 exiting: false,
                 zombie: false,
+                serial,
+                start_ns: 0,
+                ended_leader: None,
             },
         );
         if ppid != pid {
@@ -1948,6 +2005,7 @@ impl ProcessTable {
             }
         }
 
+        let serial = self.next_serial();
         let child_rec = ProcessRecord {
             task: child_task,
             ppid: child_ppid,
@@ -1959,6 +2017,7 @@ impl ProcessTable {
             groups: parent_groups,
             sigmask: parent_sigmask,
             pending_signals: 0,
+            serial,
         };
         self.tasks.insert(child_tid, child_rec);
 
@@ -1985,6 +2044,9 @@ impl ProcessTable {
                     job_event: None,
                     exiting: false,
                     zombie: false,
+                    serial,
+                    start_ns: 0,
+                    ended_leader: None,
                 },
             );
             if let Some(parent_tg) = self.thread_groups.get_mut(&parent_tgid) {
@@ -2211,6 +2273,23 @@ impl ProcessTable {
             },
         );
         Ok(WaitResult::Blocked)
+    }
+
+    /// Makes the next process or thread get the ID `next`, or the first free one after it.
+    #[cfg(test)]
+    pub(crate) fn set_next_id(&mut self, next: u32) {
+        self.pids.next = next;
+    }
+
+    /// Returns a number that no process and no `execve` has got yet.
+    pub(crate) fn next_serial(&mut self) -> u64 {
+        self.last_serial += 1;
+        self.last_serial
+    }
+
+    /// Returns the ID that the newest process or thread got.
+    pub fn last_id(&self) -> u32 {
+        self.pids.next.saturating_sub(1)
     }
 
     /// Syscall-level `wait4(pid, wstatus_ptr, options, rusage_ptr)` wrapper writing `wstatus`
@@ -2447,7 +2526,7 @@ impl ProcessTable {
         }
 
         if let Some(tg) = self.thread_groups.get_mut(&tgid) {
-            tg.threads.remove(&tid);
+            tg.remove_thread(&rec);
         }
         // Release non-leader TID immediately; keep TGID reserved until reaped by `wait4`.
         if tid != tgid {
@@ -2540,7 +2619,7 @@ impl ProcessTable {
             if let Some(rec) = self.tasks.remove(&tid) {
                 terminated_tids.push(tid);
                 if let Some(tg) = self.thread_groups.get_mut(&tgid) {
-                    tg.threads.remove(&tid);
+                    tg.remove_thread(&rec);
                 }
                 if tid != tgid {
                     self.pids.free(tid);

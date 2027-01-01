@@ -588,7 +588,7 @@ fn split_parent_and_leaf(path: &[u8]) -> Result<SplitPath<'_>, FsError> {
 }
 
 /// A name in a directory.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FilePlace {
     pub dir: ObjHandle,
     pub name: Vec<u8>,

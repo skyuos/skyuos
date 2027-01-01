@@ -6,12 +6,13 @@
 //! no `unsafe`, `#![no_std]` + `alloc`), leaving `snapfs-core` and `process.rs` untouched.
 
 use alloc::collections::BTreeMap;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::{self, Write as _};
 use core::mem::size_of;
 
 use frame_api::{EventMask, VerifiedFrame, VmSpaceOps};
-use hv_abi::{ProtFlags, PAGE_SIZE};
+use hv_abi::PAGE_SIZE;
 
 use crate::errno::Errno;
 use crate::fd_table::{
@@ -19,15 +20,15 @@ use crate::fd_table::{
     O_CREAT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_TRUNC,
 };
 use crate::file_syscalls::{
-    encode_dirent64, FsContext, LinuxStat, Statx, StatxTimestamp, AT_EMPTY_PATH, DT_DIR, DT_LNK,
-    DT_REG, SEEK_CUR, SEEK_END, SEEK_SET, STATX_BASIC_STATS, S_IFDIR, S_IFLNK, S_IFREG,
+    encode_dirent64, FsContext, Statx, StatxTimestamp, DT_DIR, DT_LNK, DT_REG, SEEK_CUR, SEEK_END,
+    SEEK_SET, STATX_BASIC_STATS, S_IFDIR, S_IFLNK, S_IFREG,
 };
-use crate::process::{Credentials, ProcessTable};
-use crate::pty::{slave_device, PtyEnd, PtySide, PTS_MAJOR};
+use crate::proc_files::{MapsPosition, ProcTask, ProcessFile, TextWindow};
+use crate::process::{Credentials, ProcessTable, PID_MAX};
+use crate::pty::{PtyEnd, PtySide, PTS_MAJOR};
 use crate::scheduler::NSEC_PER_SEC;
 use crate::task::{Task, TaskId};
 use crate::user_copy::{copy_to_user_chunked, validate_user_range, PREEMPT_COPY_CHUNK};
-use crate::vm_mappings::{MmapFlags, VmMapSet};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1388,24 +1389,16 @@ pub enum PseudoNode {
     DevStd(i32),
     /// `/proc`
     ProcDir,
-    /// `/proc/self`
-    ProcSelfDir,
-    /// `/proc/self/cmdline`
-    ProcSelfCmdline,
-    /// `/proc/self/environ`
-    ProcSelfEnviron,
-    /// `/proc/self/exe` (symlink)
-    ProcSelfExe,
-    /// `/proc/self/maps`
-    ProcSelfMaps,
-    /// `/proc/self/stat`
-    ProcSelfStat,
-    /// `/proc/self/status`
-    ProcSelfStatus,
-    /// `/proc/self/fd` (directory)
-    ProcSelfFdDir,
-    /// `/proc/self/fd/<fd>` (symlink)
-    ProcSelfFdLink(i32),
+    /// `/proc/self`, a symlink to the directory of the process that reads it
+    ProcSelf,
+    /// `/proc/thread-self`, the same for the thread
+    ProcThreadSelf,
+    /// A file in `/proc/<pid>` or `/proc/<pid>/task/<tid>`
+    Process(ProcTask, ProcessFile),
+    /// `/proc/loadavg`
+    ProcLoadavg,
+    /// `/proc/stat`
+    ProcStat,
     /// `/proc/meminfo`
     ProcMeminfo,
     /// `/proc/cpuinfo`
@@ -1414,10 +1407,16 @@ pub enum PseudoNode {
     ProcUptime,
     /// `/proc/version`
     ProcVersion,
+    /// `/proc/vmstat`
+    ProcVmstat,
+    /// `/proc/mounts`, a link to the file of the current process
+    ProcMounts,
     /// `/proc/sys`
     ProcSysDir,
     /// `/proc/sys/kernel`
     ProcSysKernelDir,
+    /// A file in `/proc/sys/kernel`
+    ProcSysKernel(KernelParameter),
     /// `/proc/sys/kernel/random`
     ProcSysKernelRandomDir,
     /// `/proc/sys/kernel/random/boot_id`
@@ -1431,42 +1430,79 @@ pub enum PseudoNode {
 impl PseudoNode {
     /// Returns `true` if this node is a virtual directory.
     pub const fn is_dir(self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::DevDir
-                | Self::DevPtsDir
-                | Self::ProcDir
-                | Self::ProcSelfDir
-                | Self::ProcSelfFdDir
-                | Self::ProcSysDir
-                | Self::ProcSysKernelDir
-                | Self::ProcSysKernelRandomDir
-                | Self::ProcSysVmDir
-        )
+            | Self::DevPtsDir
+            | Self::ProcDir
+            | Self::ProcSysDir
+            | Self::ProcSysKernelDir
+            | Self::ProcSysKernelRandomDir
+            | Self::ProcSysVmDir => true,
+            Self::Process(_, file) => file.is_dir(),
+            _ => false,
+        }
     }
 
     /// Returns the path of this directory, or `None` if this node is not a directory.
-    pub const fn dir_path(self) -> Option<&'static [u8]> {
-        Some(match self {
+    pub fn dir_path(self) -> Option<Vec<u8>> {
+        let path: &[u8] = match self {
             Self::DevDir => b"/dev",
             Self::DevPtsDir => b"/dev/pts",
             Self::ProcDir => b"/proc",
-            Self::ProcSelfDir => b"/proc/self",
-            Self::ProcSelfFdDir => b"/proc/self/fd",
             Self::ProcSysDir => b"/proc/sys",
             Self::ProcSysKernelDir => b"/proc/sys/kernel",
             Self::ProcSysKernelRandomDir => b"/proc/sys/kernel/random",
             Self::ProcSysVmDir => b"/proc/sys/vm",
+            Self::Process(task, file) => {
+                let name: &[u8] = match file {
+                    ProcessFile::Dir => b"",
+                    ProcessFile::FdDir => b"/fd",
+                    ProcessFile::TaskDir => b"/task",
+                    _ => return None,
+                };
+                return Some([&task.path(), name].concat());
+            }
             _ => return None,
-        })
+        };
+        Some(path.to_vec())
+    }
+
+    /// Returns the path of this node.
+    pub fn path(self) -> Option<Vec<u8>> {
+        let dir = parent_dir(self);
+        let mut path = TextWindow::all();
+        path.push(&dir.dir_path()?);
+        match self {
+            _ if self.is_dir() => return self.dir_path(),
+            Self::DevPts(number) => {
+                let _ = write!(path, "/{number}");
+            }
+            Self::Process(_, ProcessFile::FdLink(fd)) => {
+                let _ = write!(path, "/{fd}");
+            }
+            _ => {
+                let entries = pseudo_dir_entries(dir, &[]).ok()?;
+                let entry = entries.into_iter().find(|entry| entry.node == self)?;
+                path.push(b"/");
+                path.push(&entry.name);
+            }
+        }
+        Some(path.into_text())
     }
 
     /// Returns `true` if this node is a virtual symlink.
     pub const fn is_symlink(self) -> bool {
-        matches!(
-            self,
-            Self::DevFd | Self::DevStd(_) | Self::ProcSelfExe | Self::ProcSelfFdLink(_)
-        )
+        match self {
+            Self::DevFd | Self::DevStd(_) => true,
+            Self::ProcMounts | Self::ProcSelf | Self::ProcThreadSelf => true,
+            Self::Process(_, file) => file.is_link(),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if this node is a symlink that always leads to a directory.
+    pub const fn is_dir_link(self) -> bool {
+        matches!(self, Self::DevFd | Self::ProcSelf | Self::ProcThreadSelf)
     }
 
     /// Returns `true` if this node is a character device under `/dev`.
@@ -1482,23 +1518,18 @@ impl PseudoNode {
         matches!(self, Self::DevTty | Self::DevPtmx | Self::DevPts(_))
     }
 
-    /// Returns how many bytes one read of this node gives at most.
-    pub(crate) const fn most_to_read(self) -> u64 {
-        match self {
-            Self::DevNull => 0,
-            Self::DevZero | Self::DevRandom | Self::DevUrandom => u64::MAX,
-            _ => PSEUDO_MAX_RENDER_BYTES as u64,
-        }
-    }
-
     /// Returns `true` if this node belongs to `/proc`.
     pub const fn is_proc(self) -> bool {
-        !self.is_chr() && !matches!(self, Self::DevDir | Self::DevPtsDir)
+        !self.is_chr()
+            && !matches!(
+                self,
+                Self::DevDir | Self::DevPtsDir | Self::DevFd | Self::DevStd(_)
+            )
     }
 
-    /// Returns `true` if writes are permitted on this node (`/dev/*` devices only).
+    /// Returns `true` if writes are permitted on this node.
     pub const fn is_writable(self) -> bool {
-        self.is_chr()
+        self.is_chr() || matches!(self, Self::Process(_, ProcessFile::Comm))
     }
 
     /// Returns the character device `(major, minor)` pair, or `(0, 0)` for non-devices.
@@ -1528,12 +1559,14 @@ impl PseudoNode {
     pub const fn mode(self) -> u32 {
         if matches!(self, Self::DevPts(_)) {
             S_IFCHR | 0o620
+        } else if let Self::Process(_, file) = self {
+            file.mode()
         } else if self.is_chr() {
             S_IFCHR | 0o666
         } else if self.is_dir() {
             S_IFDIR | 0o555
         } else if self.is_symlink() {
-            S_IFLNK | 0o500
+            S_IFLNK | 0o777
         } else {
             S_IFREG | 0o444
         }
@@ -1567,28 +1600,60 @@ impl PseudoNode {
             Self::DevFd => BASE + 9,
             Self::DevStd(fd) => BASE + 10 + (fd as u64),
             Self::ProcDir => BASE + 100,
-            Self::ProcSelfDir => BASE + 101,
-            Self::ProcSelfCmdline => BASE + 102,
-            Self::ProcSelfEnviron => BASE + 103,
-            Self::ProcSelfExe => BASE + 104,
-            Self::ProcSelfMaps => BASE + 105,
-            Self::ProcSelfStat => BASE + 106,
-            Self::ProcSelfStatus => BASE + 107,
-            Self::ProcSelfFdDir => BASE + 108,
+            Self::ProcSelf => BASE + 101,
+            Self::ProcThreadSelf => BASE + 102,
+            Self::ProcLoadavg => BASE + 118,
+            Self::ProcStat => BASE + 119,
             Self::ProcMeminfo => BASE + 120,
             Self::ProcCpuinfo => BASE + 121,
             Self::ProcUptime => BASE + 122,
             Self::ProcVersion => BASE + 123,
+            Self::ProcVmstat => BASE + 126,
+            Self::ProcMounts => BASE + 127,
+            Self::ProcSysKernel(parameter) => BASE + 140 + parameter as u64,
             Self::ProcSysDir => BASE + 130,
             Self::ProcSysKernelDir => BASE + 131,
             Self::ProcSysKernelRandomDir => BASE + 132,
             Self::ProcSysKernelRandomBootId => BASE + 133,
             Self::ProcSysVmDir => BASE + 134,
             Self::ProcSysVmOvercommitMemory => BASE + 135,
-            Self::ProcSelfFdLink(fd) => BASE + 0x0100_0000 + (fd as u64),
             Self::DevPts(index) => BASE + 0x0200_0000_0000 + (index as u64),
+            Self::Process(ProcTask { tgid, tid }, file) => {
+                const PROCESSES: u64 = 0x7100_0000_0000_0000;
+                const THREADS: u64 = 0x7200_0000_0000_0000;
+                let (base, id) = match tid {
+                    Some(tid) => (THREADS, tid),
+                    None => (PROCESSES, tgid),
+                };
+                base + ((id.get() as u64) << 25) + file.number()
+            }
         }
     }
+}
+
+/// A file in `/proc/sys/kernel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KernelParameter {
+    /// The name of the host, as in `uname`
+    Hostname,
+    /// The release of the kernel, as in `uname`
+    Osrelease,
+    /// `Linux`
+    Ostype,
+    /// One more than the highest ID of a process
+    PidMax,
+    /// When the kernel was built and how, as in `uname`
+    Version,
+}
+
+impl KernelParameter {
+    const NAMED: [(&'static [u8], Self); 5] = [
+        (b"hostname", Self::Hostname),
+        (b"osrelease", Self::Osrelease),
+        (b"ostype", Self::Ostype),
+        (b"pid_max", Self::PidMax),
+        (b"version", Self::Version),
+    ];
 }
 
 /// Result of classifying a path against the virtual `/dev` and `/proc` mounts.
@@ -1598,15 +1663,19 @@ pub enum PseudoPathMatch {
     NotPseudo,
     /// Path matched a valid virtual node.
     Node(PseudoNode),
-    /// The path goes on behind `/proc/self/fd/<n>`, so it is one in the directory that the
-    /// descriptor refers to.
-    BehindDescriptor(i32),
+    /// The path goes on behind a link of a process, such as `/proc/self/cwd`. `names` is how many
+    /// names of the normalized path lead to the link.
+    BehindLink {
+        task: ProcTask,
+        link: ProcessFile,
+        names: usize,
+    },
     /// Path falls under `/dev` or `/proc`, but no such entry exists (`ENOENT`).
     MissingInPseudo,
 }
 
-/// Parses a strictly canonical non-negative ASCII decimal FD name (`"0"` or `[1-9][0-9]*`).
-fn parse_canonical_fd(bytes: &[u8]) -> Option<i32> {
+/// Parses a strictly canonical non-negative ASCII decimal name (`"0"` or `[1-9][0-9]*`).
+fn parse_canonical_number(bytes: &[u8]) -> Option<i32> {
     if bytes.is_empty() {
         return None;
     }
@@ -1623,7 +1692,61 @@ fn parse_canonical_fd(bytes: &[u8]) -> Option<i32> {
     i32::try_from(val).ok()
 }
 
+/// Returns what `rest` stands for in the directory of `task`, which `names` names lead to.
+fn resolve_process_path(
+    task: ProcTask,
+    names: usize,
+    rest: &[&[u8]],
+    trailing_slash: bool,
+) -> PseudoPathMatch {
+    let (file, behind) = match *rest {
+        [] => (ProcessFile::Dir, rest),
+        [b"fd", fd, ref behind @ ..] => match parse_canonical_number(fd) {
+            Some(fd) => (ProcessFile::FdLink(fd), behind),
+            None => return PseudoPathMatch::MissingInPseudo,
+        },
+        [b"task", tid, ref behind @ ..] if task.tid.is_none() => {
+            let Some(tid) = parse_task_id(tid) else {
+                return PseudoPathMatch::MissingInPseudo;
+            };
+            let task = ProcTask {
+                tid: Some(tid),
+                ..task
+            };
+            return resolve_process_path(task, names + 2, behind, trailing_slash);
+        }
+        [name, ref behind @ ..] => {
+            let mut files = ProcessFile::NAMED.iter();
+            match files.find(|&&(file_name, _)| file_name == name) {
+                Some(&(_, ProcessFile::TaskDir)) if task.tid.is_some() => {
+                    return PseudoPathMatch::MissingInPseudo;
+                }
+                Some(&(_, file)) => (file, behind),
+                None => return PseudoPathMatch::MissingInPseudo,
+            }
+        }
+    };
+    if file.is_link() && (trailing_slash || !behind.is_empty()) {
+        PseudoPathMatch::BehindLink {
+            task,
+            link: file,
+            names: names + rest.len() - behind.len(),
+        }
+    } else if behind.is_empty() {
+        PseudoPathMatch::Node(PseudoNode::Process(task, file))
+    } else {
+        PseudoPathMatch::MissingInPseudo
+    }
+}
+
+fn parse_task_id(name: &[u8]) -> Option<TaskId> {
+    TaskId::new(u32::try_from(parse_canonical_number(name)?).ok()?)
+}
+
 /// Normalizes an absolute path and classifies whether it falls inside `/dev` or `/proc`.
+///
+/// `/proc/self`, `/proc/thread-self` and `/dev/fd` are those of the thread `reader`. This doesn't
+/// check whether the process in a path exists.
 ///
 /// Paths can have any length and depth. Those with more than [`PSEUDO_MAX_COMPONENTS`] names inside
 /// of `/dev` or `/proc` match no node, so a directory tree in `/dev/shm` can be as deep as any other.
@@ -1631,7 +1754,7 @@ fn parse_canonical_fd(bytes: &[u8]) -> Option<i32> {
 /// Enforces exact component boundary matching so paths like `/proc/self2`, `/proc2/meminfo`,
 /// or `/dev2/null` never alias `/proc/self`, `/proc`, or `/dev`. Returns [`Errno::ENOTDIR`] if a
 /// trailing slash targets a non-directory pseudo node.
-pub fn resolve_pseudo_path(path: &[u8]) -> Result<PseudoPathMatch, Errno> {
+pub fn resolve_pseudo_path(path: &[u8], reader: ProcTask) -> Result<PseudoPathMatch, Errno> {
     if path.is_empty() || path[0] != b'/' {
         return Ok(PseudoPathMatch::NotPseudo);
     }
@@ -1674,15 +1797,29 @@ pub fn resolve_pseudo_path(path: &[u8]) -> Result<PseudoPathMatch, Errno> {
     if path.contains(&0) {
         return Err(Errno::EINVAL);
     }
-    if let [b"proc", b"self", b"fd", fd, _, ..] | [b"dev", b"fd", fd, _, ..] =
-        &parts[..depth.min(PSEUDO_MAX_COMPONENTS)]
-    {
-        return Ok(match parse_canonical_fd(fd) {
-            Some(fd) => PseudoPathMatch::BehindDescriptor(fd),
-            None => PseudoPathMatch::MissingInPseudo,
-        });
-    }
+    let own_process = ProcTask::process(reader.tgid);
     let names = &parts[..depth.min(PSEUDO_MAX_COMPONENTS)];
+    let of_process = match *names {
+        [b"dev", b"fd", ..] if names.len() > 2 || trailing_slash => Some(resolve_process_path(
+            own_process,
+            1,
+            &names[1..],
+            trailing_slash,
+        )),
+        [b"proc", b"self", ref rest @ ..] if !rest.is_empty() || trailing_slash => {
+            Some(resolve_process_path(own_process, 2, rest, trailing_slash))
+        }
+        [b"proc", b"thread-self", ref rest @ ..] if !rest.is_empty() || trailing_slash => {
+            Some(resolve_process_path(reader, 2, rest, trailing_slash))
+        }
+        [b"proc", pid, ref rest @ ..] => parse_task_id(pid)
+            .map(|pid| resolve_process_path(ProcTask::process(pid), 2, rest, trailing_slash)),
+        _ => None,
+    };
+    // Behind a link, the limits are those of the directory that it leads to.
+    if let Some(found @ PseudoPathMatch::BehindLink { .. }) = of_process {
+        return Ok(found);
+    }
     if names
         .iter()
         .any(|name| name.len() > snapfs_core::MAX_DIR_NAME_LEN)
@@ -1691,6 +1828,7 @@ pub fn resolve_pseudo_path(path: &[u8]) -> Result<PseudoPathMatch, Errno> {
     }
 
     let matched = match names {
+        _ if of_process.is_some() => of_process.unwrap_or(PseudoPathMatch::MissingInPseudo),
         [b"dev"] => PseudoPathMatch::Node(PseudoNode::DevDir),
         [b"dev", b"null"] => PseudoPathMatch::Node(PseudoNode::DevNull),
         [b"dev", b"zero"] => PseudoPathMatch::Node(PseudoNode::DevZero),
@@ -1699,33 +1837,25 @@ pub fn resolve_pseudo_path(path: &[u8]) -> Result<PseudoPathMatch, Errno> {
         [b"dev", b"tty"] => PseudoPathMatch::Node(PseudoNode::DevTty),
         [b"dev", b"ptmx"] | [b"dev", b"pts", b"ptmx"] => PseudoPathMatch::Node(PseudoNode::DevPtmx),
         [b"dev", b"pts"] => PseudoPathMatch::Node(PseudoNode::DevPtsDir),
-        [b"dev", b"fd"] if trailing_slash => PseudoPathMatch::Node(PseudoNode::ProcSelfFdDir),
         [b"dev", b"fd"] => PseudoPathMatch::Node(PseudoNode::DevFd),
         [b"dev", b"stdin"] => PseudoPathMatch::Node(PseudoNode::DevStd(0)),
         [b"dev", b"stdout"] => PseudoPathMatch::Node(PseudoNode::DevStd(1)),
         [b"dev", b"stderr"] => PseudoPathMatch::Node(PseudoNode::DevStd(2)),
-        [b"dev", b"pts", index] => match parse_canonical_fd(index) {
+        [b"dev", b"pts", index] => match parse_canonical_number(index) {
             Some(index) => PseudoPathMatch::Node(PseudoNode::DevPts(index as u32)),
             None => PseudoPathMatch::MissingInPseudo,
         },
         [b"proc"] => PseudoPathMatch::Node(PseudoNode::ProcDir),
-        [b"proc", b"self"] => PseudoPathMatch::Node(PseudoNode::ProcSelfDir),
-        [b"proc", b"self", b"cmdline"] => PseudoPathMatch::Node(PseudoNode::ProcSelfCmdline),
-        [b"proc", b"self", b"environ"] => PseudoPathMatch::Node(PseudoNode::ProcSelfEnviron),
-        [b"proc", b"self", b"exe"] => PseudoPathMatch::Node(PseudoNode::ProcSelfExe),
-        [b"proc", b"self", b"maps"] => PseudoPathMatch::Node(PseudoNode::ProcSelfMaps),
-        [b"proc", b"self", b"stat"] => PseudoPathMatch::Node(PseudoNode::ProcSelfStat),
-        [b"proc", b"self", b"status"] => PseudoPathMatch::Node(PseudoNode::ProcSelfStatus),
-        [b"proc", b"self", b"fd"] => PseudoPathMatch::Node(PseudoNode::ProcSelfFdDir),
-        [b"proc", b"self", b"fd", fd] | [b"dev", b"fd", fd] => match parse_canonical_fd(fd) {
-            Some(fd) if trailing_slash => PseudoPathMatch::BehindDescriptor(fd),
-            Some(fd) => PseudoPathMatch::Node(PseudoNode::ProcSelfFdLink(fd)),
-            None => PseudoPathMatch::MissingInPseudo,
-        },
+        [b"proc", b"self"] => PseudoPathMatch::Node(PseudoNode::ProcSelf),
+        [b"proc", b"thread-self"] => PseudoPathMatch::Node(PseudoNode::ProcThreadSelf),
+        [b"proc", b"loadavg"] => PseudoPathMatch::Node(PseudoNode::ProcLoadavg),
+        [b"proc", b"stat"] => PseudoPathMatch::Node(PseudoNode::ProcStat),
         [b"proc", b"meminfo"] => PseudoPathMatch::Node(PseudoNode::ProcMeminfo),
         [b"proc", b"cpuinfo"] => PseudoPathMatch::Node(PseudoNode::ProcCpuinfo),
         [b"proc", b"uptime"] => PseudoPathMatch::Node(PseudoNode::ProcUptime),
         [b"proc", b"version"] => PseudoPathMatch::Node(PseudoNode::ProcVersion),
+        [b"proc", b"mounts"] => PseudoPathMatch::Node(PseudoNode::ProcMounts),
+        [b"proc", b"vmstat"] => PseudoPathMatch::Node(PseudoNode::ProcVmstat),
         [b"proc", b"sys"] => PseudoPathMatch::Node(PseudoNode::ProcSysDir),
         [b"proc", b"sys", b"kernel"] => PseudoPathMatch::Node(PseudoNode::ProcSysKernelDir),
         [b"proc", b"sys", b"kernel", b"random"] => {
@@ -1733,6 +1863,13 @@ pub fn resolve_pseudo_path(path: &[u8]) -> Result<PseudoPathMatch, Errno> {
         }
         [b"proc", b"sys", b"kernel", b"random", b"boot_id"] => {
             PseudoPathMatch::Node(PseudoNode::ProcSysKernelRandomBootId)
+        }
+        [b"proc", b"sys", b"kernel", parameter] => {
+            let mut named = KernelParameter::NAMED.iter();
+            match named.find(|&&(name, _)| name == *parameter) {
+                Some(&(_, found)) => PseudoPathMatch::Node(PseudoNode::ProcSysKernel(found)),
+                None => PseudoPathMatch::MissingInPseudo,
+            }
         }
         [b"proc", b"sys", b"vm"] => PseudoPathMatch::Node(PseudoNode::ProcSysVmDir),
         [b"proc", b"sys", b"vm", b"overcommit_memory"] => {
@@ -1753,94 +1890,23 @@ pub fn resolve_pseudo_path(path: &[u8]) -> Result<PseudoPathMatch, Errno> {
     Ok(matched)
 }
 
-/// Borrowed snapshot of process and host metadata used to render `/proc/*` files.
+/// What the files of `/proc` show that aren't about one process.
 #[derive(Clone, Debug)]
-pub struct ProcSnapshot<'a> {
-    pub pid: TaskId,
-    pub ppid: TaskId,
-    pub pgid: TaskId,
-    pub sid: TaskId,
-    pub creds: Credentials,
-    pub thread_count: usize,
-    pub comm: &'a [u8],
-    pub cmdline: &'a [u8],
-    pub environ: &'a [u8],
-    pub exe_path: &'a [u8],
-    pub vmas: Option<&'a VmMapSet>,
-    pub fds: Option<&'a FDTable<OfdKind>>,
-    pub fd_targets: Option<&'a BTreeMap<i32, Vec<u8>>>,
-    /// Number of the controlling terminal, and its foreground process group.
-    pub terminal: Option<(u32, Option<TaskId>)>,
+pub struct SystemView<'a> {
     pub total_mem_bytes: u64,
     pub free_mem_bytes: u64,
+    /// Time since the kernel started, and how much of it programs have run.
     pub monotonic_ns: u64,
+    pub busy_ns: u64,
+    /// When the kernel started, since 1970.
+    pub boot_ns: u64,
+    /// How many threads there are, and how many of them could run now.
+    pub threads: usize,
+    pub running: usize,
+    /// ID of the newest process or thread.
+    pub last_id: u32,
     pub uts: &'a UtsName,
     pub boot_id: [u8; 16],
-}
-
-impl<'a> ProcSnapshot<'a> {
-    /// Builds a minimal snapshot for callers that only need basic `/proc` fields.
-    pub const fn minimal(
-        pid: TaskId,
-        ppid: TaskId,
-        creds: Credentials,
-        uts: &'a UtsName,
-        boot_id: [u8; 16],
-    ) -> Self {
-        Self {
-            pid,
-            ppid,
-            pgid: pid,
-            sid: pid,
-            creds,
-            thread_count: 1,
-            comm: b"skyuos",
-            cmdline: b"",
-            environ: b"",
-            exe_path: b"/bin/init",
-            vmas: None,
-            fds: None,
-            fd_targets: None,
-            terminal: None,
-            total_mem_bytes: 0,
-            free_mem_bytes: 0,
-            monotonic_ns: 0,
-            uts,
-            boot_id,
-        }
-    }
-
-    fn memory_usage(&self) -> (u64, u64) {
-        let Some(vmas) = self.vmas else {
-            return (0, 0);
-        };
-        let mut vsize = 0u64;
-        let mut rss_pages = 0u64;
-        for vma in vmas.iter() {
-            vsize = vsize.saturating_add(vma.len());
-            rss_pages = rss_pages.saturating_add(vma.allocated_page_count() as u64);
-        }
-        (vsize, rss_pages)
-    }
-
-    fn sanitized_comm(&self) -> [u8; 15] {
-        let mut out = [0u8; 15];
-        for (n, &b) in self.comm.iter().enumerate() {
-            if n >= out.len() {
-                break;
-            }
-            if b == 0 || b == b'\n' || b == b')' {
-                break;
-            }
-            out[n] = b;
-        }
-        out
-    }
-
-    fn comm_str<'b>(&self, buf: &'b [u8; 15]) -> &'b str {
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        core::str::from_utf8(&buf[..end]).unwrap_or("skyuos")
-    }
 }
 
 /// Formats a default target string for `/proc/self/fd/<fd>` when no explicit path is recorded.
@@ -1879,120 +1945,16 @@ pub(crate) fn default_fd_target(desc: &OpenFileDesc<OfdKind>) -> Vec<u8> {
     buf.into_vec()
 }
 
-/// Renders `/proc/self/maps` from a [`VmMapSet`] into a bounded buffer.
-pub fn render_proc_maps(vmas: Option<&VmMapSet>, max_bytes: usize) -> Vec<u8> {
-    let cap = max_bytes.min(PSEUDO_MAX_RENDER_BYTES);
-    let mut out = BoundedBuf::new(cap);
-    let Some(vmas) = vmas else {
-        return out.into_vec();
-    };
-    for vma in vmas.iter() {
-        let r = if vma.prot.contains(ProtFlags::READ) {
-            'r'
-        } else {
-            '-'
-        };
-        let w = if vma.prot.contains(ProtFlags::WRITE) {
-            'w'
-        } else {
-            '-'
-        };
-        let x = if vma.prot.contains(ProtFlags::EXEC) {
-            'x'
-        } else {
-            '-'
-        };
-        let s = if vma.flags.contains(MmapFlags::SHARED) {
-            's'
-        } else {
-            'p'
-        };
-        let mut line = BoundedBuf::new(128);
-        if writeln!(
-            line,
-            "{:08x}-{:08x} {r}{w}{x}{s} 00000000 00:00 0",
-            vma.start, vma.end
-        )
-        .is_err()
-        {
-            break;
-        }
-        if out.push_bytes(&line.data).is_err() {
-            break;
-        }
-    }
-    out.into_vec()
-}
-
-/// Renders the byte content of any readable `/proc/*` regular pseudo-file, strictly bounded by
-/// [`PSEUDO_MAX_RENDER_BYTES`].
-pub fn render_proc_node(node: PseudoNode, snap: &ProcSnapshot<'_>) -> Result<Vec<u8>, Errno> {
-    let mut out = BoundedBuf::new(PSEUDO_MAX_RENDER_BYTES);
+/// Renders the text of a `/proc` file that isn't about one process.
+pub fn render_proc_node(
+    node: PseudoNode,
+    system: &SystemView<'_>,
+    out: &mut TextWindow,
+) -> Result<(), Errno> {
     match node {
-        PseudoNode::ProcSelfCmdline => {
-            out.push_bytes_trunc(snap.cmdline);
-        }
-        PseudoNode::ProcSelfEnviron => {
-            out.push_bytes_trunc(snap.environ);
-        }
-        PseudoNode::ProcSelfMaps => {
-            return Ok(render_proc_maps(snap.vmas, PSEUDO_MAX_RENDER_BYTES));
-        }
-        PseudoNode::ProcSelfStat => {
-            let comm_buf = snap.sanitized_comm();
-            let comm = snap.comm_str(&comm_buf);
-            let (vsize, rss_pages) = snap.memory_usage();
-            let threads = snap.thread_count.max(1);
-            // Exact 52-field Linux `proc_pid_stat(5)` layout:
-            //  1 pid, 2 (comm), 3 state, 4 ppid, 5 pgrp, 6 session, 7 tty_nr, 8 tpgid, 9 flags,
-            //  10..17 minflt/cminflt/majflt/cmajflt/utime/stime/cutime/cstime (8 zeros),
-            //  18 priority (20), 19 nice (0), 20 num_threads, 21 itrealvalue (0), 22 starttime (0),
-            //  23 vsize, 24 rss, 25 rsslim, 26..37 (12 zeros), 38 exit_signal (17), 39 processor (0),
-            //  40..52 (13 zeros).
-            let (tty_nr, tpgid) = snap.terminal.map_or((0, -1), |(index, group)| {
-                (
-                    slave_device(index),
-                    group.map_or(-1, |g| i64::from(g.get())),
-                )
-            });
-            let _ = writeln!(
-                out,
-                "{} ({comm}) R {} {} {} {tty_nr} {tpgid} 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 0 {vsize} {rss_pages} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0",
-                snap.pid.get(),
-                snap.ppid.get(),
-                snap.pgid.get(),
-                snap.sid.get(),
-            );
-        }
-        PseudoNode::ProcSelfStatus => {
-            let comm_buf = snap.sanitized_comm();
-            let comm = snap.comm_str(&comm_buf);
-            let (vsize, rss_pages) = snap.memory_usage();
-            let vsize_kb = vsize / 1024;
-            let rss_kb = rss_pages.saturating_mul(PAGE_SIZE / 1024);
-            let threads = snap.thread_count.max(1);
-            let _ = writeln!(out, "Name:\t{comm}");
-            let _ = writeln!(out, "State:\tR (running)");
-            let _ = writeln!(out, "Tgid:\t{}", snap.pid.get());
-            let _ = writeln!(out, "Pid:\t{}", snap.pid.get());
-            let _ = writeln!(out, "PPid:\t{}", snap.ppid.get());
-            let _ = writeln!(
-                out,
-                "Uid:\t{}\t{}\t{}\t{}",
-                snap.creds.uid, snap.creds.euid, snap.creds.suid, snap.creds.euid
-            );
-            let _ = writeln!(
-                out,
-                "Gid:\t{}\t{}\t{}\t{}",
-                snap.creds.gid, snap.creds.egid, snap.creds.sgid, snap.creds.egid
-            );
-            let _ = writeln!(out, "Threads:\t{threads}");
-            let _ = writeln!(out, "VmSize:\t{vsize_kb} kB");
-            let _ = writeln!(out, "VmRSS:\t{rss_kb} kB");
-        }
         PseudoNode::ProcMeminfo => {
-            let total_kb = snap.total_mem_bytes / 1024;
-            let free_kb = snap.free_mem_bytes / 1024;
+            let total_kb = system.total_mem_bytes / 1024;
+            let free_kb = system.free_mem_bytes / 1024;
             let _ = writeln!(out, "MemTotal:       {total_kb} kB");
             let _ = writeln!(out, "MemFree:        {free_kb} kB");
             let _ = writeln!(out, "MemAvailable:   {free_kb} kB");
@@ -2010,21 +1972,65 @@ pub fn render_proc_node(node: PseudoNode, snap: &ProcSnapshot<'_>) -> Result<Vec
             let _ = writeln!(out, "flags\t\t: fpu sse sse2 sse4_1 sse4_2 x2apic rdrand");
         }
         PseudoNode::ProcUptime => {
-            let secs = snap.monotonic_ns / NSEC_PER_SEC;
-            let centisecs = (snap.monotonic_ns % NSEC_PER_SEC) / 10_000_000;
-            let _ = writeln!(out, "{secs}.{centisecs:02} {secs}.{centisecs:02}");
+            let idle_ns = system.monotonic_ns.saturating_sub(system.busy_ns);
+            let [up, idle] = [system.monotonic_ns, idle_ns].map(|ns| ns / 10_000_000);
+            let _ = writeln!(
+                out,
+                "{}.{:02} {}.{:02}",
+                up / 100,
+                up % 100,
+                idle / 100,
+                idle % 100
+            );
+        }
+        PseudoNode::ProcLoadavg => {
+            // The kernel doesn't measure the load over time.
+            let _ = writeln!(
+                out,
+                "0.00 0.00 0.00 {}/{} {}",
+                system.running, system.threads, system.last_id
+            );
+        }
+        PseudoNode::ProcStat => {
+            let busy = system.busy_ns / 10_000_000;
+            let idle = (system.monotonic_ns / 10_000_000).saturating_sub(busy);
+            let _ = writeln!(out, "cpu  {busy} 0 0 {idle} 0 0 0 0 0 0");
+            let _ = writeln!(out, "cpu0 {busy} 0 0 {idle} 0 0 0 0 0 0");
+            let _ = writeln!(out, "intr 0\nctxt 0");
+            let _ = writeln!(out, "btime {}", system.boot_ns / NSEC_PER_SEC);
+            let _ = writeln!(out, "processes {}", system.last_id);
+            let _ = writeln!(out, "procs_running {}\nprocs_blocked 0", system.running);
         }
         PseudoNode::ProcVersion => {
             let sysname =
-                core::str::from_utf8(uts_field_bytes(&snap.uts.sysname)).unwrap_or("Linux");
-            let release =
-                core::str::from_utf8(uts_field_bytes(&snap.uts.release)).unwrap_or("6.12.0-skyuos");
-            let version =
-                core::str::from_utf8(uts_field_bytes(&snap.uts.version)).unwrap_or("#1 SMP SkyuOS");
+                core::str::from_utf8(uts_field_bytes(&system.uts.sysname)).unwrap_or("Linux");
+            let release = core::str::from_utf8(uts_field_bytes(&system.uts.release))
+                .unwrap_or("6.12.0-skyuos");
+            let version = core::str::from_utf8(uts_field_bytes(&system.uts.version))
+                .unwrap_or("#1 SMP SkyuOS");
             let _ = writeln!(out, "{sysname} version {release} (skyuos) {version}");
         }
+        PseudoNode::ProcVmstat => {
+            let free_pages = system.free_mem_bytes / PAGE_SIZE;
+            let _ = writeln!(out, "nr_free_pages {free_pages}");
+            let _ = writeln!(out, "pgpgin 0\npgpgout 0\npswpin 0\npswpout 0");
+        }
+        PseudoNode::ProcSysKernel(parameter) => {
+            let field = match parameter {
+                KernelParameter::Hostname => &system.uts.nodename,
+                KernelParameter::Osrelease => &system.uts.release,
+                KernelParameter::Ostype => &system.uts.sysname,
+                KernelParameter::Version => &system.uts.version,
+                KernelParameter::PidMax => {
+                    let _ = writeln!(out, "{PID_MAX}");
+                    return Ok(());
+                }
+            };
+            out.push(uts_field_bytes(field));
+            out.push(b"\n");
+        }
         PseudoNode::ProcSysKernelRandomBootId => {
-            let b = &snap.boot_id;
+            let b = &system.boot_id;
             let _ = writeln!(
                 out,
                 "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
@@ -2041,11 +2047,11 @@ pub fn render_proc_node(node: PseudoNode, snap: &ProcSnapshot<'_>) -> Result<Vec
         _ if node.is_dir() => return Err(Errno::EISDIR),
         _ => return Err(Errno::EINVAL),
     }
-    Ok(out.into_vec())
+    Ok(())
 }
 
 /// Returns the target of a symlink in `/dev`, or `None` if `node` is something else.
-pub(crate) const fn fixed_link_target(node: PseudoNode) -> Option<&'static [u8]> {
+fn dev_link_target(node: PseudoNode) -> Option<&'static [u8]> {
     match node {
         PseudoNode::DevFd => Some(b"/proc/self/fd"),
         PseudoNode::DevStd(0) => Some(b"/proc/self/fd/0"),
@@ -2055,32 +2061,19 @@ pub(crate) const fn fixed_link_target(node: PseudoNode) -> Option<&'static [u8]>
     }
 }
 
-/// Returns the target of a symlink in `/dev` or `/proc`.
-pub fn readlink_pseudo_node(node: PseudoNode, snap: &ProcSnapshot<'_>) -> Result<Vec<u8>, Errno> {
+/// Returns the full path that a symlink outside the directories of the processes leads to, or
+/// `None` if `node` is something else. `reader` is the thread that asks.
+pub(crate) fn fixed_link_target(node: PseudoNode, reader: ProcTask) -> Option<Vec<u8>> {
     match node {
-        PseudoNode::ProcSelfExe => {
-            let cap = snap.exe_path.len().min(PSEUDO_MAX_PATH_LEN);
-            Ok(snap.exe_path[..cap].to_vec())
-        }
-        PseudoNode::ProcSelfFdLink(fd) => {
-            let fds = snap.fds.ok_or(Errno::ENOENT)?;
-            let desc = fds.get(fd).map_err(|_| Errno::ENOENT)?;
-            if let Some(targets) = snap.fd_targets {
-                if let Some(path) = targets.get(&fd) {
-                    let cap = path.len().min(PSEUDO_MAX_PATH_LEN);
-                    return Ok(path[..cap].to_vec());
-                }
-            }
-            Ok(default_fd_target(desc))
-        }
-        _ => fixed_link_target(node)
-            .map(<[u8]>::to_vec)
-            .ok_or(Errno::EINVAL),
+        PseudoNode::ProcSelf => Some(ProcTask::process(reader.tgid).path()),
+        PseudoNode::ProcThreadSelf => Some(reader.path()),
+        PseudoNode::ProcMounts => Some(b"/proc/self/mounts".to_vec()),
+        _ => dev_link_target(node).map(<[u8]>::to_vec),
     }
 }
 
 /// Builds a [`Statx`] record for a [`PseudoNode`].
-pub fn statx_for_pseudo_node(node: PseudoNode, snap: Option<&ProcSnapshot<'_>>) -> Statx {
+pub fn statx_for_pseudo_node(node: PseudoNode) -> Statx {
     let (dev_major, dev_minor) = node.dev();
     let (rdev_major, rdev_minor) = node.rdev();
     let zero_ts = StatxTimestamp {
@@ -2088,13 +2081,10 @@ pub fn statx_for_pseudo_node(node: PseudoNode, snap: Option<&ProcSnapshot<'_>>) 
         tv_nsec: 0,
         reserved: 0,
     };
-    let size = if let Some(target) = fixed_link_target(node) {
-        target.len() as u64
-    } else if node.is_symlink() {
-        snap.and_then(|s| readlink_pseudo_node(node, s).ok())
-            .map_or(0, |v| v.len() as u64)
-    } else {
-        0
+    // Links in `/proc` have no size, except those to open files.
+    let size = match node {
+        PseudoNode::Process(_, ProcessFile::FdLink(_)) => 64,
+        _ => dev_link_target(node).map_or(0, |target| target.len() as u64),
     };
     let nlink = if node.is_dir() { 2 } else { 1 };
     Statx {
@@ -2120,136 +2110,137 @@ pub fn statx_for_pseudo_node(node: PseudoNode, snap: Option<&ProcSnapshot<'_>>) 
     }
 }
 
-/// Builds a [`LinuxStat`] record for a [`PseudoNode`].
-pub fn fstat_for_pseudo_node(node: PseudoNode, snap: Option<&ProcSnapshot<'_>>) -> LinuxStat {
-    LinuxStat::from_statx(&statx_for_pseudo_node(node, snap))
-}
-
-/// Returns a slice of `data` starting at byte `offset`, clamped to `dst_len` (EOF = `&[]`).
-fn slice_at_offset(data: &[u8], offset: u64, dst_len: usize) -> &[u8] {
-    let Ok(off) = usize::try_from(offset) else {
-        return &[];
-    };
-    if off >= data.len() {
-        return &[];
-    }
-    let end = off.saturating_add(dst_len).min(data.len());
-    &data[off..end]
-}
-
-/// Lists directory entries `(name, ino, d_type)` for a virtual directory node.
-fn pseudo_dir_entries(
+/// An entry of a virtual directory.
+struct PseudoDirEntry {
+    /// Where the entry is in the directory. `lseek` uses the same numbers.
+    position: u64,
+    name: Vec<u8>,
     node: PseudoNode,
-    fds: Option<&FDTable<OfdKind>>,
-    terminals: &BTreeMap<u32, TerminalNode>,
-) -> Result<Vec<(Vec<u8>, u64, u8)>, Errno> {
-    let mut entries = Vec::new();
-    entries.push((b".".to_vec(), node.ino(), DT_DIR));
-    entries.push((b"..".to_vec(), PseudoNode::ProcDir.ino(), DT_DIR));
+}
 
-    match node {
-        PseudoNode::DevDir => {
-            entries[1].1 = node.ino();
-            for (name, child) in [
-                (&b"null"[..], PseudoNode::DevNull),
-                (&b"zero"[..], PseudoNode::DevZero),
-                (&b"random"[..], PseudoNode::DevRandom),
-                (&b"urandom"[..], PseudoNode::DevUrandom),
-                (&b"tty"[..], PseudoNode::DevTty),
-                (&b"ptmx"[..], PseudoNode::DevPtmx),
-                (&b"pts"[..], PseudoNode::DevPtsDir),
-                (&b"fd"[..], PseudoNode::DevFd),
-                (&b"stdin"[..], PseudoNode::DevStd(0)),
-                (&b"stdout"[..], PseudoNode::DevStd(1)),
-                (&b"stderr"[..], PseudoNode::DevStd(2)),
-            ] {
-                entries.push((name.to_vec(), child.ino(), child.d_type()));
-            }
+/// Lists the entries of a virtual directory behind `.` and `..`, in the order of their positions.
+///
+/// `numbers` are the names that are numbers, in ascending order. An entry of them keeps its
+/// position if others come and go.
+fn pseudo_dir_entries(node: PseudoNode, numbers: &[u32]) -> Result<Vec<PseudoDirEntry>, Errno> {
+    /// Position of the entry `0`, behind the entries with a fixed name.
+    const NUMBERS_START: u64 = 256;
+    let named: Vec<(&[u8], PseudoNode)> = match node {
+        PseudoNode::DevDir => vec![
+            (b"null", PseudoNode::DevNull),
+            (b"zero", PseudoNode::DevZero),
+            (b"random", PseudoNode::DevRandom),
+            (b"urandom", PseudoNode::DevUrandom),
+            (b"tty", PseudoNode::DevTty),
+            (b"ptmx", PseudoNode::DevPtmx),
+            (b"pts", PseudoNode::DevPtsDir),
+            (b"fd", PseudoNode::DevFd),
+            (b"stdin", PseudoNode::DevStd(0)),
+            (b"stdout", PseudoNode::DevStd(1)),
+            (b"stderr", PseudoNode::DevStd(2)),
+        ],
+        PseudoNode::DevPtsDir => vec![(b"ptmx", PseudoNode::DevPtmx)],
+        PseudoNode::ProcDir => vec![
+            (b"cpuinfo", PseudoNode::ProcCpuinfo),
+            (b"loadavg", PseudoNode::ProcLoadavg),
+            (b"meminfo", PseudoNode::ProcMeminfo),
+            (b"mounts", PseudoNode::ProcMounts),
+            (b"self", PseudoNode::ProcSelf),
+            (b"stat", PseudoNode::ProcStat),
+            (b"sys", PseudoNode::ProcSysDir),
+            (b"thread-self", PseudoNode::ProcThreadSelf),
+            (b"uptime", PseudoNode::ProcUptime),
+            (b"version", PseudoNode::ProcVersion),
+            (b"vmstat", PseudoNode::ProcVmstat),
+        ],
+        PseudoNode::Process(task, ProcessFile::Dir) => {
+            let mut files = ProcessFile::NAMED.to_vec();
+            files.retain(|&(_, file)| file != ProcessFile::TaskDir || task.tid.is_none());
+            let files = files.into_iter();
+            files
+                .map(|(name, file)| (name, PseudoNode::Process(task, file)))
+                .collect()
         }
-        PseudoNode::DevPtsDir => {
-            entries[1].1 = PseudoNode::DevDir.ino();
-            entries.push((b"ptmx".to_vec(), PseudoNode::DevPtmx.ino(), DT_CHR));
-            for &index in terminals.keys() {
-                let mut name = BoundedBuf::new(16);
-                let _ = write!(name, "{index}");
-                let ino = PseudoNode::DevPts(index).ino();
-                entries.push((name.into_vec(), ino, DT_CHR));
-            }
-        }
-        PseudoNode::ProcDir => {
-            for (name, child) in [
-                (&b"cpuinfo"[..], PseudoNode::ProcCpuinfo),
-                (&b"meminfo"[..], PseudoNode::ProcMeminfo),
-                (&b"self"[..], PseudoNode::ProcSelfDir),
-                (&b"sys"[..], PseudoNode::ProcSysDir),
-                (&b"uptime"[..], PseudoNode::ProcUptime),
-                (&b"version"[..], PseudoNode::ProcVersion),
-            ] {
-                entries.push((name.to_vec(), child.ino(), child.d_type()));
-            }
-        }
-        PseudoNode::ProcSelfDir => {
-            for (name, child) in [
-                (&b"cmdline"[..], PseudoNode::ProcSelfCmdline),
-                (&b"environ"[..], PseudoNode::ProcSelfEnviron),
-                (&b"exe"[..], PseudoNode::ProcSelfExe),
-                (&b"fd"[..], PseudoNode::ProcSelfFdDir),
-                (&b"maps"[..], PseudoNode::ProcSelfMaps),
-                (&b"stat"[..], PseudoNode::ProcSelfStat),
-                (&b"status"[..], PseudoNode::ProcSelfStatus),
-            ] {
-                entries.push((name.to_vec(), child.ino(), child.d_type()));
-            }
-        }
-        PseudoNode::ProcSelfFdDir => {
-            entries[1].1 = PseudoNode::ProcSelfDir.ino();
-            if let Some(fds) = fds {
-                for (fd, _) in fds.open_fds() {
-                    if entries.len() >= 1026 {
-                        break;
-                    }
-                    let mut name_buf = BoundedBuf::new(16);
-                    let _ = write!(name_buf, "{fd}");
-                    let child = PseudoNode::ProcSelfFdLink(fd);
-                    entries.push((name_buf.into_vec(), child.ino(), DT_LNK));
-                }
-            }
-        }
-        PseudoNode::ProcSysDir => {
-            for (name, child) in [
-                (&b"kernel"[..], PseudoNode::ProcSysKernelDir),
-                (&b"vm"[..], PseudoNode::ProcSysVmDir),
-            ] {
-                entries.push((name.to_vec(), child.ino(), child.d_type()));
-            }
-        }
+        PseudoNode::Process(_, ProcessFile::FdDir | ProcessFile::TaskDir) => Vec::new(),
+        PseudoNode::ProcSysDir => vec![
+            (b"kernel", PseudoNode::ProcSysKernelDir),
+            (b"vm", PseudoNode::ProcSysVmDir),
+        ],
         PseudoNode::ProcSysKernelDir => {
-            entries[1].1 = PseudoNode::ProcSysDir.ino();
-            entries.push((
-                b"random".to_vec(),
-                PseudoNode::ProcSysKernelRandomDir.ino(),
-                DT_DIR,
-            ));
+            let files = KernelParameter::NAMED.iter();
+            let mut entries: Vec<(&[u8], PseudoNode)> = files
+                .map(|&(name, parameter)| (name, PseudoNode::ProcSysKernel(parameter)))
+                .collect();
+            entries.push((b"random", PseudoNode::ProcSysKernelRandomDir));
+            entries
         }
         PseudoNode::ProcSysKernelRandomDir => {
-            entries[1].1 = PseudoNode::ProcSysKernelDir.ino();
-            entries.push((
-                b"boot_id".to_vec(),
-                PseudoNode::ProcSysKernelRandomBootId.ino(),
-                DT_REG,
-            ));
+            vec![(b"boot_id", PseudoNode::ProcSysKernelRandomBootId)]
         }
         PseudoNode::ProcSysVmDir => {
-            entries[1].1 = PseudoNode::ProcSysDir.ino();
-            entries.push((
-                b"overcommit_memory".to_vec(),
-                PseudoNode::ProcSysVmOvercommitMemory.ino(),
-                DT_REG,
-            ));
+            vec![(b"overcommit_memory", PseudoNode::ProcSysVmOvercommitMemory)]
         }
         _ => return Err(Errno::ENOTDIR),
+    };
+    let mut entries = Vec::with_capacity(2 + named.len() + numbers.len());
+    for (name, node) in [(&b"."[..], node), (b"..", parent_dir(node))]
+        .into_iter()
+        .chain(named)
+    {
+        entries.push(PseudoDirEntry {
+            position: entries.len() as u64,
+            name: name.to_vec(),
+            node,
+        });
+    }
+    for &number in numbers {
+        let id = TaskId::new(number);
+        let child = match node {
+            PseudoNode::DevPtsDir => Some(PseudoNode::DevPts(number)),
+            PseudoNode::Process(task, ProcessFile::FdDir) => i32::try_from(number)
+                .ok()
+                .map(|fd| PseudoNode::Process(task, ProcessFile::FdLink(fd))),
+            PseudoNode::Process(task, ProcessFile::TaskDir) => id.map(|tid| {
+                let tid = Some(tid);
+                PseudoNode::Process(ProcTask { tid, ..task }, ProcessFile::Dir)
+            }),
+            PseudoNode::ProcDir => {
+                id.map(|pid| PseudoNode::Process(ProcTask::process(pid), ProcessFile::Dir))
+            }
+            _ => None,
+        };
+        let mut name = TextWindow::all();
+        let _ = write!(name, "{number}");
+        entries.extend(child.map(|node| PseudoDirEntry {
+            position: NUMBERS_START + u64::from(number),
+            name: name.into_text(),
+            node,
+        }));
     }
     Ok(entries)
+}
+
+/// Returns the directory that `node` is in, or `node` itself for `/dev` and `/proc`.
+fn parent_dir(node: PseudoNode) -> PseudoNode {
+    match node {
+        PseudoNode::DevPts(_) => PseudoNode::DevPtsDir,
+        PseudoNode::ProcSysKernelDir | PseudoNode::ProcSysVmDir => PseudoNode::ProcSysDir,
+        PseudoNode::ProcSysKernelRandomDir | PseudoNode::ProcSysKernel(_) => {
+            PseudoNode::ProcSysKernelDir
+        }
+        PseudoNode::ProcSysKernelRandomBootId => PseudoNode::ProcSysKernelRandomDir,
+        PseudoNode::ProcSysVmOvercommitMemory => PseudoNode::ProcSysVmDir,
+        PseudoNode::Process(ProcTask { tid: None, .. }, ProcessFile::Dir) => PseudoNode::ProcDir,
+        PseudoNode::Process(ProcTask { tgid, .. }, ProcessFile::Dir) => {
+            PseudoNode::Process(ProcTask::process(tgid), ProcessFile::TaskDir)
+        }
+        PseudoNode::Process(task, ProcessFile::FdLink(_)) => {
+            PseudoNode::Process(task, ProcessFile::FdDir)
+        }
+        PseudoNode::Process(task, _) => PseudoNode::Process(task, ProcessFile::Dir),
+        _ if node.is_proc() => PseudoNode::ProcDir,
+        _ => PseudoNode::DevDir,
+    }
 }
 
 /// Virtual open-file table intercepting `/dev/*` and `/proc/*` alongside `LX06` [`snapfs_core::FsOps`].
@@ -2259,9 +2250,23 @@ fn pseudo_dir_entries(
 #[derive(Clone, Debug)]
 pub struct PseudoFs {
     next_id: u64,
-    open_files: BTreeMap<ObjectId, (PseudoNode, usize)>,
+    open_files: BTreeMap<ObjectId, OpenNode>,
     /// The files in `/dev/pts`, by their numbers.
     terminals: BTreeMap<u32, TerminalNode>,
+}
+
+/// An open file description.
+#[derive(Clone, Copy, Debug)]
+struct OpenNode {
+    node: PseudoNode,
+    refs: usize,
+    /// [`ProcessTable::serial`] of the process or thread that `node` is about.
+    process: Option<u64>,
+    /// [`VmMapSet::exec_serial`](crate::vm_mappings::VmMapSet::exec_serial) of the memory that this
+    /// process had when the file was opened, if it had any.
+    memory: Option<u64>,
+    /// Where the last `read` of `/proc/<pid>/maps` has ended.
+    maps_position: MapsPosition,
 }
 
 /// Owner and mode of a file in `/dev/pts`.
@@ -2303,7 +2308,7 @@ impl PseudoFs {
         self.terminals.remove(&index);
     }
 
-    /// Returns `true` if `node` exists. Only the files in `/dev/pts` come and go.
+    /// Returns `true` if `node` exists, unless it belongs to a process. This knows nothing of them.
     pub fn has_node(&self, node: PseudoNode) -> bool {
         match node {
             PseudoNode::DevPts(index) => self.terminals.contains_key(&index),
@@ -2338,8 +2343,8 @@ impl PseudoFs {
     }
 
     /// Returns what `statx` reports for `node`.
-    pub fn statx(&self, node: PseudoNode, snap: Option<&ProcSnapshot<'_>>) -> Statx {
-        let mut statx = statx_for_pseudo_node(node, snap);
+    pub fn statx(&self, node: PseudoNode) -> Statx {
+        let mut statx = statx_for_pseudo_node(node);
         if let PseudoNode::DevPts(index) = node {
             if let Some(terminal) = self.terminals.get(&index) {
                 statx.stx_mode = terminal.mode as u16;
@@ -2350,11 +2355,6 @@ impl PseudoFs {
         statx
     }
 
-    /// Returns what `stat` reports for `node`.
-    pub fn stat(&self, node: PseudoNode, snap: Option<&ProcSnapshot<'_>>) -> LinuxStat {
-        LinuxStat::from_statx(&self.statx(node, snap))
-    }
-
     /// Returns the number of live open pseudo-file descriptions.
     pub fn open_count(&self) -> usize {
         self.open_files.len()
@@ -2363,11 +2363,62 @@ impl PseudoFs {
     /// Returns the [`PseudoNode`] that `desc` was opened by, or `None` if there is none.
     pub fn node_for_ofd(&self, desc: &OpenFileDesc<OfdKind>) -> Option<PseudoNode> {
         match desc.kind {
-            OfdKind::Custom(id) => self.open_files.get(&id).map(|(node, _)| *node),
+            OfdKind::Custom(id) => self.open_files.get(&id).map(|open| open.node),
             OfdKind::Pty(PtyEnd { index, side }) => Some(match side {
                 PtySide::Master => PseudoNode::DevPtmx,
                 PtySide::Slave => PseudoNode::DevPts(index),
             }),
+            _ => None,
+        }
+    }
+
+    /// Returns `false` if `desc` is a file of a process or thread that `procs` no longer has. That
+    /// is so, too, if another one has got its number.
+    pub fn has_process(&self, procs: &ProcessTable, desc: &OpenFileDesc) -> bool {
+        match self.open_file(desc).map(|open| (open.node, open.process)) {
+            Some((PseudoNode::Process(task, _), serial @ Some(_))) => procs.serial(task) == serial,
+            _ => true,
+        }
+    }
+
+    /// Ties `desc` to the process or thread with this [`ProcessTable::serial`], and to its `memory`:
+    /// see [`Self::memory`].
+    pub fn set_process(&mut self, desc: &OpenFileDesc, serial: u64, memory: Option<u64>) {
+        if let Some(open) = self.open_file_mut(desc) {
+            open.process = Some(serial);
+            open.memory = memory;
+        }
+    }
+
+    /// Returns the [`VmMapSet::exec_serial`](crate::vm_mappings::VmMapSet::exec_serial) of the memory
+    /// that the process of `desc` had when that was opened, if it had any.
+    pub fn memory(&self, desc: &OpenFileDesc) -> Option<u64> {
+        self.open_file(desc)?.memory
+    }
+
+    /// Returns where the last `read` of `desc` has ended if that is `/proc/<pid>/maps`.
+    pub fn maps_position(&self, desc: &OpenFileDesc) -> MapsPosition {
+        let open = self.open_file(desc);
+        open.map_or_else(MapsPosition::default, |open| open.maps_position)
+    }
+
+    /// Sets what [`Self::maps_position`] returns.
+    pub fn set_maps_position(&mut self, desc: &OpenFileDesc, position: MapsPosition) {
+        if let Some(open) = self.open_file_mut(desc) {
+            open.maps_position = position;
+        }
+    }
+
+    fn open_file(&self, desc: &OpenFileDesc) -> Option<&OpenNode> {
+        match desc.kind {
+            OfdKind::Custom(id) => self.open_files.get(&id),
+            _ => None,
+        }
+    }
+
+    fn open_file_mut(&mut self, desc: &OpenFileDesc) -> Option<&mut OpenNode> {
+        match desc.kind {
+            OfdKind::Custom(id) => self.open_files.get_mut(&id),
             _ => None,
         }
     }
@@ -2382,10 +2433,8 @@ impl PseudoFs {
 
     /// Increments the reference count for a pseudo-file OFD when duplicating an `FDTable` across `fork`.
     pub fn retain_ofd(&mut self, desc: &OpenFileDesc<OfdKind>) -> Result<(), Errno> {
-        if let OfdKind::Custom(id) = desc.kind {
-            if let Some((_, refcount)) = self.open_files.get_mut(&id) {
-                *refcount = refcount.checked_add(1).ok_or(Errno::EMFILE)?;
-            }
+        if let Some(open) = self.open_file_mut(desc) {
+            open.refs = open.refs.checked_add(1).ok_or(Errno::EMFILE)?;
         }
         Ok(())
     }
@@ -2394,9 +2443,9 @@ impl PseudoFs {
     pub fn release_ofd(&mut self, desc: &OpenFileDesc<OfdKind>) {
         if let OfdKind::Custom(id) = desc.kind {
             let remove = match self.open_files.get_mut(&id) {
-                Some((_, refcount)) => {
-                    *refcount = refcount.saturating_sub(1);
-                    *refcount == 0
+                Some(open) => {
+                    open.refs = open.refs.saturating_sub(1);
+                    open.refs == 0
                 }
                 None => false,
             };
@@ -2422,24 +2471,6 @@ impl PseudoFs {
         Ok(Some(0))
     }
 
-    /// Attempts to open `path` in [`PseudoFs`], returning `Ok(None)` if `path` is not under
-    /// `/dev` or `/proc` so the caller can fall through to SnapFS `FsOps`.
-    pub fn try_open_path(
-        &mut self,
-        fds: &mut FDTable<OfdKind>,
-        path: &[u8],
-        raw_flags: u32,
-        _snap: &ProcSnapshot<'_>,
-    ) -> Result<Option<i32>, Errno> {
-        match resolve_pseudo_path(path)? {
-            PseudoPathMatch::NotPseudo => Ok(None),
-            PseudoPathMatch::MissingInPseudo | PseudoPathMatch::BehindDescriptor(_) => {
-                Err(Errno::ENOENT)
-            }
-            PseudoPathMatch::Node(node) => self.open_node(fds, node, raw_flags).map(Some),
-        }
-    }
-
     /// Opens `node`. That fails for a terminal, which `PtyTable` opens, and for a symbolic link.
     pub fn open_node(
         &mut self,
@@ -2455,12 +2486,6 @@ impl PseudoFs {
             return Err(Errno::EEXIST);
         }
 
-        // Verify dynamic `/proc/self/fd/<n>` targets exist in the live FD table.
-        if let PseudoNode::ProcSelfFdLink(target_fd) = node {
-            if !fds.is_open(target_fd) {
-                return Err(Errno::ENOENT);
-            }
-        }
         if node.is_symlink() {
             return Err(if raw_flags & O_DIRECTORY != 0 {
                 Errno::ENOTDIR
@@ -2470,7 +2495,10 @@ impl PseudoFs {
         }
 
         // Reject write-mode opens and truncations on read-only `/proc/*`.
-        if node.is_proc() && (open_flags.is_writable() || (raw_flags & O_TRUNC) != 0) {
+        if node.is_proc()
+            && !node.is_writable()
+            && (open_flags.is_writable() || (raw_flags & O_TRUNC) != 0)
+        {
             return Err(Errno::EROFS);
         }
         if node.is_dir() && open_flags.is_writable() {
@@ -2493,61 +2521,19 @@ impl PseudoFs {
         };
         let desc = OpenFileDesc::new(OfdKind::Custom(id), open_flags);
         let fd = fds.alloc(desc, fd_flags)?;
-        self.open_files.insert(id, (node, 1));
+        let open = OpenNode {
+            node,
+            refs: 1,
+            process: None,
+            memory: None,
+            maps_position: MapsPosition::default(),
+        };
+        self.open_files.insert(id, open);
         Ok(fd)
     }
 
-    /// Reads directly from a [`PseudoNode`] at `offset` into `dst`.
-    ///
-    /// Preserves [`EntropyError::WouldBlock`] so blocking `/dev/random` callers can park the task
-    /// rather than collapsing it to `EAGAIN`.
-    pub fn read_node<E: EntropySource>(
-        node: PseudoNode,
-        offset: u64,
-        dst: &mut [u8],
-        mode: EntropyMode,
-        snap: &ProcSnapshot<'_>,
-        entropy: &mut E,
-    ) -> Result<usize, EntropyError> {
-        if node.is_dir() {
-            return Err(EntropyError::Errno(Errno::EISDIR));
-        }
-        match node {
-            PseudoNode::DevNull => Ok(0),
-            PseudoNode::DevZero => {
-                dst.fill(0);
-                Ok(dst.len())
-            }
-            PseudoNode::DevRandom => {
-                entropy.fill_bytes(dst, mode)?;
-                Ok(dst.len())
-            }
-            PseudoNode::DevUrandom => {
-                entropy.fill_bytes(dst, EntropyMode::Insecure)?;
-                Ok(dst.len())
-            }
-            _ => {
-                let rendered = render_proc_node(node, snap).map_err(EntropyError::Errno)?;
-                let slice = slice_at_offset(&rendered, offset, dst.len());
-                dst[..slice.len()].copy_from_slice(slice);
-                Ok(slice.len())
-            }
-        }
-    }
-
-    /// Writes directly to a [`PseudoNode`], discarding bytes on `/dev/*` and rejecting `/proc/*`
-    /// with [`Errno::EROFS`].
-    pub fn write_node(node: PseudoNode, len: usize) -> Result<usize, Errno> {
-        if node.is_proc() {
-            return Err(Errno::EROFS);
-        }
-        if node.is_dir() {
-            return Err(Errno::EISDIR);
-        }
-        Ok(len)
-    }
-
-    /// Reads from an open pseudo-file descriptor into user memory (updating `ofd.offset`).
+    /// Reads from an open device into user memory. Returns `Ok(None)` for other files. Those in
+    /// `/proc` have a text, which the kernel renders.
     ///
     /// Returns `Ok(Some(EntropyIoOutcome::WouldBlock))` when a blocking `/dev/random` read hits an
     /// unready entropy pool so the dispatcher can park the task instead of returning `EAGAIN`.
@@ -2560,24 +2546,13 @@ impl PseudoFs {
         fd: i32,
         user_buf: u64,
         len: usize,
-        snap: &ProcSnapshot<'_>,
         entropy: &mut E,
     ) -> Result<Option<EntropyIoOutcome>, Errno>
     where
         F: VerifiedFrame,
         E: EntropySource,
     {
-        self.try_read_fd_with_preempt(
-            frame,
-            asid,
-            fds,
-            fd,
-            user_buf,
-            len,
-            snap,
-            entropy,
-            |_, _| Ok(()),
-        )
+        self.try_read_fd_with_preempt(frame, asid, fds, fd, user_buf, len, entropy, |_, _| Ok(()))
     }
 
     /// Like [`Self::try_read_fd`], invoking `on_preempt_point` at [`PREEMPT_COPY_CHUNK`]
@@ -2591,7 +2566,6 @@ impl PseudoFs {
         fd: i32,
         user_buf: u64,
         len: usize,
-        snap: &ProcSnapshot<'_>,
         entropy: &mut E,
         on_preempt_point: P,
     ) -> Result<Option<EntropyIoOutcome>, Errno>
@@ -2654,16 +2628,7 @@ impl PseudoFs {
                     on_preempt_point,
                 )?
             }
-            _ => {
-                validate_user_range(user_buf, len)?;
-                let mut offset = fds.get(fd)?.hold_offset()?;
-                let rendered = render_proc_node(node, snap)?;
-                let slice = slice_at_offset(&rendered, offset.get(), len);
-                copy_to_user_chunked(frame, asid, user_buf, slice, on_preempt_point)?;
-                let n = slice.len() as u64;
-                offset.set(offset.get().saturating_add(n));
-                EntropyIoOutcome::Copied(n)
-            }
+            _ => return Ok(None),
         };
         Ok(Some(outcome))
     }
@@ -2693,77 +2658,7 @@ impl PseudoFs {
             return Err(Errno::EROFS);
         }
         validate_user_range(user_buf, len)?;
-        let written = Self::write_node(node, len)?;
-        Ok(Some(written as u64))
-    }
-
-    /// `pread64` for pseudo-files (does not update `ofd.offset`).
-    ///
-    /// Always scrubs generated entropy from the temporary buffer even if `copy_to_user` fails, and
-    /// preserves [`EntropyIoOutcome::WouldBlock`] for blocking `/dev/random` reads.
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_pread64_fd<F, E>(
-        &self,
-        frame: &mut F,
-        asid: u16,
-        fds: &FDTable<OfdKind>,
-        fd: i32,
-        user_buf: u64,
-        len: usize,
-        offset: i64,
-        snap: &ProcSnapshot<'_>,
-        entropy: &mut E,
-    ) -> Result<Option<EntropyIoOutcome>, Errno>
-    where
-        F: VerifiedFrame,
-        E: EntropySource,
-    {
-        let (node, flags) = {
-            let desc = match fds.get(fd) {
-                Ok(d) => d,
-                Err(_) => return Ok(None),
-            };
-            let Some(node) = self.node_for_ofd(desc) else {
-                return Ok(None);
-            };
-            (node, desc.flags())
-        };
-        if offset < 0 {
-            return Err(Errno::EINVAL);
-        }
-        if !flags.is_readable() {
-            return Err(Errno::EBADF);
-        }
-        validate_user_range(user_buf, len)?;
-        let nonblock = flags.contains(OpenFlags::from_bits_truncate(O_NONBLOCK));
-        let mode = match (node, nonblock) {
-            (PseudoNode::DevUrandom, _) => EntropyMode::Insecure,
-            (PseudoNode::DevRandom, true) => EntropyMode::NonBlock,
-            _ => EntropyMode::Block,
-        };
-        let capped = len.min(PSEUDO_MAX_RENDER_BYTES);
-        let mut buf = alloc::vec![0u8; capped];
-        let n = match Self::read_node(node, offset as u64, &mut buf, mode, snap, entropy) {
-            Ok(n) => n,
-            Err(EntropyError::WouldBlock) if matches!(mode, EntropyMode::Block) => {
-                if matches!(node, PseudoNode::DevRandom | PseudoNode::DevUrandom) {
-                    buf.fill(0);
-                }
-                return Ok(Some(EntropyIoOutcome::WouldBlock));
-            }
-            Err(err) => {
-                if matches!(node, PseudoNode::DevRandom | PseudoNode::DevUrandom) {
-                    buf.fill(0);
-                }
-                return Err(Errno::from(err));
-            }
-        };
-        let copy_res = copy_to_user_chunked(frame, asid, user_buf, &buf[..n], |_, _| Ok(()));
-        if matches!(node, PseudoNode::DevRandom | PseudoNode::DevUrandom) {
-            buf.fill(0);
-        }
-        copy_res?;
-        Ok(Some(EntropyIoOutcome::Copied(n as u64)))
+        Ok(Some(len as u64))
     }
 
     /// `lseek` for pseudo-files (`/dev/*` always returns `0`, `/proc/*` seeks over offset).
@@ -2773,7 +2668,6 @@ impl PseudoFs {
         fd: i32,
         offset: i64,
         whence: i32,
-        snap: &ProcSnapshot<'_>,
     ) -> Result<Option<u64>, Errno> {
         let (node, position) = {
             let desc = match fds.get(fd) {
@@ -2807,16 +2701,19 @@ impl PseudoFs {
                 u64::try_from(next).map_err(|_| Errno::EINVAL)?
             }
             SEEK_END => {
-                let size = if node.is_dir() {
-                    0
-                } else {
-                    render_proc_node(node, snap)?.len() as i128
-                };
-                let next = size + (offset as i128);
-                if next < 0 {
+                // Linux doesn't know the size of these files either.
+                let size_is_zero = node.is_dir()
+                    || matches!(
+                        node,
+                        PseudoNode::Process(_, ProcessFile::Cmdline | ProcessFile::Environ)
+                            | PseudoNode::ProcSysKernel(_)
+                            | PseudoNode::ProcSysKernelRandomBootId
+                            | PseudoNode::ProcSysVmOvercommitMemory
+                    );
+                if !size_is_zero || offset < 0 {
                     return Err(Errno::EINVAL);
                 }
-                u64::try_from(next).map_err(|_| Errno::EINVAL)?
+                offset as u64
             }
             _ => return Err(Errno::EINVAL),
         };
@@ -2824,86 +2721,10 @@ impl PseudoFs {
         Ok(Some(new_off))
     }
 
-    /// `statx` for a pseudo path (or open pseudo FD when `AT_EMPTY_PATH` is set).
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_statx<F: VerifiedFrame>(
-        &self,
-        frame: &mut F,
-        asid: u16,
-        fds: &FDTable<OfdKind>,
-        dirfd: i32,
-        path: &[u8],
-        flags: u32,
-        statx_va: u64,
-        snap: &ProcSnapshot<'_>,
-    ) -> Result<Option<u64>, Errno> {
-        let node = if path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
-            let desc = match fds.get(dirfd) {
-                Ok(d) => d,
-                Err(_) => return Ok(None),
-            };
-            match self.node_for_ofd(desc) {
-                Some(n) => n,
-                None => return Ok(None),
-            }
-        } else {
-            match resolve_pseudo_path(path)? {
-                PseudoPathMatch::NotPseudo => return Ok(None),
-                PseudoPathMatch::MissingInPseudo | PseudoPathMatch::BehindDescriptor(_) => {
-                    return Err(Errno::ENOENT)
-                }
-                PseudoPathMatch::Node(n) => n,
-            }
-        };
-
-        if let PseudoNode::ProcSelfFdLink(target_fd) = node {
-            if !snap.fds.unwrap_or(fds).is_open(target_fd) {
-                return Err(Errno::ENOENT);
-            }
-        }
-
-        let bytes = self.statx(node, Some(snap)).to_le_bytes();
-        validate_user_range(statx_va, bytes.len())?;
-        frame
-            .user_space_mut()
-            .copy_to_user(asid, statx_va, &bytes)
-            .map_err(Errno::from)?;
-        Ok(Some(0))
-    }
-
-    /// `readlink` / `readlinkat` for pseudo symlinks (`/proc/self/exe`, `/proc/self/fd/<n>`).
-    pub fn try_readlink<F: VerifiedFrame>(
-        &self,
-        frame: &mut F,
-        asid: u16,
-        path: &[u8],
-        buf_va: u64,
-        buf_len: usize,
-        snap: &ProcSnapshot<'_>,
-    ) -> Result<Option<u64>, Errno> {
-        let node = match resolve_pseudo_path(path)? {
-            PseudoPathMatch::NotPseudo => return Ok(None),
-            PseudoPathMatch::MissingInPseudo | PseudoPathMatch::BehindDescriptor(_) => {
-                return Err(Errno::ENOENT)
-            }
-            PseudoPathMatch::Node(n) => n,
-        };
-        if buf_len == 0 {
-            return Err(Errno::EINVAL);
-        }
-        let target = readlink_pseudo_node(node, snap)?;
-        let take = target.len().min(buf_len);
-        validate_user_range(buf_va, take)?;
-        if take > 0 {
-            frame
-                .user_space_mut()
-                .copy_to_user(asid, buf_va, &target[..take])
-                .map_err(Errno::from)?;
-        }
-        Ok(Some(take as u64))
-    }
-
-    /// `getdents64` for open virtual directory descriptors (`/dev`, `/proc`, `/proc/self`, `/proc/self/fd`, ...).
+    /// `getdents64` for open virtual directory descriptors.
+    ///
+    /// `numbers` are the names in the directory that are numbers, in ascending order. Only the
+    /// kernel knows which processes, threads and descriptors there are.
     #[allow(clippy::too_many_arguments)]
     pub fn try_getdents64_fd<F: VerifiedFrame>(
         &self,
@@ -2913,7 +2734,7 @@ impl PseudoFs {
         fd: i32,
         buf_va: u64,
         buf_len: usize,
-        _snap: &ProcSnapshot<'_>,
+        numbers: &[u32],
     ) -> Result<Option<u64>, Errno> {
         let (node, position) = {
             let desc = match fds.get(fd) {
@@ -2930,42 +2751,40 @@ impl PseudoFs {
         }
         validate_user_range(buf_va, buf_len)?;
         let mut position = position?;
-        let start_idx = position.get() as usize;
-        let entries = pseudo_dir_entries(node, Some(fds), &self.terminals)?;
-        if start_idx >= entries.len() {
-            return Ok(Some(0));
-        }
+        let terminals: Vec<u32> = self.terminals.keys().copied().collect();
+        let numbers = match node {
+            PseudoNode::DevPtsDir => &terminals,
+            _ => numbers,
+        };
+        let entries = pseudo_dir_entries(node, numbers)?;
+        let start = position.get();
 
         let cap = buf_len.min(PSEUDO_MAX_RENDER_BYTES);
         let mut out = alloc::vec![0u8; cap];
         let mut written = 0usize;
-        let mut next_idx = start_idx;
-
-        for (name, ino, d_type) in entries.iter().skip(start_idx) {
+        let mut next = start;
+        for entry in entries.iter().filter(|entry| entry.position >= start) {
+            let after = entry.position + 1;
             match encode_dirent64(
-                *ino,
-                (next_idx + 1) as i64,
-                *d_type,
-                name,
+                entry.node.ino(),
+                after as i64,
+                entry.node.d_type(),
+                &entry.name,
                 &mut out[written..],
             ) {
                 Ok(reclen) => {
                     written += reclen;
-                    next_idx += 1;
+                    next = after;
                 }
-                Err(_) => {
-                    if written == 0 {
-                        return Err(Errno::EINVAL);
-                    }
-                    break;
-                }
+                Err(_) if written == 0 => return Err(Errno::EINVAL),
+                Err(_) => break,
             }
         }
 
         if written > 0 {
             copy_to_user_chunked(frame, asid, buf_va, &out[..written], |_, _| Ok(()))?;
         }
-        position.set(next_idx as u64);
+        position.set(next);
         Ok(Some(written as u64))
     }
 }
@@ -2982,12 +2801,14 @@ mod tests {
     use std::vec::Vec;
 
     use frame_mock::MockFrame;
-    use hv_abi::{UserRegs, PAGE_SIZE};
+    use hv_abi::{ProtFlags, UserRegs, PAGE_SIZE};
 
     use super::*;
-    use crate::file_syscalls::{STATX_SIZE_BYTES, S_IFMT};
+    use crate::fd_table::{O_RDONLY, O_RDWR, O_WRONLY};
+    use crate::file_syscalls::S_IFMT;
     use crate::frame_alloc::FrameAllocator;
     use crate::process::{init_pid, CloneArgs};
+    use crate::vm_mappings::VmMapSet;
 
     fn map_rw(frame: &mut MockFrame, asid: u16, va: u64, gpa: u64) {
         let prot = ProtFlags::READ.union(ProtFlags::WRITE);
@@ -3666,53 +3487,58 @@ mod tests {
         assert_eq!(check, sentinel);
     }
 
+    /// The thread 9 of the process 7.
+    fn reader() -> ProcTask {
+        ProcTask {
+            tgid: TaskId::new(7).unwrap(),
+            tid: TaskId::new(9),
+        }
+    }
+
+    fn own_file(file: ProcessFile) -> Result<PseudoPathMatch, Errno> {
+        let task = ProcTask::process(reader().tgid);
+        Ok(PseudoPathMatch::Node(PseudoNode::Process(task, file)))
+    }
+
     #[test]
     fn pseudo_path_boundary_and_malformed_paths() {
+        let resolve = |path: &[u8]| resolve_pseudo_path(path, reader());
         assert_eq!(
-            resolve_pseudo_path(b"/dev/null"),
+            resolve(b"/dev/null"),
             Ok(PseudoPathMatch::Node(PseudoNode::DevNull))
         );
         assert_eq!(
-            resolve_pseudo_path(b"/dev/./urandom"),
+            resolve(b"/dev/./urandom"),
             Ok(PseudoPathMatch::Node(PseudoNode::DevUrandom))
         );
         assert_eq!(
-            resolve_pseudo_path(b"/proc/self/../version"),
+            resolve(b"/proc/self/../version"),
             Ok(PseudoPathMatch::Node(PseudoNode::ProcVersion))
         );
         assert_eq!(
-            resolve_pseudo_path(b"/proc/self/fd/3"),
-            Ok(PseudoPathMatch::Node(PseudoNode::ProcSelfFdLink(3)))
+            resolve(b"/proc/self/fd/3"),
+            own_file(ProcessFile::FdLink(3))
         );
 
         // Strict boundary checks: /proc/self2 must NOT match /proc/self!
         assert_eq!(
-            resolve_pseudo_path(b"/proc/self2"),
+            resolve(b"/proc/self2"),
             Ok(PseudoPathMatch::MissingInPseudo)
         );
         assert_eq!(
-            resolve_pseudo_path(b"/proc/self2/maps"),
+            resolve(b"/proc/self2/maps"),
             Ok(PseudoPathMatch::MissingInPseudo)
         );
+        assert_eq!(resolve(b"/proc2/self/maps"), Ok(PseudoPathMatch::NotPseudo));
+        assert_eq!(resolve(b"/dev2/null"), Ok(PseudoPathMatch::NotPseudo));
         assert_eq!(
-            resolve_pseudo_path(b"/proc2/self/maps"),
-            Ok(PseudoPathMatch::NotPseudo)
-        );
-        assert_eq!(
-            resolve_pseudo_path(b"/dev2/null"),
-            Ok(PseudoPathMatch::NotPseudo)
-        );
-        assert_eq!(
-            resolve_pseudo_path(b"/dev/../etc/passwd"),
+            resolve(b"/dev/../etc/passwd"),
             Ok(PseudoPathMatch::NotPseudo)
         );
 
         // Trailing slash on non-directory returns ENOTDIR.
-        assert_eq!(resolve_pseudo_path(b"/dev/null/"), Err(Errno::ENOTDIR));
-        assert_eq!(
-            resolve_pseudo_path(b"/proc/self/fd/"),
-            Ok(PseudoPathMatch::Node(PseudoNode::ProcSelfFdDir))
-        );
+        assert_eq!(resolve(b"/dev/null/"), Err(Errno::ENOTDIR));
+        assert_eq!(resolve(b"/proc/self/fd/"), own_file(ProcessFile::FdDir));
 
         // Malformed FD names do not alias valid FDs.
         for bad in [
@@ -3723,27 +3549,24 @@ mod tests {
             &b"/proc/self/fd/abc"[..],
             &b"/proc/self/fd/9999999999999999999"[..],
         ] {
-            assert_eq!(
-                resolve_pseudo_path(bad),
-                Ok(PseudoPathMatch::MissingInPseudo)
-            );
+            assert_eq!(resolve(bad), Ok(PseudoPathMatch::MissingInPseudo));
         }
 
         // Long/deep non-pseudo paths (e.g. node_modules, site-packages, Cargo trees) MUST pass
         // through as NotPseudo so SnapFS handles them normally.
         let long_non_pseudo = alloc::format!("/{}", "a".repeat(PSEUDO_MAX_PATH_LEN + 64));
         assert_eq!(
-            resolve_pseudo_path(long_non_pseudo.as_bytes()),
+            resolve(long_non_pseudo.as_bytes()),
             Ok(PseudoPathMatch::NotPseudo)
         );
         let deep_non_pseudo = alloc::format!("/{}", ["pkg"; 20].join("/"));
         assert_eq!(
-            resolve_pseudo_path(deep_non_pseudo.as_bytes()),
+            resolve(deep_non_pseudo.as_bytes()),
             Ok(PseudoPathMatch::NotPseudo)
         );
         let deep_with_dev_subdir = alloc::format!("/var/cache/{}/dev/lib", ["pkg"; 20].join("/"));
         assert_eq!(
-            resolve_pseudo_path(deep_with_dev_subdir.as_bytes()),
+            resolve(deep_with_dev_subdir.as_bytes()),
             Ok(PseudoPathMatch::NotPseudo)
         );
 
@@ -3756,114 +3579,159 @@ mod tests {
         ] {
             for dir in ["dev", "proc"] {
                 let path = alloc::format!("/{dir}/{}", vec![name; count].join("/"));
-                assert_eq!(resolve_pseudo_path(path.as_bytes()), want, "{path}");
+                assert_eq!(resolve(path.as_bytes()), want, "{path}");
             }
         }
         // Deep/slash-padded paths that normalize back inside limits must succeed.
         let deep_cancelled =
             alloc::format!("/dev/{}/{}/null", ["a"; 17].join("/"), [".."; 17].join("/"));
         assert_eq!(
-            resolve_pseudo_path(deep_cancelled.as_bytes()),
+            resolve(deep_cancelled.as_bytes()),
             Ok(PseudoPathMatch::Node(PseudoNode::DevNull))
         );
         let slash_padded = alloc::format!("/dev{}null", "/".repeat(300));
         assert_eq!(
-            resolve_pseudo_path(slash_padded.as_bytes()),
+            resolve(slash_padded.as_bytes()),
             Ok(PseudoPathMatch::Node(PseudoNode::DevNull))
         );
-        assert_eq!(resolve_pseudo_path(b"/dev/null\0"), Err(Errno::EINVAL));
+        assert_eq!(resolve(b"/dev/null\0"), Err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn paths_of_processes_and_threads() {
+        let resolve = |path: &str| resolve_pseudo_path(path.as_bytes(), reader());
+        let node = |node| Ok(PseudoPathMatch::Node(node));
+        let thread = |tgid, tid| ProcTask {
+            tgid: TaskId::new(tgid).unwrap(),
+            tid: TaskId::new(tid),
+        };
+        let file = |task, file| node(PseudoNode::Process(task, file));
+
+        // The links themselves, and what is behind them.
+        assert_eq!(resolve("/proc/self"), node(PseudoNode::ProcSelf));
+        assert_eq!(resolve("/proc/self/"), own_file(ProcessFile::Dir));
+        assert_eq!(resolve("/proc/self/stat"), own_file(ProcessFile::Stat));
+        assert_eq!(
+            resolve("/proc/thread-self"),
+            node(PseudoNode::ProcThreadSelf)
+        );
+        assert_eq!(
+            resolve("/proc/thread-self/comm"),
+            file(reader(), ProcessFile::Comm)
+        );
+        assert_eq!(resolve("/dev/fd"), node(PseudoNode::DevFd));
+        assert_eq!(resolve("/dev/fd/"), own_file(ProcessFile::FdDir));
+        assert_eq!(resolve("/dev/fd/4"), own_file(ProcessFile::FdLink(4)));
+
+        let other = ProcTask::process(TaskId::new(31).unwrap());
+        assert_eq!(resolve("/proc/31"), file(other, ProcessFile::Dir));
+        assert_eq!(resolve("/proc/31/"), file(other, ProcessFile::Dir));
+        for (name, named) in ProcessFile::NAMED {
+            let name = String::from_utf8(name.to_vec()).unwrap();
+            let path = alloc::format!("/proc/31/{name}");
+            assert_eq!(resolve(&path), file(other, named), "{path}");
+            // A thread has no threads.
+            let path = alloc::format!("/proc/31/task/33/{name}");
+            let expected = match named {
+                ProcessFile::TaskDir => Ok(PseudoPathMatch::MissingInPseudo),
+                _ => file(thread(31, 33), named),
+            };
+            assert_eq!(resolve(&path), expected, "{path}");
+        }
+        assert_eq!(
+            resolve("/proc/31/task/33/fd/5"),
+            file(thread(31, 33), ProcessFile::FdLink(5))
+        );
+        for missing in [
+            "/proc/0",
+            "/proc/031",
+            "/proc/-1",
+            "/proc/4294967297",
+            "/proc/31/nothing",
+            "/proc/31/task/x",
+            "/proc/31/task/0",
+            "/proc/31/stat/x",
+            "/proc/31/fd/x",
+        ] {
+            let found = resolve(missing);
+            assert_eq!(found, Ok(PseudoPathMatch::MissingInPseudo), "{missing}");
+        }
+        assert_eq!(resolve("/proc/31/stat/"), Err(Errno::ENOTDIR));
+
+        // Links of a process can lead anywhere.
+        let behind = |task, link, names| Ok(PseudoPathMatch::BehindLink { task, link, names });
+        assert_eq!(
+            resolve("/proc/31/cwd/a/b"),
+            behind(other, ProcessFile::Cwd, 3)
+        );
+        assert_eq!(
+            resolve("/proc/31/root/"),
+            behind(other, ProcessFile::Root, 3)
+        );
+        assert_eq!(
+            resolve("/proc/31/task/33/fd/5/x"),
+            behind(thread(31, 33), ProcessFile::FdLink(5), 6)
+        );
+        assert_eq!(
+            resolve("/dev/fd/5/x"),
+            behind(ProcTask::process(reader().tgid), ProcessFile::FdLink(5), 3)
+        );
+        let deep = alloc::format!("/proc/self/root/{}", ["sub"; 40].join("/"));
+        assert_eq!(
+            resolve(&deep),
+            behind(ProcTask::process(reader().tgid), ProcessFile::Root, 3)
+        );
+    }
+
+    fn read_device(
+        frame: &mut MockFrame,
+        pseudo: &PseudoFs,
+        fds: &mut FDTable<OfdKind>,
+        (fd, len): (i32, usize),
+        rng: &mut DeterministicEntropySource,
+    ) -> Result<Option<EntropyIoOutcome>, Errno> {
+        pseudo.try_read_fd(frame, 1, fds, fd, 0x4000_0000, len, rng)
     }
 
     #[test]
     fn dev_null_zero_random_urandom_and_statx() {
-        let (mut frame, _procs, misc, pid, asid, va) = setup_proc_and_frame();
+        let (mut frame, _procs, _misc, _pid, asid, va) = setup_proc_and_frame();
         let mut fds = FDTable::default();
         let mut pseudo = PseudoFs::new();
         let mut rng = DeterministicEntropySource::from_u64(777);
-        let snap =
-            ProcSnapshot::minimal(pid, pid, Credentials::default(), misc.uts(), misc.boot_id());
-
-        // Deep/long non-pseudo paths fall through as Ok(None) across open/statx/readlink.
-        let long_snapfs_path = alloc::format!("/{}", ["node_modules"; 24].join("/"));
-        assert_eq!(
-            pseudo.try_open_path(
-                &mut fds,
-                long_snapfs_path.as_bytes(),
-                crate::fd_table::O_RDONLY,
-                &snap
-            ),
-            Ok(None)
-        );
-        assert_eq!(
-            pseudo.try_statx(
-                &mut frame,
-                asid,
-                &fds,
-                0,
-                long_snapfs_path.as_bytes(),
-                0,
-                va,
-                &snap
-            ),
-            Ok(None)
-        );
-        assert_eq!(
-            pseudo.try_readlink(&mut frame, asid, long_snapfs_path.as_bytes(), va, 64, &snap),
-            Ok(None)
-        );
+        let copied = |len| Ok(Some(EntropyIoOutcome::Copied(len)));
 
         // O_CREAT | O_EXCL on existing pseudo node returns EEXIST.
         assert_eq!(
-            pseudo.try_open_path(
-                &mut fds,
-                b"/dev/null",
-                crate::fd_table::O_RDWR | O_CREAT | O_EXCL,
-                &snap
-            ),
+            pseudo.open_node(&mut fds, PseudoNode::DevNull, O_RDWR | O_CREAT | O_EXCL),
             Err(Errno::EEXIST)
         );
 
         // /dev/null
         let null_fd = pseudo
-            .try_open_path(&mut fds, b"/dev/null", crate::fd_table::O_RDWR, &snap)
-            .unwrap()
+            .open_node(&mut fds, PseudoNode::DevNull, O_RDWR)
             .unwrap();
-        assert_eq!(
-            pseudo.try_read_fd(&mut frame, asid, &mut fds, null_fd, va, 64, &snap, &mut rng),
-            Ok(Some(EntropyIoOutcome::Copied(0)))
-        );
+        let read = read_device(&mut frame, &pseudo, &mut fds, (null_fd, 64), &mut rng);
+        assert_eq!(read, copied(0));
         assert_eq!(pseudo.try_write_fd(&fds, null_fd, va, 1234), Ok(Some(1234)));
 
         // statx reports S_IFCHR | 0o666 and rdev 1:3
-        assert_eq!(
-            pseudo.try_statx(&mut frame, asid, &fds, 0, b"/dev/null", 0, va, &snap),
-            Ok(Some(0))
-        );
-        let mut stx_raw = [0u8; STATX_SIZE_BYTES];
-        frame
-            .user_space()
-            .copy_from_user(asid, va, &mut stx_raw)
-            .unwrap();
-        let mode = u16::from_le_bytes(stx_raw[28..30].try_into().unwrap()) as u32;
-        assert_eq!(mode & S_IFMT, S_IFCHR);
-        assert_eq!(mode & 0o777, 0o666);
-        assert_eq!(u32::from_le_bytes(stx_raw[128..132].try_into().unwrap()), 1);
-        assert_eq!(u32::from_le_bytes(stx_raw[132..136].try_into().unwrap()), 3);
+        let statx = pseudo.statx(PseudoNode::DevNull);
+        assert_eq!(u32::from(statx.stx_mode) & S_IFMT, S_IFCHR);
+        assert_eq!(statx.stx_mode & 0o777, 0o666);
+        assert_eq!((statx.stx_rdev_major, statx.stx_rdev_minor), (1, 3));
 
         // /dev/zero fills buffer with zeros and discards writes.
         let zero_fd = pseudo
-            .try_open_path(&mut fds, b"/dev/zero", crate::fd_table::O_RDWR, &snap)
-            .unwrap()
+            .open_node(&mut fds, PseudoNode::DevZero, O_RDWR)
             .unwrap();
         let dirty = [0xABu8; 32];
         frame
             .user_space_mut()
             .copy_to_user(asid, va, &dirty)
             .unwrap();
-        assert_eq!(
-            pseudo.try_read_fd(&mut frame, asid, &mut fds, zero_fd, va, 32, &snap, &mut rng),
-            Ok(Some(EntropyIoOutcome::Copied(32)))
-        );
+        let read = read_device(&mut frame, &pseudo, &mut fds, (zero_fd, 32), &mut rng);
+        assert_eq!(read, copied(32));
         let mut out = [0xFFu8; 32];
         frame
             .user_space()
@@ -3874,92 +3742,46 @@ mod tests {
 
         // /dev/urandom draws from EntropySource (rdev 1:9); /dev/random honors O_NONBLOCK (rdev 1:8).
         let urand_fd = pseudo
-            .try_open_path(
-                &mut fds,
-                b"/dev/urandom",
-                crate::fd_table::O_RDONLY | O_NONBLOCK,
-                &snap,
-            )
-            .unwrap()
+            .open_node(&mut fds, PseudoNode::DevUrandom, O_RDONLY | O_NONBLOCK)
             .unwrap();
-        assert_eq!(
-            pseudo.try_read_fd(&mut frame, asid, &mut fds, urand_fd, va, 32, &snap, &mut rng),
-            Ok(Some(EntropyIoOutcome::Copied(32)))
-        );
+        let read = read_device(&mut frame, &pseudo, &mut fds, (urand_fd, 32), &mut rng);
+        assert_eq!(read, copied(32));
         frame
             .user_space()
             .copy_from_user(asid, va, &mut out)
             .unwrap();
         assert_ne!(out, [0u8; 32]);
-        let node = pseudo.node_for_ofd(fds.get(urand_fd).unwrap()).unwrap();
-        let st_raw = pseudo.stat(node, None).to_le_bytes();
-        assert_eq!(
-            u64::from_le_bytes(st_raw[40..48].try_into().unwrap()),
-            makedev(1, 9)
-        );
+        let node = pseudo.node_for_ofd(fds.get(urand_fd).unwrap());
+        assert_eq!(node, Some(PseudoNode::DevUrandom));
+        for (node, minor) in [(PseudoNode::DevUrandom, 9), (PseudoNode::DevRandom, 8)] {
+            let statx = pseudo.statx(node);
+            assert_eq!((statx.stx_rdev_major, statx.stx_rdev_minor), (1, minor));
+        }
 
         // Unready pool: /dev/urandom (Insecure) succeeds; non-blocking /dev/random -> EAGAIN;
         // blocking /dev/random -> Ok(Some(EntropyIoOutcome::WouldBlock)) (never EAGAIN).
         rng.set_ready(false);
-        assert_eq!(
-            pseudo.try_read_fd(&mut frame, asid, &mut fds, urand_fd, va, 16, &snap, &mut rng),
-            Ok(Some(EntropyIoOutcome::Copied(16)))
-        );
-        let rand_fd = pseudo
-            .try_open_path(
-                &mut fds,
-                b"/dev/random",
-                crate::fd_table::O_RDONLY | O_NONBLOCK,
-                &snap,
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            pseudo.try_read_fd(&mut frame, asid, &mut fds, rand_fd, va, 16, &snap, &mut rng),
-            Err(Errno::EAGAIN)
-        );
-        let rand_blk_fd = pseudo
-            .try_open_path(&mut fds, b"/dev/random", crate::fd_table::O_RDONLY, &snap)
-            .unwrap()
-            .unwrap();
+        let read = read_device(&mut frame, &pseudo, &mut fds, (urand_fd, 16), &mut rng);
+        assert_eq!(read, copied(16));
+        for (flags, expected) in [
+            (O_RDONLY | O_NONBLOCK, Err(Errno::EAGAIN)),
+            (O_RDONLY, Ok(Some(EntropyIoOutcome::WouldBlock))),
+        ] {
+            let fd = pseudo
+                .open_node(&mut fds, PseudoNode::DevRandom, flags)
+                .unwrap();
+            let read = read_device(&mut frame, &pseudo, &mut fds, (fd, 16), &mut rng);
+            assert_eq!(read, expected);
+        }
+        // An unmapped address returns EFAULT cleanly (scrubbing entropy buffer).
         assert_eq!(
             pseudo.try_read_fd(
                 &mut frame,
                 asid,
                 &mut fds,
-                rand_blk_fd,
-                va,
-                16,
-                &snap,
-                &mut rng
-            ),
-            Ok(Some(EntropyIoOutcome::WouldBlock))
-        );
-        assert_eq!(
-            pseudo.try_pread64_fd(
-                &mut frame,
-                asid,
-                &fds,
-                rand_blk_fd,
-                va,
-                16,
-                0,
-                &snap,
-                &mut rng
-            ),
-            Ok(Some(EntropyIoOutcome::WouldBlock))
-        );
-        // try_pread64_fd on unmapped address returns EFAULT cleanly (scrubbing entropy buffer).
-        assert_eq!(
-            pseudo.try_pread64_fd(
-                &mut frame,
-                asid,
-                &fds,
                 urand_fd,
                 0x9000_0000,
                 64,
-                0,
-                &snap,
                 &mut rng
             ),
             Err(Errno::EFAULT)
@@ -3986,7 +3808,6 @@ mod tests {
                 zero_fd,
                 va,
                 PREEMPT_COPY_CHUNK + GETRANDOM_CHUNK_SIZE,
-                &snap,
                 &mut rng,
                 |f, _| {
                     assert!(!f.events_masked());
@@ -4006,405 +3827,174 @@ mod tests {
                 urand_fd,
                 va,
                 PREEMPT_COPY_CHUNK + GETRANDOM_CHUNK_SIZE,
-                &snap,
                 &mut rng,
                 |_, _| Err(Errno::EINTR)
             ),
             Ok(Some(EntropyIoOutcome::Copied(PREEMPT_COPY_CHUNK as u64)))
         );
-
-        assert_eq!(
-            pseudo.try_statx(&mut frame, asid, &fds, 0, b"/dev/random", 0, va, &snap),
-            Ok(Some(0))
-        );
-        frame
-            .user_space()
-            .copy_from_user(asid, va, &mut stx_raw)
-            .unwrap();
-        assert_eq!(u32::from_le_bytes(stx_raw[132..136].try_into().unwrap()), 8);
     }
 
-    #[test]
-    fn proc_entries_maps_fd_readonly_and_short_reads() {
-        let (mut frame, _procs, misc, pid, asid, va) = setup_proc_and_frame();
-        let (ram_base, _) = frame.user_space().untyped_ram_range();
-        let mut fds = FDTable::default();
-        let _ = crate::console::init_stdio_fds(&mut fds);
-        let mut pipes = crate::pipe::PipeTable::new();
-        let [rfd, _wfd] = pipes.pipe2(&mut fds, 0).unwrap();
-
-        let mut vmas = VmMapSet::new();
-        let mut alloc = FrameAllocator::new(ram_base + 8 * PAGE_SIZE, 8 * PAGE_SIZE).unwrap();
-        vmas.mmap(
-            frame.user_space_mut(),
-            &mut alloc,
-            asid,
-            0x2000_0000,
-            2 * PAGE_SIZE,
-            ProtFlags::READ.union(ProtFlags::EXEC),
-            MmapFlags::PRIVATE | MmapFlags::ANONYMOUS | MmapFlags::FIXED,
-        )
-        .unwrap();
-        // Map a demand-zero region and fault in one page so VmRSS == 4 kB.
-        vmas.mmap_demand_zero(
-            frame.user_space_mut(),
-            &mut alloc,
-            asid,
-            0x3000_0000,
-            PAGE_SIZE,
-            ProtFlags::READ.union(ProtFlags::WRITE),
-            MmapFlags::PRIVATE | MmapFlags::ANONYMOUS | MmapFlags::FIXED,
-        )
-        .unwrap();
-        crate::page_fault::resolve_page_fault(
-            frame.user_space_mut(),
-            &mut alloc,
-            &mut vmas,
-            asid,
-            0x3000_0000,
-            crate::page_fault::PF_ERR_USER | crate::page_fault::PF_ERR_WRITE,
-        )
-        .unwrap();
-
-        let snap = ProcSnapshot {
-            pid,
-            ppid: pid,
-            pgid: pid,
-            sid: pid,
-            creds: Credentials {
-                uid: 1000,
-                gid: 1000,
-                euid: 1000,
-                egid: 1000,
-                suid: 1000,
-                sgid: 1000,
-            },
-            thread_count: 3,
-            comm: b"agent-rt\nignored",
-            cmdline: b"/bin/agent\0--flag\0",
-            environ: b"PATH=/bin\0HOME=/\0",
-            exe_path: b"/bin/agent",
-            vmas: Some(&vmas),
-            fds: None,
-            fd_targets: None,
+    fn system<'a>(uts: &'a UtsName, misc: &MiscProcessState) -> SystemView<'a> {
+        SystemView {
             total_mem_bytes: 512 * 1024 * 1024,
             free_mem_bytes: 256 * 1024 * 1024,
             monotonic_ns: 42 * NSEC_PER_SEC + 70_000_000,
-            uts: misc.uts(),
+            busy_ns: 2 * NSEC_PER_SEC + 50_000_000,
+            boot_ns: 1_700_000_000 * NSEC_PER_SEC,
+            threads: 5,
+            running: 2,
+            last_id: 31,
+            uts,
             boot_id: misc.boot_id(),
-            terminal: None,
+        }
+    }
+
+    #[test]
+    fn files_about_the_system() {
+        let (_frame, _procs, misc, _pid, _asid, _va) = setup_proc_and_frame();
+        let system = system(misc.uts(), &misc);
+        let text = |node| {
+            let mut out = TextWindow::all();
+            render_proc_node(node, &system, &mut out).unwrap();
+            String::from_utf8(out.into_text()).unwrap()
         };
-
-        let mut pseudo = PseudoFs::new();
-        let mut rng = DeterministicEntropySource::from_u64(999);
-
-        // Read-only enforcement on /proc/* (open and write).
-        assert_eq!(
-            pseudo.try_open_path(&mut fds, b"/proc/version", crate::fd_table::O_WRONLY, &snap),
-            Err(Errno::EROFS)
-        );
-        assert_eq!(
-            pseudo.try_open_path(&mut fds, b"/proc/self/stat", crate::fd_table::O_RDWR, &snap),
-            Err(Errno::EROFS)
-        );
-        assert_eq!(
-            PseudoFs::write_node(PseudoNode::ProcMeminfo, 10),
-            Err(Errno::EROFS)
-        );
-
-        // The kernel follows links before it opens a node, so a node that is a link is an error.
-        assert_eq!(
-            pseudo.try_open_path(
-                &mut fds,
-                b"/proc/self/exe",
-                crate::fd_table::O_RDONLY | O_NOFOLLOW,
-                &snap
-            ),
-            Err(Errno::ELOOP)
-        );
-        assert_eq!(
-            pseudo.try_open_path(
-                &mut fds,
-                b"/proc/self/exe",
-                crate::fd_table::O_RDONLY,
-                &snap
-            ),
-            Err(Errno::ELOOP)
-        );
-        let fd_link_path = alloc::format!("/proc/self/fd/{rfd}");
-        assert_eq!(
-            pseudo.try_open_path(
-                &mut fds,
-                fd_link_path.as_bytes(),
-                crate::fd_table::O_RDONLY | O_NOFOLLOW,
-                &snap
-            ),
-            Err(Errno::ELOOP)
-        );
-        assert_eq!(
-            pseudo.try_open_path(
-                &mut fds,
-                fd_link_path.as_bytes(),
-                crate::fd_table::O_RDONLY,
-                &snap
-            ),
-            Err(Errno::ELOOP)
-        );
-
-        // try_statx on /proc/self/fd/<n> uses `fds` parameter even when `snap.fds` is None.
-        assert_eq!(
-            pseudo.try_statx(
-                &mut frame,
-                asid,
-                &fds,
-                0,
-                fd_link_path.as_bytes(),
-                0,
-                va,
-                &snap
-            ),
-            Ok(Some(0))
-        );
-        assert_eq!(
-            pseudo.try_statx(&mut frame, asid, &fds, 0, b"/proc/self/fd/99", 0, va, &snap),
-            Err(Errno::ENOENT)
-        );
-
-        // Verify key /proc/* contents.
-        let maps =
-            String::from_utf8(render_proc_node(PseudoNode::ProcSelfMaps, &snap).unwrap()).unwrap();
-        assert!(maps.contains("20000000-20002000 r-xp 00000000 00:00 0\n"));
-        assert!(maps.contains("30000000-30001000 rw-p 00000000 00:00 0\n"));
-
-        // Verify exact 52-field Linux /proc/self/stat layout by 1-based field index.
-        let stat =
-            String::from_utf8(render_proc_node(PseudoNode::ProcSelfStat, &snap).unwrap()).unwrap();
-        let fields: Vec<&str> = stat.split_whitespace().collect();
-        assert_eq!(fields.len(), 52, "stat must have exactly 52 fields: {stat}");
-        assert_eq!(fields[0], "1"); // field 1: pid
-        assert_eq!(fields[1], "(agent-rt)"); // field 2: comm
-        assert_eq!(fields[2], "R"); // field 3: state
-        assert_eq!(fields[17], "20"); // field 18: priority
-        assert_eq!(fields[18], "0"); // field 19: nice
-        assert_eq!(fields[19], "3"); // field 20: num_threads
-        assert_eq!(fields[22], "12288"); // field 23: vsize
-        assert_eq!(fields[23], "3"); // field 24: rss (pages)
-        assert_eq!(fields[37], "17"); // field 38: exit_signal
-        assert_eq!(fields[38], "0"); // field 39: processor
-
-        let status =
-            String::from_utf8(render_proc_node(PseudoNode::ProcSelfStatus, &snap).unwrap())
-                .unwrap();
-        assert!(status.contains("Name:\tagent-rt\n"));
-        assert!(status.contains("Threads:\t3\n"));
-        assert!(status.contains("VmSize:\t12 kB\n"));
-        assert!(status.contains("VmRSS:\t12 kB\n"));
-
-        let meminfo =
-            String::from_utf8(render_proc_node(PseudoNode::ProcMeminfo, &snap).unwrap()).unwrap();
+        let meminfo = text(PseudoNode::ProcMeminfo);
         assert!(meminfo.contains("MemTotal:       524288 kB\n"));
         assert!(meminfo.contains("MemFree:        262144 kB\n"));
 
-        let cpuinfo =
-            String::from_utf8(render_proc_node(PseudoNode::ProcCpuinfo, &snap).unwrap()).unwrap();
+        let cpuinfo = text(PseudoNode::ProcCpuinfo);
         assert!(cpuinfo.contains("processor\t: 0\n"));
         assert!(cpuinfo.contains("SkyuOS"));
 
-        let uptime =
-            String::from_utf8(render_proc_node(PseudoNode::ProcUptime, &snap).unwrap()).unwrap();
-        assert_eq!(uptime, "42.07 42.07\n");
+        assert_eq!(text(PseudoNode::ProcUptime), "42.07 40.02\n");
+        assert_eq!(text(PseudoNode::ProcLoadavg), "0.00 0.00 0.00 2/5 31\n");
+        let stat = text(PseudoNode::ProcStat);
+        assert!(stat.starts_with("cpu  205 0 0 4002 0 0 0 0 0 0\ncpu0 205 "));
+        assert!(stat.contains("\nbtime 1700000000\nprocesses 31\nprocs_running 2\n"));
+        assert!(text(PseudoNode::ProcVersion).starts_with("Linux version 6.12.0-skyuos"));
 
-        let version =
-            String::from_utf8(render_proc_node(PseudoNode::ProcVersion, &snap).unwrap()).unwrap();
-        assert!(version.starts_with("Linux version 6.12.0-skyuos"));
-
-        let boot_id = String::from_utf8(
-            render_proc_node(PseudoNode::ProcSysKernelRandomBootId, &snap).unwrap(),
-        )
-        .unwrap();
+        let boot_id = text(PseudoNode::ProcSysKernelRandomBootId);
         assert_eq!(boot_id.trim().len(), 36);
         assert_eq!(boot_id.as_bytes()[8], b'-');
         assert_eq!(boot_id.as_bytes()[13], b'-');
+        assert_eq!(text(PseudoNode::ProcSysVmOvercommitMemory), "0\n");
+        assert!(text(PseudoNode::ProcVmstat).starts_with("nr_free_pages 65536\npgpgin 0\n"));
+        for (parameter, expected) in [
+            (KernelParameter::Osrelease, "6.12.0-skyuos\n"),
+            (KernelParameter::Ostype, "Linux\n"),
+            (KernelParameter::PidMax, "4194304\n"),
+        ] {
+            assert_eq!(text(PseudoNode::ProcSysKernel(parameter)), expected);
+        }
 
-        let overcommit = String::from_utf8(
-            render_proc_node(PseudoNode::ProcSysVmOvercommitMemory, &snap).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(overcommit, "0\n");
+        // Only the part that was asked for.
+        let mut part = TextWindow::new(6, 5);
+        render_proc_node(PseudoNode::ProcUptime, &system, &mut part).unwrap();
+        assert_eq!(part.into_text(), b"40.02");
+        for (node, error) in [
+            (PseudoNode::ProcDir, Errno::EISDIR),
+            (PseudoNode::ProcSelf, Errno::EINVAL),
+        ] {
+            let mut out = TextWindow::all();
+            assert_eq!(render_proc_node(node, &system, &mut out), Err(error));
+        }
+    }
 
-        // cmdline & environ exact bytes, plus short reads & offset tracking.
-        let cmd_fd = pseudo
-            .try_open_path(
-                &mut fds,
-                b"/proc/self/cmdline",
-                crate::fd_table::O_RDONLY,
-                &snap,
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            pseudo.try_read_fd(&mut frame, asid, &mut fds, cmd_fd, va, 5, &snap, &mut rng),
-            Ok(Some(EntropyIoOutcome::Copied(5)))
-        );
-        let mut part = [0u8; 5];
-        frame
-            .user_space()
-            .copy_from_user(asid, va, &mut part)
-            .unwrap();
-        assert_eq!(&part, b"/bin/");
+    #[test]
+    fn open_files_of_proc() {
+        let (mut frame, _procs, _misc, _pid, asid, va) = setup_proc_and_frame();
+        let mut fds = FDTable::default();
+        let mut pseudo = PseudoFs::new();
+        let own = |file| PseudoNode::Process(ProcTask::process(reader().tgid), file);
+
+        for (node, flags, error) in [
+            // Nearly everything is read-only.
+            (PseudoNode::ProcVersion, O_WRONLY, Errno::EROFS),
+            (own(ProcessFile::Stat), O_RDWR, Errno::EROFS),
+            (
+                own(ProcessFile::Stat),
+                O_RDONLY | O_DIRECTORY,
+                Errno::ENOTDIR,
+            ),
+            // The kernel follows links before it opens a node.
+            (own(ProcessFile::Exe), O_RDONLY, Errno::ELOOP),
+            (
+                own(ProcessFile::FdLink(0)),
+                O_RDONLY | O_NOFOLLOW,
+                Errno::ELOOP,
+            ),
+            (PseudoNode::ProcSelf, O_RDONLY, Errno::ELOOP),
+        ] {
+            assert_eq!(
+                pseudo.open_node(&mut fds, node, flags),
+                Err(error),
+                "{node:?}"
+            );
+        }
+        let comm = pseudo.open_node(&mut fds, own(ProcessFile::Comm), O_RDWR);
+        assert_eq!(pseudo.try_close_fd(&mut fds, comm.unwrap()), Ok(Some(0)));
+
+        // `lseek` goes anywhere, but there is no end to go to unless Linux knows the size, too.
+        let mut open = |node, flags| pseudo.open_node(&mut fds, node, flags).unwrap();
+        let stat_fd = open(own(ProcessFile::Stat), O_RDONLY);
+        let cmdline_fd = open(own(ProcessFile::Cmdline), O_RDONLY);
+        let dir_fd = open(own(ProcessFile::FdDir), O_RDONLY | O_DIRECTORY);
+        for (fd, offset, whence, expected) in [
+            (stat_fd, 5, SEEK_SET, Ok(Some(5))),
+            (stat_fd, -2, SEEK_CUR, Ok(Some(3))),
+            (stat_fd, -4, SEEK_CUR, Err(Errno::EINVAL)),
+            (stat_fd, -1, SEEK_SET, Err(Errno::EINVAL)),
+            (stat_fd, 0, SEEK_END, Err(Errno::EINVAL)),
+            (cmdline_fd, 0, SEEK_END, Ok(Some(0))),
+        ] {
+            let moved = pseudo.try_lseek_fd(&mut fds, fd, offset, whence);
+            assert_eq!(moved, expected, "{offset} {whence}");
+        }
+        assert_eq!(pseudo.try_write_fd(&fds, stat_fd, va, 1), Err(Errno::EBADF));
 
         // While a call through a cloned table (`fork`) holds the offset, others are refused.
-        let dir_fd = pseudo
-            .try_open_path(&mut fds, b"/proc", crate::fd_table::O_RDONLY, &snap)
-            .unwrap()
-            .unwrap();
         let forked = fds.clone();
-        let held = [cmd_fd, dir_fd].map(|fd| forked.get(fd).unwrap().hold_offset().unwrap());
+        let held = [stat_fd, dir_fd].map(|fd| forked.get(fd).unwrap().hold_offset().unwrap());
         assert_eq!(
-            pseudo.try_read_fd(&mut frame, asid, &mut fds, cmd_fd, va, 64, &snap, &mut rng),
+            pseudo.try_lseek_fd(&mut fds, stat_fd, 0, SEEK_SET),
             Err(Errno::EAGAIN)
         );
         assert_eq!(
-            pseudo.try_lseek_fd(&mut fds, cmd_fd, 0, SEEK_SET, &snap),
-            Err(Errno::EAGAIN)
-        );
-        assert_eq!(
-            pseudo.try_getdents64_fd(&mut frame, asid, &mut fds, dir_fd, va, 512, &snap),
+            pseudo.try_getdents64_fd(&mut frame, asid, &mut fds, dir_fd, va, 512, &[]),
             Err(Errno::EAGAIN)
         );
         drop(held);
-        assert_eq!(forked.get(cmd_fd).unwrap().offset(), 5);
-        assert_eq!(pseudo.try_close_fd(&mut fds, dir_fd), Ok(Some(0)));
+        assert_eq!(forked.get(stat_fd).unwrap().offset(), 3);
 
-        assert_eq!(
-            pseudo.try_read_fd(&mut frame, asid, &mut fds, cmd_fd, va, 64, &snap, &mut rng),
-            Ok(Some(EntropyIoOutcome::Copied(
-                (snap.cmdline.len() - 5) as u64
-            )))
-        );
-        let mut rest = vec![0u8; snap.cmdline.len() - 5];
-        frame
-            .user_space()
-            .copy_from_user(asid, va, &mut rest)
-            .unwrap();
-        assert_eq!(&rest[..], &snap.cmdline[5..]);
-
-        // EOF after full read.
-        assert_eq!(
-            pseudo.try_read_fd(&mut frame, asid, &mut fds, cmd_fd, va, 16, &snap, &mut rng),
-            Ok(Some(EntropyIoOutcome::Copied(0)))
-        );
-
-        // readlink on /proc/self/exe and /proc/self/fd/<pipe_rfd>
-        {
-            let snap_with_fds = ProcSnapshot {
-                fds: Some(&fds),
-                ..snap.clone()
-            };
-            assert_eq!(
-                pseudo.try_readlink(&mut frame, asid, b"/proc/self/exe", va, 64, &snap_with_fds),
-                Ok(Some(10))
-            );
-            let mut exe = [0u8; 10];
-            frame
-                .user_space()
-                .copy_from_user(asid, va, &mut exe)
-                .unwrap();
-            assert_eq!(&exe, b"/bin/agent");
-
-            let pipe_path = alloc::format!("/proc/self/fd/{rfd}");
-            let n = pseudo
-                .try_readlink(
-                    &mut frame,
-                    asid,
-                    pipe_path.as_bytes(),
-                    va,
-                    64,
-                    &snap_with_fds,
-                )
-                .unwrap()
-                .unwrap() as usize;
-            let mut link = vec![0u8; n];
-            frame
-                .user_space()
-                .copy_from_user(asid, va, &mut link)
-                .unwrap();
-            assert!(link.starts_with(b"pipe:["));
-
-            // Closed FD symlink returns ENOENT; zero-length buffer returns EINVAL.
-            assert_eq!(
-                pseudo.try_readlink(
-                    &mut frame,
-                    asid,
-                    b"/proc/self/fd/99",
-                    va,
-                    64,
-                    &snap_with_fds
-                ),
-                Err(Errno::ENOENT)
-            );
-            assert_eq!(
-                pseudo.try_readlink(&mut frame, asid, b"/proc/self/exe", va, 0, &snap_with_fds),
-                Err(Errno::EINVAL)
-            );
-        }
-
-        // /proc/self/fd directory listing via getdents64.
-        let snap_no_fds = snap.clone();
-        let fd_dir = pseudo
-            .try_open_path(
-                &mut fds,
-                b"/proc/self/fd",
-                crate::fd_table::O_RDONLY | O_DIRECTORY,
-                &snap_no_fds,
-            )
-            .unwrap()
-            .unwrap();
-        let n_dents = pseudo
-            .try_getdents64_fd(&mut frame, asid, &mut fds, fd_dir, va, 512, &snap_no_fds)
-            .unwrap()
-            .unwrap() as usize;
-        assert!(n_dents > 0);
-        let mut dent_buf = vec![0u8; n_dents];
-        frame
-            .user_space()
-            .copy_from_user(asid, va, &mut dent_buf)
-            .unwrap();
-        let mut off = 0usize;
+        // A buffer for a few names, and descriptors that open and close in between.
         let mut names = Vec::new();
-        while off < n_dents {
-            let reclen =
-                u16::from_le_bytes(dent_buf[off + 16..off + 18].try_into().unwrap()) as usize;
-            let name_slice = &dent_buf[off + 19..off + reclen];
-            let end = name_slice.iter().position(|&b| b == 0).unwrap();
-            names.push(String::from_utf8(name_slice[..end].to_vec()).unwrap());
-            off += reclen;
+        for numbers in [&[0, 1, 2, 5][..], &[0, 2, 5, 6], &[1, 5, 6], &[1, 5, 6]] {
+            let len = pseudo
+                .try_getdents64_fd(&mut frame, asid, &mut fds, dir_fd, va, 72, numbers)
+                .unwrap()
+                .unwrap();
+            let mut entries = vec![0u8; len as usize];
+            let space = frame.user_space();
+            space.copy_from_user(asid, va, &mut entries).unwrap();
+            let mut entries = entries.as_slice();
+            while !entries.is_empty() {
+                let len = u16::from_le_bytes([entries[16], entries[17]]);
+                let (entry, rest) = entries.split_at(usize::from(len));
+                let name = entry[19..].split(|&byte| byte == 0).next().unwrap();
+                names.push(String::from_utf8(name.to_vec()).unwrap());
+                entries = rest;
+            }
         }
-        assert!(names.contains(&String::from(".")));
-        assert!(names.contains(&String::from("..")));
-        assert!(names.contains(&String::from("0")));
-        assert!(names.contains(&alloc::format!("{rfd}")));
+        assert_eq!(names, [".", "..", "0", "2", "5", "6"]);
 
-        // Second getdents64 returns 0 (EOF).
-        assert_eq!(
-            pseudo.try_getdents64_fd(&mut frame, asid, &mut fds, fd_dir, va, 512, &snap_no_fds),
-            Ok(Some(0))
-        );
-
-        // Cleanup closes pseudo FDs cleanly.
-        assert_eq!(pseudo.try_close_fd(&mut fds, cmd_fd), Ok(Some(0)));
-        assert_eq!(pseudo.try_close_fd(&mut fds, fd_dir), Ok(Some(0)));
+        for fd in [stat_fd, cmdline_fd, dir_fd] {
+            assert_eq!(pseudo.try_close_fd(&mut fds, fd), Ok(Some(0)));
+        }
         assert_eq!(pseudo.open_count(), 0);
 
         // Verify caller-driven release_ofd on dup2_replacing eviction and FDTable::close_all.
-        let p1 = pseudo
-            .try_open_path(&mut fds, b"/dev/null", crate::fd_table::O_RDWR, &snap)
-            .unwrap()
-            .unwrap();
-        let p2 = pseudo
-            .try_open_path(&mut fds, b"/dev/zero", crate::fd_table::O_RDWR, &snap)
-            .unwrap()
-            .unwrap();
+        let mut open = |node| pseudo.open_node(&mut fds, node, O_RDWR).unwrap();
+        let (p1, p2) = (open(PseudoNode::DevNull), open(PseudoNode::DevZero));
         assert_eq!(pseudo.open_count(), 2);
         let (_, evicted) = fds.dup2_replacing(p1, p2).unwrap();
         if let Some(ofd) = evicted {
@@ -4415,5 +4005,48 @@ mod tests {
             pseudo.release_ofd(&ofd);
         }
         assert_eq!(pseudo.open_count(), 0);
+    }
+
+    #[test]
+    fn nodes_have_paths_and_inodes() {
+        let task = ProcTask::process(TaskId::new(31).unwrap());
+        let thread = ProcTask {
+            tid: TaskId::new(33),
+            ..task
+        };
+        let dirs = [
+            PseudoNode::DevDir,
+            PseudoNode::DevPtsDir,
+            PseudoNode::ProcDir,
+            PseudoNode::ProcSysDir,
+            PseudoNode::ProcSysKernelDir,
+            PseudoNode::ProcSysKernelRandomDir,
+            PseudoNode::ProcSysVmDir,
+            PseudoNode::Process(task, ProcessFile::Dir),
+            PseudoNode::Process(task, ProcessFile::FdDir),
+            PseudoNode::Process(task, ProcessFile::TaskDir),
+            PseudoNode::Process(thread, ProcessFile::Dir),
+            PseudoNode::Process(thread, ProcessFile::FdDir),
+        ];
+        let mut inodes = BTreeMap::new();
+        for dir in dirs {
+            let dir_path = String::from_utf8(dir.dir_path().unwrap()).unwrap();
+            for entry in pseudo_dir_entries(dir, &[3, 33]).unwrap() {
+                let name = String::from_utf8(entry.name).unwrap();
+                let earlier = inodes.insert(entry.node.ino(), entry.node);
+                assert!(earlier.is_none_or(|node| node == entry.node), "{earlier:?}");
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let path = alloc::format!("{dir_path}/{name}");
+                let found = resolve_pseudo_path(path.as_bytes(), reader());
+                assert_eq!(found, Ok(PseudoPathMatch::Node(entry.node)), "{path}");
+                // `/dev/ptmx` is in two directories.
+                if entry.node != PseudoNode::DevPtmx {
+                    assert_eq!(entry.node.path(), Some(path.into_bytes()));
+                    assert_eq!(parent_dir(entry.node), dir);
+                }
+            }
+        }
     }
 }

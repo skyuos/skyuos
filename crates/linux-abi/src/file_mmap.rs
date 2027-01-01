@@ -879,6 +879,7 @@ pub fn mmap_file<S: VmSpaceOps>(
         prot,
         args.flags,
         backing,
+        ofd.place(),
     )
 }
 

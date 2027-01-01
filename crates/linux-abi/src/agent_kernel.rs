@@ -6,6 +6,7 @@
 
 mod message_batches;
 mod path_calls;
+mod proc_calls;
 mod unix_calls;
 
 use alloc::boxed::Box;
@@ -87,10 +88,11 @@ use crate::misc_syscalls::{
     sys_getpid, sys_getppid, sys_getrandom, sys_getresgid, sys_getresuid, sys_getrlimit,
     sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_setpgid, sys_setrlimit, sys_setsid,
     sys_sysinfo, sys_umask, sys_uname, EntropyError, EntropyIoOutcome, EntropyMode, EntropySource,
-    MiscProcessState, ProcSnapshot, PseudoFs, PseudoNode, UtsName, RLIMIT_SIZE,
+    MiscProcessState, PseudoFs, PseudoNode, UtsName, RLIMIT_SIZE,
 };
 use crate::page_fault::{resolve_page_fault, resolve_page_fault_with_rip, PageFaultOutcome};
 use crate::pipe::{PipeTable, MAX_TOTAL_PIPE_BYTES};
+use crate::proc_files::FdPlace;
 use crate::process::{
     copy_clone_args_from_user, ensure_user_writable_with_cow, init_pid, AddrSpaceId, CloneArgs,
     Credentials, ExitOutcome, ExitStatus, FdTableId, IdSet, OfdRefHook, ProcessTable, ThreadGroup,
@@ -106,13 +108,12 @@ use crate::pty::{
 };
 use crate::run_loop::{EventDisposition, EventHandler, KernelLoop, PageFaultHandler, StepOutcome};
 use crate::runtime_syscalls::{
-    classify_at_path, classify_madvise, decode_sigstack, disabled_sigstack, encode_sigstack,
-    on_alt_stack, sys_capget, sys_getrusage, sys_ioctl, sys_sched_getaffinity,
-    validate_new_sigstack, FsInfoId, FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState,
-    ThreadGroupRusage, FIOCLEX, FIONBIO, FIONCLEX, FIONREAD, MAX_POLL_FDS, POLLFD_SIZE,
-    PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME,
-    PR_SET_NO_NEW_PRIVS, PR_SET_VMA, PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK,
-    TASK_COMM_LEN,
+    classify_madvise, decode_sigstack, disabled_sigstack, encode_sigstack, on_alt_stack,
+    sys_capget, sys_getrusage, sys_ioctl, sys_sched_getaffinity, validate_new_sigstack, FsInfoId,
+    FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage, FIOCLEX, FIONBIO,
+    FIONCLEX, FIONREAD, MAX_POLL_FDS, POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME,
+    PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA,
+    PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
 };
 use crate::scheduler::{
     clock_gettime, IdleResult, Scheduler, SleepOutcome, TimeSpec, CLOCK_MONOTONIC,
@@ -160,7 +161,7 @@ use crate::syscall::{
     SYS_SETRESGID, SYS_SETRESUID, SYS_SETREUID, SYS_SETRLIMIT, SYS_SETSID, SYS_SETSOCKOPT,
     SYS_SETUID, SYS_SETXATTR, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SIGALTSTACK, SYS_SOCKET,
     SYS_SOCKETPAIR, SYS_STAT, SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT, SYS_SYSINFO, SYS_TGKILL,
-    SYS_TIMERFD_CREATE, SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TIMER_CREATE,
+    SYS_TIME, SYS_TIMERFD_CREATE, SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TIMER_CREATE,
     SYS_TIMER_DELETE, SYS_TIMER_GETOVERRUN, SYS_TIMER_GETTIME, SYS_TIMER_SETTIME, SYS_TKILL,
     SYS_TRUNCATE, SYS_UMASK, SYS_UNAME, SYS_UNLINK, SYS_UNLINKAT, SYS_UTIMENSAT, SYS_VFORK,
     SYS_WAIT4, SYS_WRITE, SYS_WRITEV,
@@ -756,6 +757,8 @@ enum PendingSyscall {
     },
     /// A signal has ended the call, which runs again from its start.
     Retry,
+    /// The call runs again from its start after other tasks, also if there is a signal.
+    StartOver,
 }
 
 /// A read from a terminal, or a write to it, that may have to wait.
@@ -825,7 +828,8 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     misc: MiscProcessState,
     task_runtime: BTreeMap<TaskId, TaskRuntimeState>,
     tg_rusage: BTreeMap<TaskId, ThreadGroupRusage>,
-    zombie_cpu_ns: BTreeMap<TaskId, u64>,
+    /// How long programs have run, all together.
+    busy_ns: u64,
     fs_infos: FsInfoTable,
     entropy: E,
     console: ConsoleRingWriter,
@@ -1034,7 +1038,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             misc: MiscProcessState::with_config(config.uts, boot_id),
             task_runtime,
             tg_rusage: BTreeMap::new(),
-            zombie_cpu_ns: BTreeMap::new(),
+            busy_ns: 0,
             fs_infos,
             entropy,
             console,
@@ -2253,7 +2257,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         match pending {
             PendingSyscall::Interrupted { .. } => Err(Errno::EINTR),
             PendingSyscall::Retry if has_signal => Err(Errno::EINTR),
-            PendingSyscall::Retry => {
+            PendingSyscall::Retry | PendingSyscall::StartOver => {
                 let rt = self.task_runtime.get_mut(&tid).ok_or(Errno::ESRCH)?;
                 let nr = rt.blocked_syscall.take().ok_or(Errno::EINTR)?;
                 rewind_to_syscall(&mut task.regs, nr);
@@ -2709,13 +2713,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 match outcome {
                     SyscallOutcome::Return(ret) => {
                         if let Some(child_tid) = TaskId::new(ret as u32) {
-                            if let Some(&z_ns) = self.zombie_cpu_ns.get(&child_tid) {
-                                let tgid = self.procs.process(tid).map_or(tid, |r| r.task.tgid);
-                                let grp = self.tg_rusage.entry(tgid).or_default();
-                                grp.reaped_children_cpu_ns =
-                                    grp.reaped_children_cpu_ns.saturating_add(z_ns);
-                                self.zombie_cpu_ns.remove(&child_tid);
-                            }
+                            let tgid = self.procs.process(tid).map_or(tid, |r| r.task.tgid);
+                            count_reaped_child(&self.procs, &mut self.tg_rusage, tgid, child_tid);
                         }
                         Ok(Some(ret))
                     }
@@ -3785,6 +3784,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     .release_task_xsave(rt.xsave_ctx_id);
                 self.fs_infos.release(rt.fs_info);
                 exited_cpu_ns = exited_cpu_ns.saturating_add(rt.user_cpu_ns);
+                if *exited_tid == group_tgid {
+                    let group = self.procs.thread_group_mut(group_tgid);
+                    if let Some(leader) = group.and_then(|group| group.ended_leader.as_mut()) {
+                        leader.comm = rt.comm;
+                    }
+                }
             }
             self.signals.release_task(*exited_tid);
         }
@@ -3797,13 +3802,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 let _ = self.sched.enqueue(wtid);
             }
             let _ = parent_tgid;
-            let total_group_ns = self.tg_rusage.remove(&group_tgid).map_or(0, |g| {
-                g.exited_threads_cpu_ns
-                    .saturating_add(g.reaped_children_cpu_ns)
-            });
-            if total_group_ns > 0 {
-                self.zombie_cpu_ns.insert(group_tgid, total_group_ns);
-            }
             self.misc.remove_thread_group(group_tgid);
             self.process_timers.remove_group(group_tgid);
             self.signals.release_group(group_tgid);
@@ -3844,6 +3842,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     }
                 }
             }
+            // Nobody waits for some processes.
+            let procs = &self.procs;
+            (self.tg_rusage).retain(|&tgid, _| procs.thread_group(tgid).is_some());
             // The process has closed its files by now.
             self.settle_terminals();
             let ptys = &mut self.events.ptys;
@@ -4565,11 +4566,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     misc: &mut self.misc,
                     task_runtime: &mut self.task_runtime,
                     tg_rusage: &mut self.tg_rusage,
-                    zombie_cpu_ns: &mut self.zombie_cpu_ns,
+                    busy_ns: self.busy_ns,
                     fs_infos: &mut self.fs_infos,
                     entropy: &mut self.entropy,
                     console: &self.console,
-                    init_cmdline: &self.init_cmdline.path,
                     pending_syscall: &mut self.pending_syscall,
                     pending_exit: &mut pending_exit,
                     read_only: self.read_only,
@@ -4589,6 +4589,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         };
         let step_elapsed = self.frame.monotonic_ns().saturating_sub(step_start_ns);
         if step_elapsed > 0 {
+            self.busy_ns = self.busy_ns.saturating_add(step_elapsed);
             if let Some(rt) = self.task_runtime.get_mut(&task.tid) {
                 rt.user_cpu_ns = rt.user_cpu_ns.saturating_add(step_elapsed);
             }
@@ -4930,6 +4931,26 @@ fn parse_prot_flags(prot: u32) -> Result<ProtFlags, Errno> {
         out = out.union(ProtFlags::EXEC);
     }
     Ok(out)
+}
+
+/// Adds how long the child has run to what its parent knows, once `wait4` has removed the child.
+fn count_reaped_child(
+    procs: &ProcessTable,
+    usage: &mut BTreeMap<TaskId, ThreadGroupRusage>,
+    parent: TaskId,
+    child: TaskId,
+) {
+    // `wait4` also reports children that have stopped or gone on.
+    if procs.thread_group(child).is_some() {
+        return;
+    }
+    if let Some(ended) = usage.remove(&child) {
+        let parent = usage.entry(parent).or_default();
+        parent.reaped_children_cpu_ns = parent
+            .reaped_children_cpu_ns
+            .saturating_add(ended.exited_threads_cpu_ns)
+            .saturating_add(ended.reaped_children_cpu_ns);
+    }
 }
 
 /// Parses Linux `MAP_*` bits into `MmapFlags` and `is_anon`.
@@ -6262,11 +6283,10 @@ struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
     misc: &'a mut MiscProcessState,
     task_runtime: &'a mut BTreeMap<TaskId, TaskRuntimeState>,
     tg_rusage: &'a mut BTreeMap<TaskId, ThreadGroupRusage>,
-    zombie_cpu_ns: &'a mut BTreeMap<TaskId, u64>,
+    busy_ns: u64,
     fs_infos: &'a mut FsInfoTable,
     entropy: &'a mut E,
     console: &'a ConsoleRingWriter,
-    init_cmdline: &'a [u8],
     pending_syscall: &'a mut BTreeMap<TaskId, PendingSyscall>,
     pending_exit: &'a mut Option<PendingExit>,
     read_only: bool,
@@ -6284,6 +6304,16 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         threads.fold(ended_ns, |sum, &tid| {
             sum.saturating_add(self.thread_cpu_ns(tid))
         })
+    }
+
+    /// Records the runtime state of a new thread, and when it started.
+    fn record_start(&mut self, now_ns: u64, tid: TaskId, mut runtime: TaskRuntimeState) {
+        runtime.start_ns = now_ns;
+        self.task_runtime.insert(tid, runtime);
+        // A thread that is not the first one doesn't have the ID of its process.
+        if let Some(group) = self.procs.thread_group_mut(tid) {
+            group.start_ns = now_ns;
+        }
     }
 
     fn thread_cpu_ns(&self, tid: TaskId) -> u64 {
@@ -6446,25 +6476,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         Ok(())
     }
 
-    /// Runs [`Self::ensure_parts_writable`] for a read of `fd`, which is a file in `/dev` or
-    /// `/proc`.
-    fn ensure_pseudo_writable<F: VerifiedFrame>(
-        &mut self,
-        frame: &mut F,
-        (as_id, asid): (AddrSpaceId, u16),
-        fd_id: FdTableId,
-        fd: i32,
-        iovs: &[IoVec],
-    ) -> Result<(), Errno> {
-        let ofd = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
-        if !ofd.flags().is_readable() {
-            return Err(Errno::EBADF);
-        }
-        let node = self.pseudo_fs.node_for_ofd(ofd);
-        let len = node.map_or(0, PseudoNode::most_to_read);
-        self.ensure_parts_writable(frame, as_id, asid, iovs, len)
-    }
-
     /// Runs [`load_file_pages`].
     fn load_file_pages<F: VerifiedFrame>(&mut self, frame: &mut F, tid: TaskId, va: u64, len: u64) {
         load_file_pages(
@@ -6563,6 +6574,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             fi.cwd_handle = dir;
             fi.cwd_path = path;
             fi.pseudo_cwd = None;
+            fi.cwd_process = None;
         }
     }
 
@@ -6581,6 +6593,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         self.set_cwd(fs_info_id, dir, path);
         if let Some(fi) = self.fs_infos.get_mut(fs_info_id) {
             fi.pseudo_cwd = Some(node);
+            if let PseudoNode::Process(task, _) = node {
+                fi.cwd_process = self.procs.serial(task);
+            }
         }
     }
 
@@ -6922,6 +6937,17 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             Some(count) => SyscallOutcome::Return(count),
             None => SyscallOutcome::Yield(0),
         })
+    }
+
+    /// Lets other tasks run. Then the current call starts over.
+    fn start_over(&mut self, task: &mut Task) -> SyscallOutcome {
+        if let Some(runtime) = self.task_runtime.get_mut(&task.tid) {
+            runtime.blocked_syscall = Some(*self.last_syscall_nr);
+        }
+        self.pending_syscall
+            .insert(task.tid, PendingSyscall::StartOver);
+        task.state = TaskState::Runnable;
+        SyscallOutcome::Yield(0)
     }
 
     /// Makes the current call start over after the signal that `access` stands for, if it is
@@ -7399,6 +7425,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         self.fs_ctx.set_credentials(creds.euid, creds.egid);
         let caller = Caller {
             tid,
+            tgid: task.tgid,
             addr_space: as_id,
             fd_table: fd_id,
             cwd_path: &cwd_path,
@@ -7627,48 +7654,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         }
                     }
                     OfdKind::Custom(_) => {
-                        let iov = IoVec {
-                            iov_base: buf_va,
-                            iov_len: len as u64,
+                        let read = self.read_pseudo(frame, task, &caller, (fd, buf_va, len), None);
+                        let Some(read) = read? else {
+                            return Ok(self.start_over(task));
                         };
-                        self.ensure_pseudo_writable(frame, (as_id, asid), fd_id, fd, &[iov])?;
-                        let now = frame.monotonic_ns();
-                        let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
-                        let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
-                        let thread_count = self
-                            .procs
-                            .thread_group(task.tgid)
-                            .map_or(1, |g| g.threads.len());
-                        let snap = ProcSnapshot {
-                            pid: task.tgid,
-                            ppid,
-                            pgid,
-                            sid,
-                            creds,
-                            thread_count,
-                            comm: b"init",
-                            cmdline: self.init_cmdline,
-                            environ: b"",
-                            exe_path: self.init_cmdline,
-                            vmas: None,
-                            fds: None,
-                            fd_targets: None,
-                            terminal: self.terminal_of(task.tgid),
-                            total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
-                            free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
-                            monotonic_ns: now,
-                            uts: self.misc.uts(),
-                            boot_id: self.misc.boot_id(),
-                        };
-                        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                        let outcome = self
-                            .pseudo_fs
-                            .try_read_fd(frame, asid, fds, fd, buf_va, len, &snap, self.entropy)?
-                            .ok_or(Errno::EBADF)?;
-                        match outcome {
-                            EntropyIoOutcome::Copied(n) => n,
-                            EntropyIoOutcome::WouldBlock => return Err(Errno::EAGAIN),
-                        }
+                        read
                     }
                     OfdKind::Socket(_) => {
                         let chunk = len.min(MAX_SOCKET_IO_BYTES);
@@ -7878,11 +7868,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         self.eventfd_write_wake(fd_id, fd, &kbuf)? as u64
                     }
                     OfdKind::Custom(_) => {
-                        self.ensure_readable(frame, as_id, asid, buf_va, len)?;
-                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                        self.pseudo_fs
-                            .try_write_fd(fds, fd, buf_va, len)?
-                            .ok_or(Errno::EBADF)?
+                        self.write_pseudo(frame, task, &caller, (fd, buf_va, len))?
                     }
                     OfdKind::Socket(_) => {
                         let chunk = len.min(MAX_SOCKET_IO_BYTES);
@@ -8103,64 +8089,21 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     }
                     OfdKind::Custom(_) => {
                         let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
-                        self.ensure_pseudo_writable(frame, (as_id, asid), fd_id, fd, &iovs)?;
-                        let now = frame.monotonic_ns();
-                        let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
-                        let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
-                        let thread_count = self
-                            .procs
-                            .thread_group(task.tgid)
-                            .map_or(1, |g| g.threads.len());
-                        let snap = ProcSnapshot {
-                            pid: task.tgid,
-                            ppid,
-                            pgid,
-                            sid,
-                            creds,
-                            thread_count,
-                            comm: b"init",
-                            cmdline: self.init_cmdline,
-                            environ: b"",
-                            exe_path: self.init_cmdline,
-                            vmas: None,
-                            fds: None,
-                            fd_targets: None,
-                            terminal: self.terminal_of(task.tgid),
-                            total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
-                            free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
-                            monotonic_ns: now,
-                            uts: self.misc.uts(),
-                            boot_id: self.misc.boot_id(),
-                        };
                         let mut total = 0u64;
-                        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
                         for iov in &iovs {
                             let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
-                            if l == 0 {
-                                continue;
-                            }
-                            let outcome = match self.pseudo_fs.try_read_fd(
-                                frame,
-                                asid,
-                                fds,
-                                fd,
-                                iov.iov_base,
-                                l,
-                                &snap,
-                                self.entropy,
-                            ) {
-                                Err(_) if total > 0 => break,
-                                outcome => outcome?.ok_or(Errno::EBADF)?,
-                            };
-                            match outcome {
-                                EntropyIoOutcome::Copied(got) => {
-                                    total = total.saturating_add(got);
-                                    if got < l as u64 {
+                            let buf = (fd, iov.iov_base, l);
+                            match self.read_pseudo(frame, task, &caller, buf, None) {
+                                Ok(None) if total > 0 => break,
+                                Ok(None) => return Ok(self.start_over(task)),
+                                Ok(Some(n)) => {
+                                    total = total.saturating_add(n);
+                                    if n < l as u64 {
                                         break;
                                     }
                                 }
-                                EntropyIoOutcome::WouldBlock if total > 0 => break,
-                                EntropyIoOutcome::WouldBlock => return Err(Errno::EAGAIN),
+                                Err(_) if total > 0 => break,
+                                Err(err) => return Err(err),
                             }
                         }
                         total
@@ -8349,17 +8292,19 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     OfdKind::Custom(_) => {
                         let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
                         let mut total = 0u64;
-                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                         for iov in &iovs {
                             let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
-                            if l == 0 {
-                                continue;
+                            let buf = (fd, iov.iov_base, l);
+                            match self.write_pseudo(frame, task, &caller, buf) {
+                                Ok(n) => {
+                                    total = total.saturating_add(n);
+                                    if n < l as u64 {
+                                        break;
+                                    }
+                                }
+                                Err(_) if total > 0 => break,
+                                Err(err) => return Err(err),
                             }
-                            let written = self
-                                .pseudo_fs
-                                .try_write_fd(fds, fd, iov.iov_base, l)?
-                                .ok_or(Errno::EBADF)?;
-                            total = total.saturating_add(written);
                         }
                         total
                     }
@@ -8446,12 +8391,17 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 if offset < 0 {
                     return Err(Errno::EINVAL);
                 }
-                let (handle, readable) = {
-                    let ofd = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
-                    let OfdKind::File(h) = ofd.kind else {
-                        return Err(Errno::ESPIPE);
-                    };
-                    (h, ofd.flags().is_readable())
+                let ofd = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
+                let (kind, readable) = (ofd.kind, ofd.flags().is_readable());
+                let handle = match kind {
+                    OfdKind::File(handle) => handle,
+                    OfdKind::Custom(_) => {
+                        let buf = (fd, buf_va, len);
+                        let read = self.read_pseudo(frame, task, &caller, buf, Some(offset as u64));
+                        let read = read?.map(SyscallOutcome::Return);
+                        return Ok(read.unwrap_or_else(|| self.start_over(task)));
+                    }
+                    _ => return Err(Errno::ESPIPE),
                 };
                 if !readable {
                     return Err(Errno::EBADF);
@@ -8597,37 +8547,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     .kind;
                 let pos = match kind {
                     OfdKind::Custom(_) => {
-                        let now = frame.monotonic_ns();
-                        let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
-                        let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
-                        let thread_count = self
-                            .procs
-                            .thread_group(task.tgid)
-                            .map_or(1, |g| g.threads.len());
-                        let snap = ProcSnapshot {
-                            pid: task.tgid,
-                            ppid,
-                            pgid,
-                            sid,
-                            creds,
-                            thread_count,
-                            comm: b"init",
-                            cmdline: self.init_cmdline,
-                            environ: b"",
-                            exe_path: self.init_cmdline,
-                            vmas: None,
-                            fds: None,
-                            fd_targets: None,
-                            terminal: self.terminal_of(task.tgid),
-                            total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
-                            free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
-                            monotonic_ns: now,
-                            uts: self.misc.uts(),
-                            boot_id: self.misc.boot_id(),
-                        };
                         let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
                         self.pseudo_fs
-                            .try_lseek_fd(fds, fd, offset, whence, &snap)?
+                            .try_lseek_fd(fds, fd, offset, whence)?
                             .ok_or(Errno::ESPIPE)?
                     }
                     OfdKind::File(_) | OfdKind::Dir(_) => {
@@ -8654,44 +8576,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     .kind;
                 let n = match kind {
                     OfdKind::Custom(_) => {
-                        if buf_len > 0 {
-                            self.ensure_writable(frame, as_id, asid, buf_va, buf_len)?;
-                        }
-                        let now = frame.monotonic_ns();
-                        let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
-                        let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
-                        let thread_count = self
-                            .procs
-                            .thread_group(task.tgid)
-                            .map_or(1, |g| g.threads.len());
-                        let total_mem_bytes = (self.frame_alloc.total_pages() as u64) * PAGE_SIZE;
-                        let free_mem_bytes = (self.frame_alloc.free_pages() as u64) * PAGE_SIZE;
-                        let snap = ProcSnapshot {
-                            pid: task.tgid,
-                            ppid,
-                            pgid,
-                            sid,
-                            creds,
-                            thread_count,
-                            comm: b"init",
-                            cmdline: self.init_cmdline,
-                            environ: b"",
-                            exe_path: self.init_cmdline,
-                            vmas: None,
-                            fds: None,
-                            fd_targets: None,
-                            terminal: self.terminal_of(task.tgid),
-                            total_mem_bytes,
-                            free_mem_bytes,
-                            monotonic_ns: now,
-                            uts: self.misc.uts(),
-                            boot_id: self.misc.boot_id(),
-                        };
-                        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                        let res = self
-                            .pseudo_fs
-                            .try_getdents64_fd(frame, asid, fds, fd, buf_va, buf_len, &snap)?;
-                        res.ok_or(Errno::EBADF)?
+                        self.list_pseudo(frame, task, &caller, (fd, buf_va, buf_len))?
                     }
                     _ => {
                         if buf_len > 0 {
@@ -10152,7 +10037,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     frame
                         .user_space_mut()
                         .clone_task_xsave(parent_ctx_id, rt.xsave_ctx_id);
-                    self.task_runtime.insert(child_tid, rt);
+                    self.record_start(frame.monotonic_ns(), child_tid, rt);
                     self.sched.spawn(child_task)?;
                 }
                 if is_vfork {
@@ -10240,7 +10125,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     frame
                         .user_space_mut()
                         .clone_task_xsave(parent_ctx_id, rt.xsave_ctx_id);
-                    self.task_runtime.insert(child_tid, rt);
+                    self.record_start(frame.monotonic_ns(), child_tid, rt);
                     if child_sighand != sighand_id {
                         self.signals.fork_sighand(sighand_id, child_sighand);
                         if (flags & CLONE_CLEAR_SIGHAND) != 0 {
@@ -10321,7 +10206,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     frame
                         .user_space_mut()
                         .clone_task_xsave(parent_ctx_id, rt.xsave_ctx_id);
-                    self.task_runtime.insert(child_tid, rt);
+                    self.record_start(frame.monotonic_ns(), child_tid, rt);
                     if child_sighand != sighand_id {
                         self.signals.fork_sighand(sighand_id, child_sighand);
                         if (clone_args.flags & CLONE_CLEAR_SIGHAND) != 0 {
@@ -10402,6 +10287,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     };
                     if inner.is_ok() {
                         old_vmas.set_program(program);
+                        let real_ids = (creds.uid, creds.gid);
+                        old_vmas.set_dumpable(real_ids == (creds.euid, creds.egid));
+                        old_vmas.set_exec_serial(self.procs.next_serial());
                     }
                     if let Some((_, vmas, _)) = self.procs.addr_space_mut(exec_as_id) {
                         *vmas = old_vmas;
@@ -10463,6 +10351,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             .user_space_mut()
                             .release_task_xsave(sib_rt.xsave_ctx_id);
                         self.fs_infos.release(sib_rt.fs_info);
+                        let usage = self.tg_rusage.entry(task.tgid).or_default();
+                        usage.exited_threads_cpu_ns =
+                            (usage.exited_threads_cpu_ns).saturating_add(sib_rt.user_cpu_ns);
                     }
                 }
                 let mut tid = tid;
@@ -10491,6 +10382,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 discard_timer_signals(self.procs, self.signals, task.tgid, None);
                 if let Some(tg) = self.procs.thread_group_mut(task.tgid) {
                     tg.has_execed = true;
+                    tg.ended_leader = None;
                 }
                 if let Some(rec) = self.procs.process_mut(tid) {
                     rec.creds.suid = rec.creds.euid;
@@ -10534,12 +10426,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 )?;
                 if let SyscallOutcome::Return(reaped) = outcome {
                     if let Some(child_tid) = TaskId::new(reaped as u32) {
-                        if let Some(&z_ns) = self.zombie_cpu_ns.get(&child_tid) {
-                            let grp = self.tg_rusage.entry(task.tgid).or_default();
-                            grp.reaped_children_cpu_ns =
-                                grp.reaped_children_cpu_ns.saturating_add(z_ns);
-                            self.zombie_cpu_ns.remove(&child_tid);
-                        }
+                        count_reaped_child(self.procs, self.tg_rusage, task.tgid, child_tid);
                     }
                 }
                 if matches!(outcome, SyscallOutcome::Yield(_)) {
@@ -10970,6 +10857,14 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 }
                 Ok(SyscallOutcome::Return(0))
             }
+            SYS_TIME => {
+                // A C library without a vDSO uses this for `time`.
+                let now = clock_gettime(frame, CLOCK_REALTIME)?.tv_sec;
+                if args.args[0] != 0 {
+                    self.write_user(frame, as_id, asid, args.args[0], &now.to_le_bytes())?;
+                }
+                Ok(SyscallOutcome::Return(now as u64))
+            }
             SYS_NANOSLEEP => {
                 let ts: TimeSpec = read_user_timespec(frame.user_space(), asid, args.args[0])?;
                 let rem_va = args.args[1];
@@ -11093,11 +10988,18 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     SYS_SETREUID | SYS_SETREGID => ids.set_real_effective(a, b, privileged)?,
                     _ => ids.set_all(a, b, c, privileged)?,
                 };
-                self.procs.process_mut(tid).ok_or(Errno::ESRCH)?.creds = if is_user {
+                let new = if is_user {
                     creds.with_user_ids(ids)
                 } else {
                     creds.with_group_ids(ids)
                 };
+                self.procs.process_mut(tid).ok_or(Errno::ESRCH)?.creds = new;
+                if (new.euid, new.egid) != (creds.euid, creds.egid) {
+                    // The memory can hold what the new user must not see.
+                    if let Some((_, memory, _)) = self.procs.addr_space_mut(as_id) {
+                        memory.set_dumpable(false);
+                    }
+                }
                 Ok(SyscallOutcome::Return(0))
             }
             SYS_GETGROUPS => {
@@ -11472,6 +11374,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 if size == 0 {
                     return Err(Errno::ERANGE);
                 }
+                if self.processes(&caller).has_lost_cwd() {
+                    return Err(Errno::ENOENT);
+                }
                 let cwd_path = self.current_cwd_path(cwd_path, pseudo_cwd, fs_info_id)?;
                 let needed = cwd_path.len().checked_add(1).ok_or(Errno::ERANGE)?;
                 if needed > size {
@@ -11488,7 +11393,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 Ok(SyscallOutcome::Return(needed as u64))
             }
             SYS_CHDIR => self.change_dir(frame, task, &caller, fs_info_id, args.args[0]),
-            SYS_FCHDIR => self.change_dir_to_open(fd_id, fs_info_id, args.args[0] as i32),
+            SYS_FCHDIR => {
+                let fd = args.args[0] as i32;
+                self.change_dir_to_open(FdPlace { table: fd_id, fd }, fs_info_id)
+            }
             SYS_ACCESS | SYS_FACCESSAT | SYS_FACCESSAT2 => {
                 self.access_call(frame, task, &caller, args)
             }
@@ -11651,17 +11559,15 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         Ok(SyscallOutcome::Return(0))
                     }
                     PR_GET_DUMPABLE => {
-                        let d = self.task_runtime.get(&tid).is_none_or(|rt| rt.dumpable);
-                        Ok(SyscallOutcome::Return(u64::from(d)))
+                        let (_, memory, _) = self.procs.addr_space(as_id).ok_or(Errno::ESRCH)?;
+                        Ok(SyscallOutcome::Return(u64::from(memory.is_dumpable())))
                     }
                     PR_SET_DUMPABLE => {
                         if arg2 != 0 && arg2 != 1 {
                             return Err(Errno::EINVAL);
                         }
-                        self.task_runtime
-                            .entry(tid)
-                            .or_insert_with(|| TaskRuntimeState::new(b"init", fs_info_id))
-                            .dumpable = arg2 == 1;
+                        let memory = self.procs.addr_space_mut(as_id);
+                        memory.ok_or(Errno::ESRCH)?.1.set_dumpable(arg2 == 1);
                         Ok(SyscallOutcome::Return(0))
                     }
                     PR_SET_NO_NEW_PRIVS => {
@@ -12202,6 +12108,7 @@ mod tests {
         IN_IGNORED, IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_NONBLOCK, MAX_MAPPED_FILES,
     };
     use crate::misc_syscalls::{DeterministicEntropySource, O_NOFOLLOW, S_IFCHR, UTSNAME_SIZE};
+    use crate::proc_files::{render_maps, MapsPosition};
     use crate::process::{wexitstatus, wifexited};
     use crate::pty::{
         MAX_PTYS, TCFLSH, TCGETS, TCSETS, TCXONC, TIOCEXCL, TIOCGDEV, TIOCGETD, TIOCGEXCL,
@@ -13239,6 +13146,14 @@ mod tests {
             core::mem::swap(&mut self.task, other);
         }
 
+        /// Lets `other` be the current process while `run` runs.
+        fn on<T>(&mut self, other: &mut Task, run: impl FnOnce(&mut Self) -> T) -> T {
+            self.switch(other);
+            let result = run(self);
+            self.switch(other);
+            result
+        }
+
         /// Reads a file as SnapFS has it.
         fn contents(&mut self, path: &str) -> Vec<u8> {
             let file = self.kernel.fs.lookup_path(path.as_bytes()).unwrap().handle;
@@ -13313,8 +13228,17 @@ mod tests {
             )
         }
 
-        /// Writes `bytes`, which are all in one page.
-        fn store(&mut self, va: u64, bytes: &[u8]) -> Result<(), Errno> {
+        fn store(&mut self, mut va: u64, mut bytes: &[u8]) -> Result<(), Errno> {
+            while !bytes.is_empty() {
+                let len = (PAGE_SIZE - va % PAGE_SIZE).min(bytes.len() as u64);
+                let (first, rest) = bytes.split_at(len as usize);
+                self.store_in_page(va, first)?;
+                (va, bytes) = (va + len, rest);
+            }
+            Ok(())
+        }
+
+        fn store_in_page(&mut self, va: u64, bytes: &[u8]) -> Result<(), Errno> {
             let mut code = 6;
             loop {
                 let us = self.kernel.frame.user_space_mut();
@@ -24915,6 +24839,15 @@ mod tests {
         }
         let args = [CLOCK_MONOTONIC as u64, 0, 0, 0];
         assert_eq!(c.call(1, SYS_CLOCK_GETRES, args), Ok(0));
+
+        let args = [CLOCK_REALTIME as u64, TEST_SCRATCH_VA, 0, 0];
+        assert_eq!(c.call(1, SYS_CLOCK_GETTIME, args), Ok(0));
+        let now = TimeSpec::from_le_bytes(c.load(1)).tv_sec as u64;
+        assert_eq!(c.call(1, SYS_TIME, [0; 4]), Ok(now));
+        assert_eq!(c.call(1, SYS_TIME, [TEST_SCRATCH_VA + 8, 0, 0, 0]), Ok(now));
+        assert_eq!(c.load::<16>(1), *[now.to_le_bytes(); 2].as_flattened());
+        let bad = [TEST_SCRATCH_VA + (1 << 30), 0, 0, 0];
+        assert_eq!(c.call(1, SYS_TIME, bad), Err(Errno::EFAULT as i64));
     }
 
     #[test]
@@ -25024,17 +24957,25 @@ mod tests {
     impl Stepped {
         /// Runs `path` in the current process, with `argv`.
         fn exec(&mut self, path: &str, argv: &[&str]) -> Result<u64, i64> {
+            self.exec_with_env(path, argv, &[])
+        }
+
+        fn exec_with_env(&mut self, path: &str, argv: &[&str], env: &[&str]) -> Result<u64, i64> {
+            let args = [0, 16 * PAGE_SIZE, 3, 0x22, u64::MAX];
+            let start = self.call(SYS_MMAP, &args).unwrap();
             let mut pointers = Vec::new();
             let mut strings = Vec::new();
-            for arg in argv {
-                pointers.extend((TEST_SCRATCH_VA + 512 + strings.len() as u64).to_le_bytes());
-                strings.extend([arg.as_bytes(), b"\0"].concat());
+            for list in [argv, env] {
+                for text in list {
+                    pointers.extend((start + PAGE_SIZE + strings.len() as u64).to_le_bytes());
+                    strings.extend([text.as_bytes(), b"\0"].concat());
+                }
+                pointers.extend([0; 8]);
             }
-            pointers.extend([0; 8]);
-            self.store(TEST_SCRATCH_VA + 512, &strings).unwrap();
-            self.store(TEST_SCRATCH_VA + 1024, &pointers).unwrap();
-            let path = self.path(0, path);
-            self.call(SYS_EXECVE, &[path, TEST_SCRATCH_VA + 1024, 0])
+            self.store(start, &pointers).unwrap();
+            self.store(start + PAGE_SIZE, &strings).unwrap();
+            let (path, env) = (self.path(0, path), start + (argv.len() as u64 + 1) * 8);
+            self.call(SYS_EXECVE, &[path, start, env])
         }
 
         /// Returns the arguments that a program finds on its stack when it starts.
@@ -25216,6 +25157,11 @@ mod tests {
         exec(&mut k, "/bin/app");
         let new_file = find(&mut k, "/bin/app");
         check_program(&mut k, "/bin/app", new_file, &new);
+        // Another process can start it too.
+        assert_eq!(k.link("/proc/2/exe"), Ok(gone.into()));
+        exec(&mut k, "/proc/2/exe");
+        check_program(&mut k, gone, old_file, &old);
+        exec(&mut k, "/bin/app");
         k.switch(&mut child);
         check_program(&mut k, gone, old_file, &old);
         assert!(k.kernel.fs.has_unlinked());
@@ -25295,6 +25241,7 @@ mod tests {
             ("/", format!("/dev/../proc/self/fd/{dir}/.")),
             ("/", format!("/fds/{dir}")),
             ("/", "/link".into()),
+            ("/d", "/proc/self/cwd".into()),
             ("/proc", format!("self/fd/{dir}")),
             ("/dev", format!("fd/{dir}")),
             ("/dev/fd", format!("{dir}")),
@@ -26520,5 +26467,1027 @@ mod tests {
         );
         assert_eq!(end.handled, [14]);
         assert_eq!(end.now_ns, 5_000_000);
+    }
+
+    impl Stepped {
+        /// Reads a small text file whole.
+        fn text(&mut self, path: &str) -> Result<String, i64> {
+            let va = self.path(0, path);
+            let fd = self.call(SYS_OPEN, &[va, 0, 0])?;
+            let text = self.read_text(fd);
+            assert_eq!(self.call(SYS_CLOSE, &[fd]), Ok(0));
+            text
+        }
+
+        fn read_text(&mut self, fd: u64) -> Result<String, i64> {
+            let buf = TEST_SCRATCH_VA + 1024;
+            let len = self.call(SYS_READ, &[fd, buf, 3072])?;
+            let bytes = self.load(buf, len as usize).unwrap();
+            Ok(String::from_utf8(bytes).unwrap())
+        }
+
+        /// Returns the fields of a `stat` file from the state on.
+        fn stat_fields(&mut self, path: &str) -> Vec<String> {
+            let stat = self.text(path).unwrap();
+            let (_, fields) = stat.trim_end().rsplit_once(") ").unwrap();
+            fields.split(' ').map(String::from).collect()
+        }
+
+        fn link(&mut self, path: &str) -> Result<String, i64> {
+            let (va, buf) = (self.path(0, path), TEST_SCRATCH_VA + 1024);
+            let len = self.call(SYS_READLINK, &[va, buf, 256])?;
+            let bytes = self.load(buf, len as usize).unwrap();
+            Ok(String::from_utf8(bytes).unwrap())
+        }
+
+        /// Opens `path` for reading, with more `flags`.
+        fn open_to_read(&mut self, path: &str, flags: u32) -> u64 {
+            let path = self.path(0, path);
+            self.call(SYS_OPEN, &[path, u64::from(flags), 0]).unwrap()
+        }
+
+        /// Returns the user and the group of the file `path`.
+        fn owner(&mut self, path: &str) -> [u32; 2] {
+            let (path, out) = (self.path(0, path), TEST_SCRATCH_VA + 1024);
+            assert_eq!(self.call(SYS_STAT, &[path, out]), Ok(0));
+            [28, 32].map(|field| {
+                let id = self.load(out + field, 4).unwrap();
+                u32::from_le_bytes(id.try_into().unwrap())
+            })
+        }
+
+        /// Returns the numbers that are names in the directory `path`, or in the open directory
+        /// `fd`.
+        fn numbers(&mut self, path: &str) -> Result<Vec<u32>, i64> {
+            let va = self.path(0, path);
+            let flags = u64::from(O_DIRECTORY);
+            let fd = self.call(SYS_OPEN, &[va, flags, 0])?;
+            let numbers = self.numbers_at(fd);
+            assert_eq!(self.call(SYS_CLOSE, &[fd]), Ok(0));
+            numbers
+        }
+
+        fn numbers_at(&mut self, fd: u64) -> Result<Vec<u32>, i64> {
+            let buf = TEST_SCRATCH_VA + 1024;
+            let mut numbers = Vec::new();
+            loop {
+                let len = self.call(SYS_GETDENTS64, &[fd, buf, 256])?;
+                let entries = self.load(buf, len as usize).unwrap();
+                let mut entries = entries.as_slice();
+                if entries.is_empty() {
+                    return Ok(numbers);
+                }
+                while !entries.is_empty() {
+                    let len = u16::from_le_bytes([entries[16], entries[17]]);
+                    let (entry, rest) = entries.split_at(usize::from(len));
+                    let name = entry[19..].split(|&byte| byte == 0).next().unwrap();
+                    numbers.extend(std::str::from_utf8(name).unwrap().parse::<u32>());
+                    entries = rest;
+                }
+            }
+        }
+
+        /// Ends the current thread, or its whole process if `is_group`.
+        fn exit(&mut self, is_group: bool) {
+            self.kernel.handle_task_exit(self.task.tid, 0, is_group);
+        }
+
+        /// Starts a thread of the current process and returns it.
+        fn thread(&mut self) -> Task {
+            let flags = CLONE_VM
+                | CLONE_FS
+                | crate::process::CLONE_FILES
+                | crate::process::CLONE_SIGHAND
+                | crate::process::CLONE_THREAD;
+            let tid = self.call(SYS_CLONE, &[flags, TEST_SCRATCH_VA + 4096]);
+            let tid = TaskId::new(tid.unwrap() as u32).unwrap();
+            self.kernel.procs.process(tid).unwrap().task.clone()
+        }
+    }
+
+    #[test]
+    fn processes_see_each_other_in_proc() {
+        let mut p = Stepped::boot(&[]);
+        p.make_dir("/dir", "f");
+        p.kernel.frame.inner.advance_ns(2_500_000_000);
+        let mut child = p.fork();
+        assert_eq!(child.tid.get(), 2);
+        assert_eq!(p.numbers("/proc"), Ok(vec![1, 2]));
+
+        // What one process changes, the other one sees.
+        p.switch(&mut child);
+        let pid_link = ["/proc/self", "/proc/thread-self"].map(|path| p.link(path));
+        assert_eq!(pid_link, [Ok("2".into()), Ok("2/task/2".into())]);
+        let dir = p.path(0, "/dir");
+        assert_eq!(p.call(SYS_CHDIR, &[dir]), Ok(0));
+        let file = p.open("f", 0);
+        let comm = p.open("/proc/self/comm", 0);
+        let name = p.path(1, "a (long) name to cut");
+        assert_eq!(p.call(SYS_WRITE, &[comm, name, 20]), Ok(20));
+        let own_status = p.text("/proc/self/status").unwrap();
+        p.switch(&mut child);
+
+        assert_eq!(p.text("/proc/2/comm"), Ok("a (long) name t\n".into()));
+        assert_eq!(p.text("/proc/2/status"), Ok(own_status.clone()));
+        assert!(own_status.contains("\nPid:\t2\nPPid:\t1\n"), "{own_status}");
+        let fields = p.stat_fields("/proc/2/stat");
+        assert_eq!(fields[..4], ["R", "1", "1", "1"]);
+        // It started when 2.5 seconds had passed.
+        assert_eq!(fields[22 - 3], "250");
+        assert_eq!(p.stat_fields("/proc/1/stat")[..2], ["R", "0"]);
+        assert_eq!(p.link("/proc/2/cwd"), Ok("/dir".into()));
+        assert_eq!(p.link("/proc/2/root"), Ok("/".into()));
+        assert_eq!(p.link("/proc/2/exe"), Ok("/bin/init".into()));
+        let by_fd = format!("/proc/2/fd/{file}");
+        assert_eq!(p.link(&by_fd), Ok("/dir/f".into()));
+        assert_eq!(p.link("/proc/2/fd/0"), Ok("/dev/stdin".into()));
+        assert_eq!(p.link("/proc/2/fd/90"), err(Errno::ENOENT));
+        assert_eq!(p.link("/proc/2/stat"), err(Errno::EINVAL));
+        assert_eq!(p.text(&by_fd), Ok("/di".into()));
+        assert_eq!(p.text("/proc/2/cwd/f"), Ok("/di".into()));
+        assert_eq!(p.text("/proc/2/root/dir/f"), Ok("/di".into()));
+        let fds = vec![0, 1, 2, file as u32, comm as u32];
+        assert_eq!(p.numbers("/proc/2/fd"), Ok(fds));
+        assert_eq!(p.numbers("/proc/2/task"), Ok(vec![2]));
+        // The permissions of a link say what the file is open for.
+        for (fd, access) in [(0, 0o500), (1, 0o300), (file, 0o700)] {
+            let link = p.path(0, &format!("/proc/2/fd/{fd}"));
+            let stat = TEST_SCRATCH_VA + 1024;
+            assert_eq!(p.call(SYS_LSTAT, &[link, stat]), Ok(0));
+            let mode = p.load(stat + 24, 4).unwrap();
+            assert_eq!(mode, (S_IFLNK | access).to_le_bytes(), "{fd}");
+        }
+
+        let mounts = p.text("/proc/mounts").unwrap();
+        assert!(mounts.starts_with("snapfs / snapfs rw,"), "{mounts}");
+        assert_eq!(p.link("/proc/mounts"), Ok("self/mounts".into()));
+        assert_eq!(p.text("/proc/2/mounts"), Ok(mounts));
+
+        // Only a process itself can change its name.
+        let comm = p.open("/proc/2/comm", 0);
+        assert_eq!(p.call(SYS_WRITE, &[comm, dir, 1]), err(Errno::EINVAL));
+        for missing in [
+            "/proc/3",
+            "/proc/3/stat",
+            "/proc/2/task/1/stat",
+            "/proc/2/x",
+        ] {
+            assert_eq!(p.text(missing), err(Errno::ENOENT), "{missing}");
+        }
+        for path in ["/proc/2/stat", "/proc/2/status"] {
+            let path = p.path(0, path);
+            let flags = u64::from(O_WRONLY);
+            assert_eq!(p.call(SYS_OPEN, &[path, flags]), err(Errno::EROFS));
+        }
+    }
+
+    #[test]
+    fn an_ended_process_is_in_proc_until_its_parent_waits() {
+        let mut p = Stepped::boot(&[]);
+        let mut child = p.fork();
+        let [stat, status, task, fds] = ["stat", "status", "task", "fd"].map(|name| {
+            let path = p.path(0, &format!("/proc/2/{name}"));
+            p.call(SYS_OPEN, &[path, 0, 0]).unwrap()
+        });
+        p.switch(&mut child);
+        p.kernel.frame.inner.advance_ns(1);
+        let ids = [SYS_SETRESGID, SYS_SETRESUID].map(|nr| p.call(nr, &[5, 5, 5]));
+        assert_eq!(ids, [Ok(0), Ok(0)]);
+        p.exit(true);
+        p.switch(&mut child);
+
+        assert_eq!(p.numbers("/proc"), Ok(vec![1, 2]));
+        assert_eq!(p.stat_fields("/proc/2/stat")[..2], ["Z", "1"]);
+        assert_eq!(p.text("/proc/2/comm"), Ok("init\n".into()));
+        let text = p.text("/proc/2/status").unwrap();
+        assert!(text.contains("State:\tZ (zombie)\n"), "{text}");
+        assert!(text.contains("\nUid:\t5\t5\t5\t5\nGid:\t5\t5\t5\t5\n"));
+        for empty in ["cmdline", "environ", "maps"] {
+            let path = format!("/proc/2/{empty}");
+            assert_eq!(p.text(&path), Ok(String::new()), "{empty}");
+        }
+        assert_eq!(p.numbers("/proc/2/fd"), Ok(vec![]));
+        assert_eq!(p.numbers("/proc/2/task"), Ok(vec![2]));
+        for link in ["cwd", "exe", "root", "fd/0"] {
+            let path = format!("/proc/2/{link}");
+            assert_eq!(p.link(&path), err(Errno::ENOENT), "{link}");
+        }
+
+        // Then it is gone, also for those who have opened its files.
+        assert_eq!(p.call(SYS_WAIT4, &[u64::MAX, 0, 0, 0]), Ok(2));
+        assert_eq!(p.numbers("/proc"), Ok(vec![1]));
+        assert_eq!(p.text("/proc/2/stat"), err(Errno::ENOENT));
+        for fd in [stat, status] {
+            assert_eq!(p.read_text(fd), err(Errno::ESRCH));
+        }
+        for fd in [task, fds] {
+            assert_eq!(p.numbers_at(fd), err(Errno::ENOENT));
+        }
+        assert!(p.kernel.tg_rusage.keys().all(|tgid| tgid.get() == 1));
+    }
+
+    #[test]
+    fn threads_are_in_the_directory_of_their_process() {
+        let mut p = Stepped::boot(&[]);
+        p.kernel.frame.inner.advance_ns(1_000_000_000);
+        let mut worker = p.thread();
+        let mut other = p.fork();
+        assert_eq!((worker.tid.get(), other.tid.get()), (2, 3));
+        assert_eq!(p.numbers("/proc"), Ok(vec![1, 3]));
+        assert_eq!(p.numbers("/proc/1/task"), Ok(vec![1, 2]));
+        assert_eq!(p.stat_fields("/proc/1/stat")[20 - 3], "2");
+
+        // The main thread can give the other one a name.
+        let comm = p.open("/proc/self/task/2/comm", 0);
+        let name = p.path(1, "worker");
+        assert_eq!(p.call(SYS_WRITE, &[comm, name, 6]), Ok(6));
+        assert_eq!(p.text("/proc/1/task/2/comm"), Ok("worker\n".into()));
+        assert_eq!(p.text("/proc/1/comm"), Ok("init\n".into()));
+        let status = p.text("/proc/1/task/2/status").unwrap();
+        assert!(status.contains("\nTgid:\t1\nPid:\t2\nPPid:\t0\n"));
+
+        p.switch(&mut worker);
+        let links = ["/proc/self", "/proc/thread-self"].map(|path| p.link(path));
+        assert_eq!(links, [Ok("1".into()), Ok("1/task/2".into())]);
+        assert_eq!(p.text("/proc/thread-self/comm"), Ok("worker\n".into()));
+        let fields = p.stat_fields("/proc/thread-self/stat");
+        assert_eq!((&fields[22 - 3][..], &fields[38 - 3][..]), ("100", "-1"));
+        p.switch(&mut worker);
+
+        // A process whose first thread has ended is still there.
+        p.exit(false);
+        p.switch(&mut worker);
+        for path in ["/proc/1/stat", "/proc/1/task/1/stat"] {
+            let fields = p.stat_fields(path);
+            assert_eq!((&fields[0][..], &fields[20 - 3][..]), ("Z", "1"));
+        }
+        assert_eq!(p.stat_fields("/proc/thread-self/stat")[0], "R");
+        assert_eq!(p.text("/proc/1/comm"), Ok("init\n".into()));
+        assert_eq!(p.numbers("/proc/self/task"), Ok(vec![1, 2]));
+        assert_eq!(p.link("/proc/self/exe"), err(Errno::ENOENT));
+        assert_eq!(p.link("/proc/thread-self/exe"), Ok("/bin/init".into()));
+        p.switch(&mut other);
+        assert_eq!(p.numbers("/proc/1/task"), Ok(vec![1, 2]));
+    }
+
+    #[test]
+    fn some_files_of_a_process_are_private() {
+        let mut p = Stepped::boot(&[]);
+        let mut child = p.fork();
+        let mut sibling = p.fork();
+        let set_user = |p: &mut Stepped, task: &mut Task, id: u64| {
+            p.switch(task);
+            for nr in [SYS_SETRESGID, SYS_SETRESUID] {
+                assert_eq!(p.call(nr, &[id, id, id]), Ok(0));
+            }
+            assert_eq!(p.call(SYS_PRCTL, &[PR_SET_DUMPABLE, 1]), Ok(0));
+            p.switch(task);
+        };
+        set_user(&mut p, &mut child, 5);
+        set_user(&mut p, &mut sibling, 5);
+        let root_shown = p.stat_fields("/proc/2/stat")[28 - 3].clone();
+        assert_ne!(root_shown, "0");
+
+        p.switch(&mut child);
+        for private in ["cwd", "exe", "root", "fd/0"] {
+            let path = format!("/proc/1/{private}");
+            assert_eq!(p.link(&path), err(Errno::EACCES), "{private}");
+        }
+        for private in ["environ", "maps", "fd/0"] {
+            let path = format!("/proc/1/{private}");
+            assert_eq!(p.text(&path), err(Errno::EACCES), "{private}");
+        }
+        assert_eq!(p.numbers("/proc/1/fd"), err(Errno::EACCES));
+        // The rest is for everyone, but for where things are.
+        for public in ["cmdline", "comm", "statm", "status"] {
+            assert!(p.text(&format!("/proc/1/{public}")).is_ok(), "{public}");
+        }
+        assert_eq!(p.stat_fields("/proc/1/stat")[28 - 3], "0");
+        // The same user, and the process itself.
+        assert_eq!(p.link("/proc/3/exe"), Ok("/bin/init".into()));
+        assert_eq!(p.link("/proc/self/exe"), Ok("/bin/init".into()));
+        assert_eq!(p.stat_fields("/proc/3/stat")[28 - 3], root_shown);
+        assert_eq!(p.owner("/proc/3/stat"), [5, 5]);
+        p.switch(&mut sibling);
+        assert_eq!(p.call(SYS_PRCTL, &[PR_SET_DUMPABLE, 0]), Ok(0));
+        p.switch(&mut sibling);
+        assert_eq!(p.link("/proc/3/exe"), err(Errno::EACCES));
+        assert_eq!(p.owner("/proc/3/stat"), [0, 0]);
+    }
+
+    #[test]
+    fn a_process_that_was_root_stays_private() {
+        let mut p = Stepped::boot(&[]);
+        let mut reader = p.fork();
+        let mut server = p.fork();
+        let mut worker = p.on(&mut server, Stepped::thread);
+        let set_user = |p: &mut Stepped| {
+            for nr in [SYS_SETRESGID, SYS_SETRESUID] {
+                assert_eq!(p.call(nr, &[5; 3]), Ok(0));
+            }
+        };
+        p.on(&mut reader, set_user);
+        let dumpable = |p: &mut Stepped| p.call(SYS_PRCTL, &[PR_GET_DUMPABLE]).unwrap();
+        let set_dumpable = |p: &mut Stepped, to: u64| {
+            assert_eq!(p.call(SYS_PRCTL, &[PR_SET_DUMPABLE, to]), Ok(0));
+        };
+        // Returns `true` if the reader can look at the server, and so can what it has opened.
+        let can_read = |p: &mut Stepped, reader: &mut Task| {
+            p.on(reader, |p| {
+                let texts = ["environ", "maps"].map(|name| {
+                    let text = p.text(&format!("/proc/3/{name}"));
+                    text.map(|_| ())
+                });
+                assert_eq!(p.link("/proc/3/exe").map(|_| ()), texts[0]);
+                assert_eq!(texts[0], texts[1]);
+                assert!(p.text("/proc/3/cmdline").is_ok());
+                // Everyone may look into the directories.
+                assert_eq!(p.owner("/proc/3"), p.owner("/proc/3/task"));
+                let is_open = texts[0].is_ok();
+                let owner = if is_open { [5; 2] } else { [0; 2] };
+                assert_eq!(p.owner("/proc/3/environ"), owner);
+                assert!(is_open || texts[0] == err(Errno::EACCES));
+                is_open
+            })
+        };
+
+        // The memory of the server can hold what only root may know.
+        p.on(&mut server, |p| {
+            assert_eq!(dumpable(p), 1);
+            set_user(p);
+            assert_eq!(dumpable(p), 0);
+        });
+        assert!(!can_read(&mut p, &mut reader));
+        p.on(&mut reader, |p| assert_eq!(p.owner("/proc/3"), [5, 5]));
+        // Every thread can change that for all.
+        p.on(&mut worker, |p| set_dumpable(p, 1));
+        assert_eq!(p.on(&mut server, dumpable), 1);
+        assert!(can_read(&mut p, &mut reader));
+        p.on(&mut worker, |p| set_dumpable(p, 0));
+        assert!(!can_read(&mut p, &mut reader));
+        // Another program starts with new memory, a child with the same.
+        let forked = p.on(&mut server, |p| {
+            let mut child = p.fork();
+            p.on(&mut child, dumpable)
+        });
+        assert_eq!(forked, 0);
+        p.on(&mut server, |p| {
+            p.exec("/bin/init", &["init"]).unwrap();
+            assert_eq!(dumpable(p), 1);
+            p.map_scratch();
+        });
+        assert!(can_read(&mut p, &mut reader));
+
+        // The effective IDs count, not the real ones.
+        const KEEP: u64 = u32::MAX as u64;
+        let exec = |p: &mut Stepped| {
+            p.exec("/bin/init", &["init"]).unwrap();
+            p.map_scratch();
+        };
+        for nr in [SYS_SETRESGID, SYS_SETRESUID] {
+            assert_eq!(p.call(nr, &[5, KEEP, KEEP]), Ok(0));
+            assert_eq!(dumpable(&mut p), 1);
+            assert_eq!(p.call(nr, &[0, 5, KEEP]), Ok(0));
+            assert_eq!(dumpable(&mut p), 0);
+            // A program that is started with another ID than the real one is private, too.
+            set_dumpable(&mut p, 1);
+            exec(&mut p);
+            assert_eq!(dumpable(&mut p), 0);
+            assert_eq!(p.call(nr, &[KEEP, 0, KEEP]), Ok(0));
+            assert_eq!(dumpable(&mut p), 0);
+            exec(&mut p);
+            assert_eq!(dumpable(&mut p), 1);
+        }
+    }
+
+    #[test]
+    fn an_open_file_stays_with_its_process() {
+        const CWD: u64 = AT_FDCWD as u64;
+        let mut p = Stepped::boot(&[]);
+        let mut child = p.fork();
+        p.on(&mut child, |p| {
+            p.exec_with_env("/bin/init", &["init"], &["A=b"]).unwrap();
+        });
+        let names = ["stat", "comm", "cmdline", "environ", "maps"];
+        let files = names.map(|name| p.open_to_read(&format!("/proc/2/{name}"), 0));
+        let dirs =
+            ["", "/fd", "/task"].map(|name| p.open_to_read(&format!("/proc/2{name}"), O_DIRECTORY));
+        for fd in files {
+            assert_ne!(p.read_text(fd), Ok(String::new()));
+        }
+        let inside = |p: &mut Stepped, dir: u64, name: &str| {
+            let name = p.path(0, name);
+            p.call(SYS_OPENAT, &[dir, name, 0, 0])
+        };
+        let fd = inside(&mut p, dirs[0], "stat").unwrap();
+        assert_eq!(p.call(SYS_CLOSE, &[fd]), Ok(0));
+        let comm = p.open("/proc/2/comm", 0);
+        let dir = p.path(0, "/proc/2");
+        assert_eq!(p.call(SYS_CHDIR, &[dir]), Ok(0));
+        let fd = inside(&mut p, CWD, "stat").unwrap();
+        assert_eq!(p.call(SYS_CLOSE, &[fd]), Ok(0));
+
+        // Another process gets the number of the one that has ended.
+        p.on(&mut child, |p| p.exit(true));
+        assert_eq!(p.call(SYS_WAIT4, &[u64::MAX, 0, 0, 0]), Ok(2));
+        p.kernel.procs.set_next_id(2);
+        let mut other = p.fork();
+        assert_eq!(other.tid.get(), 2);
+        let again = p.open_to_read("/proc/2/stat", 0);
+        assert!(p.read_text(again).unwrap().starts_with("2 (init)"));
+
+        for (fd, name) in files.into_iter().zip(names) {
+            assert_eq!(p.read_text(fd), err(Errno::ESRCH), "{name}");
+        }
+        for dir in dirs {
+            assert_eq!(p.numbers_at(dir), err(Errno::ENOENT));
+        }
+        assert_eq!(inside(&mut p, dirs[0], "stat"), err(Errno::ENOENT));
+        for path in ["", "/stat"] {
+            let path = format!("/proc/self/fd/{}{path}", dirs[0]);
+            let path = p.path(0, &path);
+            assert_eq!(p.call(SYS_OPEN, &[path, 0, 0]), err(Errno::ENOENT));
+        }
+        // The new process has the descriptors and the current directory, too.
+        p.on(&mut other, |p| {
+            let name = p.path(0, "other");
+            assert_eq!(p.call(SYS_WRITE, &[comm, name, 5]), err(Errno::ESRCH));
+            assert_eq!(p.text("/proc/self/comm"), Ok("init\n".into()));
+            assert_eq!(p.link("/proc/1/cwd"), err(Errno::ENOENT));
+            for name in ["stat", ".", "..", "fd/0"] {
+                assert_eq!(inside(p, CWD, name), err(Errno::ENOENT), "{name}");
+            }
+            let [empty, dot] = [p.path(1, ""), p.path(2, ".")];
+            let out = TEST_SCRATCH_VA + 1024;
+            let stat = [CWD, empty, out, AT_EMPTY_PATH.into()];
+            assert_eq!(p.call(SYS_NEWFSTATAT, &stat), err(Errno::ENOENT));
+            assert_eq!(p.call(SYS_CHDIR, &[dot]), err(Errno::ENOENT));
+            assert_eq!(p.call(SYS_GETCWD, &[out, 100]), err(Errno::ENOENT));
+            assert_eq!(p.call(SYS_FCHDIR, &[dirs[0]]), err(Errno::ESRCH));
+            let root = p.path(0, "/");
+            assert_eq!(p.call(SYS_CHDIR, &[root]), Ok(0));
+            assert_eq!(p.call(SYS_GETCWD, &[out, 100]), Ok(2));
+            assert_eq!(p.link("/proc/self/cwd"), Ok("/".into()));
+            let new = p.path(0, "/proc/2/");
+            assert_eq!(p.call(SYS_CHDIR, &[new]), Ok(0));
+            assert!(inside(p, CWD, "stat").is_ok());
+        });
+    }
+
+    #[test]
+    fn an_open_file_stays_with_its_thread() {
+        const CWD: u64 = AT_FDCWD as u64;
+        let mut p = Stepped::boot(&[]);
+        let mut thread = p.thread();
+        assert_eq!(thread.tid.get(), 2);
+        let names = ["stat", "comm", "cmdline", "environ", "maps"];
+        let files = names.map(|name| p.open_to_read(&format!("/proc/self/task/2/{name}"), 0));
+        let dirs = ["", "/fd"]
+            .map(|name| p.open_to_read(&format!("/proc/self/task/2{name}"), O_DIRECTORY));
+        // The first thread and the process as a whole go on.
+        let others = ["/proc/1/task/1/comm", "/proc/1/comm"].map(|path| p.open(path, 0));
+        let others_dir = p.open_to_read("/proc/1/task", O_DIRECTORY);
+        let inside = |p: &mut Stepped, dir: u64, name: &str| {
+            let name = p.path(0, name);
+            p.call(SYS_OPENAT, &[dir, name, 0, 0])
+        };
+        let dir = p.path(0, "/proc/self/task/2");
+        assert_eq!(p.call(SYS_CHDIR, &[dir]), Ok(0));
+        let comm = p.open("/proc/self/task/2/comm", 0);
+        p.on(&mut thread, |p| {
+            let name = p.path(0, "worker");
+            assert_eq!(p.call(SYS_WRITE, &[comm, name, 6]), Ok(6));
+            assert_eq!(p.text("/proc/1/task/2/comm"), Ok("worker\n".into()));
+        });
+        for dir in [dirs[0], CWD] {
+            let fd = inside(&mut p, dir, "stat").unwrap();
+            assert_eq!(p.call(SYS_CLOSE, &[fd]), Ok(0));
+        }
+
+        // Another thread gets the number of the one that has ended.
+        p.on(&mut thread, |p| p.exit(false));
+        for reused in [false, true] {
+            if reused {
+                p.kernel.procs.set_next_id(2);
+                assert_eq!(p.thread().tid.get(), 2);
+                assert_eq!(p.text("/proc/1/task/2/comm"), Ok("init\n".into()));
+            }
+            let name = p.path(0, "old");
+            assert_eq!(p.call(SYS_WRITE, &[comm, name, 3]), err(Errno::ESRCH));
+            for (fd, name) in files.into_iter().zip(names) {
+                assert_eq!(p.read_text(fd), err(Errno::ESRCH), "{name}");
+            }
+            for dir in dirs {
+                assert_eq!(p.numbers_at(dir), err(Errno::ENOENT));
+                assert_eq!(p.call(SYS_FCHDIR, &[dir]), err(Errno::ESRCH));
+            }
+            for dir in [dirs[0], CWD] {
+                assert_eq!(inside(&mut p, dir, "stat"), err(Errno::ENOENT));
+            }
+            let path = p.path(0, &format!("/proc/self/fd/{}/stat", dirs[0]));
+            assert_eq!(p.call(SYS_OPEN, &[path, 0, 0]), err(Errno::ENOENT));
+            let out = TEST_SCRATCH_VA + 1024;
+            assert_eq!(p.call(SYS_GETCWD, &[out, 100]), err(Errno::ENOENT));
+        }
+        assert_eq!(p.text("/proc/1/task/2/comm"), Ok("init\n".into()));
+        assert_eq!(p.numbers_at(others_dir), Ok(vec![1, 2]));
+        for (fd, name) in others.into_iter().zip(["one", "two"]) {
+            let va = p.path(0, name);
+            assert_eq!(p.call(SYS_WRITE, &[fd, va, 3]), Ok(3));
+            assert_eq!(p.text("/proc/1/comm"), Ok(format!("{name}\n")));
+        }
+    }
+
+    #[test]
+    fn cmdline_and_environ_come_from_the_memory_of_the_process() {
+        let mut p = Stepped::boot(&[("/bin/tool", b"#!/bin/init -x\n")]);
+        let mut child = p.fork();
+        p.switch(&mut child);
+        let argv = ["ignored", "one", "", "two"];
+        p.exec_with_env("/bin/tool", &argv, &["HOME=/", "A=b"])
+            .unwrap();
+        p.map_scratch();
+        p.switch(&mut child);
+        assert_eq!(p.text("/proc/2/environ"), Ok("HOME=/\0A=b\0".into()));
+        let cmdline = "/bin/init\0-x\0/bin/tool\0one\0\0two\0";
+        assert_eq!(p.text("/proc/2/cmdline"), Ok(cmdline.into()));
+        assert_eq!(p.text("/proc/2/comm"), Ok("tool\n".into()));
+        assert_eq!(p.link("/proc/2/exe"), Ok("/bin/init".into()));
+        assert_eq!(p.stat_fields("/proc/2/stat")[1], "1");
+
+        let (_, memory, _) = {
+            let record = p.kernel.procs.process(child.tid).unwrap();
+            p.kernel.procs.addr_space(record.addr_space).unwrap()
+        };
+        let stack = memory.initial_stack();
+        let (args, env) = (stack.args_start, stack.env_start);
+        assert_eq!(env - args, cmdline.len() as u64);
+
+        // A program can write another title over its arguments.
+        p.switch(&mut child);
+        let mut title = vec![0; cmdline.len()];
+        title[..5].copy_from_slice(b"short");
+        p.store(args, &title).unwrap();
+        p.switch(&mut child);
+        let mut expected = String::from("short");
+        expected.extend(core::iter::repeat_n('\0', cmdline.len() - 5));
+        assert_eq!(p.text("/proc/2/cmdline"), Ok(expected));
+        // If that goes on where the environment was, it ends at its first NUL byte.
+        p.switch(&mut child);
+        p.store(args, &vec![b'x'; cmdline.len()]).unwrap();
+        p.store(env, b"y\0z").unwrap();
+        p.switch(&mut child);
+        let title = "x".repeat(cmdline.len());
+        assert_eq!(p.text("/proc/2/cmdline"), Ok(title + "y\0"));
+
+        // Reads go on where the last one ended, and `pread64` leaves the position alone.
+        let (path, buf) = (p.path(0, "/proc/self/cmdline"), TEST_SCRATCH_VA + 1024);
+        let fd = p.call(SYS_OPEN, &[path, 0, 0]).unwrap();
+        for (nr, offset, expected) in [
+            (SYS_READ, 0, &b"/bi"[..]),
+            (SYS_PREAD64, 5, b"ini"),
+            (SYS_READ, 0, b"n/i"),
+            (SYS_PREAD64, 50, b""),
+        ] {
+            let len = p.call(nr, &[fd, buf, 3, offset]).unwrap();
+            assert_eq!(p.load(buf, len as usize).unwrap(), expected);
+        }
+        let bad = [fd, 0x10, 3, 0];
+        assert_eq!(p.call(SYS_READ, &bad), err(Errno::EFAULT));
+        assert_eq!(p.call(SYS_LSEEK, &[fd, 0, 1]), Ok(6));
+    }
+
+    #[test]
+    fn a_title_has_no_more_than_a_page() {
+        let mut p = Stepped::boot(&[]);
+        let long = "a".repeat(4_000);
+        p.exec("/bin/init", &["init", &long, &long, "b"]).unwrap();
+        p.map_scratch();
+        let record = p.kernel.procs.process(p.task.tid).unwrap();
+        let (_, memory, _) = p.kernel.procs.addr_space(record.addr_space).unwrap();
+        let stack = memory.initial_stack();
+        let (args, len) = (stack.args_start, stack.env_start - stack.args_start);
+        assert_eq!(len, 8_009);
+        let fd = p.open_to_read("/proc/self/cmdline", 0);
+        let read = |p: &mut Stepped, offset: u64, len: u64| {
+            let buf = TEST_SCRATCH_VA + 1024;
+            let len = p.call(SYS_PREAD64, &[fd, buf, len, offset]).unwrap();
+            String::from_utf8(p.load(buf, len as usize).unwrap()).unwrap()
+        };
+        assert_eq!(read(&mut p, len - 4, 10), "a\0b\0");
+
+        // Without a NUL byte at the end, only the first string counts.
+        p.store(args + len - 1, b"x").unwrap();
+        assert_eq!(read(&mut p, 0, 10), "init\0");
+        // Linux shows the first page if that has no NUL byte.
+        p.store(args, &vec![b'x'; len as usize]).unwrap();
+        assert_eq!(read(&mut p, 0, 10), "x".repeat(10));
+        assert_eq!(read(&mut p, PAGE_SIZE - 6, 10), "x".repeat(6));
+        assert_eq!(read(&mut p, PAGE_SIZE, 10), "");
+    }
+
+    /// Maps a page of each of `files`, or memory with no name.
+    fn map_in_turn(p: &mut Stepped, files: &[Option<u64>]) {
+        for (index, fd) in files.iter().enumerate() {
+            let va = 0x6000_0000 + index as u64 * 2 * PAGE_SIZE;
+            let (flags, fd) = fd.map_or((0x32, u64::MAX), |fd| (0x12, fd));
+            p.task.regs.r9 = 0;
+            assert_eq!(p.call(SYS_MMAP, &[va, PAGE_SIZE, 1, flags, fd]), Ok(va));
+        }
+    }
+
+    #[test]
+    fn maps_finds_few_paths_at_a_time() {
+        let mut p = Stepped::boot(&[("/a", &[7; PAGE_SIZE as usize])]);
+        let names = ["/a", "/b", "/c", "/d", "/e"];
+        for (n, name) in names.iter().enumerate().skip(1) {
+            let [old, new] = [p.path(0, "/a"), p.path(n as u64, name)];
+            assert_eq!(p.call(SYS_LINK, &[old, new]), Ok(0));
+        }
+        let fds = names.map(|name| p.open(name, 0));
+        let files = "aab-bacdeea".bytes();
+        let files = files.map(|name| (name != b'-').then(|| fds[usize::from(name - b'a')]));
+        map_in_turn(&mut p, &files.collect::<Vec<_>>());
+        let whole = p.text("/proc/self/maps").unwrap();
+        let start = whole.find("60000000-").unwrap() as u64;
+
+        let record = p.kernel.procs.process(p.task.tid).unwrap();
+        let (_, memory, _) = p.kernel.procs.addr_space(record.addr_space).unwrap();
+        // Returns what is at `range` of the file, and whose paths that took.
+        let read = |range: (u64, usize), last, is_late| {
+            let mut found = Vec::new();
+            let find = |_, place: &FilePlace| {
+                found.push(place.name.clone());
+                Some([b"/", &place.name[..]].concat())
+            };
+            let part = render_maps(memory, range, last, find, || is_late);
+            (part, String::from_utf8(found.concat()).unwrap())
+        };
+        let begin = MapsPosition::default();
+        let (part, found) = read((0, usize::MAX), begin, false);
+        assert_eq!(part.text, whole.as_bytes());
+        assert!(!part.is_cut);
+        // It remembers four paths.
+        assert!(found.ends_with("abcdea"), "{found}");
+        assert_eq!(read((whole.len() as u64, 10), part.end, false).1, "");
+
+        // A short `read` stops there, and the next one goes on in the same line. A line has 73
+        // columns before the name.
+        let line = 73 + 3;
+        let (part, _) = read((0, start as usize), begin, false);
+        assert!(!part.is_cut);
+        for is_late in [false, true] {
+            let mut end = part.end;
+            for (offset, text, names) in [
+                (0, "60000", "a"),
+                (5, "000-6", "a"),
+                (2 * line, "60004", "ab"),
+                (2 * line + 5, "000-6", "b"),
+            ] {
+                let mut found = String::new();
+                let mut reads = 0;
+                let got = loop {
+                    let (part, name) = read((start + offset, 5), end, is_late);
+                    found += &name;
+                    reads += 1;
+                    assert!(reads < 5, "{found}");
+                    end = part.end;
+                    if !part.is_cut || !part.text.is_empty() {
+                        break part.text;
+                    }
+                };
+                assert_eq!((&got[..], &found[..]), (text.as_bytes(), names));
+                // If there is no time, each looks for one path, and gets further.
+                assert_eq!(reads, if is_late { names.len() } else { 1 });
+            }
+        }
+        let (mut text, mut end, mut cuts) = (Vec::new(), begin, String::new());
+        loop {
+            assert!(cuts.len() < 20, "{cuts}");
+            let (part, found) = read((text.len() as u64, usize::MAX), end, true);
+            assert!(found.len() == 1 || !found.contains(['a', 'b']), "{found}");
+            text.extend(part.text);
+            end = part.end;
+            if !part.is_cut {
+                break;
+            }
+            cuts += &found;
+        }
+        assert_eq!(text, whole.as_bytes());
+        assert!(cuts.ends_with("abacde"), "{cuts}");
+
+        // The kernel keeps the position for each open file.
+        let (fd, buf) = (p.open_to_read("/proc/self/maps", 0), TEST_SCRATCH_VA + 1024);
+        let mut parts = Vec::new();
+        loop {
+            let len = p.call(SYS_READ, &[fd, buf, 50]).unwrap();
+            let (fds, _) = {
+                let record = p.kernel.procs.process(p.task.tid).unwrap();
+                p.kernel.procs.fd_table(record.fd_table).unwrap()
+            };
+            let position = p
+                .kernel
+                .pseudo_fs
+                .maps_position(fds.get(fd as i32).unwrap());
+            if len == 0 {
+                break;
+            }
+            parts.extend(p.load(buf, len as usize).unwrap());
+            assert!(parts.len() < 160 || position != MapsPosition::default());
+        }
+        assert_eq!(String::from_utf8(parts), Ok(whole));
+    }
+
+    #[test]
+    fn a_long_read_of_maps_lets_other_tasks_run() {
+        let mut c = Crowd::boot();
+        let pid = c.fork(1);
+        let tid = TaskId::new(pid).unwrap();
+        c.handle(pid, &[SIGUSR1]);
+        for name in ["/a", "/b"] {
+            let fd = c.open(pid, name, O_CREAT).unwrap();
+            assert_eq!(c.write(pid, fd, b"x"), Ok(1));
+        }
+        const MAP: u64 = 0x6000_0000;
+        for index in 0..20 {
+            let va = MAP + index * 2 * PAGE_SIZE;
+            c.set_fifth_arg(pid, 3 + index % 2);
+            let map = [va, PAGE_SIZE, 1, 0x12];
+            assert_eq!(c.call(pid, SYS_MMAP, map), Ok(va));
+        }
+        c.set_fifth_arg(pid, 0);
+        let path = c.store(pid, b"/proc/self/maps\0");
+        let maps = c.call(pid, SYS_OPEN, [path, 0, 0, 0]).unwrap();
+        let read = |len, offset| (SYS_PREAD64, [maps, TEST_SCRATCH_VA, len, offset]);
+        // Finds where the last file is.
+        let (mut whole, mut last) = (Vec::new(), None);
+        while last.is_none() {
+            let (nr, args) = read(256, whole.len() as u64);
+            let len = c.call(pid, nr, args).unwrap() as usize;
+            assert!(len > 0);
+            whole.extend_from_slice(&c.load::<256>(pid)[..len]);
+            last = whole.windows(9).position(|part| part == b"60026000-");
+        }
+
+        c.kernel.frame.ns_per_look = 2 * DEFAULT_QUANTUM_NS;
+        let (nr, args) = read(17, last.unwrap() as u64);
+        c.start(pid, nr, args);
+        let run_until = |c: &mut Crowd, is_done: &mut dyn FnMut(&mut Crowd) -> bool| {
+            for _ in 0..60 {
+                if is_done(c) {
+                    return;
+                }
+                c.kernel.max_steps = Some(1);
+                let _ = c.kernel.run();
+            }
+            panic!("it takes too long");
+        };
+        run_until(&mut c, &mut |c| c.kernel.pending_syscall.contains_key(&tid));
+        // The others can go on. Their signals don't end the read.
+        assert_eq!(c.call(1, SYS_GETPID, [0; 4]), Ok(1));
+        let kill = [pid, SIGUSR1, 0, 0].map(u64::from);
+        assert_eq!(c.call(1, SYS_KILL, kill), Ok(0));
+        run_until(&mut c, &mut |c| !c.handled(pid).is_empty());
+        let asid = c.asid(pid);
+        assert!(c.programs.lock().unwrap()[&asid].is_calling);
+        assert_eq!(c.finish(pid), Some(Ok(17)));
+        assert_eq!(&c.load::<17>(pid), b"60026000-60027000");
+        // At the end of the file, nothing is left.
+        let (nr, args) = read(17, 1 << 20);
+        assert_eq!(c.call(pid, nr, args), Ok(0));
+    }
+
+    #[test]
+    fn an_open_file_shows_no_memory_of_a_later_program() {
+        let mut p = Stepped::boot(&[]);
+        let mut child = p.fork();
+        let exec = |p: &mut Stepped, path: &str, name: &str, var: &str| {
+            let result = p.exec_with_env(path, &[name], &[var]);
+            if result.is_ok() {
+                p.map_scratch();
+            }
+            result
+        };
+        let names = ["environ", "maps", "cmdline", "comm"];
+        let open =
+            |p: &mut Stepped| names.map(|name| p.open_to_read(&format!("/proc/2/{name}"), 0));
+        let at_start = |p: &mut Stepped, fd: u64| {
+            let buf = TEST_SCRATCH_VA + 1024;
+            let len = p.call(SYS_PREAD64, &[fd, buf, 3072, 0]).unwrap();
+            String::from_utf8(p.load(buf, len as usize).unwrap()).unwrap()
+        };
+        let before_exec = open(&mut p);
+        let (own, dir) = p.on(&mut child, |p| {
+            exec(p, "/bin/init", "old", "A=b").unwrap();
+            let own = ["environ", "maps"].map(|name| {
+                let fd = p.open_to_read(&format!("/proc/self/{name}"), 0);
+                assert_ne!(at_start(p, fd), "");
+                fd
+            });
+            (own, p.open_to_read("/proc/thread-self", O_DIRECTORY))
+        });
+        let old = open(&mut p);
+        // The first bytes of the old program are read already.
+        assert_eq!(p.call(SYS_READ, &[old[0], TEST_SCRATCH_VA, 1]), Ok(1));
+        assert_eq!(at_start(&mut p, old[0]), "A=b\0");
+        assert!(at_start(&mut p, old[1]).contains("[stack]"));
+
+        // A program that can't start changes nothing.
+        p.on(&mut child, |p| {
+            assert_eq!(exec(p, "/none", "new", "A=c"), err(Errno::ENOENT));
+        });
+        assert_eq!(at_start(&mut p, old[0]), "A=b\0");
+        // A child has its own memory, and still the same program.
+        let mut grandchild = p.on(&mut child, |p| p.fork());
+        let path = format!("/proc/{}/environ", grandchild.tid.get());
+        let inherited = p.open_to_read(&path, 0);
+
+        p.on(&mut child, |p| {
+            exec(p, "/bin/init", "new", "SECRET=x").unwrap();
+            assert_eq!(p.call(SYS_PRCTL, &[PR_SET_DUMPABLE, 0]), Ok(0));
+            for fd in own {
+                assert_eq!(at_start(p, fd), "");
+            }
+            // It may look at itself again.
+            let name = p.path(0, "environ");
+            let fd = p.call(SYS_OPENAT, &[dir, name, 0, 0]).unwrap();
+            assert_eq!(at_start(p, fd), "SECRET=x\0");
+        });
+        for files in [before_exec, old] {
+            for private in &files[..2] {
+                assert_eq!(p.read_text(*private), Ok(String::new()));
+                assert_eq!(at_start(&mut p, *private), "");
+            }
+            // Everybody may know these.
+            assert_eq!(at_start(&mut p, files[2]), "new\0");
+            assert_eq!(at_start(&mut p, files[3]), "init\n");
+        }
+        assert_eq!(at_start(&mut p, inherited), "A=b\0");
+        p.on(&mut grandchild, |p| p.exit(true));
+        assert_eq!(at_start(&mut p, inherited), "");
+        let new = open(&mut p);
+        assert_eq!(at_start(&mut p, new[0]), "SECRET=x\0");
+
+        // When its first thread has ended, a process shows no memory, and another thread can start
+        // the next program.
+        let mut worker = p.on(&mut child, |p| p.thread());
+        p.on(&mut child, |p| p.exit(false));
+        let ended = open(&mut p);
+        for private in [new[0], new[1], ended[0], ended[1]] {
+            assert_eq!(at_start(&mut p, private), "");
+        }
+        p.on(&mut worker, |p| {
+            exec(p, "/bin/init", "last", "SECRET=y").unwrap();
+            assert_eq!(p.task.tid.get(), 2);
+        });
+        for private in [new[0], new[1], ended[0], ended[1]] {
+            assert_eq!(at_start(&mut p, private), "");
+        }
+        assert_eq!(at_start(&mut p, ended[2]), "last\0");
+        let last = open(&mut p);
+        assert_eq!(at_start(&mut p, last[0]), "SECRET=y\0");
+    }
+
+    #[test]
+    fn maps_names_the_files() {
+        // Only whole pages of a program are shared with its file.
+        let program = make_static_elf64(&[0x90; PAGE_SIZE as usize], &[], 0);
+        let mut p = Stepped::boot(&[("/data", &[7; 5000]), ("/bin/program", &program)]);
+        p.exec("/bin/program", &["program"]).unwrap();
+        p.map_scratch();
+        let fd = p.open("/data", 0);
+        let map = [0, 2 * PAGE_SIZE, 1, 2, fd];
+        let data = p.call(SYS_MMAP, &map).unwrap();
+        let end = data + 2 * PAGE_SIZE;
+        let line = |maps: &str| {
+            let start = format!("{data:08x}-{end:08x} r--p 00000000 ");
+            let mut lines = maps.lines();
+            let line = lines.find(|line| line.starts_with(&start)).expect(maps);
+            assert_eq!(&line[72..73], " ");
+            String::from(&line[73..])
+        };
+        let maps = p.text("/proc/self/maps").unwrap();
+        assert_eq!(line(&maps), "/data");
+        for name in ["/bin/program", "[stack]"] {
+            assert!(maps.lines().any(|line| line.ends_with(name)), "{maps}");
+        }
+        // The inode is the one that `stat` reports.
+        let out = TEST_SCRATCH_VA + 1024;
+        assert_eq!(p.call(SYS_FSTAT, &[fd, out]), Ok(0));
+        let inode = u64::from_le_bytes(p.load(out + 8, 8).unwrap().try_into().unwrap());
+        let device = u64::from_le_bytes(p.load(out, 8).unwrap().try_into().unwrap());
+        let (major, minor) = (device >> 8 & 0xfff, device & 0xff);
+        let shown = format!(" {major:02x}:{minor:02x} {inode} ");
+        assert!(maps.contains(&shown), "{shown} is not in {maps}");
+
+        // Other processes see the same, and the new name of the file.
+        let mut child = p.fork();
+        let [from, to] = [(0, "/data"), (1, "/new")].map(|(n, path)| p.path(n, path));
+        assert_eq!(p.call(SYS_RENAME, &[from, to]), Ok(0));
+        p.switch(&mut child);
+        let maps = p.text("/proc/1/maps").unwrap();
+        assert_eq!(line(&maps), "/new");
+    }
+
+    #[test]
+    fn maps_shows_the_name_that_each_mapping_was_opened_by() {
+        const MAP: u64 = 0x6000_0000;
+        let mut p = Stepped::boot(&[("/a", &[7; 5 * PAGE_SIZE as usize])]);
+        let [a, b] = [(0, "/a"), (1, "/b")].map(|(n, path)| p.path(n, path));
+        assert_eq!(p.call(SYS_LINK, &[a, b]), Ok(0));
+        let [a, b] = ["/a", "/b"].map(|path| p.open(path, 0));
+        let map = |p: &mut Stepped, fd, first: u64, count: u64, flags: u64| {
+            let va = MAP + first * PAGE_SIZE;
+            let args = [va, count * PAGE_SIZE, 1, flags | 0x10, fd];
+            // The sixth argument is the offset. With this one, the mappings could be a single one
+            // if they had the same name.
+            p.task.regs.r9 = first * PAGE_SIZE;
+            assert_eq!(p.call(SYS_MMAP, &args), Ok(va));
+        };
+        // The pages of each mapping of the file, and its name.
+        let names = |p: &mut Stepped, path: &str| -> Vec<(u64, u64, String)> {
+            let maps = p.text(path).unwrap();
+            let lines = maps.lines().filter_map(|line| {
+                let (start, rest) = line.split_once('-').unwrap();
+                let [start, end] = [start, &rest[..8]].map(|va| u64::from_str_radix(va, 16));
+                let start = start.ok()?.checked_sub(MAP)? / PAGE_SIZE;
+                let end = (end.ok()? - MAP) / PAGE_SIZE;
+                (end <= 16).then(|| (start, end, line[73..].into()))
+            });
+            lines.collect()
+        };
+        let check = |p: &mut Stepped, path: &str, want: &[(u64, u64, &str)]| {
+            let got = names(p, path);
+            let got: Vec<_> = got.iter().map(|(s, e, n)| (*s, *e, n.as_str())).collect();
+            assert_eq!(got, want);
+        };
+        map(&mut p, a, 0, 5, 2);
+        map(&mut p, b, 5, 5, 2);
+        map(&mut p, b, 11, 1, 1);
+        let before = [(0, 5, "/a"), (5, 10, "/b"), (11, 12, "/b")];
+        check(&mut p, "/proc/self/maps", &before);
+
+        // Without its name, also after the descriptors are closed.
+        let b_path = p.path(0, "/b");
+        assert_eq!(p.call(SYS_UNLINK, &[b_path]), Ok(0));
+        for fd in [a, b] {
+            assert_eq!(p.call(SYS_CLOSE, &[fd]), Ok(0));
+        }
+        let gone = "/b (deleted)";
+        let after = [(0, 5, "/a"), (5, 10, gone), (11, 12, gone)];
+        check(&mut p, "/proc/self/maps", &after);
+
+        // Each part of a mapping keeps the name, and so does the copy in a child.
+        let page = |n: u64| MAP + n * PAGE_SIZE;
+        assert_eq!(p.call(SYS_MPROTECT, &[page(1), PAGE_SIZE, 0]), Ok(0));
+        assert_eq!(p.call(SYS_MPROTECT, &[page(6), PAGE_SIZE, 0]), Ok(0));
+        assert_eq!(p.call(SYS_MUNMAP, &[page(8), PAGE_SIZE]), Ok(0));
+        let mut child = p.fork();
+        let parts = [
+            (0, 1, "/a"),
+            (1, 2, "/a"),
+            (2, 5, "/a"),
+            (5, 6, gone),
+            (6, 7, gone),
+            (7, 8, gone),
+            (9, 10, gone),
+            (11, 12, gone),
+        ];
+        for path in ["/proc/1/maps", "/proc/2/maps"] {
+            check(&mut p, path, &parts);
+        }
+
+        // A new name is only for the mappings that had the old one, in every process.
+        let [from, to] = [(0, "/a"), (1, "/c")].map(|(n, path)| p.path(n, path));
+        assert_eq!(p.call(SYS_RENAME, &[from, to]), Ok(0));
+        assert_eq!(p.call(SYS_MPROTECT, &[page(0), 2 * PAGE_SIZE, 1]), Ok(0));
+        let parts =
+            parts.map(|(start, end, name)| (start, end, if name == "/a" { "/c" } else { name }));
+        check(&mut p, "/proc/2/maps", &parts);
+        check(
+            &mut p,
+            "/proc/1/maps",
+            &[&[(0, 5, "/c")], &parts[3..]].concat(),
+        );
+
+        // A file at the old name is another one.
+        p.switch(&mut child);
+        let new = p.open("/b", O_CREAT);
+        check(&mut p, "/proc/self/maps", &parts);
+        assert_eq!(p.call(SYS_CLOSE, &[new]), Ok(0));
+    }
+
+    #[test]
+    fn files_about_the_system_count_time_and_threads() {
+        let mut p = Stepped::boot(&[]);
+        p.kernel.frame.inner.advance_ns(100_000_000_000);
+        p.kernel.busy_ns = 40_000_000_000;
+        let _child = p.fork();
+        let _thread = p.thread();
+        assert_eq!(p.text("/proc/uptime"), Ok("100.00 60.00\n".into()));
+        assert_eq!(p.text("/proc/loadavg"), Ok("0.00 0.00 0.00 3/3 3\n".into()));
+        let stat = p.text("/proc/stat").unwrap();
+        assert!(stat.starts_with("cpu  4000 0 0 6000 "), "{stat}");
+        assert!(stat.contains("\nprocs_running 3\n"), "{stat}");
     }
 }

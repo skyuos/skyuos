@@ -548,7 +548,7 @@ fn small_calls_through_the_dispatcher() {
             call(SYS_CLOSE, &[Num(3)], Ok(0)),
             call(SYS_OPEN, &[Str("/proc/self/fd"), Num(dir)], Ok(3)),
             call(SYS_FCHDIR, &[Num(3)], Ok(0)),
-            cwd_is(b"/proc/self/fd\0"),
+            cwd_is(b"/proc/1/fd\0"),
             call(SYS_CHDIR, &[Str("/")], Ok(0)),
             call(SYS_CLOSE, &[Num(3)], Ok(0)),
             // Older forms of calls that take flags.

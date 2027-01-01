@@ -10,7 +10,7 @@
 >
 > On 100% pass, `/init` prints `LX30_SUITE_OK` alongside `IT02_FIRST_BOOT_MARKER` (retained solely so `cvm-hv`'s existing `It02SerialConsoleSink` detects completion without changing `it02_runner.rs`) and exits via `exit_group(42)`. Any failure exits `1`.
 
-## Included Cases (40 Cases, 5 Categories)
+## Included Cases (41 Cases, 5 Categories)
 
 ### 1. Filesystem & SnapFS (14)
 
@@ -68,7 +68,7 @@
 | `proc_timers` | `alarm02`, `setitimer01`, `getitimer01`, `pause01`, `timer_create01`, `timer_settime01`, `timer_gettime01`, `timer_getoverrun01`, `timer_delete01`, `rt_sigtimedwait01`, `rt_sigsuspend01`, `sigpending02` | `setitimer` interrupts a program between two system calls; a timer signals one thread, which waits for it as the helper thread of libc does, with value and overruns; a parent limits the run time of a child as `timeout` does |
 | `proc_restart` | `sigaction01`, `kill02`, `nanosleep02`, `waitpid01` | A handler with `SA_RESTART` lets `read` and `wait4` go on, and one without it ends them; `nanosleep` always ends with the time left. A child that is stopped and continued goes on with `nanosleep`, `read`, `FUTEX_WAIT_BITSET` and `rt_sigsuspend` |
 
-### 5. Misc & Pseudo-FS (4)
+### 5. Misc & Pseudo-FS (5)
 
 | Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
 |---|---|---|
@@ -76,6 +76,7 @@
 | `misc_uname_prlimit_sysinfo` | `uname01`, `prlimit01`, `sysinfo01` | `uname`, `prlimit64(RLIMIT_NOFILE)`, `sysinfo` |
 | `misc_clock_getrandom` | `clock_gettime01`, `clock_getres01`, `getrandom01` | `CLOCK_MONOTONIC` non-decreasing with valid `tv_nsec`, `CLOCK_REALTIME` with `0 <= tv_nsec < 1_000_000_000`, `clock_getres`, `CLOCK_PROCESS_CPUTIME_ID` grows in a loop, `getrandom` non-all-zero |
 | `misc_pseudofs` | `openat01`, `read01`, `write01`, `getdents02` | `/dev/null`, `/dev/zero`, `/dev/urandom`, `/proc/self/stat`, `/proc/self/fd` `getdents64` |
+| `misc_proc_processes` | `proc01`, `prctl05` | What `ps`, `pgrep` and `top` read. A parent finds its sleeping child in `/proc` and reads its new name, state, `cwd`, `exe`, `cmdline` and `environ`. After its end the child is a zombie there until `wait4` |
 
 ## Excluded LTP Syscall Categories
 
