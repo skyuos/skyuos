@@ -1928,42 +1928,18 @@ pub(crate) fn find_socket_file<S: FsOps>(
     Ok(is_socket_file(attr.obj_type, attr.mode).then_some(entry.handle))
 }
 
-/// Handles Linux `linkat(olddirfd, oldpath, newdirfd, newpath, flags)` over
-/// [`FsOps::link`].
-#[allow(clippy::too_many_arguments)]
+/// Gives `file` the additional name `newpath`, as Linux `linkat` does, over [`FsOps::link`].
 pub fn sys_linkat<S: FsOps>(
     fds: &FDTable,
     fs: &mut S,
     ctx: &FsContext,
-    olddirfd: i32,
-    oldpath: &[u8],
+    file: ObjHandle,
     newdirfd: i32,
     newpath: &[u8],
-    flags: u32,
     now_ns: u64,
 ) -> Result<u64, Errno> {
-    if (flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) != 0 {
-        return Err(Errno::EINVAL);
-    }
-    let handle = if oldpath.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
-        match olddirfd {
-            AT_FDCWD => ctx.cwd(),
-            fd => match fds.get(fd)?.kind {
-                OfdKind::File(handle) | OfdKind::Dir(handle) => handle,
-                _ => return Err(Errno::EXDEV),
-            },
-        }
-    } else {
-        let base = resolve_base_dir(fs, fds, ctx, olddirfd, oldpath)?;
-        let entry = if (flags & AT_SYMLINK_FOLLOW) != 0 {
-            fs.lookup_path_at(base, oldpath)
-        } else {
-            fs.lookup_path_at_nofollow(base, oldpath)
-        };
-        entry.map_err(Errno::from)?.handle
-    };
     let (parent, leaf) = resolve_new_link(fds, fs, ctx, newdirfd, newpath)?;
-    fs.link(handle, parent, leaf, now_ns).map_err(Errno::from)?;
+    fs.link(file, parent, leaf, now_ns).map_err(Errno::from)?;
     Ok(0)
 }
 
@@ -3326,45 +3302,23 @@ mod tests {
         assert_eq!(symlink(&mut h, b"f", filefd, b"new"), Err(Errno::ENOTDIR));
         assert_eq!(symlink(&mut h, b"f", 99, b"new"), Err(Errno::EBADF));
 
-        let link = |h: &mut Harness, old: (i32, &[u8]), new: (i32, &[u8]), flags: u32| {
-            sys_linkat(
-                &h.fds, &mut h.fs, &h.ctx, old.0, old.1, new.0, new.1, flags, 9,
-            )
+        let link = |h: &mut Harness, file: ObjHandle, dirfd: i32, path: &[u8]| {
+            sys_linkat(&h.fds, &mut h.fs, &h.ctx, file, dirfd, path, 9)
         };
-        let cwd = AT_FDCWD;
-        assert_eq!(link(&mut h, (cwd, b"f"), (dirfd, b"../hard"), 0), Ok(0));
+        assert_eq!(link(&mut h, file, dirfd, b"../hard"), Ok(0));
         assert_eq!(h.fs.lookup_path(b"/hard").unwrap().handle, file);
-        // A symbolic link gets a second name itself, unless told to follow it.
-        assert_eq!(link(&mut h, (cwd, b"s"), (cwd, b"s2"), 0), Ok(0));
-        let (s, s2) = (
-            h.fs.lookup_path_at_nofollow(dir, b"/d/s").unwrap().handle,
-            h.fs.lookup_path_at_nofollow(dir, b"/d/s2").unwrap().handle,
-        );
-        assert_eq!(s, s2);
-        let follow = AT_SYMLINK_FOLLOW;
-        assert_eq!(link(&mut h, (cwd, b"s"), (cwd, b"h3"), follow), Ok(0));
-        let empty = AT_EMPTY_PATH;
-        assert_eq!(link(&mut h, (filefd, b""), (cwd, b"h4"), empty), Ok(0));
-        assert_eq!(h.fs.lookup_path(b"/d/h4").unwrap().handle, file);
-        assert_eq!(h.fs.getattr(file).unwrap().nlink, 4);
-        for (old, new, flags, err) in [
-            ((cwd, b"f".as_slice()), b"s".as_slice(), 0, Errno::EEXIST),
-            ((cwd, b"f"), b"new/", 0, Errno::ENOENT),
-            ((cwd, b"f/"), b"new", 0, Errno::ENOTDIR),
-            ((cwd, b"no"), b"new", 0, Errno::ENOENT),
-            ((cwd, b"/broken"), b"new", follow, Errno::ENOENT),
-            ((cwd, b"."), b"new", 0, Errno::EPERM),
-            ((cwd, b"."), b"s", 0, Errno::EEXIST),
-            ((cwd, b""), b"new", 0, Errno::ENOENT),
-            ((cwd, b""), b"new", empty, Errno::EPERM),
-            ((dirfd, b""), b"new", empty, Errno::EPERM),
-            ((0, b""), b"new", empty, Errno::EXDEV),
-            ((cwd, b"f"), b"new", AT_SYMLINK_NOFOLLOW, Errno::EINVAL),
+        assert_eq!(h.fs.getattr(file).unwrap().nlink, 2);
+        for (file, path, err) in [
+            (file, b"s".as_slice(), Errno::EEXIST),
+            (file, b"new/", Errno::ENOENT),
+            (file, b"", Errno::ENOENT),
+            (dir, b"new", Errno::EPERM),
+            (dir, b"s", Errno::EEXIST),
         ] {
-            let got = link(&mut h, old, (cwd, new), flags);
-            assert_eq!(got, Err(err), "{}", old.1.escape_ascii());
+            let got = link(&mut h, file, AT_FDCWD, path);
+            assert_eq!(got, Err(err), "{}", path.escape_ascii());
         }
-        assert_eq!(h.fs.getattr(file).unwrap().nlink, 4);
+        assert_eq!(h.fs.getattr(file).unwrap().nlink, 2);
     }
 
     #[test]
