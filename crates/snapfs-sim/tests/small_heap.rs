@@ -10,9 +10,9 @@ use std::os::unix::fs::FileExt;
 
 use ostd_hv::allocator::{BumpFreeListAllocator, DEFAULT_AGENT_HEAP_SIZE};
 use snapfs_core::{
-    record_len_blocks, BlockId, BlockIo, BlockIoError, CreateAttrs, FsOps, ObjHandle, PoolLayout,
-    SnapFs, BLOCK_SIZE, DEFAULT_LOG_BLOCKS, LOG_KEY_LEN, MAX_PATH_LEN, MAX_PENDING_LOG_BYTES,
-    MAX_SYMLINK_DEPTH, WRITE_OP_HEADER_LEN,
+    record_len_blocks, BlockId, BlockIo, BlockIoError, CreateAttrs, FsError, FsOps, ObjHandle,
+    PoolLayout, SnapFs, BLOCK_SIZE, DEFAULT_LOG_BLOCKS, LOG_KEY_LEN, MAX_PATH_LEN,
+    MAX_PENDING_LOG_BYTES, MAX_SYMLINK_DEPTH, WRITE_OP_HEADER_LEN,
 };
 
 #[global_allocator]
@@ -174,6 +174,28 @@ fn follow_long_links() {
         .mkdir_path(last.as_bytes(), CreateAttrs::new(0o040_755, 0, 0, 2))
         .unwrap();
     assert_eq!(fs.lookup_path(b"/0").unwrap().handle, dir);
+
+    // The way out of SnapFS is a path with all the names that are left.
+    for i in 0..MAX_SYMLINK_DEPTH {
+        let name = format!("out{i}");
+        let mut target = format!("out{}/", i + 1);
+        if i + 1 == MAX_SYMLINK_DEPTH {
+            target = "/dev/".into();
+        }
+        while target.len() + 2 < MAX_PATH_LEN {
+            target.push_str("x/");
+        }
+        let attrs = CreateAttrs::new(0o120_777, 0, 0, 2);
+        fs.symlink(root, name.as_bytes(), target.as_bytes(), attrs)
+            .unwrap();
+    }
+    let last = format!("/out{}", MAX_SYMLINK_DEPTH - 1);
+    let exit = fs.find_exit(root, last.as_bytes(), true).unwrap().unwrap();
+    assert!(exit.starts_with(b"/dev/x/x") && exit.len() <= MAX_PATH_LEN);
+    for path in [&b"/out0"[..], b"/out38"] {
+        let exit = fs.find_exit(root, path, true);
+        assert_eq!(exit, Err(FsError::NameTooLong));
+    }
 }
 
 fn main() {

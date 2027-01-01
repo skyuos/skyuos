@@ -19,7 +19,7 @@ use crate::fd_table::{
     FDTable, FdFlags, NameMemory, OfdKind, OpenFileDesc, OpenFlags, O_CLOEXEC, O_CREAT,
     O_DIRECTORY, O_EXCL, O_TRUNC,
 };
-use crate::misc_syscalls::{resolve_pseudo_path, PseudoPathMatch};
+use crate::misc_syscalls::makedev;
 use crate::task::Task;
 use crate::user_copy::{
     copy_cstr_from_user, copy_from_user_chunked, copy_to_user_chunked, validate_user_range,
@@ -193,7 +193,7 @@ impl Statx {
     ///
     /// Always reports [`STATX_BASIC_STATS`] (the full set of attributes stored
     /// in a SnapFS dnode); `STATX_BTIME` is intentionally omitted.
-    pub const fn from_file_attr(attr: &FileAttr, _requested_mask: u32) -> Self {
+    pub const fn from_file_attr(attr: &FileAttr) -> Self {
         let mode = compose_posix_mode(attr.obj_type, attr.mode);
         let blocks_512 = attr.used_blocks.saturating_mul((BLOCK_SIZE / 512) as u64);
         Self {
@@ -271,28 +271,26 @@ pub struct LinuxStat {
 }
 
 impl LinuxStat {
-    /// Constructs a [`LinuxStat`] snapshot from SnapFS [`FileAttr`].
-    pub const fn from_file_attr(attr: &FileAttr) -> Self {
-        let mode = compose_posix_mode(attr.obj_type, attr.mode);
-        let blocks_512 = attr.used_blocks.saturating_mul((BLOCK_SIZE / 512) as u64);
-        let dev = ((ROOT_DEV_MAJOR as u64) << 8) | (ROOT_DEV_MINOR as u64);
+    /// Returns the same information as `statx`.
+    pub fn from_statx(statx: &Statx) -> Self {
+        let (atime, mtime, ctime) = (statx.stx_atime, statx.stx_mtime, statx.stx_ctime);
         Self {
-            st_dev: dev,
-            st_ino: attr.handle.id.get(),
-            st_nlink: attr.nlink as u64,
-            st_mode: mode,
-            st_uid: attr.uid,
-            st_gid: attr.gid,
-            st_rdev: 0,
-            st_size: attr.size as i64,
-            st_blksize: BLOCK_SIZE as i64,
-            st_blocks: blocks_512 as i64,
-            st_atim_sec: (attr.atime_ns / NSEC_PER_SEC) as i64,
-            st_atim_nsec: (attr.atime_ns % NSEC_PER_SEC) as i64,
-            st_mtim_sec: (attr.mtime_ns / NSEC_PER_SEC) as i64,
-            st_mtim_nsec: (attr.mtime_ns % NSEC_PER_SEC) as i64,
-            st_ctim_sec: (attr.ctime_ns / NSEC_PER_SEC) as i64,
-            st_ctim_nsec: (attr.ctime_ns % NSEC_PER_SEC) as i64,
+            st_dev: makedev(statx.stx_dev_major, statx.stx_dev_minor),
+            st_ino: statx.stx_ino,
+            st_nlink: u64::from(statx.stx_nlink),
+            st_mode: u32::from(statx.stx_mode),
+            st_uid: statx.stx_uid,
+            st_gid: statx.stx_gid,
+            st_rdev: makedev(statx.stx_rdev_major, statx.stx_rdev_minor),
+            st_size: statx.stx_size as i64,
+            st_blksize: i64::from(statx.stx_blksize),
+            st_blocks: statx.stx_blocks as i64,
+            st_atim_sec: atime.tv_sec,
+            st_atim_nsec: i64::from(atime.tv_nsec),
+            st_mtim_sec: mtime.tv_sec,
+            st_mtim_nsec: i64::from(mtime.tv_nsec),
+            st_ctim_sec: ctime.tv_sec,
+            st_ctim_nsec: i64::from(ctime.tv_nsec),
         }
     }
 
@@ -460,6 +458,11 @@ impl FsContext {
         self.gid
     }
 
+    /// Returns the memory for the names that files are opened by.
+    pub(crate) const fn open_names(&self) -> &NameMemory {
+        &self.open_names
+    }
+
     /// Sets the effective `(uid, gid)` applied to newly created files and directories.
     #[inline]
     pub fn set_credentials(&mut self, uid: u32, gid: u32) {
@@ -620,12 +623,28 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
     flags: u32,
     mode: u32,
 ) -> Result<u64, Errno> {
+    let path = copy_path_from_user(frame, task, path_va)?;
+    let now_ns = frame.wall_clock_ns();
+    let fd = open_file_at(fds, fs, ctx, dirfd, path, flags, mode, now_ns)?;
+    Ok(fd as u64)
+}
+
+/// Opens the file `path`, as [`sys_openat`] does.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_file_at<S: FsOps>(
+    fds: &mut FDTable,
+    fs: &mut S,
+    ctx: &FsContext,
+    dirfd: i32,
+    path: Vec<u8>,
+    flags: u32,
+    mode: u32,
+    now_ns: u64,
+) -> Result<i32, Errno> {
     let raw_flags = OpenFlags::from_bits_truncate(flags);
     if !raw_flags.is_valid_access_mode() {
         return Err(Errno::EINVAL);
     }
-
-    let path = copy_path_from_user(frame, task, path_va)?;
     if path.is_empty() {
         return Err(Errno::ENOENT);
     }
@@ -637,16 +656,8 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
     let path = collapse_dotdot_at_root(base, ctx.root(), path);
     let has_creat = (flags & O_CREAT) != 0;
     let has_excl = (flags & O_EXCL) != 0;
-    let has_trunc = (flags & O_TRUNC) != 0;
     let has_dir = (flags & O_DIRECTORY) != 0;
     let has_nofollow = (flags & crate::misc_syscalls::O_NOFOLLOW) != 0;
-    let fd_flags = if (flags & O_CLOEXEC) != 0 {
-        FdFlags::CLOEXEC
-    } else {
-        FdFlags::EMPTY
-    };
-    let ofd_flags = raw_flags.for_ofd();
-    let now_ns = frame.wall_clock_ns();
 
     // `O_EXCL` fails for any link, wherever it leads.
     let exclusive = has_creat && has_excl;
@@ -663,35 +674,15 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
             if exclusive {
                 return Err(Errno::EEXIST);
             }
-            match entry.kind {
-                DirEntryKind::Directory => {
-                    if ofd_flags.is_writable() || has_trunc {
-                        return Err(Errno::EISDIR);
-                    }
-                    let ofd = OpenFileDesc::new(OfdKind::Dir(entry.handle), ofd_flags);
-                    let fd = fds.alloc(ofd.opened_at(place, &ctx.open_names), fd_flags)?;
-                    Ok(fd as u64)
-                }
-                DirEntryKind::FileData => {
-                    if has_dir {
-                        return Err(Errno::ENOTDIR);
-                    }
-                    let attr = fs.getattr(entry.handle).map_err(Errno::from)?;
-                    if is_socket_file(attr.obj_type, attr.mode) {
-                        return Err(Errno::ENXIO);
-                    }
-                    if fds.len() >= fds.max_fds() {
-                        return Err(Errno::EMFILE);
-                    }
-                    if has_trunc && ofd_flags.is_writable() {
-                        fs.truncate(entry.handle, 0, now_ns).map_err(Errno::from)?;
-                    }
-                    let ofd = OpenFileDesc::new(OfdKind::File(entry.handle), ofd_flags);
-                    let fd = fds.alloc(ofd.opened_at(place, &ctx.open_names), fd_flags)?;
-                    Ok(fd as u64)
-                }
-                DirEntryKind::Symlink => Err(Errno::EINVAL),
-            }
+            let names = &ctx.open_names;
+            open_found_file(
+                fds,
+                fs,
+                (entry.handle, entry.kind),
+                (place, names),
+                flags,
+                now_ns,
+            )
         }
         Err(FsError::NotFound) => {
             if !has_creat {
@@ -706,10 +697,10 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
             let file_mode = S_IFREG | (mode & 0o7777 & !ctx.umask());
             let attrs = CreateAttrs::new(file_mode, ctx.uid(), ctx.gid(), now_ns);
             let (place, handle) = create_file_at(fs, base, path, attrs)?;
-            let ofd = OpenFileDesc::new(OfdKind::File(handle), ofd_flags);
+            let ofd = OpenFileDesc::new(OfdKind::File(handle), raw_flags.for_ofd());
             let ofd = ofd.opened_at(Some(place.clone()), &ctx.open_names);
-            match fds.alloc(ofd, fd_flags) {
-                Ok(fd) => Ok(fd as u64),
+            match fds.alloc(ofd, new_fd_flags(flags)) {
+                Ok(fd) => Ok(fd),
                 Err(err) => {
                     let _ = fs.unlink(place.dir, &place.name, now_ns);
                     Err(err)
@@ -717,6 +708,55 @@ pub fn sys_openat<F: VerifiedFrame, S: FsOps>(
             }
         }
         Err(err) => Err(Errno::from(err)),
+    }
+}
+
+/// Opens a file that exists, as `open` does with `flags`. It was found at `place`.
+pub(crate) fn open_found_file<S: FsOps>(
+    fds: &mut FDTable,
+    fs: &mut S,
+    (file, kind): (ObjHandle, DirEntryKind),
+    (place, names): (Option<FilePlace>, &NameMemory),
+    flags: u32,
+    now_ns: u64,
+) -> Result<i32, Errno> {
+    let ofd_flags = OpenFlags::from_bits_truncate(flags).for_ofd();
+    let truncates = flags & O_TRUNC != 0;
+    let ofd_kind = match kind {
+        DirEntryKind::Directory => {
+            if ofd_flags.is_writable() || truncates {
+                return Err(Errno::EISDIR);
+            }
+            OfdKind::Dir(file)
+        }
+        DirEntryKind::FileData => {
+            if flags & O_DIRECTORY != 0 {
+                return Err(Errno::ENOTDIR);
+            }
+            let attr = fs.getattr(file).map_err(Errno::from)?;
+            if is_socket_file(attr.obj_type, attr.mode) {
+                return Err(Errno::ENXIO);
+            }
+            if fds.len() >= fds.max_fds() {
+                return Err(Errno::EMFILE);
+            }
+            if truncates && ofd_flags.is_writable() {
+                fs.truncate(file, 0, now_ns).map_err(Errno::from)?;
+            }
+            OfdKind::File(file)
+        }
+        DirEntryKind::Symlink => return Err(Errno::EINVAL),
+    };
+    let ofd = OpenFileDesc::new(ofd_kind, ofd_flags).opened_at(place, names);
+    fds.alloc(ofd, new_fd_flags(flags))
+}
+
+/// Returns the flags of a descriptor that `open` makes with `flags`.
+pub(crate) const fn new_fd_flags(flags: u32) -> FdFlags {
+    if flags & O_CLOEXEC != 0 {
+        FdFlags::CLOEXEC
+    } else {
+        FdFlags::EMPTY
     }
 }
 
@@ -742,11 +782,6 @@ fn create_file_at<S: FsOps>(
         if parent.kind != DirEntryKind::Directory {
             return Err(Errno::ENOTDIR);
         }
-        if is_pseudo_name(fs, parent.handle, leaf)? {
-            // Links into `/dev` and `/proc` are not followed. Don't create a
-            // regular file with the name of a device.
-            return Err(Errno::ENOENT);
-        }
         match fs.create(parent.handle, leaf, attrs) {
             Ok(handle) => {
                 let place = FilePlace {
@@ -767,34 +802,6 @@ fn create_file_at<S: FsOps>(
         path = fs.readlink(link.handle).map_err(Errno::from)?;
     }
     Err(Errno::ELOOP)
-}
-
-/// Returns whether `name` in the SnapFS directory `dir` is the name of a device, or
-/// of anything in `/proc`: whether `dir` is a directory that `/dev` or `/proc` hides.
-fn is_pseudo_name<S: FsOps>(fs: &mut S, dir: ObjHandle, name: &[u8]) -> Result<bool, Errno> {
-    const PSEUDO_DIRS: [&[u8]; 9] = [
-        b"/dev",
-        b"/dev/pts",
-        b"/proc",
-        b"/proc/self",
-        b"/proc/self/fd",
-        b"/proc/sys",
-        b"/proc/sys/kernel",
-        b"/proc/sys/kernel/random",
-        b"/proc/sys/vm",
-    ];
-    for pseudo_dir in PSEUDO_DIRS {
-        let path = [pseudo_dir, b"/", name].concat();
-        if !matches!(resolve_pseudo_path(&path), Ok(PseudoPathMatch::Node(_))) {
-            continue;
-        }
-        match fs.lookup_path(pseudo_dir) {
-            Ok(entry) if entry.handle == dir => return Ok(true),
-            Ok(_) | Err(FsError::NotFound | FsError::NotDirectory) => {}
-            Err(err) => return Err(Errno::from(err)),
-        }
-    }
-    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1606,76 +1613,6 @@ pub fn sys_lseek<S: FsOps>(
     Ok(next)
 }
 
-/// Handles Linux `fstat(fd, stat_va)` for open SnapFS files and directories.
-pub fn sys_fstat<F: VerifiedFrame, S: FsOps>(
-    frame: &mut F,
-    task: &Task,
-    fds: &FDTable,
-    fs: &mut S,
-    fd: i32,
-    stat_va: u64,
-) -> Result<u64, Errno> {
-    let handle = match fds.get(fd)?.kind {
-        OfdKind::File(h) | OfdKind::Dir(h) => h,
-        _ => return Err(Errno::EINVAL),
-    };
-    validate_user_range(stat_va, STAT_SIZE_BYTES)?;
-    let attr = fs.getattr(handle).map_err(Errno::from)?;
-    let raw = LinuxStat::from_file_attr(&attr).to_le_bytes();
-    copy_to_user_chunked(frame, task.asid(), stat_va, &raw, |_, _| Ok(()))?;
-    Ok(0)
-}
-
-/// Handles Linux `statx(dirfd, path_va, flags, mask, statx_va)` over [`FsOps`].
-#[allow(clippy::too_many_arguments)]
-pub fn sys_statx<F: VerifiedFrame, S: FsOps>(
-    frame: &mut F,
-    task: &Task,
-    fds: &FDTable,
-    fs: &mut S,
-    ctx: &FsContext,
-    dirfd: i32,
-    path_va: u64,
-    flags: u32,
-    mask: u32,
-    statx_va: u64,
-) -> Result<u64, Errno> {
-    validate_statx_flags(flags)?;
-    validate_user_range(statx_va, STATX_SIZE_BYTES)?;
-    let path = copy_path_from_user(frame, task, path_va)?;
-    if path.contains(&0) {
-        return Err(Errno::EINVAL);
-    }
-
-    let handle = if path.is_empty() {
-        if (flags & AT_EMPTY_PATH) == 0 {
-            return Err(Errno::ENOENT);
-        }
-        if dirfd == AT_FDCWD {
-            ctx.cwd()
-        } else {
-            match fds.get(dirfd)?.kind {
-                OfdKind::File(h) | OfdKind::Dir(h) => h,
-                _ => return Err(Errno::EINVAL),
-            }
-        }
-    } else {
-        let base = resolve_base_dir(fs, fds, ctx, dirfd, &path)?;
-        if (flags & AT_SYMLINK_NOFOLLOW) != 0 {
-            fs.lookup_path_at_nofollow(base, &path)
-        } else {
-            fs.lookup_path_at(base, &path)
-        }
-        .map_err(Errno::from)?
-        .handle
-    };
-
-    let attr = fs.getattr(handle).map_err(Errno::from)?;
-    let raw = Statx::from_file_attr(&attr, mask).to_le_bytes();
-    copy_to_user_chunked(frame, task.asid(), statx_va, &raw, |_, _| Ok(()))?;
-    Ok(0)
-}
-
 /// Handles Linux `getdents64(fd, buf_va, count)` over [`FsOps::readdir`].
 ///
 /// Emits synthetic `.` (ordinal 0) and `..` (ordinal 1) entries followed by
@@ -1856,19 +1793,17 @@ fn collapse_dotdot_at_root(base: ObjHandle, root: ObjHandle, path: Vec<u8>) -> V
 
 /// Handles Linux `mkdirat(dirfd, path_va, mode)` over [`FsOps::mkdir`].
 #[allow(clippy::too_many_arguments)]
-pub fn sys_mkdirat<F: VerifiedFrame, S: FsOps>(
-    frame: &F,
-    task: &Task,
+pub fn sys_mkdirat<S: FsOps>(
     fds: &FDTable,
     fs: &mut S,
     ctx: &FsContext,
     dirfd: i32,
-    path_va: u64,
+    path: &[u8],
     mode: u32,
+    now_ns: u64,
 ) -> Result<u64, Errno> {
-    let raw_path = copy_path_from_user(frame, task, path_va)?;
-    let base = resolve_base_dir(fs, fds, ctx, dirfd, &raw_path)?;
-    let path = collapse_dotdot_at_root(base, ctx.root(), raw_path);
+    let base = resolve_base_dir(fs, fds, ctx, dirfd, path)?;
+    let path = collapse_dotdot_at_root(base, ctx.root(), path.to_vec());
     let split = split_parent_and_leaf(&path)?;
     let leaf = split.leaf.ok_or(Errno::EEXIST)?;
     if leaf == b"." || leaf == b".." {
@@ -1881,7 +1816,7 @@ pub fn sys_mkdirat<F: VerifiedFrame, S: FsOps>(
         return Err(Errno::ENOTDIR);
     }
     let dir_mode = S_IFDIR | (mode & 0o7777 & !ctx.umask());
-    let attrs = CreateAttrs::new(dir_mode, ctx.uid(), ctx.gid(), frame.wall_clock_ns());
+    let attrs = CreateAttrs::new(dir_mode, ctx.uid(), ctx.gid(), now_ns);
     fs.mkdir(parent.handle, leaf, attrs).map_err(Errno::from)?;
     Ok(0)
 }
@@ -1993,64 +1928,36 @@ pub(crate) fn find_socket_file<S: FsOps>(
     Ok(is_socket_file(attr.obj_type, attr.mode).then_some(entry.handle))
 }
 
-/// Handles Linux `linkat(olddirfd, oldpath, newdirfd, newpath, flags)` over
-/// [`FsOps::link`].
-#[allow(clippy::too_many_arguments)]
+/// Gives `file` the additional name `newpath`, as Linux `linkat` does, over [`FsOps::link`].
 pub fn sys_linkat<S: FsOps>(
     fds: &FDTable,
     fs: &mut S,
     ctx: &FsContext,
-    olddirfd: i32,
-    oldpath: &[u8],
+    file: ObjHandle,
     newdirfd: i32,
     newpath: &[u8],
-    flags: u32,
     now_ns: u64,
 ) -> Result<u64, Errno> {
-    if (flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) != 0 {
-        return Err(Errno::EINVAL);
-    }
-    let handle = if oldpath.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
-        match olddirfd {
-            AT_FDCWD => ctx.cwd(),
-            fd => match fds.get(fd)?.kind {
-                OfdKind::File(handle) | OfdKind::Dir(handle) => handle,
-                _ => return Err(Errno::EXDEV),
-            },
-        }
-    } else {
-        let base = resolve_base_dir(fs, fds, ctx, olddirfd, oldpath)?;
-        let entry = if (flags & AT_SYMLINK_FOLLOW) != 0 {
-            fs.lookup_path_at(base, oldpath)
-        } else {
-            fs.lookup_path_at_nofollow(base, oldpath)
-        };
-        entry.map_err(Errno::from)?.handle
-    };
     let (parent, leaf) = resolve_new_link(fds, fs, ctx, newdirfd, newpath)?;
-    fs.link(handle, parent, leaf, now_ns).map_err(Errno::from)?;
+    fs.link(file, parent, leaf, now_ns).map_err(Errno::from)?;
     Ok(0)
 }
 
 /// Handles Linux `unlinkat(dirfd, path_va, flags)` over [`FsOps::unlink`] / [`FsOps::rmdir`].
-#[allow(clippy::too_many_arguments)]
-pub fn sys_unlinkat<F: VerifiedFrame, S: FsOps>(
-    frame: &F,
-    task: &Task,
+pub fn sys_unlinkat<S: FsOps>(
     fds: &FDTable,
     fs: &mut S,
     ctx: &FsContext,
     dirfd: i32,
-    path_va: u64,
+    path: &[u8],
     flags: u32,
+    now_ns: u64,
 ) -> Result<u64, Errno> {
     if (flags & !UNLINKAT_VALID_FLAGS) != 0 {
         return Err(Errno::EINVAL);
     }
-    let path = copy_path_from_user(frame, task, path_va)?;
-    let split = split_parent_and_leaf(&path)?;
-    let base = resolve_base_dir(fs, fds, ctx, dirfd, &path)?;
-    let now_ns = frame.wall_clock_ns();
+    let split = split_parent_and_leaf(path)?;
+    let base = resolve_base_dir(fs, fds, ctx, dirfd, path)?;
 
     if (flags & AT_REMOVEDIR) != 0 {
         let leaf = split.leaf.ok_or(Errno::EINVAL)?;
@@ -2223,35 +2130,6 @@ pub fn sys_ftruncate<F: VerifiedFrame, S: FsOps>(
         _ => return Err(Errno::EINVAL),
     };
     fs.truncate(handle, length as u64, frame.wall_clock_ns())
-        .map_err(Errno::from)?;
-    Ok(0)
-}
-
-/// Handles Linux `truncate(path_va, length)` over [`FsOps::truncate`].
-pub fn sys_truncate<F: VerifiedFrame, S: FsOps>(
-    frame: &F,
-    task: &Task,
-    fs: &mut S,
-    ctx: &FsContext,
-    path_va: u64,
-    length: i64,
-) -> Result<u64, Errno> {
-    if length < 0 {
-        return Err(Errno::EINVAL);
-    }
-    let path = copy_path_from_user(frame, task, path_va)?;
-    if path.is_empty() {
-        return Err(Errno::ENOENT);
-    }
-    let entry = fs.lookup_path_at(ctx.cwd(), &path).map_err(Errno::from)?;
-    if entry.kind == DirEntryKind::Directory {
-        return Err(Errno::EISDIR);
-    }
-    let attr = fs.getattr(entry.handle).map_err(Errno::from)?;
-    if is_socket_file(attr.obj_type, attr.mode) {
-        return Err(Errno::EINVAL);
-    }
-    fs.truncate(entry.handle, length as u64, frame.wall_clock_ns())
         .map_err(Errno::from)?;
     Ok(0)
 }
@@ -3095,9 +2973,6 @@ mod tests {
         let mut h = Harness::new();
         let path_va = USER_BASE;
         let data_va = USER_BASE + 0x1000;
-        let stat_va = USER_BASE + 0x2000;
-        let statx_va = USER_BASE + 0x3000;
-        let empty_va = USER_BASE + 0x4000;
 
         h.put_cstr(path_va, b"/meta.txt");
         let fd = sys_openat(
@@ -3127,83 +3002,23 @@ mod tests {
             5000
         );
 
-        sys_fstat(&mut h.frame, &h.task, &h.fds, &mut h.fs, fd, stat_va).unwrap();
-        let raw_stat = h.get_bytes(stat_va, STAT_SIZE_BYTES);
+        let OfdKind::File(file) = h.fds.get(fd).unwrap().kind else {
+            panic!("expected OfdKind::File");
+        };
+        let statx = Statx::from_file_attr(&h.fs.getattr(file).unwrap());
+        let raw_stat = LinuxStat::from_statx(&statx).to_le_bytes();
         assert_eq!(read_u32_le(&raw_stat, 24), S_IFREG | 0o640);
         assert_eq!(read_i64_le(&raw_stat, 48), 5000);
         assert_eq!(read_i64_le(&raw_stat, 56), BLOCK_SIZE as i64);
         assert!(read_i64_le(&raw_stat, 64) >= 16); // >= 2 * 4 KiB blocks in 512 B units
 
-        sys_statx(
-            &mut h.frame,
-            &h.task,
-            &h.fds,
-            &mut h.fs,
-            &h.ctx,
-            AT_FDCWD,
-            path_va,
-            0,
-            STATX_BASIC_STATS,
-            statx_va,
-        )
-        .unwrap();
-        let raw_stx = h.get_bytes(statx_va, STATX_SIZE_BYTES);
+        let raw_stx = statx.to_le_bytes();
         assert_eq!(read_u32_le(&raw_stx, 0), STATX_BASIC_STATS);
         assert_eq!(read_u32_le(&raw_stx, 4), BLOCK_SIZE as u32);
         assert_eq!(read_u16_le(&raw_stx, 28) as u32, S_IFREG | 0o640);
+        assert_eq!(read_u64_le(&raw_stx, 32), file.id.get());
         assert_eq!(read_u64_le(&raw_stx, 40), 5000);
         assert_eq!(read_u32_le(&raw_stx, 140), ROOT_DEV_MINOR);
-
-        // AT_EMPTY_PATH stats fd directly.
-        h.put_cstr(empty_va, b"");
-        assert_eq!(
-            sys_statx(
-                &mut h.frame,
-                &h.task,
-                &h.fds,
-                &mut h.fs,
-                &h.ctx,
-                fd,
-                empty_va,
-                0,
-                STATX_BASIC_STATS,
-                statx_va
-            ),
-            Err(Errno::ENOENT)
-        );
-        sys_statx(
-            &mut h.frame,
-            &h.task,
-            &h.fds,
-            &mut h.fs,
-            &h.ctx,
-            fd,
-            empty_va,
-            AT_EMPTY_PATH,
-            STATX_BASIC_STATS,
-            statx_va,
-        )
-        .unwrap();
-        let raw_stx2 = h.get_bytes(statx_va, STATX_SIZE_BYTES);
-        assert_eq!(read_u64_le(&raw_stx2, 32), read_u64_le(&raw_stx, 32));
-        assert_eq!(read_u64_le(&raw_stx2, 40), 5000);
-
-        // Unmapped statx output -> EFAULT.
-        assert_eq!(
-            sys_statx(
-                &mut h.frame,
-                &h.task,
-                &h.fds,
-                &mut h.fs,
-                &h.ctx,
-                fd,
-                empty_va,
-                AT_EMPTY_PATH,
-                STATX_BASIC_STATS,
-                USER_BASE + USER_PAGES * PAGE_SIZE
-            ),
-            Err(Errno::EFAULT)
-        );
     }
 
     #[test]
@@ -3214,10 +3029,7 @@ mod tests {
         let unmapped = USER_BASE + USER_PAGES * PAGE_SIZE;
 
         h.put_cstr(path_va, b"/sub");
-        sys_mkdirat(
-            &h.frame, &h.task, &h.fds, &mut h.fs, &h.ctx, AT_FDCWD, path_va, 0o755,
-        )
-        .unwrap();
+        sys_mkdirat(&h.fds, &mut h.fs, &h.ctx, AT_FDCWD, b"/sub", 0o755, 1).unwrap();
         let dirfd = sys_openat(
             &mut h.frame,
             &h.task,
@@ -3250,9 +3062,14 @@ mod tests {
             .unwrap() as i32;
             h.fds.close(f).unwrap();
         }
-        h.put_cstr(path_va, b"/sub/nested");
         sys_mkdirat(
-            &h.frame, &h.task, &h.fds, &mut h.fs, &h.ctx, AT_FDCWD, path_va, 0o755,
+            &h.fds,
+            &mut h.fs,
+            &h.ctx,
+            AT_FDCWD,
+            b"/sub/nested",
+            0o755,
+            1,
         )
         .unwrap();
 
@@ -3405,11 +3222,7 @@ mod tests {
         open(&mut h, b"../../f", O_CREAT | O_EXCL | O_RDWR).unwrap();
         assert!(h.fs.lookup_path(b"/f").is_ok());
         assert_eq!(open(&mut h, b"../f", O_RDONLY), Err(Errno::ENOENT));
-        h.put_cstr(USER_BASE, b"../made");
-        sys_mkdirat(
-            &h.frame, &h.task, &h.fds, &mut h.fs, &h.ctx, AT_FDCWD, USER_BASE, 0o755,
-        )
-        .unwrap();
+        sys_mkdirat(&h.fds, &mut h.fs, &h.ctx, AT_FDCWD, b"../made", 0o755, 1).unwrap();
         assert!(h.fs.lookup_path(b"/old/made").is_ok());
 
         // `getdents64` reports the current parent, also after the directory moved.
@@ -3489,45 +3302,23 @@ mod tests {
         assert_eq!(symlink(&mut h, b"f", filefd, b"new"), Err(Errno::ENOTDIR));
         assert_eq!(symlink(&mut h, b"f", 99, b"new"), Err(Errno::EBADF));
 
-        let link = |h: &mut Harness, old: (i32, &[u8]), new: (i32, &[u8]), flags: u32| {
-            sys_linkat(
-                &h.fds, &mut h.fs, &h.ctx, old.0, old.1, new.0, new.1, flags, 9,
-            )
+        let link = |h: &mut Harness, file: ObjHandle, dirfd: i32, path: &[u8]| {
+            sys_linkat(&h.fds, &mut h.fs, &h.ctx, file, dirfd, path, 9)
         };
-        let cwd = AT_FDCWD;
-        assert_eq!(link(&mut h, (cwd, b"f"), (dirfd, b"../hard"), 0), Ok(0));
+        assert_eq!(link(&mut h, file, dirfd, b"../hard"), Ok(0));
         assert_eq!(h.fs.lookup_path(b"/hard").unwrap().handle, file);
-        // A symbolic link gets a second name itself, unless told to follow it.
-        assert_eq!(link(&mut h, (cwd, b"s"), (cwd, b"s2"), 0), Ok(0));
-        let (s, s2) = (
-            h.fs.lookup_path_at_nofollow(dir, b"/d/s").unwrap().handle,
-            h.fs.lookup_path_at_nofollow(dir, b"/d/s2").unwrap().handle,
-        );
-        assert_eq!(s, s2);
-        let follow = AT_SYMLINK_FOLLOW;
-        assert_eq!(link(&mut h, (cwd, b"s"), (cwd, b"h3"), follow), Ok(0));
-        let empty = AT_EMPTY_PATH;
-        assert_eq!(link(&mut h, (filefd, b""), (cwd, b"h4"), empty), Ok(0));
-        assert_eq!(h.fs.lookup_path(b"/d/h4").unwrap().handle, file);
-        assert_eq!(h.fs.getattr(file).unwrap().nlink, 4);
-        for (old, new, flags, err) in [
-            ((cwd, b"f".as_slice()), b"s".as_slice(), 0, Errno::EEXIST),
-            ((cwd, b"f"), b"new/", 0, Errno::ENOENT),
-            ((cwd, b"f/"), b"new", 0, Errno::ENOTDIR),
-            ((cwd, b"no"), b"new", 0, Errno::ENOENT),
-            ((cwd, b"/broken"), b"new", follow, Errno::ENOENT),
-            ((cwd, b"."), b"new", 0, Errno::EPERM),
-            ((cwd, b"."), b"s", 0, Errno::EEXIST),
-            ((cwd, b""), b"new", 0, Errno::ENOENT),
-            ((cwd, b""), b"new", empty, Errno::EPERM),
-            ((dirfd, b""), b"new", empty, Errno::EPERM),
-            ((0, b""), b"new", empty, Errno::EXDEV),
-            ((cwd, b"f"), b"new", AT_SYMLINK_NOFOLLOW, Errno::EINVAL),
+        assert_eq!(h.fs.getattr(file).unwrap().nlink, 2);
+        for (file, path, err) in [
+            (file, b"s".as_slice(), Errno::EEXIST),
+            (file, b"new/", Errno::ENOENT),
+            (file, b"", Errno::ENOENT),
+            (dir, b"new", Errno::EPERM),
+            (dir, b"s", Errno::EEXIST),
         ] {
-            let got = link(&mut h, old, (cwd, new), flags);
-            assert_eq!(got, Err(err), "{}", old.1.escape_ascii());
+            let got = link(&mut h, file, AT_FDCWD, path);
+            assert_eq!(got, Err(err), "{}", path.escape_ascii());
         }
-        assert_eq!(h.fs.getattr(file).unwrap().nlink, 4);
+        assert_eq!(h.fs.getattr(file).unwrap().nlink, 2);
     }
 
     #[test]
@@ -3546,25 +3337,6 @@ mod tests {
         symlink(b"no/file", b"/no_dir");
         symlink(b"newdir/", b"/slash");
         symlink(b"/file/x", b"/in_file");
-        // Links into directories that `/dev` and `/proc` hide.
-        for dir in [b"/dev".as_slice(), b"/proc", b"/proc/sys", b"/proc/sys/vm"] {
-            h.fs.mkdir_path(dir, dir_meta).unwrap();
-        }
-        let mut symlink = |target: &[u8], path: &[u8]| {
-            sys_symlinkat(&h.fds, &mut h.fs, &h.ctx, target, AT_FDCWD, path, 1).unwrap();
-        };
-        let hidden: [(&[u8], &[u8]); 7] = [
-            (b"/dev/null", b"/abs"),
-            (b"dev/null", b"/rel"),
-            (b"../dev/zero", b"/d/up"),
-            (b"/dev", b"/devl"),
-            (b"/devl/random", b"/two"),
-            (b"proc/uptime", b"/up"),
-            (b"d/../proc/sys/vm/overcommit_memory", b"/vm"),
-        ];
-        for (target, path) in hidden {
-            symlink(target, path);
-        }
         for i in 0..=MAX_SYMLINK_DEPTH {
             let (name, target) = (format!("/c{i}"), format!("c{}", i + 1));
             symlink(target.as_bytes(), name.as_bytes());
@@ -3595,17 +3367,9 @@ mod tests {
             ),
             (b"/no_dir", create, Errno::ENOENT),
             (b"/slash", create, Errno::EISDIR),
-            (b"/abs", create, Errno::ENOENT),
-            (b"/rel", create, Errno::ENOENT),
-            (b"/d/up", create, Errno::ENOENT),
-            (b"/devl/null", create, Errno::ENOENT),
-            (b"/two", create, Errno::ENOENT),
-            (b"/up", create, Errno::ENOENT),
-            (b"/vm", create, Errno::ENOENT),
             (b"/c0", create, Errno::ELOOP),
             // `O_EXCL` doesn't follow the link at the end.
             (b"/c0", create | O_EXCL, Errno::EEXIST),
-            (b"/rel", create | O_EXCL, Errno::EEXIST),
             (b"/in_file", create | O_EXCL, Errno::EEXIST),
             (
                 b"/link",
@@ -3625,9 +3389,6 @@ mod tests {
         // The target starts at the directory of the link.
         assert!(open(&mut h, b"/d/near", create).is_ok());
         assert!(h.fs.lookup_path(b"/d/beside").is_ok());
-        // Other names in `/dev` are in SnapFS.
-        assert!(open(&mut h, b"/devl/mine", create).is_ok());
-        assert!(h.fs.lookup_path(b"/dev/mine").is_ok());
         // A chain as long as Linux allows.
         assert!(open(&mut h, b"/c1", create).is_ok());
         assert!(open(&mut h, b"/c41", O_RDONLY).is_ok());
@@ -3643,10 +3404,7 @@ mod tests {
 
         // mkdirat + nested openat via dirfd.
         h.put_cstr(p1, b"/dir");
-        sys_mkdirat(
-            &h.frame, &h.task, &h.fds, &mut h.fs, &h.ctx, AT_FDCWD, p1, 0o755,
-        )
-        .unwrap();
+        sys_mkdirat(&h.fds, &mut h.fs, &h.ctx, AT_FDCWD, b"/dir", 0o755, 1).unwrap();
         let dirfd = sys_openat(
             &mut h.frame,
             &h.task,
@@ -3701,7 +3459,7 @@ mod tests {
         );
 
         h.put_cstr(p1, b"/dir/note.txt");
-        sys_truncate(&h.frame, &h.task, &mut h.fs, &h.ctx, p1, 10).unwrap();
+        sys_ftruncate(&h.frame, &h.fds, &mut h.fs, fd, 10).unwrap();
         assert_eq!(
             sys_pread64(&mut h.frame, &h.task, &h.fds, &mut h.fs, fd, out_va, 10, 0).unwrap(),
             10
@@ -3785,37 +3543,31 @@ mod tests {
         .unwrap();
 
         // Removing non-empty dir -> ENOTEMPTY; after unlink, AT_REMOVEDIR succeeds.
-        h.put_cstr(p1, b"/dir");
         assert_eq!(
             sys_unlinkat(
-                &h.frame,
-                &h.task,
                 &h.fds,
                 &mut h.fs,
                 &h.ctx,
                 AT_FDCWD,
-                p1,
-                AT_REMOVEDIR
+                b"/dir",
+                AT_REMOVEDIR,
+                1
             ),
             Err(Errno::ENOTEMPTY)
         );
         assert_eq!(
-            sys_unlinkat(&h.frame, &h.task, &h.fds, &mut h.fs, &h.ctx, AT_FDCWD, p1, 0),
+            sys_unlinkat(&h.fds, &mut h.fs, &h.ctx, AT_FDCWD, b"/dir", 0, 1),
             Err(Errno::EISDIR)
         );
+        sys_unlinkat(&h.fds, &mut h.fs, &h.ctx, AT_FDCWD, b"/dir/other.txt", 0, 1).unwrap();
         sys_unlinkat(
-            &h.frame, &h.task, &h.fds, &mut h.fs, &h.ctx, AT_FDCWD, p2, 0,
-        )
-        .unwrap();
-        sys_unlinkat(
-            &h.frame,
-            &h.task,
             &h.fds,
             &mut h.fs,
             &h.ctx,
             AT_FDCWD,
-            p1,
+            b"/dir",
             AT_REMOVEDIR,
+            1,
         )
         .unwrap();
 

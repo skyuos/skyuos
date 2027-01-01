@@ -948,6 +948,21 @@ static int case_fs_dir_rename_unlink_rmdir(void) {
     return 0;
 }
 
+/* Returns the wait status of `/bin/echo_exit`, started through `path`. */
+static int run_echo(const char *path) {
+    long pid = sc0(SYS_FORK);
+    if (pid == 0) {
+        const char *argv[] = { "/bin/echo_exit", "skyuos", NULL };
+        const char *envp[] = { "LX30_ENV=ok", NULL };
+        (void)sc3(SYS_EXECVE, (long)path, (long)argv, (long)envp);
+        sc1(SYS_EXIT_GROUP, 99);
+        __builtin_unreachable();
+    }
+    int status = -1;
+    (void)sc4(SYS_WAIT4, pid, (long)&status, 0, 0);
+    return status;
+}
+
 /* Runs with `/ltp_up/a/b` as the working directory. */
 static int parent_dir_checks(void) {
     struct linux_statx up, dot;
@@ -1002,18 +1017,8 @@ static int parent_dir_checks(void) {
     if (r != 0) return fail_val("statx .. after a move", r);
     if (up.stx_ino != dot.stx_ino) return fail(".. is still the old parent");
 
-    long pid = sc0(SYS_FORK);
-    if (pid < 0) return fail_val("fork", pid);
-    if (pid == 0) {
-        const char *argv[] = { "/bin/echo_exit", "skyuos", NULL };
-        const char *envp[] = { "LX30_ENV=ok", NULL };
-        (void)sc3(SYS_EXECVE, (long)"../../bin/echo_exit", (long)argv, (long)envp);
-        sc1(SYS_EXIT_GROUP, 99);
-        __builtin_unreachable();
-    }
-    int status = 0;
-    r = sc4(SYS_WAIT4, pid, (long)&status, 0, 0);
-    if (r != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 73) {
+    int status = run_echo("../../bin/echo_exit");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 73) {
         return fail_val("execve ../../bin/echo_exit", status);
     }
     return 0;
@@ -1232,6 +1237,95 @@ static int deleted_file_checks(long fd) {
     r = sc2(SYS_MUNMAP, map, 8192);
     if (r != 0) return fail_val("munmap", r);
     return 0;
+}
+
+/* Runs with `/ltp_dv` as the working directory. */
+static int dev_link_checks(void) {
+    struct linux_statx st;
+    char buf[64];
+    char path[] = "/proc/self/fd/?";
+    char dev_path[] = "/dev/fd/?";
+    long r;
+
+    /* A shell redirects output to a link to `/dev/null`. */
+    r = sc2(SYS_SYMLINK, (long)"/dev/null", (long)"null");
+    if (r == 0) r = sc2(SYS_SYMLINK, (long)"/dev", (long)"dev");
+    if (r != 0) return fail_val("symlink", r);
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"null", O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) return fail_val("open a link to /dev/null", fd);
+    r = sc3(SYS_WRITE, fd, (long)"data", 4);
+    sc1(SYS_CLOSE, fd);
+    if (r != 4) return fail_val("write to /dev/null", r);
+    r = sc5(SYS_STATX, AT_FDCWD, (long)"dev/null", 0, STATX_BASIC_STATS, (long)&st);
+    if (r != 0 || (st.stx_mode & 0170000) != 0020000) {
+        return fail_val("statx dev/null", r != 0 ? r : st.stx_mode);
+    }
+    r = sc4(SYS_READLINKAT, AT_FDCWD, (long)"dev/fd", (long)buf, sizeof(buf));
+    if (r != 13 || c_memcmp(buf, "/proc/self/fd", 13) != 0) return fail_val("readlink dev/fd", r);
+
+    /* A file that is opened again by its descriptor has a second offset. */
+    fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"f", O_CREAT | O_EXCL | O_RDWR, 0644);
+    if (fd < 0 || fd > 9) return fail_val("create f", fd);
+    r = sc3(SYS_WRITE, fd, (long)"data", 4);
+    if (r != 4) return fail_val("write f", r);
+    path[14] = dev_path[8] = (char)('0' + fd);
+    r = sc3(SYS_UNLINKAT, AT_FDCWD, (long)"f", 0);
+    if (r != 0) return fail_val("unlink f", r);
+    long again = sc4(SYS_OPENAT, AT_FDCWD, (long)dev_path, O_RDONLY, 0);
+    if (again < 0) return fail_val("open /dev/fd/N of a deleted file", again);
+    r = sc3(SYS_READ, again, (long)buf, sizeof(buf));
+    sc1(SYS_CLOSE, again);
+    if (r != 4 || c_memcmp(buf, "data", 4) != 0) return fail_val("read the deleted file", r);
+    r = sc4(SYS_READLINKAT, AT_FDCWD, (long)path, (long)buf, sizeof(buf));
+    if (r != 19 || c_memcmp(buf, "/ltp_dv/f (deleted)", 19) != 0) {
+        return fail_val("readlink of a deleted file", r);
+    }
+    sc1(SYS_CLOSE, fd);
+    r = sc4(SYS_OPENAT, AT_FDCWD, (long)dev_path, O_RDONLY, 0);
+    if (r != -ENOENT) return fail_val("open a closed descriptor", r);
+
+    /* A pipe by its path, as in `diff <(a) <(b)`. */
+    int p[2];
+    r = sc2(SYS_PIPE2, (long)p, 0);
+    if (r != 0 || p[0] > 9) return fail_val("pipe2", r);
+    r = sc3(SYS_WRITE, p[1], (long)"pipe", 4);
+    sc1(SYS_CLOSE, p[1]);
+    if (r != 4) return fail_val("write to the pipe", r);
+    dev_path[8] = (char)('0' + p[0]);
+    again = sc4(SYS_OPENAT, AT_FDCWD, (long)dev_path, O_RDONLY, 0);
+    sc1(SYS_CLOSE, p[0]);
+    if (again < 0) return fail_val("open /dev/fd/N of a pipe", again);
+    r = sc3(SYS_READ, again, (long)buf, sizeof(buf));
+    long end = sc3(SYS_READ, again, (long)buf + 8, 8);
+    sc1(SYS_CLOSE, again);
+    if (r != 4 || c_memcmp(buf, "pipe", 4) != 0) return fail_val("read the pipe", r);
+    if (end != 0) return fail_val("read the end of the pipe", end);
+
+    /* A program by its descriptor, as `fexecve` starts it. */
+    fd = sc4(SYS_OPENAT, AT_FDCWD, (long)"/bin/echo_exit", O_RDONLY, 0);
+    if (fd < 0 || fd > 9) return fail_val("open echo_exit", fd);
+    path[14] = (char)('0' + fd);
+    int status = run_echo(path);
+    sc1(SYS_CLOSE, fd);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 73) {
+        return fail_val("execve /proc/self/fd/N", status);
+    }
+    return 0;
+}
+
+static int case_fs_dev_links(void) {
+    long r = sc3(SYS_MKDIRAT, AT_FDCWD, (long)"/ltp_dv", 0755);
+    if (r == 0) r = sc1(SYS_CHDIR, (long)"/ltp_dv");
+    int rc = r == 0 ? dev_link_checks() : fail_val("mkdirat or chdir", r);
+
+    r = sc1(SYS_CHDIR, (long)"/");
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_dv/f", 0);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_dv/null", 0);
+    (void)sc3(SYS_UNLINKAT, AT_FDCWD, (long)"/ltp_dv/dev", 0);
+    long gone = sc1(SYS_RMDIR, (long)"/ltp_dv");
+    if (rc == 0 && r != 0) return fail_val("chdir /", r);
+    if (rc == 0 && gone != 0) return fail_val("rmdir", gone);
+    return rc;
 }
 
 static int case_fs_open_deleted_file(void) {
@@ -3237,6 +3331,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("fs_parent_dir_paths", case_fs_parent_dir_paths);
     run_case("fs_fchdir", case_fs_fchdir);
     run_case("fs_links_and_xattr", case_fs_links_and_xattr);
+    run_case("fs_dev_links", case_fs_dev_links);
     run_case("fs_open_deleted_file", case_fs_open_deleted_file);
     run_case("fs_inotify", case_fs_inotify);
     run_case("fs_fsync_fdatasync", case_fs_fsync_fdatasync);

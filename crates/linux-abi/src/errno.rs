@@ -127,6 +127,9 @@ pub enum Errno {
     EALREADY = 114,
     /// Operation now in progress.
     EINPROGRESS = 115,
+    /// A symbolic link leads from SnapFS to `/dev` or `/proc`. No program gets to see this. The
+    /// system call starts over, and looks for such links in the first place.
+    LeavesFs = 4096,
 }
 
 impl Errno {
@@ -224,6 +227,7 @@ impl From<FsError> for Errno {
             FsError::InvalidArgument => Self::EINVAL,
             FsError::NameTooLong => Self::ENAMETOOLONG,
             FsError::TooManySymlinks => Self::ELOOP,
+            FsError::Exit => Self::LeavesFs,
             FsError::NoSpace => Self::ENOSPC,
             FsError::VolumeFailed
             | FsError::Io(_)

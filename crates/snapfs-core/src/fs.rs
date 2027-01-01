@@ -120,6 +120,11 @@ const RECLAIM_STEP_HEADROOM: i64 = 16;
 /// Maximum symbolic link expansion depth during path traversal (Linux `SYMLOOP_MAX`).
 pub const MAX_SYMLINK_DEPTH: usize = 40;
 
+/// Names in the root directory where the kernel shows files of its own instead of those of SnapFS.
+/// A symbolic link that leads there is an exit from SnapFS, and so is one that leads on from a
+/// directory of SnapFS with such a name. See [`FsOps::find_exit`].
+pub const EXIT_NAMES: [&[u8]; 2] = [b"dev", b"proc"];
+
 /// Directory entries that [`FsOps::dir_path`] reads at a time to find a name.
 const DIR_PATH_PAGE: usize = 256;
 
@@ -260,6 +265,8 @@ pub enum FsError {
     NameTooLong,
     /// More than [`MAX_SYMLINK_DEPTH`] symbolic links were followed (`ELOOP`).
     TooManySymlinks,
+    /// The path leads out of SnapFS. Lookups fail with it only after [`FsOps::report_exits`].
+    Exit,
     /// Handle generation does not match the live object slot (`ENOENT` / stale handle).
     StaleHandle,
     /// Pool has insufficient free blocks to complete the operation (`ENOSPC`).
@@ -349,6 +356,7 @@ impl fmt::Display for FsError {
             Self::InvalidArgument => f.write_str("invalid argument"),
             Self::NameTooLong => f.write_str("file name or path too long"),
             Self::TooManySymlinks => f.write_str("too many levels of symbolic links"),
+            Self::Exit => f.write_str("a symbolic link leads out of the file system"),
             Self::StaleHandle => f.write_str("stale object handle"),
             Self::NoSpace => f.write_str("no space left on device"),
             Self::VolumeFailed => f.write_str("volume is permanently failed"),
@@ -646,6 +654,13 @@ enum WalkStart {
     AboveBase(usize),
 }
 
+enum WalkEnd {
+    Found(Walk),
+    /// The path goes on at this absolute path. A symbolic link led to one of [`EXIT_NAMES`], or
+    /// out of a directory below it.
+    Exit(Vec<u8>),
+}
+
 /// The most directories that a walk goes down from where it started. Only symbolic
 /// links can lead further: a path of [`MAX_PATH_LEN`] bytes has no more names.
 const MAX_WALK_DEPTH: usize = MAX_PATH_LEN / 2;
@@ -697,6 +712,43 @@ fn walk_path<F: FsOps + ?Sized>(
     path: &[u8],
     follow_final: bool,
 ) -> Result<Walk, FsError> {
+    match walk(fs, base, path, follow_final, fs.reports_exits())? {
+        WalkEnd::Found(walk) => Ok(walk),
+        WalkEnd::Exit(_) => Err(FsError::Exit),
+    }
+}
+
+/// Returns which of the directories [`EXIT_NAMES`] a walk has come to, which `stack` is about.
+fn exit_dir<F: FsOps + ?Sized>(
+    fs: &mut F,
+    stack: &[DirEntry],
+) -> Result<Option<&'static [u8]>, FsError> {
+    let root = fs.root();
+    match stack {
+        [top, dir] if top.handle == root => {
+            Ok(EXIT_NAMES.into_iter().find(|name| *name == dir.name))
+        }
+        [dir] if dir.handle != root => {
+            for name in EXIT_NAMES {
+                match fs.lookup_at(root, name) {
+                    Ok(entry) if entry.handle == dir.handle => return Ok(Some(name)),
+                    Ok(_) | Err(FsError::NotFound) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn walk<F: FsOps + ?Sized>(
+    fs: &mut F,
+    base: ObjHandle,
+    path: &[u8],
+    follow_final: bool,
+    stop_at_exit: bool,
+) -> Result<WalkEnd, FsError> {
     let mut trailing_slash = validate_path_bytes(path)?;
     let absolute = path[0] == b'/';
     let root = fs.root();
@@ -742,6 +794,28 @@ fn walk_path<F: FsOps + ?Sized>(
             return Err(FsError::NameTooLong);
         }
         let parent_handle = stack.last().map(|e| e.handle).unwrap_or(start);
+        let left_through = if !stop_at_exit || symlink_depth == 0 {
+            None
+        } else if parent_handle == root && EXIT_NAMES.contains(&comp.as_slice()) {
+            Some(Vec::new())
+        } else {
+            exit_dir(fs, &stack)?.map(|name| [b"/", name].concat())
+        };
+        if let Some(mut exit) = left_through {
+            exit.push(b'/');
+            exit.extend_from_slice(&comp);
+            while let Some(name) = pending.pop() {
+                exit.push(b'/');
+                exit.extend_from_slice(&name);
+                if exit.len() > MAX_PATH_LEN {
+                    return Err(FsError::NameTooLong);
+                }
+            }
+            if trailing_slash {
+                exit.push(b'/');
+            }
+            return Ok(WalkEnd::Exit(exit));
+        }
         let next = fs.lookup_at(parent_handle, &comp)?;
         if next.kind == DirEntryKind::Symlink && (follow_final || !is_last || trailing_slash) {
             symlink_depth += 1;
@@ -771,11 +845,16 @@ fn walk_path<F: FsOps + ?Sized>(
         stack.push(next);
     }
 
+    if stop_at_exit && symlink_depth > 0 {
+        if let Some(name) = exit_dir(fs, &stack)? {
+            return Ok(WalkEnd::Exit([b"/", name].concat()));
+        }
+    }
     let target = stack.pop().ok_or(FsError::NotFound)?;
     if trailing_slash && target.kind != DirEntryKind::Directory {
         return Err(FsError::NotDirectory);
     }
-    Ok(Walk {
+    Ok(WalkEnd::Found(Walk {
         target,
         dir: stack.last().map(|e| e.handle),
         parents: stack.into_iter().skip(1).map(|e| e.name).collect(),
@@ -784,7 +863,7 @@ fn walk_path<F: FsOps + ?Sized>(
         } else {
             WalkStart::AboveBase(levels_up)
         },
-    })
+    }))
 }
 
 /// Value-passing filesystem surface over a single mounted SnapFS dataset.
@@ -877,6 +956,29 @@ pub trait FsOps {
             return Err(FsError::NameTooLong);
         }
         Ok((walk.target, real))
+    }
+
+    /// Returns `true` if lookups fail with [`FsError::Exit`] at a symbolic link that leads to one
+    /// of [`EXIT_NAMES`]. Otherwise they go on with the files that SnapFS has there.
+    fn reports_exits(&self) -> bool {
+        false
+    }
+
+    /// Changes [`Self::reports_exits`], if this file system can.
+    fn report_exits(&mut self, _report: bool) {}
+
+    /// Returns where `path` goes on if a symbolic link on it leads to one of [`EXIT_NAMES`]: an
+    /// absolute path, which begins there. Follows a link at the end only if `follow_final`.
+    fn find_exit(
+        &mut self,
+        base: ObjHandle,
+        path: &[u8],
+        follow_final: bool,
+    ) -> Result<Option<Vec<u8>>, FsError> {
+        Ok(match walk(self, base, path, follow_final, true)? {
+            WalkEnd::Found(_) => None,
+            WalkEnd::Exit(exit) => Some(exit),
+        })
     }
 
     /// Returns the directory that directory `dir` is in, which is what `..`
@@ -1221,6 +1323,7 @@ pub struct SnapFs<D: BlockIo> {
     unlinked: BTreeSet<ObjHandle>,
     /// See [`Self::keep_unlinked`].
     keep_unlinked: bool,
+    reports_exits: bool,
     /// Blocks that only the caller of [`FsOps::hold_space`] may use up.
     held_blocks: u64,
     dir_parents: DirParents,
@@ -1295,6 +1398,7 @@ impl<D: BlockIo> SnapFs<D> {
             pending_revokes: Vec::new(),
             unlinked: BTreeSet::new(),
             keep_unlinked: false,
+            reports_exits: false,
             held_blocks: 0,
             dir_parents: DirParents::default(),
             name_changes: None,
@@ -1365,6 +1469,7 @@ impl<D: BlockIo> SnapFs<D> {
             pending_revokes: Vec::new(),
             unlinked: BTreeSet::new(),
             keep_unlinked: false,
+            reports_exits: false,
             held_blocks: 0,
             dir_parents: DirParents::default(),
             name_changes: None,
@@ -2868,6 +2973,14 @@ impl<D: BlockIo> SnapFs<D> {
 }
 
 impl<D: BlockIo> FsOps for SnapFs<D> {
+    fn reports_exits(&self) -> bool {
+        self.reports_exits
+    }
+
+    fn report_exits(&mut self, report: bool) {
+        self.reports_exits = report;
+    }
+
     fn free_blocks(&self) -> u64 {
         let kept = RESERVED_BLOCKS.saturating_add_unsigned(self.held_blocks);
         u64::try_from(self.pool.headroom().saturating_sub(kept)).unwrap_or(0)
@@ -5199,6 +5312,84 @@ mod tests {
         assert_eq!(fs.getattr(f).unwrap().nlink, 1);
         fs.sync(16).unwrap();
         assert!(fs.pool().used_blocks() <= used + 1);
+    }
+
+    #[test]
+    fn links_out_of_the_file_system_are_found_and_reported() {
+        let mut fs = mount_fresh(false);
+        let root = fs.root();
+        let sub = fs.mkdir(root, b"sub", dir_meta(10)).unwrap();
+        fs.mkdir(root, b"dev", dir_meta(10)).unwrap();
+        let shm = fs.create_path(b"/dev/f", file_meta(10)).unwrap();
+        for (name, target) in [
+            (&b"null"[..], &b"/dev/null"[..]),
+            (b"rel", b"../dev/./x/../null"),
+            (b"twice", b"/sub/null"),
+            (b"proc", b"/proc"),
+            (b"inside", b"/sub"),
+            (b"own", b"dev"),
+            (b"loop", b"loop"),
+        ] {
+            fs.symlink(sub, name, target, link_meta(11)).unwrap();
+        }
+        // SnapFS has files in `/dev` too, and links between them.
+        let dev = fs.lookup_path(b"/dev").unwrap().handle;
+        let below = fs.mkdir(dev, b"below", dir_meta(10)).unwrap();
+        for (dir, name, target) in [
+            (dev, &b"to-null"[..], &b"null"[..]),
+            (below, b"up", b".."),
+            (below, b"here", b"up/below/f"),
+            (below, b"root", b"../.."),
+        ] {
+            fs.symlink(dir, name, target, link_meta(11)).unwrap();
+        }
+        let found = |exit: &[u8]| Ok(Some(exit.to_vec()));
+        for (base, path, follow, want) in [
+            (root, &b"/sub/null"[..], true, found(b"/dev/null")),
+            (root, b"sub/null", false, Ok(None)),
+            (root, b"sub/null/", false, found(b"/dev/null/")),
+            (sub, b"rel", true, found(b"/dev/./x/../null")),
+            (sub, b"twice", true, found(b"/dev/null")),
+            (sub, b"proc/self/exe", false, found(b"/proc/self/exe")),
+            (sub, b"proc/../f", true, found(b"/proc/../f")),
+            (sub, b"inside/proc", true, found(b"/proc")),
+            (root, b"/dev/to-null", true, found(b"/dev/null")),
+            (root, b"/dev/to-null", false, Ok(None)),
+            (root, b"dev/below/up/x/y/", true, found(b"/dev/x/y/")),
+            (root, b"/dev/below/up/", false, found(b"/dev")),
+            (
+                root,
+                b"/dev/below/up/below/..",
+                false,
+                found(b"/dev/below/.."),
+            ),
+            (below, b"up", true, found(b"/dev")),
+            (below, b"up", false, Ok(None)),
+            (below, b"up/x", false, found(b"/dev/x")),
+            (below, b"here", true, found(b"/dev/below/f")),
+            (below, b"up/../sub", true, Ok(None)),
+            (below, b"root/sub", true, Ok(None)),
+            (below, b"root/dev", true, found(b"/dev")),
+            // Only a link leads out, and only to the names in the root directory.
+            (root, b"/dev/f", true, Ok(None)),
+            (sub, b"../dev/f", true, Ok(None)),
+            (sub, b"own", true, Err(FsError::NotFound)),
+            (sub, b"loop", true, Err(FsError::TooManySymlinks)),
+            (sub, b"missing", true, Err(FsError::NotFound)),
+        ] {
+            assert_eq!(fs.find_exit(base, path, follow), want, "{path:?}");
+        }
+
+        // Lookups go on in SnapFS, or report the exit.
+        fs.symlink(sub, b"f", b"/dev/f", link_meta(12)).unwrap();
+        assert_eq!(fs.lookup_path(b"/sub/f").unwrap().handle, shm);
+        fs.report_exits(true);
+        assert_eq!(fs.lookup_path(b"/sub/f"), Err(FsError::Exit));
+        assert_eq!(fs.unlink_path(b"/sub/proc/x", 13), Err(FsError::Exit));
+        assert_eq!(fs.lookup_path(b"/dev/f").unwrap().handle, shm);
+        fs.unlink_path(b"/sub/f", 13).unwrap();
+        fs.report_exits(false);
+        assert_eq!(fs.lookup_path(b"/sub/f"), Err(FsError::NotFound));
     }
 
     #[test]

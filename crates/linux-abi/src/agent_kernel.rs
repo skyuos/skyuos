@@ -5,6 +5,7 @@
 //! Bare-metal entry glue lives in `crates/ostd-hv/src/bin/agent-kernel.rs`.
 
 mod message_batches;
+mod path_calls;
 mod unix_calls;
 
 use alloc::boxed::Box;
@@ -14,7 +15,8 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use core::fmt;
 use core::mem::offset_of;
-use unix_calls::{Caller, IoBuffers, UnixIo, UserMemory};
+use path_calls::Caller;
+use unix_calls::{IoBuffers, UnixIo, UserMemory};
 
 use frame_api::{EventMask, FrameError, UntypedSliceOps, VerifiedFrame, VmSpaceOps};
 use hv_abi::arena::{
@@ -45,7 +47,7 @@ use crate::console::{
 use crate::epoll::{EpollEvent, EpollSource, EpollTable, EpollWaitOutcome, EPOLL_EVENT_SIZE};
 use crate::errno::Errno;
 use crate::event_objects::EventObjects;
-use crate::execve::{execve_elf_at, load_elf_image, ExecveParams, DEFAULT_RFLAGS, MAX_ARGS};
+use crate::execve::{execve_elf_file, load_elf_image, ExecveParams, DEFAULT_RFLAGS, MAX_ARGS};
 use crate::fd_table::{
     FDTable, FdFlags, ObjectId, OfdKind, OpenFileDesc, OpenFlags, DEFAULT_MAX_FDS, O_ACCMODE,
     O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOCTTY, O_TRUNC, O_WRONLY,
@@ -59,10 +61,10 @@ use crate::file_mmap::{
     DEFAULT_FILE_PAGE_CACHE_CAPACITY,
 };
 use crate::file_syscalls::{
-    resolve_base_dir, sys_fdatasync, sys_fstat, sys_fsync, sys_ftruncate, sys_getdents64,
-    sys_linkat, sys_lseek, sys_mkdirat, sys_openat, sys_pread64, sys_pwrite64, sys_read_file,
-    sys_readv_file, sys_statx, sys_symlinkat, sys_truncate, sys_unlinkat, sys_write_file,
-    sys_writev_file, FsContext, AT_FDCWD, AT_REMOVEDIR, MAX_IO_CHUNK,
+    renameat2_with_bases, resolve_base_dir, sys_fdatasync, sys_fsync, sys_ftruncate,
+    sys_getdents64, sys_linkat, sys_lseek, sys_mkdirat, sys_pread64, sys_pwrite64, sys_read_file,
+    sys_readv_file, sys_symlinkat, sys_unlinkat, sys_write_file, sys_writev_file, FsContext,
+    AT_FDCWD, AT_REMOVEDIR, MAX_IO_CHUNK,
 };
 use crate::frame_alloc::FrameAllocator;
 use crate::futex_rseq::{
@@ -105,12 +107,12 @@ use crate::pty::{
 use crate::run_loop::{EventDisposition, EventHandler, KernelLoop, PageFaultHandler, StepOutcome};
 use crate::runtime_syscalls::{
     classify_at_path, classify_madvise, decode_sigstack, disabled_sigstack, encode_sigstack,
-    on_alt_stack, preserve_escape_snapfs_path, sys_capget, sys_faccessat, sys_getrusage, sys_ioctl,
-    sys_newfstatat, sys_sched_getaffinity, validate_new_sigstack, FsInfoId, FsInfoTable, PollFd,
-    ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage, FIOCLEX, FIONBIO, FIONCLEX, FIONREAD,
-    MAX_POLL_FDS, MAX_RUNTIME_PATH_LEN, POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME,
-    PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA,
-    PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
+    on_alt_stack, sys_capget, sys_getrusage, sys_ioctl, sys_sched_getaffinity,
+    validate_new_sigstack, FsInfoId, FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState,
+    ThreadGroupRusage, FIOCLEX, FIONBIO, FIONCLEX, FIONREAD, MAX_POLL_FDS, POLLFD_SIZE,
+    PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME,
+    PR_SET_NO_NEW_PRIVS, PR_SET_VMA, PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK,
+    TASK_COMM_LEN,
 };
 use crate::scheduler::{
     clock_gettime, IdleResult, Scheduler, SleepOutcome, TimeSpec, CLOCK_MONOTONIC,
@@ -165,10 +167,8 @@ use crate::syscall::{
 use crate::task::{Task, TaskId, TaskState};
 use crate::timerfd::{ITimerSpec, TimerFdTable, ITIMERSPEC_SIZE};
 use crate::unix_socket::AF_UNIX;
-use crate::user_copy::{
-    copy_cstr_from_user, copy_from_user_chunked, copy_to_user_chunked, validate_user_range,
-};
-use crate::vm_mappings::{MmapFlags, VmMapSet, VmMapping};
+use crate::user_copy::{copy_from_user_chunked, copy_to_user_chunked, validate_user_range};
+use crate::vm_mappings::{MmapFlags, Program, VmMapSet, VmMapping};
 use crate::wait_queue::{
     IoResult, PollEvents, WaitQueueId, WatcherId, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT,
 };
@@ -896,7 +896,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
         let fs_ctx = FsContext::from_fs(&fs);
         let root_handle = fs_ctx.root();
-        let init_handle = resolve_abs_path(&mut fs, root_handle, &cmdline.path)
+        let (init_handle, init_place) = resolve_abs_path(&mut fs, root_handle, &cmdline.path)
             .map_err(AgentKernelError::SnapFs)?;
 
         let mut frame_alloc =
@@ -956,7 +956,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
         let mut procs = ProcessTable::new();
         let init_asid: u16 = 1;
-        let (init_vmas, image) = load_elf_image(
+        let (mut init_vmas, image) = load_elf_image(
             frame.user_space_mut(),
             &mut frame_alloc,
             &mut file_cache,
@@ -966,6 +966,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             &exec_params,
         )
         .map_err(AgentKernelError::InitLoad)?;
+        init_vmas.set_program(Program {
+            file: init_handle,
+            place: init_place,
+        });
 
         let mut fds = FDTable::new(DEFAULT_MAX_FDS);
         init_stdio_fds(&mut fds).map_err(AgentKernelError::InitLoad)?;
@@ -996,6 +1000,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let mut init_rt = TaskRuntimeState::new(b"init", init_fs_info);
         init_rt.xsave_ctx_id = 1;
         task_runtime.insert(init_tid, init_rt);
+        // `handle_syscall` takes care of them.
+        fs.report_exits(true);
 
         Ok(Self {
             frame,
@@ -1800,6 +1806,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     _ => ((signals & !sigmask) != 0).then(|| pending.clone()),
                 };
                 let resume_res = self.resume_pending_syscall(&mut task, pending);
+                // Only `handle_syscall` can start over at a link out of SnapFS.
+                debug_assert!(!matches!(resume_res, Err(Errno::LeavesFs)));
                 self.settle_terminals();
                 if self.settle_unix_sockets() {
                     self.release_unused_files();
@@ -4897,16 +4905,18 @@ fn prepare_dev_shm<S: FsOps>(fs: &mut S, now_ns: u64) -> Result<(), FsError> {
     }
 }
 
-/// Resolves an absolute SnapFS path from `root` without symlinks.
+/// Resolves an absolute SnapFS path from `root` without symlinks. Also returns the name of the
+/// file. The root directory has none.
 fn resolve_abs_path<S: FsOps>(
     fs: &mut S,
     root: ObjHandle,
     abs_path: &[u8],
-) -> Result<ObjHandle, FsError> {
+) -> Result<(ObjHandle, Option<FilePlace>), FsError> {
     if abs_path.is_empty() || abs_path[0] != b'/' {
         return Err(FsError::InvalidArgument);
     }
     let mut cur = root;
+    let mut place = None;
     for comp in abs_path[1..].split(|&b| b == b'/') {
         if comp.is_empty() || comp == b"." {
             continue;
@@ -4914,9 +4924,11 @@ fn resolve_abs_path<S: FsOps>(
         if comp == b".." {
             return Err(FsError::InvalidArgument);
         }
-        cur = fs.lookup_at(cur, comp)?.handle;
+        let (dir, name) = (cur, comp.to_vec());
+        cur = fs.lookup_at(dir, comp)?.handle;
+        place = Some(FilePlace { dir, name });
     }
-    Ok(cur)
+    Ok((cur, place))
 }
 
 /// Parses Linux `PROT_*` bits into `hv_abi::ProtFlags`.
@@ -4935,54 +4947,6 @@ fn parse_prot_flags(prot: u32) -> Result<ProtFlags, Errno> {
         out = out.union(ProtFlags::EXEC);
     }
     Ok(out)
-}
-
-/// Guards mutating path-based syscalls against modifying virtual `/proc` or `/dev` pseudo nodes
-/// (including absolute paths and paths relative to a directory descriptor), prevents
-/// relative misses under virtual `/dev` from leaking into `/`, allows `mkdir("/dev")` when no
-/// real SnapFS `/dev` directory exists yet, and resets `fs_ctx.cwd` to root only when escaping
-/// a pseudo-cwd via `..`.
-#[allow(clippy::too_many_arguments)]
-fn guard_pseudo_mut_path<S: FsOps>(
-    fs: &mut S,
-    fs_ctx: &mut FsContext,
-    fds: &FDTable<OfdKind>,
-    pseudo: &PseudoFs,
-    dirfd: i32,
-    cwd_path: &[u8],
-    pseudo_cwd: Option<PseudoNode>,
-    raw: &[u8],
-    pseudo_err: Errno,
-    missing_err: Errno,
-    allow_mkdir_missing_dev: bool,
-) -> Result<(), Errno> {
-    let cwd = fs_ctx.cwd();
-    match classify_at_path(fs, fds, pseudo, dirfd, cwd, cwd_path, pseudo_cwd, raw)? {
-        ResolvedPathKind::Pseudo(node, _) => {
-            if allow_mkdir_missing_dev
-                && node == PseudoNode::DevDir
-                && fs.lookup_path_at(fs_ctx.root(), b"/dev").is_err()
-            {
-                return Ok(());
-            }
-            Err(pseudo_err)
-        }
-        ResolvedPathKind::MissingInPseudo => Err(missing_err),
-        ResolvedPathKind::SnapFs(norm) => {
-            if pseudo_cwd.is_some() && dirfd == AT_FDCWD && !raw.starts_with(b"/") {
-                if pseudo_cwd == Some(PseudoNode::DevDir)
-                    && norm.starts_with(b"/dev/")
-                    && fs_ctx.cwd() == fs_ctx.root()
-                {
-                    return Err(Errno::ENOENT);
-                }
-                if !norm.starts_with(b"/dev/") {
-                    fs_ctx.set_cwd(fs_ctx.root());
-                }
-            }
-            Ok(())
-        }
-    }
 }
 
 /// Parses Linux `MAP_*` bits into `MmapFlags` and `is_anon`.
@@ -6587,21 +6551,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         }
     }
 
-    /// Runs [`classify_at_path`] with the descriptors in table `fd_id`.
-    fn classify_path(
-        &mut self,
-        fd_id: FdTableId,
-        dirfd: i32,
-        cwd_path: &[u8],
-        pseudo_cwd: Option<PseudoNode>,
-        path: &[u8],
-    ) -> Result<ResolvedPathKind, Errno> {
-        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-        let pseudo = &*self.pseudo_fs;
-        let cwd = self.fs_ctx.cwd();
-        classify_at_path(self.fs, fds, pseudo, dirfd, cwd, cwd_path, pseudo_cwd, path)
-    }
-
     fn copy_cstr_faulting<F: VerifiedFrame>(
         &mut self,
         frame: &mut F,
@@ -7015,23 +6964,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         Ok(node.filter(|node| matches!(node, PseudoNode::DevPts(_))))
     }
 
-    /// Returns the file in `/dev/pts` that `path` leads to, if it does.
-    fn find_terminal_node(
-        &mut self,
-        fd_id: FdTableId,
-        dirfd: i32,
-        cwd_path: &[u8],
-        pseudo_cwd: Option<PseudoNode>,
-        path: &[u8],
-    ) -> Result<Option<PseudoNode>, Errno> {
-        Ok(
-            match self.classify_path(fd_id, dirfd, cwd_path, pseudo_cwd, path)? {
-                ResolvedPathKind::Pseudo(node @ PseudoNode::DevPts(_), _) => Some(node),
-                _ => None,
-            },
-        )
-    }
-
     /// Opens one of the terminal files in `/dev`.
     fn open_terminal(
         &mut self,
@@ -7141,34 +7073,15 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         Ok(SyscallOutcome::Return(0))
     }
 
-    /// Finds the file that `path` leads to, and its name. `None` if it is in `/proc` or another
-    /// file system that the kernel makes up.
-    #[allow(clippy::too_many_arguments)]
-    fn find_snapfs_file(
-        &mut self,
-        fd_id: FdTableId,
-        dirfd: i32,
-        cwd_path: &[u8],
-        pseudo_cwd: Option<PseudoNode>,
-        path: &[u8],
-        follow_final: bool,
-    ) -> Result<Option<(DirEntry, Option<FilePlace>)>, Errno> {
-        let path = match self.classify_path(fd_id, dirfd, cwd_path, pseudo_cwd, path)? {
-            ResolvedPathKind::Pseudo(_, _) => return Ok(None),
-            ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-            ResolvedPathKind::SnapFs(path) => path,
-        };
-        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-        let base = crate::file_syscalls::resolve_base_dir(self.fs, fds, self.fs_ctx, dirfd, &path)?;
-        let found = self.fs.lookup_place_at(base, &path, follow_final);
-        Ok(Some(found.map_err(Errno::from)?))
-    }
-
+    /// Fails if the file system is read-only.
+    ///
+    /// The path of the call can still lead out of it, as to `/dev/null`. So the first failure is
+    /// [`Errno::LeavesFs`], and the second attempt finds out before it gets here.
     fn check_rw(&self) -> Result<(), Errno> {
-        if self.read_only {
-            Err(Errno::EROFS)
-        } else {
-            Ok(())
+        match (self.read_only, self.fs.reports_exits()) {
+            (false, _) => Ok(()),
+            (true, true) => Err(Errno::LeavesFs),
+            (true, false) => Err(Errno::EROFS),
         }
     }
 
@@ -7431,72 +7344,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             .invalidate_file(h, frame.user_space_mut(), self.frame_alloc);
     }
 
-    fn proc_snapshot_scalars(&self, task: &Task) -> (TaskId, TaskId, usize, u64, u64) {
-        let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
-        let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
-        let thread_count = self
-            .procs
-            .thread_group(task.tgid)
-            .map_or(1, |g| g.threads.len());
-        let total_mem_bytes = (self.frame_alloc.total_pages() as u64) * PAGE_SIZE;
-        let free_mem_bytes = (self.frame_alloc.free_pages() as u64) * PAGE_SIZE;
-        (pgid, sid, thread_count, total_mem_bytes, free_mem_bytes)
-    }
-
     /// Returns the number of the controlling terminal of `tgid`, and its foreground process group.
     fn terminal_of(&self, tgid: TaskId) -> Option<(u32, Option<TaskId>)> {
         let index = self.procs.thread_group(tgid)?.terminal?;
         Some((index, self.events.ptys.foreground(index)))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_proc_snapshot<'s>(
-        &'s self,
-        task: &Task,
-        creds: Credentials,
-        ppid: TaskId,
-        monotonic_ns: u64,
-        scalars: (TaskId, TaskId, usize, u64, u64),
-        vmas: Option<&'s crate::vm_mappings::VmMapSet>,
-        fds: Option<&'s FDTable<OfdKind>>,
-    ) -> ProcSnapshot<'s> {
-        let (pgid, sid, thread_count, total_mem_bytes, free_mem_bytes) = scalars;
-        ProcSnapshot {
-            pid: task.tgid,
-            ppid,
-            pgid,
-            sid,
-            creds,
-            thread_count,
-            comm: b"init",
-            cmdline: self.init_cmdline,
-            environ: b"",
-            exe_path: self.init_cmdline,
-            vmas,
-            fds,
-            fd_targets: None,
-            terminal: self.terminal_of(task.tgid),
-            total_mem_bytes,
-            free_mem_bytes,
-            monotonic_ns,
-            uts: self.misc.uts(),
-            boot_id: self.misc.boot_id(),
-        }
-    }
-
-    fn make_proc_snapshot<'s>(
-        &'s self,
-        task: &'s Task,
-        creds: Credentials,
-        ppid: TaskId,
-        fd_id: FdTableId,
-        as_id: AddrSpaceId,
-        monotonic_ns: u64,
-    ) -> ProcSnapshot<'s> {
-        let scalars = self.proc_snapshot_scalars(task);
-        let vmas = self.procs.addr_space(as_id).map(|(_, v, _)| v);
-        let fds = self.procs.fd_table(fd_id).map(|(f, _)| f);
-        self.build_proc_snapshot(task, creds, ppid, monotonic_ns, scalars, vmas, fds)
     }
 }
 
@@ -7509,7 +7360,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
         task: &mut Task,
         args: &SyscallArgs,
     ) -> Result<SyscallOutcome, Errno> {
-        let outcome = self.run_syscall(frame, task, args)?;
+        let mut result = self.run_syscall(frame, task, args);
+        if matches!(result, Err(Errno::LeavesFs)) {
+            // Nothing has happened yet. Without the reports, `classify_at_path` finds the link.
+            self.fs.report_exits(false);
+            result = self.run_syscall(frame, task, args);
+            self.fs.report_exits(true);
+        }
+        let outcome = result?;
         if let SyscallOutcome::Return(ret) = outcome {
             self.log_descriptor_events(task.tid, args, ret);
         }
@@ -7556,6 +7414,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             }
         };
         self.fs_ctx.set_credentials(creds.euid, creds.egid);
+        let caller = Caller {
+            tid,
+            addr_space: as_id,
+            fd_table: fd_id,
+            cwd_path: &cwd_path,
+            pseudo_cwd,
+        };
         self.load_arguments(frame, task, args);
         self.ensure_results_writable(frame, as_id, asid, args);
 
@@ -8731,118 +8596,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             }
 
             // --- File / Directory operations ---
-            SYS_OPEN | SYS_OPENAT | SYS_CREAT => {
-                let (dirfd, path_va, flags, mode) = match args.nr {
-                    SYS_OPEN => (
-                        AT_FDCWD,
-                        args.args[0],
-                        args.args[1] as u32,
-                        args.args[2] as u32,
-                    ),
-                    SYS_CREAT => (
-                        AT_FDCWD,
-                        args.args[0],
-                        O_CREAT | O_WRONLY | O_TRUNC,
-                        args.args[1] as u32,
-                    ),
-                    _ => (
-                        args.args[0] as i32,
-                        args.args[1],
-                        args.args[2] as u32,
-                        args.args[3] as u32,
-                    ),
-                };
-                let path =
-                    self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
-                match self.classify_path(fd_id, dirfd, &cwd_path, pseudo_cwd, &path)? {
-                    ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                    ResolvedPathKind::Pseudo(node, _) if node.is_terminal() => {
-                        return self.open_terminal(task, fd_id, node, flags);
-                    }
-                    ResolvedPathKind::Pseudo(_node, pseudo_lookup_path) => {
-                        let now = frame.monotonic_ns();
-                        let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
-                        let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
-                        let thread_count = self
-                            .procs
-                            .thread_group(task.tgid)
-                            .map_or(1, |g| g.threads.len());
-                        let snap = ProcSnapshot {
-                            pid: task.tgid,
-                            ppid,
-                            pgid,
-                            sid,
-                            creds,
-                            thread_count,
-                            comm: b"init",
-                            cmdline: self.init_cmdline,
-                            environ: b"",
-                            exe_path: self.init_cmdline,
-                            vmas: None,
-                            fds: None,
-                            fd_targets: None,
-                            terminal: self.terminal_of(task.tgid),
-                            total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
-                            free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
-                            monotonic_ns: now,
-                            uts: self.misc.uts(),
-                            boot_id: self.misc.boot_id(),
-                        };
-                        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                        let fd = self
-                            .pseudo_fs
-                            .try_open_path(fds, &pseudo_lookup_path, flags, &snap)?
-                            .ok_or(Errno::ENOENT)?;
-                        return Ok(SyscallOutcome::Return(fd as u64));
-                    }
-                    ResolvedPathKind::SnapFs(norm) => {
-                        if pseudo_cwd.is_some() && dirfd == AT_FDCWD && !path.starts_with(b"/") {
-                            if pseudo_cwd == Some(PseudoNode::DevDir)
-                                && norm.starts_with(b"/dev/")
-                                && self.fs_ctx.cwd() == self.fs_ctx.root()
-                            {
-                                return Err(Errno::ENOENT);
-                            }
-                            if !norm.starts_with(b"/dev/") {
-                                // Escaped `/proc` or `/dev` via `..`: never use stale cwd_handle.
-                                self.fs_ctx.set_cwd(self.fs_ctx.root());
-                            }
-                        }
-                    }
-                }
-                let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                if self.read_only
-                    && ((flags & O_ACCMODE) != 0 || (flags & (O_CREAT | O_TRUNC)) != 0)
-                {
-                    return Err(Errno::EROFS);
-                }
-                let fd = sys_openat(
-                    frame,
-                    task,
-                    fds,
-                    self.fs,
-                    self.fs_ctx,
-                    dirfd,
-                    path_va,
-                    flags,
-                    mode,
-                )?;
-                if let Ok(ofd) = fds.get_mut(fd as i32) {
-                    if matches!(ofd.kind, OfdKind::File(_) | OfdKind::Dir(_)) && ofd.lock_id == 0 {
-                        ofd.lock_id = self.file_locks.alloc_ofd_id();
-                    }
-                }
-                if flags & O_TRUNC != 0 {
-                    if let Some(file) = self.regular_file(fd_id, fd as i32) {
-                        let res = self.finish_file_resize(frame, file, 0);
-                        if res.is_err() {
-                            let _ = self.close_fd_dispatch(fd_id, task.tgid, fd as i32);
-                        }
-                        res?;
-                    }
-                }
-                Ok(SyscallOutcome::Return(fd))
-            }
+            SYS_OPEN | SYS_OPENAT | SYS_CREAT => self.open_call(frame, task, &caller, args),
             SYS_CLOSE => {
                 let n = self.close_fd_dispatch(fd_id, task.tgid, args.args[0] as i32)?;
                 Ok(SyscallOutcome::Return(n))
@@ -8901,192 +8655,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 };
                 Ok(SyscallOutcome::Return(pos))
             }
-            SYS_FSTAT => {
-                let fd = args.args[0] as i32;
-                let stat_va = args.args[1];
-                let kind = self
-                    .procs
-                    .fd_table(fd_id)
-                    .ok_or(Errno::EBADF)?
-                    .0
-                    .get(fd)?
-                    .kind;
-                let n = match kind {
-                    OfdKind::Custom(_) | OfdKind::Pty(_) => {
-                        let len = crate::file_syscalls::STAT_SIZE_BYTES;
-                        self.ensure_writable(frame, as_id, asid, stat_va, len)?;
-                        let now = frame.monotonic_ns();
-                        let snap = self.make_proc_snapshot(task, creds, ppid, fd_id, as_id, now);
-                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                        self.pseudo_fs
-                            .try_fstat_fd(frame, asid, fds, fd, stat_va, &snap)?
-                            .ok_or(Errno::EBADF)?
-                    }
-                    OfdKind::Stdin | OfdKind::Stdout | OfdKind::Stderr | OfdKind::Pipe(_) => {
-                        let mode: u32 = match kind {
-                            OfdKind::Pipe(_) => 0o010_600,
-                            _ => 0o020_620,
-                        };
-                        let mut st = [0u8; crate::file_syscalls::STAT_SIZE_BYTES];
-                        st[16..24].copy_from_slice(&1u64.to_le_bytes());
-                        st[24..28].copy_from_slice(&mode.to_le_bytes());
-                        self.ensure_writable(
-                            frame,
-                            as_id,
-                            asid,
-                            stat_va,
-                            crate::file_syscalls::STAT_SIZE_BYTES,
-                        )?;
-                        copy_to_user_chunked(frame, asid, stat_va, &st, |_, _| Ok(()))?;
-                        0
-                    }
-                    OfdKind::Socket(obj_id) | OfdKind::Unix(obj_id) => {
-                        let mut st = [0u8; crate::file_syscalls::STAT_SIZE_BYTES];
-                        // st_ino at offset 8, st_nlink at offset 16, st_mode at offset 24.
-                        st[8..16].copy_from_slice(&obj_id.get().to_le_bytes());
-                        st[16..24].copy_from_slice(&1u64.to_le_bytes());
-                        st[24..28].copy_from_slice(&(0o140_777u32).to_le_bytes());
-                        self.ensure_writable(
-                            frame,
-                            as_id,
-                            asid,
-                            stat_va,
-                            crate::file_syscalls::STAT_SIZE_BYTES,
-                        )?;
-                        copy_to_user_chunked(frame, asid, stat_va, &st, |_, _| Ok(()))?;
-                        0
-                    }
-                    _ => {
-                        self.ensure_writable(
-                            frame,
-                            as_id,
-                            asid,
-                            stat_va,
-                            crate::file_syscalls::STAT_SIZE_BYTES,
-                        )?;
-                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                        sys_fstat(frame, task, fds, self.fs, fd, stat_va)?
-                    }
-                };
-                Ok(SyscallOutcome::Return(n))
-            }
-            SYS_STATX => {
-                let stx_dirfd = args.args[0] as i32;
-                let stx_flags = args.args[2] as u32;
-                crate::file_syscalls::validate_statx_flags(stx_flags)?;
-                {
-                    let raw = self.copy_cstr_faulting(
-                        frame,
-                        as_id,
-                        asid,
-                        args.args[1],
-                        MAX_EXEC_PATH_LEN,
-                    )?;
-                    let pseudo_hit = if raw.is_empty()
-                        && (stx_flags & crate::file_syscalls::AT_EMPTY_PATH) != 0
-                    {
-                        if stx_dirfd == AT_FDCWD {
-                            pseudo_cwd
-                        } else {
-                            let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                            self.pseudo_fs.node_for_ofd(fds.get(stx_dirfd)?)
-                        }
-                    } else if !raw.is_empty() {
-                        match self.classify_path(fd_id, stx_dirfd, &cwd_path, pseudo_cwd, &raw)? {
-                            ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                            ResolvedPathKind::Pseudo(node, _) => Some(node),
-                            ResolvedPathKind::SnapFs(norm) => {
-                                if pseudo_cwd.is_some()
-                                    && stx_dirfd == AT_FDCWD
-                                    && !raw.starts_with(b"/")
-                                {
-                                    if pseudo_cwd == Some(PseudoNode::DevDir)
-                                        && norm.starts_with(b"/dev/")
-                                        && self.fs_ctx.cwd() == self.fs_ctx.root()
-                                    {
-                                        return Err(Errno::ENOENT);
-                                    }
-                                    if pseudo_cwd != Some(PseudoNode::DevDir) {
-                                        // Escaped `/proc` via `..` (e.g. `../dev/shm/x` or
-                                        // `../w7/nodir/../f`): preserve un-collapsed tail so
-                                        // missing intermediate components fail with ENOENT.
-                                        let escaped_path =
-                                            preserve_escape_snapfs_path(&cwd_path, &raw)?;
-                                        let entry = self
-                                            .fs
-                                            .lookup_path_at(self.fs_ctx.root(), &escaped_path)
-                                            .map_err(Errno::from)?;
-                                        let attr =
-                                            self.fs.getattr(entry.handle).map_err(Errno::from)?;
-                                        let statx = crate::file_syscalls::Statx::from_file_attr(
-                                            &attr,
-                                            args.args[3] as u32,
-                                        );
-                                        validate_user_range(
-                                            args.args[4],
-                                            crate::file_syscalls::STATX_SIZE_BYTES,
-                                        )?;
-                                        self.ensure_writable(
-                                            frame,
-                                            as_id,
-                                            asid,
-                                            args.args[4],
-                                            crate::file_syscalls::STATX_SIZE_BYTES,
-                                        )?;
-                                        frame
-                                            .user_space_mut()
-                                            .copy_to_user(asid, args.args[4], &statx.to_le_bytes())
-                                            .map_err(Errno::from)?;
-                                        return Ok(SyscallOutcome::Return(0));
-                                    }
-                                    if !norm.starts_with(b"/dev/") {
-                                        self.fs_ctx.set_cwd(self.fs_ctx.root());
-                                    }
-                                }
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(node) = pseudo_hit {
-                        let statx = self.pseudo_fs.statx(node, None);
-                        validate_user_range(args.args[4], crate::file_syscalls::STATX_SIZE_BYTES)?;
-                        self.ensure_writable(
-                            frame,
-                            as_id,
-                            asid,
-                            args.args[4],
-                            crate::file_syscalls::STATX_SIZE_BYTES,
-                        )?;
-                        frame
-                            .user_space_mut()
-                            .copy_to_user(asid, args.args[4], &statx.to_le_bytes())
-                            .map_err(Errno::from)?;
-                        return Ok(SyscallOutcome::Return(0));
-                    }
-                }
-                self.ensure_writable(
-                    frame,
-                    as_id,
-                    asid,
-                    args.args[4],
-                    crate::file_syscalls::STATX_SIZE_BYTES,
-                )?;
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                let n = sys_statx(
-                    frame,
-                    task,
-                    fds,
-                    self.fs,
-                    self.fs_ctx,
-                    stx_dirfd,
-                    args.args[1],
-                    stx_flags,
-                    args.args[3] as u32,
-                    args.args[4],
-                )?;
-                Ok(SyscallOutcome::Return(n))
+            SYS_STAT | SYS_LSTAT | SYS_FSTAT | SYS_NEWFSTATAT | SYS_STATX => {
+                self.stat_call(frame, task, &caller, args)
             }
             SYS_GETDENTS64 => {
                 let fd = args.args[0] as i32;
@@ -9170,52 +8740,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     args.args[0] as i32,
                 )?))
             }
-            SYS_TRUNCATE => {
-                self.check_rw()?;
-                {
-                    let raw = self.copy_cstr_faulting(
-                        frame,
-                        as_id,
-                        asid,
-                        args.args[0],
-                        MAX_EXEC_PATH_LEN,
-                    )?;
-                    guard_pseudo_mut_path(
-                        self.fs,
-                        self.fs_ctx,
-                        self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0,
-                        self.pseudo_fs,
-                        AT_FDCWD,
-                        &cwd_path,
-                        pseudo_cwd,
-                        &raw,
-                        Errno::EROFS,
-                        Errno::ENOENT,
-                        false,
-                    )?;
-                }
-                let path =
-                    copy_cstr_from_user(frame.user_space(), asid, args.args[0], MAX_EXEC_PATH_LEN)?;
-                let found = self.fs.lookup_place_at(self.fs_ctx.cwd(), &path, true).ok();
-                let file = found.as_ref().map(|(entry, _)| entry.handle);
-                let size = args.args[1];
-                let old_size = file.map(|file| self.prepare_file_resize(frame, file, size));
-                let old_size = old_size.transpose()?;
-                let n = sys_truncate(
-                    frame,
-                    task,
-                    self.fs,
-                    self.fs_ctx,
-                    args.args[0],
-                    args.args[1] as i64,
-                )?;
-                if let Some(((entry, place), old_size)) = found.zip(old_size) {
-                    self.finish_file_resize(frame, entry.handle, old_size)?;
-                    let event = FileEvent::of_entry(IN_MODIFY, &entry, place);
-                    self.events.inotify.log(event);
-                }
-                Ok(SyscallOutcome::Return(n))
-            }
+            SYS_TRUNCATE => self.truncate_call(frame, task, &caller, args.args[0], args.args[1]),
             SYS_FTRUNCATE => {
                 self.check_rw()?;
                 let fd = args.args[0] as i32;
@@ -9252,184 +8777,62 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 }
                 Ok(SyscallOutcome::Return(0))
             }
-            SYS_MKDIR => {
+            SYS_MKDIR | SYS_MKDIRAT => {
                 self.check_rw()?;
-                {
-                    let raw = self.copy_cstr_faulting(
-                        frame,
-                        as_id,
-                        asid,
-                        args.args[0],
-                        MAX_EXEC_PATH_LEN,
-                    )?;
-                    guard_pseudo_mut_path(
-                        self.fs,
-                        self.fs_ctx,
-                        self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0,
-                        self.pseudo_fs,
-                        AT_FDCWD,
-                        &cwd_path,
-                        pseudo_cwd,
-                        &raw,
-                        Errno::EEXIST,
-                        Errno::EROFS,
-                        true,
-                    )?;
-                }
+                let (dirfd, path_va, mode) = if args.nr == SYS_MKDIR {
+                    (AT_FDCWD, args.args[0], args.args[1])
+                } else {
+                    (args.args[0] as i32, args.args[1], args.args[2])
+                };
+                let raw =
+                    self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
+                let path = self.find_name_to_change(
+                    &caller,
+                    dirfd,
+                    &raw,
+                    Errno::EEXIST,
+                    Errno::EROFS,
+                    true,
+                )?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                let now_ns = frame.wall_clock_ns();
                 Ok(SyscallOutcome::Return(sys_mkdirat(
-                    frame,
-                    task,
                     fds,
                     self.fs,
                     self.fs_ctx,
-                    AT_FDCWD,
-                    args.args[0],
-                    args.args[1] as u32,
+                    dirfd,
+                    &path,
+                    mode as u32,
+                    now_ns,
                 )?))
             }
-            SYS_MKDIRAT => {
+            SYS_UNLINK | SYS_RMDIR | SYS_UNLINKAT => {
                 self.check_rw()?;
-                {
-                    let raw = self.copy_cstr_faulting(
-                        frame,
-                        as_id,
-                        asid,
-                        args.args[1],
-                        MAX_EXEC_PATH_LEN,
-                    )?;
-                    guard_pseudo_mut_path(
-                        self.fs,
-                        self.fs_ctx,
-                        self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0,
-                        self.pseudo_fs,
-                        args.args[0] as i32,
-                        &cwd_path,
-                        pseudo_cwd,
-                        &raw,
-                        Errno::EEXIST,
-                        Errno::EROFS,
-                        true,
-                    )?;
-                }
+                let (dirfd, path_va, flags) = match args.nr {
+                    SYS_UNLINK => (AT_FDCWD, args.args[0], 0),
+                    SYS_RMDIR => (AT_FDCWD, args.args[0], AT_REMOVEDIR),
+                    _ => (args.args[0] as i32, args.args[1], args.args[2] as u32),
+                };
+                let raw =
+                    self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
+                let path = self.find_name_to_change(
+                    &caller,
+                    dirfd,
+                    &raw,
+                    Errno::EROFS,
+                    Errno::ENOENT,
+                    false,
+                )?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                Ok(SyscallOutcome::Return(sys_mkdirat(
-                    frame,
-                    task,
-                    fds,
-                    self.fs,
-                    self.fs_ctx,
-                    args.args[0] as i32,
-                    args.args[1],
-                    args.args[2] as u32,
-                )?))
-            }
-            SYS_UNLINK => {
-                self.check_rw()?;
-                {
-                    let raw = self.copy_cstr_faulting(
-                        frame,
-                        as_id,
-                        asid,
-                        args.args[0],
-                        MAX_EXEC_PATH_LEN,
-                    )?;
-                    guard_pseudo_mut_path(
-                        self.fs,
-                        self.fs_ctx,
-                        self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0,
-                        self.pseudo_fs,
-                        AT_FDCWD,
-                        &cwd_path,
-                        pseudo_cwd,
-                        &raw,
-                        Errno::EROFS,
-                        Errno::ENOENT,
-                        false,
-                    )?;
-                }
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                let now_ns = frame.wall_clock_ns();
                 Ok(SyscallOutcome::Return(sys_unlinkat(
-                    frame,
-                    task,
                     fds,
                     self.fs,
                     self.fs_ctx,
-                    AT_FDCWD,
-                    args.args[0],
-                    0,
-                )?))
-            }
-            SYS_RMDIR => {
-                self.check_rw()?;
-                {
-                    let raw = self.copy_cstr_faulting(
-                        frame,
-                        as_id,
-                        asid,
-                        args.args[0],
-                        MAX_EXEC_PATH_LEN,
-                    )?;
-                    guard_pseudo_mut_path(
-                        self.fs,
-                        self.fs_ctx,
-                        self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0,
-                        self.pseudo_fs,
-                        AT_FDCWD,
-                        &cwd_path,
-                        pseudo_cwd,
-                        &raw,
-                        Errno::EROFS,
-                        Errno::ENOENT,
-                        false,
-                    )?;
-                }
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                Ok(SyscallOutcome::Return(sys_unlinkat(
-                    frame,
-                    task,
-                    fds,
-                    self.fs,
-                    self.fs_ctx,
-                    AT_FDCWD,
-                    args.args[0],
-                    AT_REMOVEDIR,
-                )?))
-            }
-            SYS_UNLINKAT => {
-                self.check_rw()?;
-                {
-                    let raw = self.copy_cstr_faulting(
-                        frame,
-                        as_id,
-                        asid,
-                        args.args[1],
-                        MAX_EXEC_PATH_LEN,
-                    )?;
-                    guard_pseudo_mut_path(
-                        self.fs,
-                        self.fs_ctx,
-                        self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0,
-                        self.pseudo_fs,
-                        args.args[0] as i32,
-                        &cwd_path,
-                        pseudo_cwd,
-                        &raw,
-                        Errno::EROFS,
-                        Errno::ENOENT,
-                        false,
-                    )?;
-                }
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                Ok(SyscallOutcome::Return(sys_unlinkat(
-                    frame,
-                    task,
-                    fds,
-                    self.fs,
-                    self.fs_ctx,
-                    args.args[0] as i32,
-                    args.args[1],
-                    args.args[2] as u32,
+                    dirfd,
+                    &path,
+                    flags,
+                    now_ns,
                 )?))
             }
             SYS_SYMLINK | SYS_SYMLINKAT => {
@@ -9441,17 +8844,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 };
                 let target =
                     self.copy_cstr_faulting(frame, as_id, asid, target_va, MAX_EXEC_PATH_LEN)?;
-                let path =
+                let raw =
                     self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
-                guard_pseudo_mut_path(
-                    self.fs,
-                    self.fs_ctx,
-                    self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0,
-                    self.pseudo_fs,
+                let path = self.find_name_to_change(
+                    &caller,
                     dirfd,
-                    &cwd_path,
-                    pseudo_cwd,
-                    &path,
+                    &raw,
                     Errno::EEXIST,
                     Errno::EROFS,
                     false,
@@ -9485,37 +8883,24 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     self.copy_cstr_faulting(frame, as_id, asid, oldpath_va, MAX_EXEC_PATH_LEN)?;
                 let newpath =
                     self.copy_cstr_faulting(frame, as_id, asid, newpath_va, MAX_EXEC_PATH_LEN)?;
-                for (dirfd, path, pseudo_err, missing_err) in [
-                    (olddirfd, &oldpath, Errno::EXDEV, Errno::ENOENT),
-                    (newdirfd, &newpath, Errno::EEXIST, Errno::EROFS),
-                ] {
-                    if !path.is_empty() {
-                        guard_pseudo_mut_path(
-                            self.fs,
-                            self.fs_ctx,
-                            self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0,
-                            self.pseudo_fs,
-                            dirfd,
-                            &cwd_path,
-                            pseudo_cwd,
-                            path,
-                            pseudo_err,
-                            missing_err,
-                            false,
-                        )?;
-                    }
-                }
+                let file = self.find_file_to_link(&caller, olddirfd, &oldpath, flags)?;
+                let newpath = self.find_name_to_change(
+                    &caller,
+                    newdirfd,
+                    &newpath,
+                    Errno::EEXIST,
+                    Errno::EROFS,
+                    false,
+                )?;
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let now_ns = frame.wall_clock_ns();
                 Ok(SyscallOutcome::Return(sys_linkat(
                     fds,
                     self.fs,
                     self.fs_ctx,
-                    olddirfd,
-                    &oldpath,
+                    file,
                     newdirfd,
                     &newpath,
-                    flags,
                     now_ns,
                 )?))
             }
@@ -9536,22 +8921,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         args.args[0],
                         MAX_EXEC_PATH_LEN,
                     )?;
-                    match self.classify_path(fd_id, AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
-                        ResolvedPathKind::Pseudo(_, _) => {}
-                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                        ResolvedPathKind::SnapFs(path) => {
-                            let cwd = self.fs_ctx.cwd();
-                            if matches!(
-                                args.nr,
-                                SYS_LSETXATTR | SYS_LGETXATTR | SYS_LLISTXATTR | SYS_LREMOVEXATTR
-                            ) {
-                                self.fs.lookup_path_at_nofollow(cwd, &path)
-                            } else {
-                                self.fs.lookup_path_at(cwd, &path)
-                            }
-                            .map_err(Errno::from)?;
-                        }
-                    }
+                    let follow = !matches!(
+                        args.nr,
+                        SYS_LSETXATTR | SYS_LGETXATTR | SYS_LLISTXATTR | SYS_LREMOVEXATTR
+                    );
+                    self.find_snapfs_file(&caller, AT_FDCWD, &raw, follow)?;
                 }
                 // SnapFS has no extended attributes, so every list is empty.
                 if matches!(args.nr, SYS_LISTXATTR | SYS_LLISTXATTR | SYS_FLISTXATTR) {
@@ -9594,70 +8968,29 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         },
                     )
                 };
-                let _ =
+                let oldpath =
                     self.copy_cstr_faulting(frame, as_id, asid, oldpath_va, MAX_EXEC_PATH_LEN)?;
-                let _ =
+                let newpath =
                     self.copy_cstr_faulting(frame, as_id, asid, newpath_va, MAX_EXEC_PATH_LEN)?;
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                let root_h = self.fs_ctx.root();
-                let cwd_h = self.fs_ctx.cwd();
-                let mut resolve_operand =
-                    |dfd: i32, pva: u64| -> Result<(snapfs_core::ObjHandle, Vec<u8>), Errno> {
-                        let raw =
-                            copy_cstr_from_user(frame.user_space(), asid, pva, MAX_EXEC_PATH_LEN)?;
-                        match classify_at_path(
-                            self.fs,
-                            fds,
-                            self.pseudo_fs,
-                            dfd,
-                            cwd_h,
-                            &cwd_path,
-                            pseudo_cwd,
-                            &raw,
-                        )? {
-                            ResolvedPathKind::Pseudo(_, _) => Err(Errno::EROFS),
-                            ResolvedPathKind::MissingInPseudo => Err(Errno::ENOENT),
-                            ResolvedPathKind::SnapFs(norm) => {
-                                // Reject trailing `.` or `..` leaf components before normalization.
-                                let mut trimmed = raw.as_slice();
-                                while trimmed.len() > 1 && trimmed.ends_with(b"/") {
-                                    trimmed = &trimmed[..trimmed.len() - 1];
-                                }
-                                let leaf = trimmed.rsplit(|&b| b == b'/').next().unwrap_or(trimmed);
-                                if leaf == b"." || leaf == b".." {
-                                    return Err(Errno::EINVAL);
-                                }
-                                if pseudo_cwd.is_some() && dfd == AT_FDCWD && !raw.starts_with(b"/")
-                                {
-                                    let escaped = preserve_escape_snapfs_path(&cwd_path, &raw)?;
-                                    if pseudo_cwd == Some(PseudoNode::DevDir)
-                                        && norm.starts_with(b"/dev/")
-                                        && cwd_h == root_h
-                                    {
-                                        return Err(Errno::ENOENT);
-                                    }
-                                    Ok((root_h, escaped))
-                                } else {
-                                    let base = crate::file_syscalls::resolve_base_dir(
-                                        self.fs,
-                                        fds,
-                                        self.fs_ctx,
-                                        dfd,
-                                        &raw,
-                                    )?;
-                                    Ok((base, raw))
-                                }
-                            }
-                        }
-                    };
-                let (old_base, old_path) = resolve_operand(olddirfd, oldpath_va)?;
-                let (new_base, new_path) = resolve_operand(newdirfd, newpath_va)?;
-                let now_wall = frame.wall_clock_ns();
-                Ok(SyscallOutcome::Return(
-                    crate::file_syscalls::renameat2_with_bases(
-                        self.fs, old_base, &old_path, new_base, &new_path, rflags, now_wall,
-                    )?,
-                ))
+                let mut find = |dirfd, raw: &[u8]| {
+                    let path = self.find_name_to_change(
+                        &caller,
+                        dirfd,
+                        raw,
+                        Errno::EROFS,
+                        Errno::ENOENT,
+                        false,
+                    )?;
+                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
+                    let base = resolve_base_dir(self.fs, fds, self.fs_ctx, dirfd, &path)?;
+                    Ok::<_, Errno>((base, path))
+                };
+                let (old_base, oldpath) = find(olddirfd, &oldpath)?;
+                let (new_base, newpath) = find(newdirfd, &newpath)?;
+                let now_ns = frame.wall_clock_ns();
+                Ok(SyscallOutcome::Return(renameat2_with_bases(
+                    self.fs, old_base, &oldpath, new_base, &newpath, rflags, now_ns,
+                )?))
             }
             // --- dup / fcntl ---
             SYS_DUP => {
@@ -9961,7 +9294,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
                 let follow = mask & IN_DONT_FOLLOW == 0;
                 let (entry, _) = self
-                    .find_snapfs_file(fd_id, AT_FDCWD, &cwd_path, pseudo_cwd, &path, follow)?
+                    .find_snapfs_file(&caller, AT_FDCWD, &path, follow)?
                     .ok_or(Errno::EACCES)?;
                 if mask & IN_ONLYDIR != 0 && entry.kind != DirEntryKind::Directory {
                     return Err(Errno::ENOTDIR);
@@ -10250,11 +9583,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 if self.unix_socket(fd_id, args.args[0]) != Ok(None) =>
             {
                 let id = self.unix_socket(fd_id, args.args[0])?.ok_or(Errno::EBADF)?;
-                let caller = Caller {
-                    fd_table: fd_id,
-                    cwd_path: &cwd_path,
-                    pseudo_cwd,
-                };
                 self.unix_call(frame, task, &caller, id, args)
             }
             SYS_SOCKET => {
@@ -11037,22 +10365,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 }
                 let raw_path =
                     self.copy_cstr_faulting(frame, as_id, asid, args.args[0], MAX_EXEC_PATH_LEN)?;
-                let (base_dir, path) = if pseudo_cwd.is_some() && !raw_path.starts_with(b"/") {
-                    match self.classify_path(fd_id, AT_FDCWD, &cwd_path, pseudo_cwd, &raw_path)? {
-                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EACCES),
-                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                        ResolvedPathKind::SnapFs(norm) => (self.fs_ctx.root(), norm),
-                    }
-                } else if raw_path.starts_with(b"/") {
-                    match self.classify_path(fd_id, AT_FDCWD, &cwd_path, pseudo_cwd, &raw_path)? {
-                        ResolvedPathKind::Pseudo(_, _) => return Err(Errno::EACCES),
-                        ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                        ResolvedPathKind::SnapFs(_) => {}
-                    }
-                    (self.fs_ctx.root(), raw_path)
-                } else {
-                    (self.fs_ctx.cwd(), raw_path)
-                };
+                let found = self.find_snapfs_file(&caller, AT_FDCWD, &raw_path, true)?;
+                let (entry, place) = found.ok_or(Errno::EACCES)?;
+                let file = entry.handle;
                 let argv = self.copy_str_vec(frame, as_id, asid, args.args[1], MAX_ARGS)?;
                 let envp = self.copy_str_vec(frame, as_id, asid, args.args[2], MAX_ARGS)?;
                 let argv_refs: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
@@ -11061,7 +10376,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 self.entropy
                     .fill_bytes(&mut random16, EntropyMode::NonBlock)
                     .map_err(Errno::from)?;
-                let params = ExecveParams::new(&path, &argv_refs, &envp_refs, creds, random16);
+                let params = ExecveParams::new(&raw_path, &argv_refs, &envp_refs, creds, random16);
                 let detached = self.procs.detach_shared_addr_space(tid)?;
                 let (exec_as_id, exec_asid) = match detached {
                     Some((_, _, new_as_id, new_asid)) => {
@@ -11090,7 +10405,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                                 }
                             }
                         }
-                        let inner = execve_elf_at(
+                        let inner = execve_elf_file(
                             frame.user_space_mut(),
                             self.frame_alloc,
                             self.file_cache,
@@ -11099,12 +10414,14 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             &mut old_vmas,
                             fds,
                             exec_asid,
-                            base_dir,
-                            &path,
+                            file,
                             &params,
                         );
                         (inner, cloexec_files)
                     };
+                    if inner.is_ok() {
+                        old_vmas.set_program(Program { file, place });
+                    }
                     if let Some((_, vmas, _)) = self.procs.addr_space_mut(exec_as_id) {
                         *vmas = old_vmas;
                     }
@@ -11199,22 +10516,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     rec.creds.sgid = rec.creds.egid;
                 }
                 self.rseqs.remove_task(tid);
-                // `/proc/self/exe` leads to the file itself, not to a symbolic link to it.
-                let base_path = if base_dir == self.fs_ctx.root() {
-                    Ok(b"/".to_vec())
-                } else {
-                    self.current_cwd_path(cwd_path, pseudo_cwd, fs_info_id)
-                };
-                let exe_path = base_path
-                    .and_then(|base_path| {
-                        let found = self.fs.lookup_real_path(base_dir, &base_path, &path);
-                        found.map_err(Errno::from)
-                    })
-                    .map_or_else(|_| path.clone(), |(_, real)| real);
                 let wake_parent = if let Some(rt) = self.task_runtime.get_mut(&tid) {
                     rt.alt_stack = disabled_sigstack();
                     rt.pending_sigmask_restore = None;
-                    rt.exe_path = Some(exe_path);
                     frame.user_space_mut().reset_task_xsave(rt.xsave_ctx_id);
                     rt.vfork_parent.take()
                 } else {
@@ -11898,15 +11202,13 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 };
                 let raw =
                     self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
-                if let Some(node) =
-                    self.find_terminal_node(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw)?
-                {
+                if let Some(node) = self.find_terminal_node(&caller, dirfd, &raw, true)? {
                     self.pseudo_fs.set_mode(node, mode);
                     return Ok(SyscallOutcome::Return(0));
                 }
                 self.check_rw()?;
                 let (entry, place) = self
-                    .find_snapfs_file(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw, true)?
+                    .find_snapfs_file(&caller, dirfd, &raw, true)?
                     .ok_or(Errno::EROFS)?;
                 let handle = entry.handle;
                 let cur = self.fs.getattr(handle).map_err(Errno::from)?;
@@ -11978,8 +11280,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
                 let of_open_file =
                     raw.is_empty() && (flags & crate::file_syscalls::AT_EMPTY_PATH) != 0;
+                let follow = flags & 0x100u32 == 0;
                 let terminal = if !of_open_file {
-                    self.find_terminal_node(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw)?
+                    self.find_terminal_node(&caller, dirfd, &raw, follow)?
                 } else if dirfd != AT_FDCWD {
                     self.open_terminal_node(fd_id, dirfd)?
                 } else {
@@ -12001,9 +11304,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         }
                     }
                 } else {
-                    let follow = flags & 0x100u32 == 0;
                     let (entry, place) = self
-                        .find_snapfs_file(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw, follow)?
+                        .find_snapfs_file(&caller, dirfd, &raw, follow)?
                         .ok_or(Errno::EROFS)?;
                     FileEvent::of_entry(IN_ATTRIB, &entry, place)
                 };
@@ -12074,7 +11376,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_EXEC_PATH_LEN)?;
                     let follow = flags & 0x100u32 == 0;
                     let (entry, place) = self
-                        .find_snapfs_file(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw, follow)?
+                        .find_snapfs_file(&caller, dirfd, &raw, follow)?
                         .ok_or(Errno::EROFS)?;
                     FileEvent::of_entry(changed, &entry, place)
                 };
@@ -12201,297 +11503,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     .map_err(Errno::from)?;
                 Ok(SyscallOutcome::Return(needed as u64))
             }
-            SYS_CHDIR => {
-                let raw = self.copy_cstr_faulting(
-                    frame,
-                    as_id,
-                    asid,
-                    args.args[0],
-                    MAX_RUNTIME_PATH_LEN,
-                )?;
-                let path = match self.classify_path(fd_id, AT_FDCWD, &cwd_path, pseudo_cwd, &raw)? {
-                    ResolvedPathKind::Pseudo(node, path) => {
-                        if !node.is_dir() {
-                            return Err(Errno::ENOTDIR);
-                        }
-                        self.set_pseudo_cwd(fs_info_id, node, path);
-                        return Ok(SyscallOutcome::Return(0));
-                    }
-                    ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                    ResolvedPathKind::SnapFs(path) => path,
-                };
-                let cwd = self.fs_ctx.cwd();
-                let (entry, real_path) = match self.fs.lookup_real_path(cwd, &cwd_path, &path) {
-                    // The directory may be fine, and only its path too long to keep.
-                    Err(FsError::NameTooLong) => {
-                        let entry = self.fs.lookup_path_at(cwd, &path);
-                        entry.map(|entry| (entry, Vec::new()))
-                    }
-                    found => found,
-                }
-                .map_err(Errno::from)?;
-                if entry.kind != DirEntryKind::Directory {
-                    return Err(Errno::ENOTDIR);
-                }
-                self.set_cwd(fs_info_id, entry.handle, real_path);
-                Ok(SyscallOutcome::Return(0))
+            SYS_CHDIR => self.change_dir(frame, task, &caller, fs_info_id, args.args[0]),
+            SYS_FCHDIR => self.change_dir_to_open(fd_id, fs_info_id, args.args[0] as i32),
+            SYS_ACCESS | SYS_FACCESSAT | SYS_FACCESSAT2 => {
+                self.access_call(frame, task, &caller, args)
             }
-            SYS_FCHDIR => {
-                let (dir, pseudo) = {
-                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                    let desc = fds.get(args.args[0] as i32)?;
-                    (desc.kind, self.pseudo_fs.node_for_ofd(desc))
-                };
-                if let OfdKind::Dir(handle) = dir {
-                    self.set_cwd(fs_info_id, handle, Vec::new());
-                } else {
-                    let node = pseudo.ok_or(Errno::ENOTDIR)?;
-                    let path = node.dir_path().ok_or(Errno::ENOTDIR)?;
-                    self.set_pseudo_cwd(fs_info_id, node, path.to_vec());
-                }
-                Ok(SyscallOutcome::Return(0))
-            }
-            SYS_STAT | SYS_LSTAT | SYS_NEWFSTATAT => {
-                let (dirfd, path_va, stat_va, flags) = if args.nr == SYS_STAT {
-                    (AT_FDCWD, args.args[0], args.args[1], 0u32)
-                } else if args.nr == SYS_LSTAT {
-                    (AT_FDCWD, args.args[0], args.args[1], 0x100u32) // AT_SYMLINK_NOFOLLOW
-                } else {
-                    (
-                        args.args[0] as i32,
-                        args.args[1],
-                        args.args[2],
-                        args.args[3] as u32,
-                    )
-                };
-                let now = frame.monotonic_ns();
-                let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
-                let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
-                let thread_count = self
-                    .procs
-                    .thread_group(task.tgid)
-                    .map_or(1, |g| g.threads.len());
-                let comm_owned: Vec<u8> = self
-                    .task_runtime
-                    .get(&tid)
-                    .map_or_else(|| b"init".to_vec(), |rt| rt.comm_bytes().to_vec());
-                validate_user_range(stat_va, crate::file_syscalls::STAT_SIZE_BYTES)?;
-                if path_va != 0 {
-                    let _ =
-                        self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_RUNTIME_PATH_LEN)?;
-                }
-                self.ensure_writable(
-                    frame,
-                    as_id,
-                    asid,
-                    stat_va,
-                    crate::file_syscalls::STAT_SIZE_BYTES,
-                )?;
-                let snap = ProcSnapshot {
-                    pid: task.tgid,
-                    ppid,
-                    pgid,
-                    sid,
-                    creds,
-                    thread_count,
-                    comm: &comm_owned,
-                    cmdline: self.init_cmdline,
-                    environ: b"",
-                    exe_path: self.init_cmdline,
-                    vmas: None,
-                    fds: None,
-                    fd_targets: None,
-                    terminal: self.terminal_of(task.tgid),
-                    total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
-                    free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
-                    monotonic_ns: now,
-                    uts: self.misc.uts(),
-                    boot_id: self.misc.boot_id(),
-                };
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                let ret = sys_newfstatat(
-                    frame,
-                    fds,
-                    self.fs,
-                    self.fs_ctx,
-                    &cwd_path,
-                    pseudo_cwd,
-                    self.pseudo_fs,
-                    &snap,
-                    asid,
-                    dirfd,
-                    path_va,
-                    stat_va,
-                    flags,
-                    |_, _, _| Ok(()),
-                )?;
-                Ok(SyscallOutcome::Return(ret))
-            }
-            SYS_ACCESS => {
-                let _ = self.copy_cstr_faulting(
-                    frame,
-                    as_id,
-                    asid,
-                    args.args[0],
-                    MAX_RUNTIME_PATH_LEN,
-                )?;
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                let ret = sys_faccessat(
-                    frame,
-                    fds,
-                    self.fs,
-                    self.fs_ctx,
-                    &cwd_path,
-                    pseudo_cwd,
-                    self.pseudo_fs,
-                    creds,
-                    &self.procs.process(tid).ok_or(Errno::ESRCH)?.groups,
-                    asid,
-                    AT_FDCWD,
-                    args.args[0],
-                    args.args[1] as u32,
-                    0,
-                    self.read_only,
-                )?;
-                Ok(SyscallOutcome::Return(ret))
-            }
-            SYS_FACCESSAT => {
-                let _ = self.copy_cstr_faulting(
-                    frame,
-                    as_id,
-                    asid,
-                    args.args[1],
-                    MAX_RUNTIME_PATH_LEN,
-                )?;
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                let ret = sys_faccessat(
-                    frame,
-                    fds,
-                    self.fs,
-                    self.fs_ctx,
-                    &cwd_path,
-                    pseudo_cwd,
-                    self.pseudo_fs,
-                    creds,
-                    &self.procs.process(tid).ok_or(Errno::ESRCH)?.groups,
-                    asid,
-                    args.args[0] as i32,
-                    args.args[1],
-                    args.args[2] as u32,
-                    0,
-                    self.read_only,
-                )?;
-                Ok(SyscallOutcome::Return(ret))
-            }
-            SYS_FACCESSAT2 => {
-                let _ = self.copy_cstr_faulting(
-                    frame,
-                    as_id,
-                    asid,
-                    args.args[1],
-                    MAX_RUNTIME_PATH_LEN,
-                )?;
-                let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                let ret = sys_faccessat(
-                    frame,
-                    fds,
-                    self.fs,
-                    self.fs_ctx,
-                    &cwd_path,
-                    pseudo_cwd,
-                    self.pseudo_fs,
-                    creds,
-                    &self.procs.process(tid).ok_or(Errno::ESRCH)?.groups,
-                    asid,
-                    args.args[0] as i32,
-                    args.args[1],
-                    args.args[2] as u32,
-                    args.args[3] as u32,
-                    self.read_only,
-                )?;
-                Ok(SyscallOutcome::Return(ret))
-            }
-            SYS_READLINK | SYS_READLINKAT => {
-                let (dirfd, path_va, buf_va, buf_len_u64) = if args.nr == SYS_READLINK {
-                    (AT_FDCWD, args.args[0], args.args[1], args.args[2])
-                } else {
-                    (
-                        args.args[0] as i32,
-                        args.args[1],
-                        args.args[2],
-                        args.args[3],
-                    )
-                };
-                let buf_len = usize::try_from(buf_len_u64).map_err(|_| Errno::EINVAL)?;
-                if buf_len == 0 {
-                    return Err(Errno::EINVAL);
-                }
-                let now = frame.monotonic_ns();
-                let pgid = self.procs.pgid(task.tgid).unwrap_or(task.tgid);
-                let sid = self.procs.sid(task.tgid).unwrap_or(task.tgid);
-                let thread_count = self
-                    .procs
-                    .thread_group(task.tgid)
-                    .map_or(1, |g| g.threads.len());
-                let comm_owned: Vec<u8> = self
-                    .task_runtime
-                    .get(&tid)
-                    .map_or_else(|| b"init".to_vec(), |rt| rt.comm_bytes().to_vec());
-                let raw_rl_path =
-                    self.copy_cstr_faulting(frame, as_id, asid, path_va, MAX_RUNTIME_PATH_LEN)?;
-                let kind = self.classify_path(fd_id, dirfd, &cwd_path, pseudo_cwd, &raw_rl_path)?;
-                let mut target = match kind {
-                    ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
-                    ResolvedPathKind::Pseudo(node, _) => {
-                        let exe_owned: Vec<u8> = self
-                            .task_runtime
-                            .get(&tid)
-                            .and_then(|rt| rt.exe_path.clone())
-                            .unwrap_or_else(|| self.init_cmdline.to_vec());
-                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                        let snap = ProcSnapshot {
-                            pid: task.tgid,
-                            ppid,
-                            pgid,
-                            sid,
-                            creds,
-                            thread_count,
-                            comm: &comm_owned,
-                            cmdline: self.init_cmdline,
-                            environ: b"",
-                            exe_path: &exe_owned,
-                            vmas: None,
-                            fds: Some(fds),
-                            fd_targets: None,
-                            terminal: self.terminal_of(task.tgid),
-                            total_mem_bytes: (self.frame_alloc.total_pages() as u64) * PAGE_SIZE,
-                            free_mem_bytes: (self.frame_alloc.free_pages() as u64) * PAGE_SIZE,
-                            monotonic_ns: now,
-                            uts: self.misc.uts(),
-                            boot_id: self.misc.boot_id(),
-                        };
-                        crate::misc_syscalls::readlink_pseudo_node(node, &snap)?
-                    }
-                    ResolvedPathKind::SnapFs(path) => {
-                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                        let base = resolve_base_dir(self.fs, fds, self.fs_ctx, dirfd, &path)?;
-                        let entry = self.fs.lookup_path_at_nofollow(base, &path);
-                        let entry = entry.map_err(Errno::from)?;
-                        if entry.kind != DirEntryKind::Symlink {
-                            return Err(Errno::EINVAL);
-                        }
-                        self.fs.readlink(entry.handle).map_err(Errno::from)?
-                    }
-                };
-                target.truncate(buf_len);
-                validate_user_range(buf_va, target.len())?;
-                self.ensure_writable(frame, as_id, asid, buf_va, target.len())?;
-                frame
-                    .user_space_mut()
-                    .copy_to_user(asid, buf_va, &target)
-                    .map_err(Errno::from)?;
-                Ok(SyscallOutcome::Return(target.len() as u64))
-            }
+            SYS_READLINK | SYS_READLINKAT => self.readlink_call(frame, task, &caller, args),
             SYS_IOCTL => {
                 let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                 let kind = fds.get(args.args[0] as i32)?.kind;
@@ -13159,6 +12176,7 @@ pub fn run_agent_kernel<F: VerifiedFrame, B: BlockIo>(
 mod tests {
     extern crate std;
 
+    use alloc::format;
     use alloc::rc::Rc;
     use core::cell::RefCell;
     use core::mem::offset_of;
@@ -13191,13 +12209,14 @@ mod tests {
     };
     use crate::fd_table::{O_APPEND, O_CREAT, O_RDONLY, O_RDWR};
     use crate::file_syscalls::{
-        AT_EMPTY_PATH, SEEK_SET, STATX_BASIC_STATS, STATX_SIZE_BYTES, STAT_SIZE_BYTES,
+        AT_EMPTY_PATH, SEEK_SET, STATX_BASIC_STATS, STATX_SIZE_BYTES, STAT_SIZE_BYTES, S_IFDIR,
+        S_IFLNK, S_IFMT, S_IFREG,
     };
     use crate::inotify::{
         INOTIFY_EVENT_SIZE, IN_ALL_EVENTS, IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_DELETE_SELF,
         IN_IGNORED, IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_NONBLOCK, MAX_MAPPED_FILES,
     };
-    use crate::misc_syscalls::{DeterministicEntropySource, UTSNAME_SIZE};
+    use crate::misc_syscalls::{DeterministicEntropySource, O_NOFOLLOW, S_IFCHR, UTSNAME_SIZE};
     use crate::process::{wexitstatus, wifexited};
     use crate::pty::{
         MAX_PTYS, TCFLSH, TCGETS, TCSETS, TCXONC, TIOCEXCL, TIOCGDEV, TIOCGETD, TIOCGEXCL,
@@ -25962,6 +24981,830 @@ mod tests {
         c.close(1, server);
         assert_eq!(c.call_with_name(1, SYS_BIND, other, b"\0a\0b"), Ok(0));
         assert_eq!(c.write(1, other, b"x"), refused);
+    }
+
+    impl Crowd {
+        /// Makes a call whose argument number `at` is `path`.
+        fn call_at_path(&mut self, nr: u64, at: usize, path: &str, mut args: [u64; 4]) -> i64 {
+            args[at] = self.store(1, &[path.as_bytes(), b"\0"].concat());
+            match self.call(1, nr, args) {
+                Ok(ret) => ret as i64,
+                Err(errno) => -errno,
+            }
+        }
+
+        fn symlink(&mut self, target: &str, path: &str) {
+            let names = self.store(
+                1,
+                &[target.as_bytes(), b"\0", path.as_bytes(), b"\0"].concat(),
+            );
+            let path = names + target.len() as u64 + 1;
+            assert_eq!(self.call(1, SYS_SYMLINK, [names, path, 0, 0]), Ok(0));
+        }
+
+        /// Returns the mode that `stat` or `lstat` reports for `path`.
+        fn mode(&mut self, nr: u64, path: &str) -> Result<u32, i64> {
+            let out = TEST_SCRATCH_VA + 1024;
+            match self.call_at_path(nr, 0, path, [0, out, 0, 0]) {
+                0 => {
+                    let stat = self.load::<{ 1024 + 28 }>(1);
+                    Ok(u32::from_le_bytes(stat[1024 + 24..].try_into().unwrap()))
+                }
+                err => Err(-err),
+            }
+        }
+
+        fn read_link(&mut self, path: &str) -> Result<Vec<u8>, i64> {
+            let out = TEST_SCRATCH_VA + 1024;
+            match self.call_at_path(SYS_READLINK, 0, path, [0, out, 64, 0]) {
+                len if len >= 0 => {
+                    Ok(self.load::<{ 1024 + 64 }>(1)[1024..][..len as usize].to_vec())
+                }
+                err => Err(-err),
+            }
+        }
+    }
+
+    /// Checks where `/proc/self/exe` leads: to `file`, which has the contents `want`, and by the
+    /// path `path`.
+    fn check_program(k: &mut Stepped, path: &str, file: ObjHandle, want: &[u8]) {
+        let exe = k.path(0, "/proc/self/exe");
+        let out = TEST_SCRATCH_VA + 1024;
+        let len = k.call(SYS_READLINK, &[exe, out, 256]).unwrap();
+        assert_eq!(k.load(out, len as usize).unwrap(), path.as_bytes());
+        assert_eq!(k.call(SYS_STAT, &[exe, out]), Ok(0));
+        assert_eq!(k.load(out + 8, 8).unwrap(), file.id.0.to_le_bytes());
+        let fd = k.call(SYS_OPEN, &[exe, 0]).unwrap();
+        let mut got = Vec::new();
+        while let len @ 1.. = k.call(SYS_READ, &[fd, out, 1024]).unwrap() {
+            got.extend(k.load(out, len as usize).unwrap());
+        }
+        assert!(got == want, "{path}");
+        assert_eq!(k.call(SYS_CLOSE, &[fd]), Ok(0));
+    }
+
+    #[test]
+    fn proc_self_exe_stays_the_file_that_was_started() {
+        let elf = |text| make_static_elf64(b"\x0f\x05\xc3", text, 0);
+        let (init, old, new) = (elf(b"x"), elf(b"old"), elf(b"new"));
+        let mut k = Stepped::boot(&[("/bin/app", &old), ("/bin/next", &new)]);
+        let find = |k: &mut Stepped, path: &str| {
+            let found = k.kernel.fs.lookup_path(path.as_bytes());
+            found.unwrap().handle
+        };
+        let rename = |k: &mut Stepped, from: &str, to: &str| {
+            let args = [k.path(0, from), k.path(1, to)];
+            assert_eq!(k.call(SYS_RENAME, &args), Ok(0));
+        };
+        let exec = |k: &mut Stepped, path: &str| {
+            let path = k.path(0, path);
+            assert_eq!(k.call(SYS_EXECVE, &[path, 0, 0]), Ok(0));
+            let map = [TEST_SCRATCH_VA, PAGE_SIZE, 3, MAP_PRIVATE_ANON_FIXED, 0];
+            assert_eq!(k.call(SYS_MMAP, &map), Ok(TEST_SCRATCH_VA));
+        };
+
+        let init_file = find(&mut k, "/bin/init");
+        check_program(&mut k, "/bin/init", init_file, &init);
+        rename(&mut k, "/bin/init", "/bin/first");
+        check_program(&mut k, "/bin/first", init_file, &init);
+
+        // Another program gets the name.
+        exec(&mut k, "/bin/app");
+        let old_file = find(&mut k, "/bin/app");
+        rename(&mut k, "/bin/app", "/bin/app.old");
+        rename(&mut k, "/bin/next", "/bin/app");
+        check_program(&mut k, "/bin/app.old", old_file, &old);
+        let missing = k.path(0, "/bin/next");
+        let failed = k.call(SYS_EXECVE, &[missing, 0, 0]);
+        assert_eq!(failed, Err(Errno::ENOENT as i64));
+        check_program(&mut k, "/bin/app.old", old_file, &old);
+
+        // A child runs the same program. It stays when it has no name and isn't mapped any more.
+        let mut child = k.fork();
+        let path = k.path(0, "/bin/app.old");
+        assert_eq!(k.call(SYS_UNLINK, &[path]), Ok(0));
+        let gone = "/bin/app.old (deleted)";
+        check_program(&mut k, gone, old_file, &old);
+        k.switch(&mut child);
+        let space = k.kernel.procs.process(k.task.tid).unwrap().addr_space;
+        let (_, vmas, _) = k.kernel.procs.addr_space(space).unwrap();
+        let of_file = vmas.iter().filter(|vma| vma.file_backing.is_some());
+        let ranges: Vec<_> = of_file.map(|vma| (vma.start, vma.end)).collect();
+        for (start, end) in ranges {
+            assert_eq!(k.call(SYS_MUNMAP, &[start, end - start]), Ok(0));
+        }
+        k.switch(&mut child);
+
+        // The program can start itself again, until no process runs it.
+        exec(&mut k, "/proc/self/exe");
+        check_program(&mut k, gone, old_file, &old);
+        exec(&mut k, "/bin/app");
+        let new_file = find(&mut k, "/bin/app");
+        check_program(&mut k, "/bin/app", new_file, &new);
+        k.switch(&mut child);
+        check_program(&mut k, gone, old_file, &old);
+        assert!(k.kernel.fs.has_unlinked());
+        exec(&mut k, "/bin/first");
+        check_program(&mut k, "/bin/first", init_file, &init);
+        assert!(!k.kernel.fs.has_unlinked());
+    }
+
+    #[test]
+    fn a_descriptor_can_be_opened_again_by_its_path() {
+        let mut c = Crowd::boot();
+        let file = c.open(1, "/f", O_CREAT).unwrap();
+        assert_eq!(c.write(1, file, b"0123456789"), Ok(10));
+
+        // It has an offset of its own.
+        let again = c.open(1, &format!("/proc/self/fd/{file}"), 0).unwrap();
+        assert_eq!(c.read(1, again), Some(Ok(b"0123456789".to_vec())));
+        c.close(1, again);
+        let link = format!("/dev/fd/{file}");
+        for (flags, want) in [
+            (O_NOFOLLOW, Errno::ELOOP),
+            (O_DIRECTORY, Errno::ENOTDIR),
+            (O_CREAT | O_EXCL, Errno::EEXIST),
+        ] {
+            assert_eq!(c.open(1, &link, flags), Err(want as i64), "{flags:#o}");
+        }
+        assert_eq!(c.mode(SYS_LSTAT, &link).unwrap() & S_IFMT, S_IFLNK);
+        assert_eq!(c.read_link(&link), Ok(b"/f".to_vec()));
+
+        // Without its name, too.
+        assert_eq!(c.call_at_path(SYS_UNLINK, 0, "/f", [0; 4]), 0);
+        assert_eq!(c.read_link(&link), Ok(b"/f (deleted)".to_vec()));
+        assert_eq!(c.call_at_path(SYS_TRUNCATE, 0, &link, [0, 4, 0, 0]), 0);
+        assert_eq!(c.call_at_path(SYS_CHMOD, 0, &link, [0, 0o604, 0, 0]), 0);
+        assert_eq!(c.mode(SYS_STAT, &link), Ok(S_IFREG | 0o604));
+        let again = c.open(1, &link, 0).unwrap();
+        c.close(1, file);
+        assert_eq!(c.read(1, again), Some(Ok(b"0123".to_vec())));
+        let emptied = c.open(1, &format!("/dev/fd/{again}"), O_TRUNC).unwrap();
+        assert_eq!(c.read(1, emptied), Some(Ok(vec![])));
+        c.close(1, again);
+        c.close(1, emptied);
+        assert_eq!(c.open(1, &link, 0), Err(Errno::ENOENT as i64));
+        assert_eq!(c.mode(SYS_LSTAT, &link), Err(Errno::ENOENT as i64));
+
+        // A path can go on behind a directory.
+        assert_eq!(c.call_at_path(SYS_MKDIR, 0, "/d", [0, 0o755, 0, 0]), 0);
+        let dir = c.call_at_path(SYS_OPEN, 0, "/d", [0; 4]);
+        let inside = c
+            .open(1, &format!("/proc/self/fd/{dir}/x"), O_CREAT)
+            .unwrap();
+        assert_eq!(
+            c.read_link(&format!("/dev/fd/{inside}")),
+            Ok(b"/d/x".to_vec())
+        );
+        assert_eq!(c.mode(SYS_STAT, "/d/x").unwrap() & S_IFMT, S_IFREG);
+        let under_file = format!("/dev/fd/{inside}/y");
+        assert_eq!(c.mode(SYS_STAT, &under_file), Err(Errno::ENOTDIR as i64));
+        assert_eq!(
+            c.call_at_path(SYS_CHDIR, 0, &format!("/dev/fd/{dir}"), [0; 4]),
+            0
+        );
+        assert_eq!(c.mode(SYS_STAT, "x").unwrap() & S_IFMT, S_IFREG);
+    }
+
+    #[test]
+    fn names_behind_a_descriptor_can_be_changed() {
+        const DIR: [u64; 4] = [0, 0o755, 0, 0];
+        let mut c = Crowd::boot();
+        assert_eq!(c.call_at_path(SYS_MKDIR, 0, "/d", DIR), 0);
+        c.symlink("/dev/fd", "/fds");
+        let dir = c.call_at_path(SYS_OPEN, 0, "/d", [0; 4]);
+        c.symlink(&format!("/dev/fd/{dir}"), "/link");
+        for (cwd, start) in [
+            ("/", format!("/dev/fd/{dir}")),
+            ("/", format!("/proc/self/fd/{dir}")),
+            ("/", format!("/dev/../proc/self/fd/{dir}/.")),
+            ("/", format!("/fds/{dir}")),
+            ("/", "/link".into()),
+            ("/proc", format!("self/fd/{dir}")),
+            ("/dev", format!("fd/{dir}")),
+            ("/dev/fd", format!("{dir}")),
+        ] {
+            assert_eq!(c.call_at_path(SYS_CHDIR, 0, cwd, [0; 4]), 0);
+            let in_dir = |name: &str| format!("{start}/{name}");
+            let kind = |c: &mut Crowd, name: &str| {
+                let mode = c.mode(SYS_LSTAT, &format!("/d/{name}"));
+                mode.map(|mode| mode & S_IFMT)
+            };
+            let gone = Err(Errno::ENOENT as i64);
+            let two_paths = |c: &mut Crowd, nr: u64, old: &str, new: &str| {
+                let names = c.store(1, &[old.as_bytes(), b"\0", new.as_bytes(), b"\0"].concat());
+                let new = names + old.len() as u64 + 1;
+                c.call(1, nr, [names, new, 0, 0])
+            };
+
+            assert_eq!(c.call_at_path(SYS_MKDIR, 0, &in_dir("sub"), DIR), 0);
+            assert_eq!(c.call_at_path(SYS_MKDIR, 0, &in_dir("slash/"), DIR), 0);
+            assert_eq!(kind(&mut c, "sub"), Ok(S_IFDIR), "{start}");
+            assert_eq!(kind(&mut c, "slash"), Ok(S_IFDIR), "{start}");
+            c.symlink("nowhere", &in_dir("link"));
+            assert_eq!(c.read_link("/d/link"), Ok(b"nowhere".to_vec()));
+            let file = c.open(1, &in_dir("file"), O_CREAT).unwrap();
+            c.close(1, file);
+            for (nr, old, new) in [
+                (SYS_LINK, "file", "file2"),
+                (SYS_RENAME, "file2", "file3"),
+                (SYS_RENAME, "link", "sub/link"),
+            ] {
+                assert_eq!(two_paths(&mut c, nr, &in_dir(old), &in_dir(new)), Ok(0));
+            }
+            assert_eq!(kind(&mut c, "file"), Ok(S_IFREG));
+            assert_eq!(kind(&mut c, "file2"), gone);
+            assert_eq!(kind(&mut c, "file3"), Ok(S_IFREG));
+            assert_eq!(kind(&mut c, "sub/link"), Ok(S_IFLNK));
+            let server = c.call(1, SYS_SOCKET, [1, 1, 0, 0]).unwrap();
+            let name = [in_dir("socket").as_bytes(), b"\0"].concat();
+            assert_eq!(c.call_with_name(1, SYS_BIND, server, &name), Ok(0));
+            c.close(1, server);
+            assert_eq!(kind(&mut c, "socket"), Ok(0o140000));
+
+            // These names can't be changed, and neither can what they lead to.
+            for (nr, name, args, errno) in [
+                (SYS_MKDIR, "sub/.", DIR, Errno::EEXIST),
+                (SYS_MKDIR, "sub/..", DIR, Errno::EEXIST),
+                (SYS_RMDIR, "sub/.", [0; 4], Errno::EINVAL),
+                (SYS_UNLINK, "sub/./", [0; 4], Errno::EISDIR),
+            ] {
+                let err = c.call_at_path(nr, 0, &in_dir(name), args);
+                assert_eq!(err, -(errno as i64), "{start} {name}");
+            }
+            for (old, new) in [("sub/.", "new"), ("slash", "sub/.")] {
+                let err = two_paths(&mut c, SYS_RENAME, &in_dir(old), &in_dir(new));
+                assert_eq!(err, Err(Errno::EINVAL as i64), "{start}");
+            }
+
+            for (nr, name) in [
+                (SYS_UNLINK, "sub/link"),
+                (SYS_RMDIR, "sub"),
+                (SYS_RMDIR, "slash/"),
+                (SYS_UNLINK, "file"),
+                (SYS_UNLINK, "file3"),
+                (SYS_UNLINK, "socket"),
+            ] {
+                assert_eq!(c.call_at_path(nr, 0, &in_dir(name), [0; 4]), 0, "{name}");
+                assert_eq!(kind(&mut c, name.trim_end_matches('/')), gone);
+            }
+            // The last name is the link, also with a slash.
+            for name in ["", "/"] {
+                let err = c.call_at_path(SYS_MKDIR, 0, &format!("{start}{name}"), DIR);
+                assert_eq!(err, -(Errno::EEXIST as i64), "{start}{name}");
+                let err = c.call_at_path(SYS_RMDIR, 0, &format!("{start}{name}"), [0; 4]);
+                assert!(err < 0, "{start}{name}");
+                let err = two_paths(&mut c, SYS_RENAME, &format!("{start}{name}"), "/new");
+                assert!(err.is_err() || start == "/link", "{start}{name}");
+                if err.is_ok() {
+                    assert_eq!(two_paths(&mut c, SYS_RENAME, "/new", "/link"), Ok(0));
+                }
+                assert_eq!(c.mode(SYS_LSTAT, "/d").unwrap() & S_IFMT, S_IFDIR);
+            }
+        }
+
+        // The directory of the descriptor is gone.
+        assert_eq!(c.call_at_path(SYS_RMDIR, 0, "/d", [0; 4]), 0);
+        let path = format!("/dev/fd/{dir}/sub");
+        let err = c.call_at_path(SYS_MKDIR, 0, &path, DIR);
+        assert_eq!(err, -(Errno::ENOENT as i64));
+    }
+
+    #[test]
+    fn a_link_stays_the_last_name_with_a_slash_after_it() {
+        const DIR: [u64; 4] = [0, 0o755, 0, 0];
+        let mut c = Crowd::boot();
+        for dir in ["/d", "/target", "/d/sub"] {
+            assert_eq!(c.call_at_path(SYS_MKDIR, 0, dir, DIR), 0);
+        }
+        let file = c.open(1, "/file", O_CREAT).unwrap();
+        c.close(1, file);
+        let [dir, target] = ["/d", "/target"].map(|path| c.call_at_path(SYS_OPEN, 0, path, [0; 4]));
+        c.symlink("/dev/fd", "/fds");
+        let behind = format!("/fds/{dir}");
+        for (leads_to, old_error) in [
+            ("/target".into(), Errno::EPERM),
+            (format!("/dev/fd/{target}"), Errno::EPERM),
+            ("/dev/fd/999".into(), Errno::ENOENT),
+            ("/dev/null".into(), Errno::ENOTDIR),
+        ] {
+            c.symlink(&leads_to, "/d/link");
+            // The second path, and the other one in the third call, leave SnapFS before the link.
+            for link in ["/d/link/", &format!("{behind}/link/"), "/d/link//"] {
+                let what = format!("{leads_to} {link}");
+                for (nr, args, errno) in [
+                    (SYS_MKDIR, DIR, Errno::EEXIST),
+                    (SYS_RMDIR, [0; 4], Errno::ENOTDIR),
+                    (SYS_UNLINK, [0; 4], Errno::ENOTDIR),
+                ] {
+                    let err = c.call_at_path(nr, 0, link, args);
+                    assert_eq!(err, -(errno as i64), "{what} {nr}");
+                }
+                for (nr, old, new, errno) in [
+                    (SYS_RENAME, link, "/new", Errno::ENOTDIR),
+                    (SYS_RENAME, "/d/sub", link, Errno::ENOTDIR),
+                    (SYS_RENAME, &format!("{behind}/sub"), link, Errno::ENOTDIR),
+                    (SYS_RENAME, "/file", link, Errno::ENOTDIR),
+                    (SYS_LINK, "/file", link, Errno::EEXIST),
+                    (SYS_SYMLINK, "/file", link, Errno::EEXIST),
+                    // This one is looked up, so here the link is followed.
+                    (SYS_LINK, link, "/new", old_error),
+                ] {
+                    let names = [old.as_bytes(), b"\0", new.as_bytes(), b"\0"].concat();
+                    let names = c.store(1, &names);
+                    let new = names + old.len() as u64 + 1;
+                    let err = c.call(1, nr, [names, new, 0, 0]);
+                    assert_eq!(err, Err(errno as i64), "{what} {nr} {old}");
+                }
+                assert_eq!(c.mode(SYS_LSTAT, "/target").unwrap() & S_IFMT, S_IFDIR);
+                assert_eq!(c.read_link("/d/link"), Ok(leads_to.clone().into_bytes()));
+            }
+            assert_eq!(c.call_at_path(SYS_UNLINK, 0, "/d/link", [0; 4]), 0);
+        }
+    }
+
+    #[test]
+    fn linkat_finds_its_file() {
+        const CWD: u64 = AT_FDCWD as u64;
+        const FOLLOW: u32 = crate::AT_SYMLINK_FOLLOW;
+        let mut p = Stepped::boot(&[]);
+        p.make_dir("/d", "f");
+        let [file, dir] = ["/d/f", "/d"].map(|path| p.open_as(path, 0));
+        let gone = p.open("/d/gone", O_CREAT);
+        let name = p.path(0, "/d/gone");
+        assert_eq!(p.call(SYS_UNLINK, &[name]), Ok(0));
+        let ends = TEST_SCRATCH_VA + 1024;
+        assert_eq!(p.call(SYS_PIPE2, &[ends, 0]), Ok(0));
+        let pipe = p.load(ends, 1).unwrap()[0];
+        let links = [
+            ("f", "/d/s"),
+            ("missing", "/broken"),
+            ("/dev/fd", "/fds"),
+            (&format!("/dev/fd/{dir}/f"), "/d/through"),
+        ];
+        for (target, link) in links {
+            let names = [p.path(0, target), p.path(1, link)];
+            assert_eq!(p.call(SYS_SYMLINK, &names), Ok(0));
+        }
+        assert_eq!(p.call(SYS_FCHDIR, &[dir]), Ok(0));
+        let find = |p: &mut Stepped, path: &str| {
+            let fs = &mut p.kernel.fs;
+            let found = fs.lookup_path_at_nofollow(fs.root(), path.as_bytes());
+            found.map(|entry| entry.handle)
+        };
+        for (dirfd, old, flags, found) in [
+            (CWD, "f", 0, Ok("/d/f")),
+            (dir, "f", 0, Ok("/d/f")),
+            (file, "", AT_EMPTY_PATH, Ok("/d/f")),
+            // A link gets a second name itself, unless told to follow it.
+            (CWD, "s", 0, Ok("/d/s")),
+            (CWD, "s", FOLLOW, Ok("/d/f")),
+            (CWD, "through", 0, Ok("/d/through")),
+            (CWD, "through", FOLLOW, Ok("/d/f")),
+            (CWD, &format!("/fds/{dir}/through"), 0, Ok("/d/through")),
+            (CWD, &format!("/fds/{dir}/through"), FOLLOW, Ok("/d/f")),
+            (CWD, &format!("/dev/fd/{dir}/s"), 0, Ok("/d/s")),
+            (CWD, &format!("/proc/self/fd/{file}"), FOLLOW, Ok("/d/f")),
+            (CWD, &format!("/fds/{file}"), FOLLOW, Ok("/d/f")),
+            (CWD, "/proc/self/exe", FOLLOW, Ok("/bin/init")),
+            (CWD, &format!("/proc/self/fd/{file}"), 0, Err(Errno::EXDEV)),
+            (CWD, "/proc/self/exe", 0, Err(Errno::EXDEV)),
+            (CWD, &format!("/dev/fd/{pipe}"), FOLLOW, Err(Errno::EXDEV)),
+            (CWD, &format!("/dev/fd/{gone}"), FOLLOW, Err(Errno::ENOENT)),
+            (CWD, &format!("/dev/fd/{dir}"), FOLLOW, Err(Errno::EPERM)),
+            (CWD, "/dev/fd/999", FOLLOW, Err(Errno::ENOENT)),
+            (CWD, "/dev/null", FOLLOW, Err(Errno::EXDEV)),
+            (CWD, "f/", 0, Err(Errno::ENOTDIR)),
+            (CWD, "no", 0, Err(Errno::ENOENT)),
+            (CWD, "/broken", FOLLOW, Err(Errno::ENOENT)),
+            (CWD, ".", 0, Err(Errno::EPERM)),
+            (CWD, "", 0, Err(Errno::ENOENT)),
+            (CWD, "", AT_EMPTY_PATH, Err(Errno::EPERM)),
+            (dir, "", 0, Err(Errno::ENOENT)),
+            (dir, "", AT_EMPTY_PATH, Err(Errno::EPERM)),
+            (0, "", AT_EMPTY_PATH, Err(Errno::EXDEV)),
+            (999, "f", 0, Err(Errno::EBADF)),
+            (CWD, "f", crate::AT_SYMLINK_NOFOLLOW, Err(Errno::EINVAL)),
+        ] {
+            let what = format!("{old} {flags:#x}");
+            let [old, new] = [p.path(0, old), p.path(1, "/new")];
+            let linked = p.call(SYS_LINKAT, &[dirfd, old, CWD, new, flags.into()]);
+            match found {
+                Ok(path) => {
+                    assert_eq!(linked, Ok(0), "{what}");
+                    assert_eq!(find(&mut p, "/new"), find(&mut p, path), "{what}");
+                    assert_eq!(p.call(SYS_UNLINK, &[new]), Ok(0));
+                }
+                Err(errno) => assert_eq!(linked, err(errno), "{what}"),
+            }
+        }
+    }
+
+    #[test]
+    fn mkdir_can_give_snapfs_the_directory_dev() {
+        let mut c = Crowd::boot();
+        for (parent, name) in [("/dev", "shm"), ("/", "dev")] {
+            let fs = &mut c.kernel.fs;
+            let parent = fs.lookup_path(parent.as_bytes()).unwrap().handle;
+            fs.rmdir(parent, name.as_bytes(), 1).unwrap();
+        }
+        let in_use = -(Errno::EEXIST as i64);
+        let names = c.store(1, b"/target\0/dev\0");
+        let linked = c.call(1, SYS_SYMLINK, [names, names + 8, 0, 0]);
+        assert_eq!(linked, Err(-in_use));
+        for made in [0, in_use] {
+            assert_eq!(c.call_at_path(SYS_MKDIR, 0, "/dev", [0; 4]), made);
+        }
+        assert_eq!(c.call_at_path(SYS_MKDIR, 0, "/dev/shm", [0; 4]), 0);
+    }
+
+    #[test]
+    fn a_reopened_pipe_keeps_the_pipe_open() {
+        let mut c = Crowd::boot();
+        let [reader, writer] = c.pipe(1);
+        let open = |c: &mut Crowd, fd: u64, mode: u32| {
+            c.call_at_path(
+                SYS_OPEN,
+                0,
+                &format!("/dev/fd/{fd}"),
+                [0, mode.into(), 0, 0],
+            ) as u64
+        };
+        let reader2 = open(&mut c, reader, O_RDONLY);
+        // Through the end for reading, as `/dev/stdin` is one for a program behind a pipe.
+        let writer2 = open(&mut c, reader, O_WRONLY);
+        c.close(1, reader);
+        c.close(1, writer);
+        assert_eq!(c.write(1, writer2, b"still here"), Ok(10));
+        assert_eq!(c.read(1, reader2), Some(Ok(b"still here".to_vec())));
+        assert_eq!(c.write(1, reader2, b"x"), Err(Errno::EBADF as i64));
+        c.close(1, writer2);
+        assert_eq!(c.read(1, reader2), Some(Ok(vec![])));
+
+        // The console can be opened for reading and for writing, whichever way it is open.
+        for fd in 0..3 {
+            let output = open(&mut c, fd, O_WRONLY);
+            assert_eq!(c.write(1, output, b"text"), Ok(4));
+            let input = open(&mut c, fd, O_RDONLY);
+            assert_eq!(c.read(1, input), Some(Ok(vec![])));
+        }
+
+        // What has no name to be opened by.
+        let [socket, _] = c.socket_pair(1, SOCK_STREAM);
+        let event = c.call(1, SYS_EVENTFD2, [0; 4]).unwrap();
+        for fd in [socket, event] {
+            let path = format!("/dev/fd/{fd}");
+            assert_eq!(c.open(1, &path, 0), Err(Errno::ENXIO as i64));
+            assert!(c.mode(SYS_STAT, &path).is_ok());
+        }
+    }
+
+    #[test]
+    fn links_in_snapfs_lead_into_dev_and_proc() {
+        let mut c = Crowd::boot();
+        for (target, path) in [
+            ("/dev/null", "/null"),
+            ("null", "/twice"),
+            ("/dev", "/devices"),
+            ("/proc", "/processes"),
+            ("/dev/shm", "/shm"),
+            ("/dev/shm/new", "/new"),
+            ("/dev/none", "/none"),
+            ("/again", "/loop"),
+            ("/loop", "/again"),
+        ] {
+            c.symlink(target, path);
+        }
+        let null = c.open(1, "/null", O_CREAT | O_TRUNC).unwrap();
+        assert_eq!(c.write(1, null, b"gone"), Ok(4));
+        assert_eq!(c.read(1, null), Some(Ok(vec![])));
+        for path in ["/null", "/twice", "/devices/null", "/processes/../dev/null"] {
+            assert_eq!(c.mode(SYS_STAT, path).unwrap() & S_IFMT, S_IFCHR, "{path}");
+        }
+        assert_eq!(c.mode(SYS_LSTAT, "/null").unwrap() & S_IFMT, S_IFLNK);
+        assert_eq!(c.read_link("/devices/fd"), Ok(b"/proc/self/fd".to_vec()));
+        for (path, errno) in [
+            ("/none", Errno::ENOENT),
+            ("/loop", Errno::ELOOP),
+            ("/null/", Errno::ENOTDIR),
+            ("/null/x", Errno::ENOTDIR),
+            ("/processes/none", Errno::ENOENT),
+        ] {
+            assert_eq!(c.mode(SYS_STAT, path), Err(errno as i64), "{path}");
+        }
+        assert_eq!(
+            c.open(1, "/null", O_CREAT | O_EXCL),
+            Err(Errno::EEXIST as i64)
+        );
+        assert_eq!(c.open(1, "/null", O_NOFOLLOW), Err(Errno::ELOOP as i64));
+
+        // `/dev/shm` is in SnapFS again.
+        let file = c.open(1, "/new", O_CREAT).unwrap();
+        assert_eq!(
+            c.read_link(&format!("/dev/fd/{file}")),
+            Ok(b"/dev/shm/new".to_vec())
+        );
+        assert_eq!(c.mode(SYS_STAT, "/shm/new").unwrap() & S_IFMT, S_IFREG);
+        assert_eq!(
+            c.call_at_path(SYS_MKDIR, 0, "/shm/dir", [0, 0o755, 0, 0]),
+            0
+        );
+        assert_eq!(c.mode(SYS_STAT, "/dev/shm/dir").unwrap() & S_IFMT, S_IFDIR);
+        assert_eq!(c.call_at_path(SYS_UNLINK, 0, "/shm/new", [0; 4]), 0);
+        assert_eq!(c.mode(SYS_STAT, "/new"), Err(Errno::ENOENT as i64));
+
+        // A call at a path that leaves SnapFS leaves the files there alone.
+        let err = c.call_at_path(SYS_UNLINK, 0, "/devices/null", [0; 4]);
+        assert_eq!(err, -(Errno::EROFS as i64));
+        assert_eq!(c.call_at_path(SYS_UNLINK, 0, "/null", [0; 4]), 0);
+        assert_eq!(c.mode(SYS_STAT, "/dev/null").unwrap() & S_IFMT, S_IFCHR);
+
+        assert_eq!(c.call_at_path(SYS_CHDIR, 0, "/devices", [0; 4]), 0);
+        assert_eq!(c.mode(SYS_STAT, "null").unwrap() & S_IFMT, S_IFCHR);
+        assert!(c.kernel.fs.reports_exits());
+    }
+
+    #[test]
+    fn directories_in_dev_can_be_deep() {
+        let mut c = Crowd::boot();
+        c.symlink("/dev/shm", "/way");
+        for start in ["/way", "/dev/shm"] {
+            let mut path = alloc::string::String::from(start);
+            for depth in 0..40 {
+                path.push_str("/directory");
+                if start == "/way" {
+                    let made = c.call_at_path(SYS_MKDIR, 0, &path, [0, 0o755, 0, 0]);
+                    assert_eq!(made, 0, "{depth}");
+                }
+                assert_eq!(c.mode(SYS_STAT, &path).unwrap() & S_IFMT, S_IFDIR);
+            }
+            assert_eq!(c.call_at_path(SYS_CHDIR, 0, &path, [0; 4]), 0);
+            let file = c.open(1, "../file", O_CREAT).unwrap();
+            assert_eq!(c.write(1, file, b"data"), Ok(4));
+            let file = c.open(1, &format!("{path}/../file"), 0).unwrap();
+            assert_eq!(c.read(1, file), Some(Ok(b"data".to_vec())));
+            let not_dir = -(Errno::ENOTDIR as i64);
+            path.push_str("/../file/x");
+            assert_eq!(c.call_at_path(SYS_MKDIR, 0, &path, [0; 4]), not_dir);
+        }
+        // That many names behind a device lead nowhere.
+        let path = format!("/dev/null{}", "/x".repeat(30));
+        assert_eq!(c.mode(SYS_STAT, &path), Err(Errno::ENOTDIR as i64));
+        let path = format!("/proc{}", "/x".repeat(30));
+        assert_eq!(c.mode(SYS_STAT, &path), Err(Errno::ENOENT as i64));
+    }
+
+    #[test]
+    fn links_in_dev_lead_to_devices() {
+        let mut c = Crowd::boot();
+        for (target, path) in [
+            ("null", "/dev/rel"),
+            ("fd/1", "/dev/out"),
+            ("shm/file", "/dev/file"),
+            ("b", "/dev/a"),
+            ("a", "/dev/b"),
+            ("..", "/dev/shm/up"),
+            ("../null", "/dev/shm/null"),
+            ("up/shm/next", "/dev/shm/first"),
+        ] {
+            c.symlink(target, path);
+        }
+        assert_eq!(c.call_at_path(SYS_MKDIR, 0, "/d", [0, 0o755, 0, 0]), 0);
+        let file = c.open(1, "/f", O_CREAT).unwrap();
+        for dir in ["/d", "/dev/shm"] {
+            assert_eq!(c.call_at_path(SYS_CHDIR, 0, dir, [0; 4]), 0);
+            for path in [
+                "/dev/rel",
+                "/dev/shm/null",
+                "/dev/shm/up/null",
+                "/dev/shm/up/shm/../null",
+                "../dev/rel",
+                "../dev/../dev/shm/up/rel",
+            ] {
+                let path = path.replace("../dev", if dir == "/d" { "../dev" } else { "../../dev" });
+                assert_eq!(c.mode(SYS_STAT, &path).unwrap() & S_IFMT, S_IFCHR, "{path}");
+                let null = c.open(1, &path, O_CREAT | O_TRUNC).unwrap();
+                assert_eq!(c.write(1, null, b"gone"), Ok(4));
+                assert_eq!(c.read(1, null), Some(Ok(vec![])));
+                c.close(1, null);
+            }
+        }
+        assert_eq!(c.mode(SYS_STAT, "null").unwrap() & S_IFMT, S_IFCHR);
+        assert_eq!(c.mode(SYS_STAT, "up/null").unwrap() & S_IFMT, S_IFCHR);
+        assert_eq!(c.mode(SYS_STAT, "/dev/out").unwrap() & S_IFMT, S_IFCHR);
+        assert_eq!(c.mode(SYS_LSTAT, "/dev/rel").unwrap() & S_IFMT, S_IFLNK);
+        assert_eq!(c.mode(SYS_STAT, "/dev/a"), Err(Errno::ELOOP as i64));
+
+        // The names of devices are in use, by whatever path.
+        for path in ["/dev/null", "/dev/shm/up/null", "/dev/shm/up/fd/1"] {
+            let in_use = -(Errno::EEXIST as i64);
+            assert_eq!(c.call_at_path(SYS_MKDIR, 0, path, [0; 4]), in_use, "{path}");
+            let names = c.store(1, &[b"/f\0", path.as_bytes(), b"\0"].concat());
+            for nr in [SYS_LINK, SYS_SYMLINK] {
+                let args = [names, names + 3, 0, 0];
+                assert_eq!(c.call(1, nr, args), Err(-in_use), "{path}");
+            }
+        }
+        // Other names lead to the files that SnapFS has in `/dev`.
+        for (path, real) in [
+            ("/dev/file", "/dev/shm/file"),
+            ("/dev/shm/first", "/dev/shm/next"),
+            ("/dev/shm/up/shm/third", "/dev/shm/third"),
+        ] {
+            let fd = c.open(1, path, O_CREAT).unwrap();
+            let link = c.read_link(&format!("/proc/self/fd/{fd}"));
+            assert_eq!(link, Ok(real.as_bytes().to_vec()));
+        }
+        let snapfs = &mut c.kernel.fs;
+        snapfs.report_exits(false);
+        assert_eq!(snapfs.lookup_path(b"/dev/null"), Err(FsError::NotFound));
+        snapfs.report_exits(true);
+
+        assert_eq!(c.call_at_path(SYS_CHDIR, 0, "/dev/shm/up", [0; 4]), 0);
+        assert_eq!(c.mode(SYS_STAT, "null").unwrap() & S_IFMT, S_IFCHR);
+        c.close(1, file);
+
+        // The way out has a limited length.
+        let long = "./".repeat(1_000);
+        c.symlink(&format!("/dev/{long}"), "/long1");
+        c.symlink(&format!("/long1/{long}"), "/long2");
+        c.symlink(&format!("/long2/{long}"), "/long3");
+        assert_eq!(c.mode(SYS_STAT, "/long2").unwrap() & S_IFMT, S_IFDIR);
+        let too_long = Errno::ENAMETOOLONG as i64;
+        assert_eq!(c.mode(SYS_STAT, "/long3"), Err(too_long));
+        assert_eq!(c.open(1, "/long3", O_CREAT), Err(too_long));
+        // So it has for the second path, when the first one has led out already.
+        let names = c.store(1, b"/dev/shm/up/shm/third\0/long3/new\0");
+        let args = [names, names + 22, 0, 0];
+        assert_eq!(c.call(1, SYS_LINK, args), Err(too_long));
+    }
+
+    #[test]
+    fn a_path_goes_up_from_where_a_link_leads() {
+        let mut c = Crowd::boot();
+        for dir in ["/d", "/d/sub", "/dev/shm/dir"] {
+            assert_eq!(c.call_at_path(SYS_MKDIR, 0, dir, [0, 0o755, 0, 0]), 0);
+        }
+        for (target, path) in [
+            ("/dev", "/devices"),
+            ("/proc", "/processes"),
+            ("/dev/shm", "/shm"),
+            ("/d/sub", "/deep"),
+            ("/dev/null", "/null"),
+        ] {
+            c.symlink(target, path);
+        }
+        let file = c.open(1, "/f", O_CREAT).unwrap();
+        let dir = c.call_at_path(SYS_OPEN, 0, "/d", [0; 4]);
+        let process = c.call_at_path(SYS_OPEN, 0, "/proc/self", [0; 4]);
+        for (path, want) in [
+            ("/devices/../dev/null", Ok(S_IFCHR)),
+            ("/devices/../proc/version", Ok(S_IFREG)),
+            ("/processes/self/../version", Ok(S_IFREG)),
+            ("/shm/../null", Ok(S_IFCHR)),
+            ("/shm/dir/../../null", Ok(S_IFCHR)),
+            ("/deep/../sub", Ok(S_IFDIR)),
+            ("/deep/../../f", Ok(S_IFREG)),
+            ("/deep/../dev/null", Err(Errno::ENOENT)),
+            ("/null/../dev/null", Err(Errno::ENOTDIR)),
+            ("/dev/fd/DIR/../f", Ok(S_IFREG)),
+            ("/dev/fd/DIR/sub/../../f", Ok(S_IFREG)),
+            ("/dev/fd/DIR/none/../../f", Err(Errno::ENOENT)),
+            ("/proc/self/fd/DIR/..", Ok(S_IFDIR)),
+            ("/dev/fd/FILE/../f", Err(Errno::ENOTDIR)),
+            ("/dev/fd/PROCESS/../version", Ok(S_IFREG)),
+            ("/dev/fd/99/../f", Err(Errno::ENOENT)),
+            ("/dev/fd/../stat", Ok(S_IFREG)),
+            ("/dev/fd/../../version", Ok(S_IFREG)),
+            ("/proc/self/../self/stat", Ok(S_IFREG)),
+            ("/proc/self/../../dev/null", Ok(S_IFCHR)),
+            ("/proc/self/../../f", Ok(S_IFREG)),
+            ("/proc/none/../version", Err(Errno::ENOENT)),
+            ("/proc/self/stat/../stat", Err(Errno::ENOTDIR)),
+            ("/proc/self/stat/x/../stat", Err(Errno::ENOTDIR)),
+            ("/dev/pts/../null", Ok(S_IFCHR)),
+            ("/dev/none/../null", Err(Errno::ENOENT)),
+            ("/dev/stdin/../null", Err(Errno::ENOTDIR)),
+            // From `/dev/shm`, the way up leads to `/dev` in SnapFS.
+            ("/dev/shm/../null", Ok(S_IFCHR)),
+            ("/dev/shm/../fd/0/..", Err(Errno::ENOTDIR)),
+            ("/dev/shm/../fd/99/..", Err(Errno::ENOENT)),
+            ("/dev/shm/../fd/DIR/../f", Ok(S_IFREG)),
+            ("/dev/shm/../fd/DIR/sub/..", Ok(S_IFDIR)),
+            ("/dev/shm/../fd/DIR/sub/../../f", Ok(S_IFREG)),
+            ("/dev/shm/../fd/DIR/none/..", Err(Errno::ENOENT)),
+            ("/dev/shm/../fd/PROCESS/../version", Ok(S_IFREG)),
+            ("/dev/shm/../fd/../stat", Ok(S_IFREG)),
+            ("/dev/shm/../proc/none/..", Err(Errno::ENOENT)),
+            ("/dev/shm/../shm/dir/..", Ok(S_IFDIR)),
+            ("/dev/shm/../../f", Ok(S_IFREG)),
+        ] {
+            let path = path.replace("DIR", &format!("{dir}"));
+            let path = path.replace("FILE", &format!("{file}"));
+            let path = path.replace("PROCESS", &format!("{process}"));
+            let mode = c.mode(SYS_STAT, &path).map(|mode| mode & S_IFMT);
+            assert_eq!(mode, want.map_err(|errno| errno as i64), "{path}");
+        }
+    }
+
+    #[test]
+    fn links_out_of_a_read_only_file_system_work() {
+        let mut c = Crowd::boot();
+        for (target, path) in [
+            ("/dev/null", "/null"),
+            ("/dev/pts/0", "/terminal"),
+            ("/dev/none", "/none"),
+        ] {
+            c.symlink(target, path);
+        }
+        let file = c.open(1, "/f", O_CREAT).unwrap();
+        c.open(1, "/dev/ptmx", O_NOCTTY).unwrap();
+        c.kernel.read_only = true;
+
+        let null = c.open(1, "/null", O_CREAT | O_TRUNC).unwrap();
+        assert_eq!(c.write(1, null, b"gone"), Ok(4));
+        let chmod = |c: &mut Crowd, path| c.call_at_path(SYS_CHMOD, 0, path, [0, 0o604, 0, 0]);
+        assert_eq!(chmod(&mut c, "/terminal"), 0);
+        assert_eq!(c.mode(SYS_STAT, "/dev/pts/0"), Ok(S_IFCHR | 0o604));
+
+        let read_only = Errno::EROFS as i64;
+        for path in ["/f", "/new", "/dev/shm/new"] {
+            assert_eq!(c.open(1, path, O_CREAT), Err(read_only), "{path}");
+        }
+        assert_eq!(chmod(&mut c, "/f"), -read_only);
+        assert_eq!(c.call_at_path(SYS_MKDIR, 0, "/new", [0; 4]), -read_only);
+        assert_eq!(c.write(1, file, b"new"), Err(read_only));
+        assert!(c.kernel.fs.reports_exits());
+    }
+
+    #[test]
+    fn truncate_of_a_file_without_blocks_has_the_errors_of_linux() {
+        let mut c = Crowd::boot();
+        for (path, errno) in [
+            ("/dev/null", Errno::EINVAL),
+            ("/dev", Errno::EISDIR),
+            ("/dev/fd", Errno::EISDIR),
+            ("/bin", Errno::EISDIR),
+            ("/proc/none", Errno::ENOENT),
+            // As root, Linux ignores it.
+            ("/proc/self/stat", Errno::EROFS),
+        ] {
+            let err = c.call_at_path(SYS_TRUNCATE, 0, path, [0; 4]);
+            assert_eq!(err, -(errno as i64), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_message_waits_for_a_socket_behind_a_link_out_of_snapfs() {
+        let mut c = Crowd::boot();
+        c.symlink("/dev/shm/server", "/link");
+        let new = |c: &mut Crowd| {
+            let args = [1, SOCK_DGRAM as u64, 0, 0];
+            c.call(1, SYS_SOCKET, args).unwrap()
+        };
+        let (server, client) = (new(&mut c), new(&mut c));
+        assert_eq!(
+            c.call_with_name(1, SYS_BIND, server, b"/dev/shm/server\0"),
+            Ok(0)
+        );
+        let child = c.fork(1);
+        let send = |c: &mut Crowd, name: &str, flags: u32| {
+            let address = [&[1, 0], name.as_bytes(), b"\0"].concat();
+            let at = TEST_SCRATCH_VA;
+            // A `struct msghdr`, ten times a page of data, and the address. The buffer of the
+            // sender is full before the queue of the receiver.
+            let name = [at + 56 + 160, address.len() as u64];
+            let words = [
+                &name[..],
+                &[at + 56, 10, 0, 0, 0],
+                &[at, PAGE_SIZE].repeat(10),
+            ]
+            .concat();
+            let mut raw: Vec<u8> = words.into_iter().flat_map(u64::to_le_bytes).collect();
+            raw.extend(address);
+            let message = c.store(child, &raw);
+            c.start(child, SYS_SENDMSG, [client, message, flags.into(), 0]);
+            c.finish(child)
+        };
+        let no_wait = crate::socket_syscalls::MSG_DONTWAIT;
+        let mut sent = 0;
+        while send(&mut c, "/link", no_wait) == Some(Ok(10 * PAGE_SIZE)) {
+            sent += 1;
+        }
+        assert!(sent > 0);
+        assert_eq!(
+            send(&mut c, "/link", no_wait),
+            Some(Err(Errno::EAGAIN as i64))
+        );
+        assert_eq!(send(&mut c, "/link", 0), None);
+        for _ in 0..sent {
+            assert!(c.read(1, server).unwrap().is_ok());
+        }
+        assert_eq!(c.finish(child), Some(Ok(10 * PAGE_SIZE)));
+        assert!(c.read(1, server).unwrap().is_ok());
+        c.symlink("/dev/null", "/null");
+        let refused = Some(Err(Errno::ECONNREFUSED as i64));
+        assert_eq!(send(&mut c, "/null", 0), refused);
     }
 
     #[test]

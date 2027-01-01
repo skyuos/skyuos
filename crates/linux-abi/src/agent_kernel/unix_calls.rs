@@ -803,13 +803,6 @@ fn real_cred(procs: &ProcessTable, tid: TaskId) -> Result<UnixCred, Errno> {
     })
 }
 
-/// What a call knows about the process that makes it.
-pub(super) struct Caller<'a> {
-    pub fd_table: FdTableId,
-    pub cwd_path: &'a [u8],
-    pub pseudo_cwd: Option<PseudoNode>,
-}
-
 impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     fn unix_kernel(&mut self) -> UnixKernel<'_, B> {
         UnixKernel {
@@ -1150,7 +1143,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             return Ok(Some(Err(Errno::EINVAL)));
         }
         let address = UnixAddress::parse(raw)?;
-        Ok(Some(self.find_unix_target(caller, address)))
+        match self.find_unix_target(caller, address) {
+            // The call starts over at once.
+            Err(Errno::LeavesFs) => Err(Errno::LeavesFs),
+            target => Ok(Some(target)),
+        }
     }
 
     /// Finds what `address` stands for.
@@ -1164,10 +1161,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             UnixAddress::Abstract(name) => return Ok(UnixTarget::Abstract(name)),
             UnixAddress::Path(path) => path,
         };
-        let (fd_table, cwd_path) = (caller.fd_table, caller.cwd_path);
-        let class = self.classify_path(fd_table, AT_FDCWD, cwd_path, caller.pseudo_cwd, &path)?;
-        let path = match class {
-            ResolvedPathKind::Pseudo(..) => return Err(Errno::ECONNREFUSED),
+        let path = match self.classify_path(caller, AT_FDCWD, &path, true)? {
+            ResolvedPathKind::Pseudo(..)
+            | ResolvedPathKind::Descriptor(_)
+            | ResolvedPathKind::Program(_) => return Err(Errno::ECONNREFUSED),
             ResolvedPathKind::MissingInPseudo => return Err(Errno::ENOENT),
             ResolvedPathKind::SnapFs(path) => path,
         };
@@ -1189,15 +1186,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             UnixAddress::Path(path) => path,
         };
         self.check_rw()?;
-        let (fds, _) = self.procs.fd_table(caller.fd_table).ok_or(Errno::EBADF)?;
-        guard_pseudo_mut_path(
-            self.fs,
-            self.fs_ctx,
-            fds,
-            self.pseudo_fs,
+        let place = self.find_name_to_change(
+            caller,
             AT_FDCWD,
-            caller.cwd_path,
-            caller.pseudo_cwd,
             &path,
             Errno::EADDRINUSE,
             Errno::EROFS,
@@ -1206,7 +1197,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let table = &mut self.events.unix;
         let is_bound = table.is_bound(id)?;
         let (mode, now_ns) = (table.mode(id)?, frame.wall_clock_ns());
-        let file = create_socket_file(self.fs, self.fs_ctx, &path, mode, is_bound, now_ns)?;
+        let file = create_socket_file(self.fs, self.fs_ctx, &place, mode, is_bound, now_ns)?;
         table.bind_file(id, file, &path)
     }
 

@@ -90,18 +90,17 @@ pub use file_mmap::{
 };
 pub use file_syscalls::{
     compose_posix_mode, dir_entry_kind_to_dt, dirent64_reclen, encode_dirent64, sys_fdatasync,
-    sys_fstat, sys_fsync, sys_ftruncate, sys_getdents64, sys_linkat, sys_lseek, sys_mkdirat,
-    sys_openat, sys_pread64, sys_pread64_with_preempt, sys_pwrite64, sys_pwrite64_with_preempt,
-    sys_read_file, sys_read_file_with_preempt, sys_readv_file, sys_readv_file_with_preempt,
-    sys_renameat, sys_renameat2, sys_statx, sys_symlinkat, sys_truncate, sys_unlinkat,
-    sys_write_file, sys_write_file_with_preempt, sys_writev_file, sys_writev_file_with_preempt,
-    FsContext, LinuxStat, Statx, StatxTimestamp, AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR,
-    AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, DIRENT64_HEADER_LEN, DT_DIR, DT_LNK, DT_REG,
-    DT_UNKNOWN, MAX_APPEND_STAGE_BYTES, MAX_IO_CHUNK, RENAME_EXCHANGE, RENAME_NOREPLACE,
-    RENAME_WHITEOUT, SEEK_CUR, SEEK_END, SEEK_SET, STATX_ATIME, STATX_BASIC_STATS, STATX_BLOCKS,
-    STATX_BTIME, STATX_CTIME, STATX_GID, STATX_INO, STATX_MODE, STATX_MTIME, STATX_NLINK,
-    STATX_SIZE, STATX_SIZE_BYTES, STATX_TYPE, STATX_UID, STAT_SIZE_BYTES, S_IFDIR, S_IFLNK, S_IFMT,
-    S_IFREG,
+    sys_fsync, sys_ftruncate, sys_getdents64, sys_linkat, sys_lseek, sys_mkdirat, sys_openat,
+    sys_pread64, sys_pread64_with_preempt, sys_pwrite64, sys_pwrite64_with_preempt, sys_read_file,
+    sys_read_file_with_preempt, sys_readv_file, sys_readv_file_with_preempt, sys_renameat,
+    sys_renameat2, sys_symlinkat, sys_unlinkat, sys_write_file, sys_write_file_with_preempt,
+    sys_writev_file, sys_writev_file_with_preempt, FsContext, LinuxStat, Statx, StatxTimestamp,
+    AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW,
+    DIRENT64_HEADER_LEN, DT_DIR, DT_LNK, DT_REG, DT_UNKNOWN, MAX_APPEND_STAGE_BYTES, MAX_IO_CHUNK,
+    RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT, SEEK_CUR, SEEK_END, SEEK_SET, STATX_ATIME,
+    STATX_BASIC_STATS, STATX_BLOCKS, STATX_BTIME, STATX_CTIME, STATX_GID, STATX_INO, STATX_MODE,
+    STATX_MTIME, STATX_NLINK, STATX_SIZE, STATX_SIZE_BYTES, STATX_TYPE, STATX_UID, STAT_SIZE_BYTES,
+    S_IFDIR, S_IFLNK, S_IFMT, S_IFREG,
 };
 pub use frame_alloc::{FrameAllocator, PageFrame};
 pub use futex_rseq::{
@@ -176,16 +175,15 @@ pub use run_loop::{
 };
 pub use runtime_syscalls::{
     check_mode_access, classify_at_path, classify_madvise, decode_sigstack, disabled_sigstack,
-    encode_sigstack, normalize_posix_path, on_alt_stack, sys_capget, sys_faccessat, sys_getrusage,
-    sys_ioctl, sys_newfstatat, sys_sched_getaffinity, validate_new_sigstack, FsInfo, FsInfoId,
-    FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage,
-    _LINUX_CAPABILITY_VERSION_1, _LINUX_CAPABILITY_VERSION_2, _LINUX_CAPABILITY_VERSION_3,
-    AT_EACCESS, CAP_DATA_SIZE, CAP_HEADER_SIZE, FIOCLEX, FIONBIO, FIONCLEX, F_OK, MADV_DONTNEED,
-    MADV_FREE, MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED, MAX_POLL_FDS,
-    MAX_RUNTIME_PATH_LEN, MINSIGSTKSZ, POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME,
-    PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA,
-    PR_SET_VMA_ANON_NAME, RUSAGE_CHILDREN, RUSAGE_SELF, RUSAGE_THREAD, R_OK, SIGSTACK_SIZE,
-    SS_ONSTACK, TASK_COMM_LEN, TCGETS, TIOCGWINSZ, W_OK, X_OK,
+    encode_sigstack, normalize_posix_path, on_alt_stack, sys_capget, sys_getrusage, sys_ioctl,
+    sys_sched_getaffinity, validate_new_sigstack, FsInfo, FsInfoId, FsInfoTable, PollFd,
+    ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage, _LINUX_CAPABILITY_VERSION_1,
+    _LINUX_CAPABILITY_VERSION_2, _LINUX_CAPABILITY_VERSION_3, AT_EACCESS, CAP_DATA_SIZE,
+    CAP_HEADER_SIZE, FIOCLEX, FIONBIO, FIONCLEX, F_OK, MADV_DONTNEED, MADV_FREE, MADV_NORMAL,
+    MADV_RANDOM, MADV_SEQUENTIAL, MADV_WILLNEED, MAX_POLL_FDS, MAX_RUNTIME_PATH_LEN, MINSIGSTKSZ,
+    POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME,
+    PR_SET_NO_NEW_PRIVS, PR_SET_VMA, PR_SET_VMA_ANON_NAME, RUSAGE_CHILDREN, RUSAGE_SELF,
+    RUSAGE_THREAD, R_OK, SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN, TCGETS, TIOCGWINSZ, W_OK, X_OK,
 };
 pub use scheduler::{
     clock_gettime, clock_gettime_with_offset, IdleResult, Scheduler, SleepOutcome, TimeSpec,
@@ -241,8 +239,8 @@ pub use user_copy::{
     PREEMPT_COPY_CHUNK,
 };
 pub use vm_mappings::{
-    MmapFlags, PageSlot, RwxPageMode, VmMapSet, VmMapping, DEFAULT_MMAP_BASE, MAX_VMAS_PER_AS,
-    USER_MMAP_MIN,
+    MmapFlags, PageSlot, Program, RwxPageMode, VmMapSet, VmMapping, DEFAULT_MMAP_BASE,
+    MAX_VMAS_PER_AS, USER_MMAP_MIN,
 };
 pub use wait_queue::{
     IoResult, IpcIdAlloc, NoopReadinessHook, ObjectIdAlloc, PollEvents, ReadinessHook,
