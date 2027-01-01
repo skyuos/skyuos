@@ -1024,8 +1024,7 @@ impl LocalSocketState {
                     a
                 }
             };
-            if let Some(error) = self.sockets.get_mut(&key).and_then(|s| s.so_error.take()) {
-                self.mark_dirty(handle);
+            if let Some(error) = self.take_error(handle) {
                 return Err(error);
             }
             let charge = data.len().saturating_add(LOCAL_DGRAM_OVERHEAD);
@@ -1207,6 +1206,14 @@ impl LocalSocketState {
             let _ = peer_h;
             Err(SocketError::WouldBlock)
         }
+    }
+
+    /// Returns the error that the next call on the socket has to return, and forgets it.
+    pub fn take_error(&mut self, handle: SocketHandleId) -> Option<SocketError> {
+        let socket = self.sockets.get_mut(&LocalSock::key_of(handle))?;
+        let error = socket.so_error.take()?;
+        self.mark_dirty(handle);
+        Some(error)
     }
 
     /// Notes that nobody listens at `target`, to which `handle` has sent a datagram.
@@ -1523,10 +1530,7 @@ impl LocalSocketState {
             SocketOption::TcpMaxSeg => SocketOptionValue::U32(1460),
             SocketOption::Type => SocketOptionValue::Int(s.sock_type),
             SocketOption::Error => {
-                let error = s.so_error.take();
-                if error.is_some() {
-                    self.mark_dirty(handle);
-                }
+                let error = self.take_error(handle);
                 SocketOptionValue::Int(error.map_or(0, SocketError::to_errno))
             }
             SocketOption::Linger => SocketOptionValue::Linger {
