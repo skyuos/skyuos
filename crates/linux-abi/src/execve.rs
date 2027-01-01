@@ -150,7 +150,7 @@ pub const MAX_PHNUM: u16 = 128;
 /// Maximum accepted `PT_INTERP` pathname length (excluding the trailing NUL byte).
 pub const MAX_INTERP_LEN: usize = 256;
 /// Maximum length of a single `argv`, `envp`, or `execfn` string (128 KiB, matching Linux
-/// `MAX_ARG_STRLEN`, excluding trailing NUL).
+/// `MAX_ARG_STRLEN`). The `execve` call counts the trailing NUL too, as Linux does.
 pub const MAX_ARG_STR_LEN: usize = 128 * 1024;
 /// How much of the kernel heap the arguments and variables for `execve` can take together.
 pub const MAX_EXEC_MEMORY: usize = 1024 * 1024;

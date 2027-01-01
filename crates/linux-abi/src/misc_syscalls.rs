@@ -99,9 +99,9 @@ pub const DT_CHR: u8 = 2;
 /// Alias for [`DT_CHR`].
 pub const DT_CHR_TYPE: u8 = DT_CHR;
 
-/// Maximum path length accepted by [`PseudoFs`] resolution.
+/// Maximum length of the target that a `/proc/self/fd/<fd>` link has for a descriptor without a path.
 pub const PSEUDO_MAX_PATH_LEN: usize = 256;
-/// Maximum number of path components accepted by [`PseudoFs`] resolution.
+/// Most names that the path of a [`PseudoFs`] node can have. Longer paths match no node.
 pub const PSEUDO_MAX_COMPONENTS: usize = 16;
 /// Maximum rendered byte length for any `/proc/*` pseudo-file.
 pub const PSEUDO_MAX_RENDER_BYTES: usize = 64 * 1024;

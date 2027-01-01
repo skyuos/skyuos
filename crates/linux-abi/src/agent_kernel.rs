@@ -26705,6 +26705,44 @@ mod tests {
     }
 
     #[test]
+    fn names_below_dev_can_be_changed_from_a_descriptor_of_dev() {
+        const CWD: u64 = AT_FDCWD as u64;
+        let mut p = Stepped::boot(&[]);
+        let dev = p.open_as("/dev", 0);
+        // The same names also start at the working directory `/dev`.
+        for at in [dev, CWD] {
+            let shm = p.path(1, "shm");
+            assert_eq!(p.call(SYS_UNLINKAT, &[at, shm, 0x200]), Ok(0));
+            assert_eq!(p.call(SYS_MKDIRAT, &[at, shm, 0o755]), Ok(0));
+            let fd = p.call(SYS_OPENAT, &[at, shm, 0, 0]).unwrap();
+            assert_eq!(
+                p.link(&std::format!("/proc/self/fd/{fd}")),
+                Ok("/dev/shm".into())
+            );
+
+            let [file, link] = [p.path(1, "shm/file"), p.path(2, "shm/link")];
+            let flags = (2 | O_CREAT).into();
+            assert!(p.call(SYS_OPENAT, &[at, file, flags, 0o644]).is_ok());
+            assert_eq!(p.call(SYS_LINKAT, &[at, file, at, link, 0]), Ok(0));
+            assert!(p.kernel.fs.lookup_path(b"/dev/shm/link").is_ok());
+            assert_eq!(p.call(SYS_UNLINKAT, &[at, link, 0]), Ok(0));
+            assert_eq!(p.call(SYS_SYMLINKAT, &[file, at, link]), Ok(0));
+            assert_eq!(p.link("/dev/shm/link"), Ok("shm/file".into()));
+            assert_eq!(p.call(SYS_RENAMEAT2, &[at, file, at, link, 0]), Ok(0));
+            assert!(p.kernel.fs.lookup_path(b"/dev/shm/file").is_err());
+            assert_eq!(p.call(SYS_UNLINKAT, &[at, link, 0]), Ok(0));
+            assert!(p.kernel.fs.lookup_path(b"/dev/shm/link").is_err());
+
+            // The devices themselves stay.
+            let null = p.path(1, "null");
+            assert_eq!(p.call(SYS_UNLINKAT, &[at, null, 0]), err(Errno::EROFS));
+            assert_eq!(p.call(SYS_MKDIRAT, &[at, null, 0o755]), err(Errno::EEXIST));
+            let path = p.path(1, "/dev");
+            assert_eq!(p.call(SYS_CHDIR, &[path]), Ok(0));
+        }
+    }
+
+    #[test]
     fn processes_see_each_other_in_proc() {
         let mut p = Stepped::boot(&[]);
         p.make_dir("/dir", "f");

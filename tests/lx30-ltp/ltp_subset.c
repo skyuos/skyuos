@@ -2703,13 +2703,17 @@ static int long_args_checks(char *text) {
     /* More and more processes leave less memory. Get close to the largest size that fits. The kernel
      * must not run out of memory. */
     long pids[OTHERS];
-    int rc = 0;
-    for (int i = 0; i < OTHERS; i++) {
-        pids[i] = sc0(SYS_FORK);
-        if (pids[i] < 0) return fail_val("fork of a waiting process", pids[i]);
-        while (pids[i] == 0) sc0(SYS_PAUSE);
+    int rc = 0, others = 0;
+    for (; others < OTHERS; others++) {
+        long pid = sc0(SYS_FORK);
+        if (pid < 0) {
+            rc = fail_val("fork of a waiting process", pid);
+            break;
+        }
+        while (pid == 0) sc0(SYS_PAUSE);
+        pids[others] = pid;
         long fits = 0, too_big = MOST + 1;
-        while (i % STEP == STEP - 1 && too_big - fits > 4096) {
+        while (others % STEP == STEP - 1 && too_big - fits > 4096) {
             long size = (fits + too_big) / 2;
             r = run_with_long_args(text, size);
             if (r != 73 && r != ENOMEM) rc = fail_val("execve with many processes", r);
@@ -2717,9 +2721,10 @@ static int long_args_checks(char *text) {
             else too_big = size;
         }
     }
-    for (int i = 0; i < OTHERS; i++) {
-        sc2(SYS_KILL, pids[i], SIGKILL);
-        sc4(SYS_WAIT4, pids[i], 0, 0, 0);
+    while (others > 0) {
+        long pid = pids[--others];
+        sc2(SYS_KILL, pid, SIGKILL);
+        sc4(SYS_WAIT4, pid, 0, 0, 0);
     }
     return rc;
 }
