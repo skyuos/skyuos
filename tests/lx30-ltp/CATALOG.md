@@ -10,7 +10,7 @@
 >
 > On 100% pass, `/init` prints `LX30_SUITE_OK` alongside `IT02_FIRST_BOOT_MARKER` (retained solely so `cvm-hv`'s existing `It02SerialConsoleSink` detects completion without changing `it02_runner.rs`) and exits via `exit_group(42)`. Any failure exits `1`.
 
-## Included Cases (39 Cases, 5 Categories)
+## Included Cases (40 Cases, 5 Categories)
 
 ### 1. Filesystem & SnapFS (14)
 
@@ -53,13 +53,14 @@
 | `ipc_unix_socket` | `bind01`, `bind04`, `bind05`, `connect01`, `getsockopt02`, `sendmsg01`, `recvmsg01` | A client sends its output pipe to a server with a socket file, as `tmux attach` does, and gets the output of the server from it. `SO_PEERCRED` names the client. `bind` to a name in use gives `EADDRINUSE`, `open` of the file `ENXIO`, and `connect` without a server `ECONNREFUSED`. Datagrams keep their ends and the name of their sender. When 60 processes wait to send 253 files each, all but four get `ETOOMANYREFS` |
 | `ipc_udp_batch` | `sendmmsg01`, `recvmmsg01`, `setsockopt01` | Asks a server for two records at once with `IP_RECVERR`, `sendmmsg` and `poll`, as `getaddrinfo` of glibc does; the server uses `recvmmsg` with `MSG_WAITFORONE` and `sendmmsg`. A datagram to a port where nobody listens is sent, and the next call of a connected socket fails with `ECONNREFUSED` |
 
-### 4. Processes, Threads, Futex & Signals (9)
+### 4. Processes, Threads, Futex & Signals (10)
 
 | Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
 |---|---|---|
 | `proc_fork_cow_wait4` | `fork01`, `wait401` | `wait4(WNOHANG)` returns `-ECHILD`, `fork` CoW isolation, exit status `55` |
 | `proc_clone3_futex` | `clone301`, `futex_wait01` | `FUTEX_WAIT` mismatch `-EAGAIN`, `clone3` (`CLONE_VM\|CLONE_THREAD\|CLONE_FILES\|CLONE_SIGHAND\|CLONE_SETTLS\|CLONE_CHILD_SETTID\|CLONE_CHILD_CLEARTID`), `FUTEX_WAKE`, assert `CLONE_CHILD_SETTID` populated and `CLONE_CHILD_CLEARTID` cleared to `0` |
 | `proc_execve_helper` | `execve01` | `fork` + `execve("/bin/echo_exit", ["/bin/echo_exit", "skyuos", NULL], ["LX30_ENV=ok", NULL])` verifying `ECHO_EXIT_OK` and exit status `73` (child exits `99` if `execve` returns) |
+| `proc_execve_script` | `execve01`, `execve02`, `execve03` | `#!` scripts, also as the interpreter of another one. `ELOOP`, a missing interpreter, a text file without `#!`, and a file without execute permission |
 | `proc_fork_shared_offset` | `fork10` | Three children in turn `dup2` one open file to stdout and `execve("/bin/echo_exit")`, like a shell loop with redirected output, and no output is lost. A child's `read` and `F_SETFL` are then visible to the parent through its own descriptor, also after the child closes its copy |
 | `proc_job_control` | `pipe01`, `setsid01`, `setpgid01`, `setpgid02`, `getpgid01`, `kill03`, `waitpid03`, `waitpid07`, `waitpid13` | A shell in its own session puts three children in one process group, from both sides and after the first has ended, then waits for the group and kills it. In between it stops and continues the group, and `wait4` with `WUNTRACED` and `WCONTINUED` reports each process once. A job that is stopped when its shell exits gets `SIGHUP` |
 | `proc_ids_and_umask` | `setresuid01`, `setresgid01`, `setgroups01`, `getresuid01`, `creat01`, `umask01` | A child gives up root and can't have it back; its new file has its effective IDs and its umask; the parent keeps both |

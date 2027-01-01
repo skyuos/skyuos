@@ -608,6 +608,30 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         Some(path)
     }
 
+    /// Finds the program that `execve` of `path` has to load. See [`find_program`].
+    pub(super) fn find_program(
+        &mut self,
+        caller: &Caller<'_>,
+        path: &[u8],
+        argv: &mut Vec<Vec<u8>>,
+    ) -> Result<Program, Errno> {
+        let process = self.procs.process(caller.tid).ok_or(Errno::ESRCH)?;
+        let (creds, groups) = (process.creds, process.groups.clone());
+        let (file, place) = find_program(path, argv, |path| {
+            let found = self.find_snapfs_file(caller, AT_FDCWD, path, true)?;
+            let (entry, place) = found.ok_or(Errno::EACCES)?;
+            let attr = self.fs.getattr(entry.handle)?;
+            let mode = u32::from(Statx::from_file_attr(&attr).stx_mode);
+            if mode & S_IFMT != S_IFREG {
+                return Err(Errno::EACCES);
+            }
+            check_mode_access(mode, attr.uid, attr.gid, creds, &groups, X_OK, true, false)?;
+            let head = read_script_head(self.fs, entry.handle)?;
+            Ok(((entry.handle, place), head))
+        })?;
+        Ok(Program { file, place })
+    }
+
     /// Runs `chdir`.
     pub(super) fn change_dir<F: VerifiedFrame>(
         &mut self,

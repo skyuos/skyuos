@@ -30,6 +30,7 @@ pub mod pty;
 pub mod run_loop;
 pub mod runtime_syscalls;
 pub mod scheduler;
+pub mod script;
 pub mod shared_files;
 pub mod signals;
 pub mod socket_syscalls;
