@@ -474,6 +474,7 @@ mod p0_entry {
             _now_unix_secs: u64,
         ) {
             if let Ok(mut owner) = self.0.try_borrow_mut() {
+                let _ = owner.frame.take_pending_events();
                 owner.run_pump(pump_owner_net);
                 owner.frame.poll_or_halt();
             }
@@ -493,6 +494,7 @@ mod p0_entry {
         }
         fn wait_ns(&mut self, _ns: u64) {
             if let Ok(mut owner) = self.0.try_borrow_mut() {
+                let _ = owner.frame.take_pending_events();
                 owner.run_pump(pump_owner_net);
                 owner.frame.poll_or_halt();
             }
@@ -1832,6 +1834,9 @@ mod p0_entry {
         let mut reported_exit = false;
         let mut pending_exit_code: Option<i32> = None;
         loop {
+            // The sweep looks for all kinds of work. What comes in after this line keeps
+            // `poll_or_halt` below from waiting.
+            let _ = frame.take_pending_events();
             // 1. Always run the block sweep first and propagate any fatal error.
             let sweep_res = harvester.harvest_sweep(&mut ctx, &mut frame, &mut backends);
             if let Err(err) = sweep_res {

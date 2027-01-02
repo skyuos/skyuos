@@ -287,6 +287,54 @@ pub const fn encode_sipi_icr_for_addr(
     }
 }
 
+/// Returns how many times per second a timer counts down, or `None` if it is not
+/// counting.
+///
+/// The host can stop this core at any time, also between reading the clock and
+/// reading the timer. So this reads the clock before and after the timer, and
+/// measures again if that took too long to say when the timer had its value.
+pub fn timer_hz_with(
+    mut now_ns: impl FnMut() -> u64,
+    mut count: impl FnMut() -> u32,
+) -> Option<u64> {
+    const INTERVAL_NS: u64 = 1_000_000;
+    const MAX_ERROR_NS: u64 = INTERVAL_NS / 50;
+    const TRIES: u32 = 1000;
+
+    // Returns the timer's value, when it had it at the earliest, and how much later
+    // at most.
+    let mut read = || {
+        let before = now_ns();
+        let value = count();
+        (value, before, now_ns().saturating_sub(before))
+    };
+    let mut best: Option<(u64, u64)> = None;
+    let mut first = read();
+    for _ in 0..TRIES {
+        let mut last = read();
+        while last.1.saturating_sub(first.1) < INTERVAL_NS {
+            core::hint::spin_loop();
+            last = read();
+        }
+        let ticks = first.0.checked_sub(last.0).filter(|&t| t > 0 && last.0 > 0);
+        let error_ns = first.2.saturating_add(last.2);
+        if let Some(ticks) = ticks {
+            // Both values are read somewhere in the middle.
+            let ns = (last.1 + last.2 / 2).saturating_sub(first.1 + first.2 / 2);
+            let hz = u128::from(ticks) * NS_PER_SEC / u128::from(ns.max(1));
+            let hz = u64::try_from(hz).ok().filter(|&hz| hz > 0)?;
+            if best.is_none_or(|(_, error)| error_ns < error) {
+                best = Some((hz, error_ns));
+            }
+        }
+        if error_ns <= MAX_ERROR_NS {
+            break;
+        }
+        first = last;
+    }
+    best.map(|(hz, _)| hz)
+}
+
 /// Converts a duration in nanoseconds to LAPIC timer ticks using overflow-safe
 /// `u128` fixed-point arithmetic (`floor(duration_ns * timer_hz / 1_000_000_000)`).
 ///
@@ -456,6 +504,20 @@ impl Lapic {
         Ok(())
     }
 
+    /// Measures how many times per second the timer counts with the divider `dcr`,
+    /// against the clock `now_ns`. That takes about a millisecond. The timer stays off.
+    pub fn measure_timer_hz(
+        &self,
+        dcr: u32,
+        vector: u8,
+        now_ns: impl FnMut() -> u64,
+    ) -> Result<u64, LapicError> {
+        self.configure_timer(dcr, vector, TimerMode::OneShot, true, u32::MAX)?;
+        let hz = timer_hz_with(now_ns, || self.timer_current_count());
+        self.write_reg(LAPIC_REG_INITIAL_COUNT, 0);
+        hz.ok_or(LapicError::InvalidDivideConfig(dcr))
+    }
+
     /// Reads the timer's current countdown value.
     #[must_use]
     pub fn timer_current_count(&self) -> u32 {
@@ -523,6 +585,8 @@ fn spin_delay(iters: u64) {
 
 #[cfg(test)]
 mod tests {
+    use core::cell::Cell;
+
     use super::*;
 
     #[test]
@@ -643,7 +707,7 @@ mod tests {
 
     #[test]
     fn mock_icr_init_sipi_sipi_sequence_and_timeout() {
-        use core::cell::{Cell, RefCell};
+        use core::cell::RefCell;
 
         struct MockIcr {
             writes: RefCell<[(u32, u32); 16]>,
@@ -721,6 +785,43 @@ mod tests {
             Err(LapicError::IcrDeliveryTimeout)
         );
         assert_eq!(busy.write_len.get(), 0);
+    }
+
+    #[test]
+    fn timer_frequency_is_right_if_the_host_stops_the_core() {
+        const HZ: u64 = 62_500_000;
+        // Reading the clock takes 50 ns and reading the timer 2 µs. The host stops the
+        // core for `pause_ns` just before or after some of the reads.
+        for pause_ns in [0, 5_000_000, 80_000_000] {
+            for paused in 0..8 {
+                let (time_ns, reads) = (Cell::new(1_000_000u64), Cell::new(0));
+                let pass = |ns: u64| {
+                    let pause = if reads.replace(reads.get() + 1) == paused {
+                        pause_ns
+                    } else {
+                        0
+                    };
+                    time_ns.set(time_ns.get() + ns + pause);
+                    time_ns.get()
+                };
+                let count = || {
+                    pass(1000);
+                    let ticks = u128::from(time_ns.get()) * u128::from(HZ) / NS_PER_SEC;
+                    time_ns.set(time_ns.get() + 1000);
+                    u32::MAX - ticks as u32
+                };
+                let hz = timer_hz_with(|| pass(50), count).unwrap();
+                assert!(
+                    hz.abs_diff(HZ) < HZ / 50,
+                    "{hz} with {pause_ns} at {paused}"
+                );
+            }
+        }
+        // A timer that doesn't count.
+        let time_ns = Cell::new(0);
+        let now_ns = || time_ns.replace(time_ns.get() + 10_000);
+        assert_eq!(timer_hz_with(now_ns, || 0), None);
+        assert_eq!(timer_hz_with(now_ns, || u32::MAX), None);
     }
 
     #[test]

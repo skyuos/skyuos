@@ -2,9 +2,9 @@
 """Shows where a guest in QEMU spends its time, by sampling its instruction pointer.
 
 Start QEMU with `-qmp unix:<socket>,server=on,wait=off`, then run this script until
-QEMU exits. It asks QEMU for the registers of the first CPU about `--hz` times a
-second, finds the function that ran, and prints the functions and the instructions with the most
-samples.
+QEMU exits. It asks QEMU for the registers of each CPU about `--hz` times a second, finds
+the function that ran, and prints the functions and the instructions with the most samples. With
+two CPUs, the first one runs Partition 0 and the second one runs the agent.
 Works with KVM and TCG. TCG shows how many instructions a function takes rather
 than how long it runs.
 """
@@ -95,8 +95,10 @@ class Qmp:
             if "error" in reply:
                 raise RuntimeError(reply["error"])
 
-    def monitor(self, line: str) -> str:
-        return str(self.run("human-monitor-command", **{"command-line": line}))
+    def monitor(self, cpu: int, line: str) -> str:
+        return str(
+            self.run("human-monitor-command", **{"command-line": line, "cpu-index": cpu})
+        )
 
 
 def parse_registers(text: str) -> tuple[int, int, int]:
@@ -115,34 +117,45 @@ def parse_memory(text: str) -> bytes:
     return b"".join(int(w, 16).to_bytes(8, "little") for w in words)
 
 
-def sample(qmp: Qmp, hv: Image, guests: list[Image], hz: float) -> collections.Counter:
-    counts: collections.Counter = collections.Counter()
+def sample(
+    qmp: Qmp, hv: Image, guests: list[Image], hz: float
+) -> dict[int, collections.Counter]:
+    """Returns the samples of each CPU."""
+    cpus = [int(cpu["cpu-index"]) for cpu in qmp.run("query-cpus-fast")]
+    counts: dict[int, collections.Counter] = {cpu: collections.Counter() for cpu in cpus}
     spaces: dict[int, Image | None] = {}
     interval = 1 / hz
     try:
         while True:
             started = time.monotonic()
-            rip, cpl, cr3 = parse_registers(qmp.monitor("info registers"))
-            if cpl != 0 and cr3 not in spaces:
-                # See which program this address space has, with the guest stopped.
-                qmp.run("stop")
-                rip, cpl, cr3 = parse_registers(qmp.monitor("info registers"))
-                if cpl != 0:
-                    spaces[cr3] = None
-                    for guest in guests:
-                        words = len(guest.head) // 8
-                        found = parse_memory(qmp.monitor(f"x /{words}gx {guest.start:#x}"))
-                        if found == guest.head:
-                            spaces[cr3] = guest
-                qmp.run("cont")
-            image = hv if cpl == 0 else spaces[cr3]
-            if image is None:
-                counts["user", "(user code)", 0] += 1
-            else:
-                counts[image.label, *image.function(rip)] += 1
+            for cpu in cpus:
+                counts[cpu][sample_cpu(qmp, cpu, hv, guests, spaces)] += 1
             time.sleep(max(0.0, interval - (time.monotonic() - started)))
     except (EOFError, OSError):
         return counts
+
+
+def sample_cpu(
+    qmp: Qmp, cpu: int, hv: Image, guests: list[Image], spaces: dict[int, Image | None]
+) -> tuple[str, str, int]:
+    """Returns the image and the function that the CPU runs, and where in it."""
+    rip, cpl, cr3 = parse_registers(qmp.monitor(cpu, "info registers"))
+    if cpl != 0 and cr3 not in spaces:
+        # See which program this address space has, with the guest stopped.
+        qmp.run("stop")
+        rip, cpl, cr3 = parse_registers(qmp.monitor(cpu, "info registers"))
+        if cpl != 0:
+            spaces[cr3] = None
+            for guest in guests:
+                words = len(guest.head) // 8
+                found = parse_memory(qmp.monitor(cpu, f"x /{words}gx {guest.start:#x}"))
+                if found == guest.head:
+                    spaces[cr3] = guest
+        qmp.run("cont")
+    image = hv if cpl == 0 else spaces[cr3]
+    if image is None:
+        return "user", "(user code)", 0
+    return image.label, *image.function(rip)
 
 
 def report(counts: collections.Counter, top: int) -> str:
@@ -179,7 +192,8 @@ def main() -> int:
     qmp = Qmp(args.qmp, 30)
     hv = Image("hv", args.hv)
     guests = [Image("p0", args.p0), Image("kernel", args.agent)]
-    print(report(sample(qmp, hv, guests, args.hz), args.top))
+    for cpu, counts in sample(qmp, hv, guests, args.hz).items():
+        print(f"CPU {cpu}: {report(counts, args.top)}\n")
     return 0
 
 

@@ -444,10 +444,10 @@ cargo rustc --locked \
 KERNEL_ELF="${TARGET_DIR}/x86_64-unknown-none/${PROFILE}/cvm-hv"
 
 ACCEL_ARGS=(-accel tcg)
-CPU_ARG=(-cpu max)
+CPU_ARG=(-cpu max,vendor=GenuineIntel)
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
   ACCEL_ARGS=(-accel kvm)
-  CPU_ARG=(-cpu host)
+  CPU_ARG=(-cpu host,topoext=on)
 fi
 
 OUT_FILE="${WORK_DIR}/qemu-com1.log"
@@ -456,6 +456,7 @@ timeout 90 qemu-system-x86_64 \
   -machine q35 \
   "${CPU_ARG[@]}" \
   "${ACCEL_ARGS[@]}" \
+  -smp "${QEMU_CORES:-2},sockets=1,cores=${QEMU_CORES:-2},threads=1" \
   -m 256M \
   -nographic \
   -no-reboot \
