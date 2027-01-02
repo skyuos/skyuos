@@ -674,18 +674,8 @@ mod timing {
 
 #[cfg(not(feature = "lx32-build-guest"))]
 mod timing {
-    pub enum Bucket {
-        User,
-        Kernel,
-        HvRunUser,
-        HvAgent,
-        P0,
-    }
-    pub enum Cause {
-        Syscall(u64),
-        PageFault,
-        Other,
-    }
+    pub use cvm_hv::time_split::{Bucket, Cause};
+
     pub fn start(_tsc_khz: u64) {}
     pub fn switch_to(_bucket: Bucket) {}
     pub fn user_exit(_cause: Cause) {}
