@@ -41,4 +41,4 @@ Every cycle is counted, but two things limit what the numbers say. `user` includ
 
 ## The TSC frequency without CPUID
 
-`cvm-hv` reads the frequency of the TSC from CPUID leaves `0x15` and `0x16`. AMD processors don't have them, so there it assumed 2 GHz, and the clock of every guest ran up to 1.3 times too fast. Now it measures the TSC for about 10 ms with channel 2 of the PIT. It assumes 2 GHz only if that fails too, for example in a machine without a PIT. The boot log of the IT02 guests shows the frequency.
+`cvm-hv` reads the frequency of the TSC from CPUID leaves `0x15` and `0x16`. AMD processors don't have them, so there it assumed 2 GHz, and the clock of every guest ran up to 1.3 times too fast. Now it measures the TSC for about 10 ms with channel 2 of the PIT, and repeats that if the host stopped it for longer than the PIT counts. It assumes 2 GHz only if that fails too, for example in a machine without a PIT. The boot log of the IT02 guests shows the frequency.
