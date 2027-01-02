@@ -71,7 +71,11 @@
 //!    satisfies `RFLAGS_ALWAYS_1 != 0`.
 //! 6. **Single-core model & deferred properties:** Models one physical core `c`
 //!    sharing `ENTRY_AREA_VA` across `hv_cr3[c]`, `KERNEL_ASID` (`0`), and user
-//!    ASIDs `1..=MAX_USER_ASIDS` (`63`). Cross-core HPA disjointness belongs to
+//!    ASIDs `1..=MAX_USER_ASIDS` (`63`). That is enough for a partition with
+//!    several vCPUs too: each core has its own entry area, `hv_cr3[c]` and copy
+//!    of the top-level tables, so no step here depends on what another core does.
+//!    What the cores share are the lower tables, and changes of them are the
+//!    subject of `hv_tlb_shootdown.rs`. Cross-core HPA disjointness belongs to
 //!    `HV40`, 4-level PTE confinement belongs to `HV41`, full `XSAVE`/quantum
 //!    scheduling belongs to `HV44`, and microarchitectural side channels
 //!    (Spectre/Meltdown/MDS/TAA) and L0 availability attacks are out of scope.

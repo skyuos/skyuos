@@ -14,9 +14,10 @@ use cvm_hv::bounce_io::{
     DiscoveredVirtioTransport, MmioBus, PciBarWindow, PciBdf, PciConfigSpace,
 };
 use cvm_hv::context_switch::{
-    xsave_sync_caller_allowed, CoreEntryStacks, SavedGprs, SegmentBases, UserXsaveSlotTable,
-    XsaveArea, XsaveConfig, XCR0_SSE, XCR0_X87,
+    is_canonical_user_va, xsave_sync_caller_allowed, CoreEntryStacks, SavedGprs, SegmentBases,
+    UserXsaveSlotTable, XsaveArea, XsaveConfig, XCR0_SSE, XCR0_X87,
 };
+use cvm_hv::core_root::{CoreRoot, TableEntries};
 use cvm_hv::dma_notify::{
     dispatch_dma_notify_call, send_fixed_ipi_with, DmaNotifyError, DoorbellIpiSender,
     WorkerDoorbellTable, DEFAULT_IPI_IDLE_SPINS, DOORBELL_IPI_VECTOR,
@@ -37,13 +38,13 @@ use cvm_hv::mmu_batch::{decode_mmu_op_words, DmaOpReader};
 use cvm_hv::mmu_map::{InvpcidDescriptor, InvpcidKind, TlbInvalidator};
 use cvm_hv::p0_gate::{
     arch::register_event_irq_handler, check_caller_permission, dispatch_mmu_call, dispatch_p0_call,
-    handle_snap_commit_ack, run_unless_event_pending, ActiveUserTracker, ConsoleSink,
-    DmaArenaReader, EventIpiSender, P0GateError, P0MemIo, SnapAckQueueTable,
+    handle_interrupt_vcpu, handle_snap_commit_ack, run_unless_event_pending, ActiveUserTracker,
+    ConsoleSink, DmaArenaReader, EventIpiSender, P0GateError, P0MemIo, SnapAckQueueTable,
     EVENT_INJECT_IPI_VECTOR,
 };
 use cvm_hv::page_table::{
-    pd_index, pdpt_index, FrameId, PageTableMemory, ENTRIES_PER_TABLE, PTE_ADDR_MASK,
-    PTE_CACHE_DISABLE, PTE_PRESENT, PTE_WRITABLE,
+    pd_index, pdpt_index, FrameId, PageTableMemory, PTE_ADDR_MASK, PTE_CACHE_DISABLE, PTE_PRESENT,
+    PTE_WRITABLE,
 };
 use cvm_hv::partition_map::{
     HpaRange, PartitionKind, PartitionSlice, PtFramePool, StaticPartitionMap, AGENT_DMA_ARENA_SIZE,
@@ -53,12 +54,13 @@ use cvm_hv::run_user::{
     arch::{
         current_core_id, execute_user_asid_via_trampoline, halt_until_interrupt, CapturedUserExit,
     },
-    resolve_user_root, run_user_result_to_hypercall, run_user_root, UserExitTrap, UserRunBackend,
-    USER_REGS_SIZE,
+    has_unmasked_pending_event, resolve_user_root, run_user_result_to_hypercall, run_user_root,
+    UserExitTrap, UserRunBackend, USER_REGS_SIZE,
 };
 use cvm_hv::scheduler::{CoreScheduler, QuantumTimerBackend};
 use cvm_hv::serial::SerialPort;
-use cvm_hv::shared_copy::read_shared;
+use cvm_hv::shared_copy::{read_shared, write_shared};
+use cvm_hv::shootdown::{FramePool, UserCores};
 use cvm_hv::smp::PerCoreState;
 use cvm_hv::spin_lock::SpinLock;
 use cvm_hv::syscall::{
@@ -66,8 +68,9 @@ use cvm_hv::syscall::{
 };
 use hv_abi::{
     BootInfo, HvCall, HvCallNumber, HvStatus, MmuOp, P0BootInfo, P0CallNumber, RunUserXsaveSyncOp,
-    RunUserXsaveTag, UserExitReason, BOOT_INFO_MAGIC, BOOT_INFO_VERSION, LARGE_PAGE_SIZE,
-    P0_BOOT_INFO_MAGIC, P0_BOOT_INFO_VERSION, PAGE_SIZE, XSAVE_SYNC_BYTES,
+    RunUserXsaveTag, UserExitInfo, UserExitReason, BOOT_INFO_MAGIC, BOOT_INFO_VERSION,
+    LARGE_PAGE_SIZE, MAX_AGENT_VCPUS, MAX_USER_THREADS, P0_BOOT_INFO_MAGIC, P0_BOOT_INFO_VERSION,
+    PAGE_SIZE, XSAVE_SYNC_BYTES,
 };
 
 #[cfg(not(it02_has_images))]
@@ -161,7 +164,7 @@ const IT02_PT_QUOTA_FRAMES: u32 = 6144;
 #[cfg(feature = "lx32-build-guest")]
 const IT02_PT_QUOTA_FRAMES: u32 = 12288;
 
-const IT02_USER_XSAVE_SLOT_COUNT: usize = 64;
+const IT02_USER_XSAVE_SLOT_COUNT: usize = MAX_USER_THREADS;
 
 const PCI_CONFIG_ADDR: u16 = 0x0CF8;
 const PCI_CONFIG_DATA: u16 = 0x0CFC;
@@ -203,9 +206,10 @@ static IT02_SWIOTLB: Aligned2M<IT02_SWIOTLB_LEN> =
 static IT02_PT_POOL: Aligned2M<IT02_PT_POOL_BYTES> =
     Aligned2M(UnsafeCell::new([0u8; IT02_PT_POOL_BYTES]));
 static IT02_PCI_PD_FALLBACK: Aligned4K<4096> = Aligned4K(UnsafeCell::new([0u8; 4096]));
-/// Partition 0 runs on core 0 and the agent on core 1, if there is one.
-pub const MAX_RUN_CORES: usize = 2;
+/// Partition 0 runs on core 0. Each vCPU of the agent has one of the next cores, if there are any.
+pub const MAX_RUN_CORES: usize = 1 + MAX_AGENT_VCPUS;
 const P0_CORE: usize = 0;
+/// The core of vCPU 0 of the agent.
 const AGENT_CORE: usize = 1;
 
 static IT02_SCRUB_BUFS: [Aligned4K<4096>; MAX_RUN_CORES] =
@@ -218,11 +222,28 @@ static IT02_USER_OUT_XSAVE: [XsaveBuf; MAX_RUN_CORES] =
 static IT02_VCPU_XSAVE: [[XsaveBuf; 2]; MAX_RUN_CORES] =
     [const { [const { XsaveBuf(UnsafeCell::new(MaybeUninit::uninit())) }; 2] }; MAX_RUN_CORES];
 static IT02_SCHEDULERS: [Slot<CoreScheduler>; MAX_RUN_CORES] = [
-    Slot(UnsafeCell::new(CoreScheduler::new(P0_CORE as u16))),
-    Slot(UnsafeCell::new(CoreScheduler::new(AGENT_CORE as u16))),
+    Slot(UnsafeCell::new(CoreScheduler::new(0))),
+    Slot(UnsafeCell::new(CoreScheduler::new(1))),
+    Slot(UnsafeCell::new(CoreScheduler::new(2))),
+    Slot(UnsafeCell::new(CoreScheduler::new(3))),
+    Slot(UnsafeCell::new(CoreScheduler::new(4))),
 ];
+/// The state of the threads of the agent. [`Memory::user_xsave`] tells whose is where.
 static IT02_USER_XSAVE_SLOTS: [XsaveBuf; IT02_USER_XSAVE_SLOT_COUNT] =
     [const { XsaveBuf(UnsafeCell::new(MaybeUninit::uninit())) }; IT02_USER_XSAVE_SLOT_COUNT];
+/// Whether a core runs the thread of a slot now, so that no other core can use the slot. Only
+/// changes to `true` with the lock of [`Memory`].
+static IT02_USER_XSAVE_IN_USE: [AtomicBool; IT02_USER_XSAVE_SLOT_COUNT] =
+    [const { AtomicBool::new(false) }; IT02_USER_XSAVE_SLOT_COUNT];
+/// The state of a thread without a slot, for each core.
+static IT02_NO_SLOT_XSAVE: [XsaveBuf; MAX_RUN_CORES] =
+    [const { XsaveBuf(UnsafeCell::new(MaybeUninit::uninit())) }; MAX_RUN_CORES];
+
+/// The top-level page tables with which each core runs the kernel and the user code of the agent.
+static IT02_KERNEL_ROOTS: [CoreRoot; MAX_RUN_CORES] = [const { CoreRoot::new() }; MAX_RUN_CORES];
+static IT02_USER_ROOTS: [CoreRoot; MAX_RUN_CORES] = [const { CoreRoot::new() }; MAX_RUN_CORES];
+/// The user code that each core runs. Only changes to a user with the lock of [`Memory`].
+static IT02_USER_CORES: UserCores<MAX_RUN_CORES> = UserCores::new();
 
 static IT02_DOORBELLS: WorkerDoorbellTable = WorkerDoorbellTable::new();
 static IT02_ACK_QUEUES: SnapAckQueueTable = SnapAckQueueTable::new();
@@ -230,17 +251,17 @@ static IT02_ACTIVE_USERS: ActiveUserTracker = ActiveUserTracker::new();
 
 /// What the cores share. The boot core fills it in before the others start.
 static IT02_MACHINE: Slot<Option<Machine>> = Slot(UnsafeCell::new(None));
-/// The vCPU for each core besides core 0, which the boot core hands over.
-static IT02_VCPUS: [Slot<Option<Vcpu>>; MAX_RUN_CORES] =
-    [const { Slot(UnsafeCell::new(None)) }; MAX_RUN_CORES];
-/// Set when both are ready.
+/// The vCPU for each core besides core 0.
+static IT02_VCPUS: [VcpuSlot; MAX_RUN_CORES] = [const { VcpuSlot::new() }; MAX_RUN_CORES];
+/// Set when the machine is ready.
 static IT02_READY: AtomicBool = AtomicBool::new(false);
 static IT02_MEMORY: SpinLock<Memory> = SpinLock::new(Memory {
     space_set: AddressSpaceSet::new(),
     pt_mem: It02PtMem {
         pool_base: 0,
-        used: [false; IT02_PT_POOL_FRAMES],
+        frames: FramePool::new(),
         live: [0; IT02_PT_POOL_FRAMES],
+        lost_mapping: false,
     },
     user_xsave: UserXsaveSlotTable::new(),
 });
@@ -444,8 +465,11 @@ fn map_pci_mmio_window(boot_pdpt_hpa: u64) {
 
 struct It02PtMem {
     pool_base: FrameId,
-    used: [bool; IT02_PT_POOL_FRAMES],
+    frames: FramePool<IT02_PT_POOL_FRAMES>,
     live: [u16; IT02_PT_POOL_FRAMES],
+    /// Whether an entry that was present has changed, so that another core can have the old one
+    /// in its TLB.
+    lost_mapping: bool,
 }
 
 impl It02PtMem {
@@ -458,14 +482,29 @@ impl It02PtMem {
         assert!(idx < IT02_PT_POOL_FRAMES, "It02PtMem: HPA out of pool");
         idx
     }
+
+    /// Returns the entries of a table.
+    fn table(&self, table_hpa: FrameId) -> &TableEntries {
+        assert_eq!(table_hpa & (PAGE_SIZE - 1), 0);
+        assert!(table_hpa != 0 && table_hpa < 0x4000_0000);
+        // SAFETY: an aligned frame inside the identity map of the first 1 GiB. Everything that
+        // changes a table, the processor included, does so atomically.
+        unsafe { &*(table_hpa as *const TableEntries) }
+    }
+
+    /// Makes the last changes visible to the other cores that run `asid` of `partition`. After
+    /// that, no TLB has anything that they removed.
+    fn flush_other_cores(&mut self, machine: &Machine, core: usize, partition: u16, asid: u16) {
+        if core::mem::take(&mut self.lost_mapping) {
+            IT02_USER_CORES.stop_others(core, partition, asid, |core| machine.interrupt(core));
+        }
+        self.frames.reuse_freed();
+    }
 }
 
 impl PageTableMemory for It02PtMem {
     fn alloc_zeroed_frame(&mut self) -> Result<FrameId, HvStatus> {
-        let Some(idx) = self.used.iter().position(|&u| !u) else {
-            return Err(HvStatus::Enomem);
-        };
-        self.used[idx] = true;
+        let idx = self.frames.alloc()?;
         self.live[idx] = 0;
         let hpa = self.pool_base + (idx as u64) * PAGE_SIZE;
         // SAFETY: identity-mapped `.bss` pool, and only the owner of `self` uses a free frame.
@@ -478,24 +517,17 @@ impl PageTableMemory for It02PtMem {
     fn free_frame(&mut self, frame_hpa: FrameId) {
         let idx = self.idx(frame_hpa);
         assert_eq!(self.live[idx], 0, "It02PtMem: freed non-empty table");
-        self.used[idx] = false;
+        self.frames.free(idx);
     }
 
     fn read_entry(&self, table_hpa: FrameId, index: usize) -> u64 {
-        assert!(index < ENTRIES_PER_TABLE);
-        assert_eq!(table_hpa & (PAGE_SIZE - 1), 0);
-        assert!(table_hpa != 0 && table_hpa < 0x4000_0000);
-        // SAFETY: validated 4 KiB-aligned frame inside the 1 GiB boot identity map.
-        unsafe { *(table_hpa as *const u64).add(index) }
+        self.table(table_hpa)[index].load(Ordering::Relaxed)
     }
 
     fn write_entry(&mut self, table_hpa: FrameId, index: usize, entry: u64) {
-        assert!(index < ENTRIES_PER_TABLE);
         let _ = self.idx(table_hpa);
-        // SAFETY: validated aligned HPA inside identity-mapped `IT02_PT_POOL`.
-        unsafe {
-            *(table_hpa as *mut u64).add(index) = entry;
-        }
+        let old = self.table(table_hpa)[index].swap(entry, Ordering::Release);
+        self.lost_mapping |= old & PTE_PRESENT != 0 && old != entry;
     }
 
     fn live_count(&self, table_hpa: FrameId) -> u16 {
@@ -635,6 +667,8 @@ impl DmaArenaReader for DirectDmaOps {
 /// `cvm-hv`, and prints the split at the end of each command.
 #[cfg(feature = "lx32-build-guest")]
 mod timing {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
     use super::{rdtsc, SpinLock};
     use cvm_hv::context_switch::SavedGprs;
     use cvm_hv::time_split::{phase_name, TimeSplit};
@@ -645,7 +679,10 @@ mod timing {
         tsc_khz: u64,
     }
 
-    // The core of the agent keeps the time, and that of Partition 0 prints the last phase.
+    /// The core that keeps the time: that of vCPU 0 of the agent, or the only one.
+    static CORE: AtomicUsize = AtomicUsize::new(0);
+
+    // The core of Partition 0 prints the last phase.
     static STATE: SpinLock<State> = SpinLock::new(State {
         split: TimeSplit::new(),
         tsc_khz: 1,
@@ -655,23 +692,28 @@ mod timing {
         f(&mut STATE.lock())
     }
 
-    pub fn start(tsc_khz: u64) {
+    fn with_on<R>(core: usize, f: impl FnOnce(&mut State) -> R) -> Option<R> {
+        (core == CORE.load(Ordering::Relaxed)).then(|| with(f))
+    }
+
+    pub fn start(core: usize, tsc_khz: u64) {
+        CORE.store(core, Ordering::Relaxed);
         with(|s| {
             s.tsc_khz = tsc_khz;
             s.split.restart(b"boot", rdtsc());
         });
     }
 
-    pub fn switch_to(bucket: Bucket) {
-        with(|s| s.split.switch_to(bucket, rdtsc()));
+    pub fn switch_to(core: usize, bucket: Bucket) {
+        with_on(core, |s| s.split.switch_to(bucket, rdtsc()));
     }
 
-    pub fn user_exit(cause: Cause) {
-        with(|s| s.split.user_exit(cause));
+    pub fn user_exit(core: usize, cause: Cause) {
+        with_on(core, |s| s.split.user_exit(cause));
     }
 
-    pub fn agent_halts() {
-        with(|s| s.split.agent_halts());
+    pub fn agent_halts(core: usize) {
+        with_on(core, |s| s.split.agent_halts());
     }
 
     /// Prints the current phase, up to now.
@@ -695,10 +737,10 @@ mod timing {
 mod timing {
     pub use cvm_hv::time_split::{Bucket, Cause};
 
-    pub fn start(_tsc_khz: u64) {}
-    pub fn switch_to(_bucket: Bucket) {}
-    pub fn user_exit(_cause: Cause) {}
-    pub fn agent_halts() {}
+    pub fn start(_core: usize, _tsc_khz: u64) {}
+    pub fn switch_to(_core: usize, _bucket: Bucket) {}
+    pub fn user_exit(_core: usize, _cause: Cause) {}
+    pub fn agent_halts(_core: usize) {}
     pub fn print() {}
     pub fn user_syscall(_gprs: &cvm_hv::context_switch::SavedGprs) {}
 }
@@ -736,11 +778,7 @@ impl UserRunBackend for It02UserRun<'_> {
         }
         // SAFETY: bounds checked inside `IT02_AGENT_RAM`.
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                self.machine.agent_ram().add(regs_gpa as usize),
-                out.as_mut_ptr(),
-                USER_REGS_SIZE,
-            );
+            read_shared(self.machine.agent_ram().add(regs_gpa as usize), out);
         }
         Ok(())
     }
@@ -758,11 +796,7 @@ impl UserRunBackend for It02UserRun<'_> {
         }
         // SAFETY: bounds checked inside `IT02_AGENT_RAM`.
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                data.as_ptr(),
-                self.machine.agent_ram().add(regs_gpa as usize),
-                USER_REGS_SIZE,
-            );
+            write_shared(self.machine.agent_ram().add(regs_gpa as usize), data);
         }
         Ok(())
     }
@@ -801,7 +835,8 @@ impl UserRunBackend for It02UserRun<'_> {
         segments: &SegmentBases,
         xsave: &XsaveArea,
     ) -> UserExitTrap {
-        timing::switch_to(timing::Bucket::User);
+        let core = self.core.id;
+        timing::switch_to(core, timing::Bucket::User);
         // SAFETY: this core runs on its `hv_cr3[c]` with IF=0 and HV04/HV06/HV07/HV14 installed.
         let captured = unsafe {
             execute_user_asid_via_trampoline(
@@ -814,15 +849,16 @@ impl UserRunBackend for It02UserRun<'_> {
             )
         }
         .expect("IT02: nested execute_user_asid_via_trampoline failed");
-        timing::switch_to(timing::Bucket::HvRunUser);
-        timing::user_exit(match captured.reason {
+        timing::switch_to(core, timing::Bucket::HvRunUser);
+        let cause = match captured.reason {
             UserExitReason::Syscall => {
                 timing::user_syscall(&captured.gprs);
                 timing::Cause::Syscall(captured.gprs.rax)
             }
             UserExitReason::PageFault => timing::Cause::PageFault,
             _ => timing::Cause::Other,
-        });
+        };
+        timing::user_exit(core, cause);
         let out_xsave = *self.core.user_out_xsave;
         match captured.reason {
             UserExitReason::Syscall => UserExitTrap::Syscall {
@@ -867,10 +903,16 @@ struct Machine {
     p0_rodata_end: u64,
     p0_shared: &'static AtomicVcpuSharedState,
     agent_hpa: u64,
-    agent_shared: &'static AtomicVcpuSharedState,
+    agent_vcpus: usize,
+    agent_states: [&'static AtomicVcpuSharedState; MAX_AGENT_VCPUS],
 }
 
 impl Machine {
+    /// The state of each vCPU of the agent.
+    fn agent_shared(&self) -> &[&'static AtomicVcpuSharedState] {
+        &self.agent_states[..self.agent_vcpus]
+    }
+
     /// The time that guests see too.
     fn now_ns(&self) -> u64 {
         self.clock
@@ -904,9 +946,23 @@ impl Machine {
         let apic_id = u8::try_from(core.apic_id).expect("IT02: xAPIC ID");
         send_fixed_ipi_with(&local_apic(), apic_id, vector, DEFAULT_IPI_IDLE_SPINS)
     }
+
+    /// Interrupts `core`, which is online, however long the local APIC is busy.
+    fn interrupt(&self, core: usize) {
+        loop {
+            match self.send_ipi(core as u16, EVENT_INJECT_IPI_VECTOR) {
+                Ok(()) => return,
+                Err(DmaNotifyError::Lapic(LapicError::IcrDeliveryTimeout)) => {}
+                Err(err) => panic!("IT02: interrupt core {core}: {err:?}"),
+            }
+        }
+    }
 }
 
 /// What the calls that change the agent's memory work on.
+///
+/// While a core holds the lock, it can wait for others to leave user mode. So between
+/// [`UserCores::enter`] and [`UserCores::leave`], a core must not wait for the lock.
 struct Memory {
     space_set: AddressSpaceSet,
     pt_mem: It02PtMem,
@@ -928,6 +984,7 @@ struct Core {
     /// The time for which the timer is set.
     timer_ns: Option<u64>,
     user_out_xsave: &'static mut XsaveArea,
+    no_slot_xsave: &'static XsaveBuf,
     scrub_buf: &'static mut [u8; 4096],
 }
 
@@ -941,6 +998,7 @@ impl Core {
             hv_cr3: state.hv_cr3,
             timer_ns: None,
             user_out_xsave: init_clean_xsave(&IT02_USER_OUT_XSAVE[id]),
+            no_slot_xsave: &IT02_NO_SLOT_XSAVE[id],
             scrub_buf: &mut *IT02_SCRUB_BUFS[id].0.get(),
         }
     }
@@ -984,9 +1042,11 @@ impl Core {
 /// The longest time for which [`Core::arm_timer`] sets the timer.
 const MAX_TIMER_NS: u64 = 1_000_000_000;
 
-/// A virtual CPU: the one of Partition 0, or that of the agent.
+/// A virtual CPU: the one of Partition 0, or one of the agent.
 struct Vcpu {
     partition: u16,
+    /// Its number in the partition.
+    index: u16,
     /// Its core in the partition map. If there is only one core, it runs there instead.
     core: u16,
     root: AsidRoot,
@@ -1002,6 +1062,22 @@ struct Vcpu {
 }
 
 impl Vcpu {
+    /// vCPU `index` of the agent, which starts at `gprs`.
+    ///
+    /// # Safety
+    ///
+    /// This can be called once for each vCPU.
+    unsafe fn new_agent(machine: &Machine, index: usize, gprs: SavedGprs) -> Self {
+        let core = AGENT_CORE + index;
+        let root = AsidRoot {
+            asid: 0,
+            pcid: 0,
+            root_hpa: IT02_KERNEL_ROOTS[if machine.parallel { core } else { P0_CORE }].hpa(),
+        };
+        // SAFETY: the caller guarantees it, and Partition 0 has another core.
+        unsafe { Self::new(1, index, core, root, gprs, machine.agent_states[index]) }
+    }
+
     /// A vCPU that starts at `gprs`, for `core` in the partition map.
     ///
     /// # Safety
@@ -1009,6 +1085,7 @@ impl Vcpu {
     /// Only one vCPU can have the same `core`.
     unsafe fn new(
         partition: u16,
+        index: usize,
         core: usize,
         root: AsidRoot,
         gprs: SavedGprs,
@@ -1018,6 +1095,7 @@ impl Vcpu {
         scheduler.register(partition).expect("IT02: register vCPU");
         Self {
             partition,
+            index: index as u16,
             core: core as u16,
             root,
             gprs,
@@ -1070,6 +1148,53 @@ impl Vcpu {
     }
 }
 
+/// Hands a vCPU to the core that runs it.
+struct VcpuSlot {
+    /// Whether someone has started the vCPU.
+    is_started: AtomicBool,
+    /// Whether the core can take it.
+    is_ready: AtomicBool,
+    vcpu: UnsafeCell<Option<Vcpu>>,
+}
+
+// SAFETY: one core puts the vCPU in, and then another takes it out. `is_started` makes sure that
+// there is just one, and `is_ready` that the other waits for it.
+unsafe impl Sync for VcpuSlot {}
+
+impl VcpuSlot {
+    const fn new() -> Self {
+        Self {
+            is_started: AtomicBool::new(false),
+            is_ready: AtomicBool::new(false),
+            vcpu: UnsafeCell::new(None),
+        }
+    }
+
+    /// Puts in what `make` returns, and returns `false` if that has been done before.
+    fn start(&self, make: impl FnOnce() -> Vcpu) -> bool {
+        if self.is_started.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        // SAFETY: only one core gets here, once, and the other still waits for `is_ready`.
+        unsafe { *self.vcpu.get() = Some(make()) };
+        self.is_ready.store(true, Ordering::Release);
+        true
+    }
+
+    /// Takes out the vCPU, or returns `None` if it isn't there yet.
+    ///
+    /// # Safety
+    ///
+    /// Only the core of the vCPU can call this.
+    unsafe fn take(&self) -> Option<Vcpu> {
+        if !self.is_ready.load(Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: after `is_ready`, only this core uses it.
+        unsafe { (*self.vcpu.get()).take() }
+    }
+}
+
 fn local_apic() -> Lapic {
     // SAFETY: each `hv_cr3[c]` maps the xAPIC page at its usual address.
     unsafe { Lapic::from_mmio_base(LAPIC_DEFAULT_BASE) }
@@ -1096,7 +1221,7 @@ impl DoorbellIpiSender for Ipi<'_> {
         // The doorbell is already among the pending events of Partition 0. The fence makes sure
         // that either this core sees its mark, or it sees the doorbell before it halts.
         fence(Ordering::SeqCst);
-        if self.0.parallel && IT02_ACTIVE_USERS.is_halted(0) {
+        if self.0.parallel && IT02_ACTIVE_USERS.is_halted(0, 0) {
             self.0.send_ipi(worker_core_id, DOORBELL_IPI_VECTOR)?;
         }
         Ok(())
@@ -1138,6 +1263,7 @@ struct Wait<'a> {
     machine: &'a Machine,
     core: &'a mut Core,
     partition: u16,
+    vcpu: u16,
     shared: &'a AtomicVcpuSharedState,
     /// When the wait must end.
     until_ns: Option<u64>,
@@ -1178,13 +1304,13 @@ impl HaltCpuBackend for Wait<'_> {
                 // Whoever sends an event first publishes it and then looks for the mark. With a
                 // fence on both sides, either the sender sees the mark, or this core sees the
                 // event.
-                IT02_ACTIVE_USERS.mark_halted(self.partition);
+                IT02_ACTIVE_USERS.mark_halted(self.partition, self.vcpu);
                 fence(Ordering::SeqCst);
                 if !has_event(self.partition, self.shared) {
                     // SAFETY: interrupts are off, and nothing here holds a lock.
                     unsafe { halt_until_interrupt() };
                 }
-                IT02_ACTIVE_USERS.clear_halted(self.partition);
+                IT02_ACTIVE_USERS.clear_halted(self.partition, self.vcpu);
             },
         );
     }
@@ -1299,9 +1425,15 @@ fn init_clean_xsave(slot: &XsaveBuf) -> &'static mut XsaveArea {
 
 /// Runs the `IT02` first-boot sequence on core 0, and returns when the agent has finished.
 ///
-/// `cores` are those that are online, in order. If there is a second one, it runs the agent.
+/// `cores` are those that are online, in order. The agent gets a vCPU for each of them besides
+/// core 0, or one that shares core 0 if there are no others.
 pub fn run_first_boot(cores: &[&'static PerCoreState], boot_pdpt_hpa: u64, tsc_khz: u64) {
     let parallel = cores.len() > AGENT_CORE;
+    let agent_vcpus = if parallel {
+        cores.len() - AGENT_CORE
+    } else {
+        1
+    };
     let p0_entry_area_hpa = cores[P0_CORE].entry_area_pdpt_hpa;
     let agent_entry_area_hpa =
         cores[if parallel { AGENT_CORE } else { P0_CORE }].entry_area_pdpt_hpa;
@@ -1352,7 +1484,7 @@ pub fn run_first_boot(cores: &[&'static PerCoreState], boot_pdpt_hpa: u64, tsc_k
     map.pt_pool = PtFramePool::new(HpaRange::new(pt_pool_hpa, IT02_PT_POOL_BYTES as u64));
     map.p0_worker_cores = [0; MAX_P0_WORKERS];
     map.p0_worker_count = 1;
-    map.total_cores = 2;
+    map.total_cores = (AGENT_CORE + agent_vcpus) as u16;
     map.partitions = [None; MAX_PARTITIONS];
     map.partition_count = 2;
     map.partitions[0] = Some(PartitionSlice {
@@ -1360,6 +1492,7 @@ pub fn run_first_boot(cores: &[&'static PerCoreState], boot_pdpt_hpa: u64, tsc_k
         kind: PartitionKind::Partition0,
         hpa: HpaRange::new(p0_hpa, IT02_P0_RAM_LEN as u64),
         core_id: 0,
+        vcpu_count: 1,
         p0_worker_id: 0,
         kernel_typed_len: 0,
         dma_offset: 0,
@@ -1369,7 +1502,8 @@ pub fn run_first_boot(cores: &[&'static PerCoreState], boot_pdpt_hpa: u64, tsc_k
         partition_id: 1,
         kind: PartitionKind::Agent,
         hpa: HpaRange::new(agent_hpa, IT02_AGENT_RAM_LEN as u64),
-        core_id: 1,
+        core_id: AGENT_CORE as u16,
+        vcpu_count: agent_vcpus as u16,
         p0_worker_id: 0,
         kernel_typed_len: IT02_AGENT_KERNEL_LEN,
         dma_offset: IT02_AGENT_KERNEL_LEN,
@@ -1466,6 +1600,7 @@ pub fn run_first_boot(cores: &[&'static PerCoreState], boot_pdpt_hpa: u64, tsc_k
     boot_info.user_untyped_base = IT02_AGENT_KERNEL_LEN + AGENT_DMA_ARENA_SIZE;
     boot_info.user_untyped_len = IT02_AGENT_USER_UNTYPED_LEN;
     boot_info.vcpu_shared_state_gpa = IT02_AGENT_SHARED_GPA;
+    boot_info.extra_vcpus = agent_vcpus as u32 - 1;
     boot_info.ipv4_addr = [10, 0, 2, 2];
     boot_info.ipv4_prefix_len = 30;
     boot_info.ipv4_gateway = [10, 0, 2, 1];
@@ -1521,6 +1656,14 @@ pub fn run_first_boot(cores: &[&'static PerCoreState], boot_pdpt_hpa: u64, tsc_k
         .expect("IT02: agent 1 space")
         .kernel_root(0)
         .expect("IT02: agent 1 kernel root");
+    // The kernel's memory stays as it is from here on.
+    for ((kernel_root, user_root), core) in
+        (IT02_KERNEL_ROOTS.iter().zip(&IT02_USER_ROOTS)).zip(cores)
+    {
+        kernel_root.link_entry_area(core.entry_area_pdpt_hpa);
+        kernel_root.copy_guest_half(pt_mem.table(agent_root.root_hpa));
+        user_root.link_entry_area(core.entry_area_pdpt_hpa);
+    }
     drop(memory);
 
     // Initialize BounceIoService and attach real virtio-blk-pci (and optional virtio-net-pci).
@@ -1614,21 +1757,26 @@ pub fn run_first_boot(cores: &[&'static PerCoreState], boot_pdpt_hpa: u64, tsc_k
     }
 
     // Initialize shared states and pv-clock.
-    // SAFETY: both shared state pages reside in zeroed, aligned RAM slots.
+    // SAFETY: both shared state pages reside in zeroed, aligned RAM slots, and a page has space for
+    // the states of all vCPUs.
     let p0_shared = unsafe { &*((p0_hpa + IT02_P0_SHARED_GPA) as *const AtomicVcpuSharedState) };
-    let agent_shared =
-        unsafe { &*((agent_hpa + IT02_AGENT_SHARED_GPA) as *const AtomicVcpuSharedState) };
+    let agent_states: [&AtomicVcpuSharedState; MAX_AGENT_VCPUS] = {
+        let first = (agent_hpa + IT02_AGENT_SHARED_GPA) as *const AtomicVcpuSharedState;
+        core::array::from_fn(|vcpu| unsafe { &*first.add(vcpu) })
+    };
     p0_shared.reset_zeroed();
-    agent_shared.reset_zeroed();
 
     let t0 = rdtsc();
     let pv_clock = PvClockParams::new(scale, t0, 1_000_000, 0).expect("IT02: PvClockParams");
     pv_clock
         .publish_to(p0_shared)
         .expect("IT02: publish P0 pv-clock");
-    pv_clock
-        .publish_to(agent_shared)
-        .expect("IT02: publish agent pv-clock");
+    for shared in agent_states {
+        shared.reset_zeroed();
+        pv_clock
+            .publish_to(shared)
+            .expect("IT02: publish agent pv-clock");
+    }
 
     let apic_timer_hz = local_apic()
         .measure_timer_hz(DCR_DIV_BY_16, LAPIC_TIMER_VECTOR, || {
@@ -1647,7 +1795,8 @@ pub fn run_first_boot(cores: &[&'static PerCoreState], boot_pdpt_hpa: u64, tsc_k
         p0_rodata_end,
         p0_shared,
         agent_hpa,
-        agent_shared,
+        agent_vcpus,
+        agent_states,
     };
     // SAFETY: no other core looks at this before `IT02_READY` is set.
     let machine: &'static Machine = unsafe { (*IT02_MACHINE.0.get()).insert(machine) };
@@ -1664,14 +1813,10 @@ pub fn run_first_boot(cores: &[&'static PerCoreState], boot_pdpt_hpa: u64, tsc_k
         RFLAGS_IF | RFLAGS_ALWAYS_1,
     );
     agent_gprs.rdi = IT02_AGENT_BOOT_INFO_GPA;
-    // SAFETY: these are the only vCPUs.
-    let (p0, agent) = unsafe {
-        (
-            Vcpu::new(0, P0_CORE, p0_root, p0_gprs, p0_shared),
-            Vcpu::new(1, AGENT_CORE, agent_root, agent_gprs, agent_shared),
-        )
-    };
-    let _ = init_clean_xsave(&IT02_USER_XSAVE_SLOTS[0]);
+    // SAFETY: this is the only vCPU of Partition 0.
+    let p0 = unsafe { Vcpu::new(0, 0, P0_CORE, p0_root, p0_gprs, p0_shared) };
+    // SAFETY: the slot takes only one vCPU 0.
+    IT02_VCPUS[AGENT_CORE].start(|| unsafe { Vcpu::new_agent(machine, 0, agent_gprs) });
     // SAFETY: this is core 0.
     let mut core = unsafe { Core::new(P0_CORE, cores[P0_CORE]) };
     let mut devices = Devices {
@@ -1680,37 +1825,40 @@ pub fn run_first_boot(cores: &[&'static PerCoreState], boot_pdpt_hpa: u64, tsc_k
         mmio: mmio_bus,
     };
 
-    timing::start(tsc_khz);
+    timing::start(if parallel { AGENT_CORE } else { P0_CORE }, tsc_khz);
     if parallel {
-        // SAFETY: the other core waits for `IT02_READY`.
-        unsafe { *IT02_VCPUS[AGENT_CORE].0.get() = Some(agent) };
         IT02_READY.store(true, Ordering::Release);
         run_vcpus(machine, &mut core, &mut [p0], Some(&mut devices));
     } else {
+        // SAFETY: this core runs the agent too.
+        let agent = unsafe { IT02_VCPUS[AGENT_CORE].take() }.expect("IT02: started above");
         run_vcpus(machine, &mut core, &mut [p0, agent], Some(&mut devices));
     }
     timing::print();
     cvm_hv::serial::write_str("cvm-hv: IT02 first boot ok\n");
 }
 
-/// Runs the vCPU of a core that [`run_first_boot`] doesn't run on.
+/// Runs the vCPU of a core that [`run_first_boot`] doesn't run on, once it has been started.
 pub fn run_ap(state: &PerCoreState) -> ! {
     while !IT02_READY.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
     let id = usize::from(state.core_id);
-    // SAFETY: the boot core has set `IT02_READY`, and only this core takes this vCPU.
-    let (machine, vcpu, mut core) = unsafe {
-        (
-            (*IT02_MACHINE.0.get()).as_ref(),
-            (*IT02_VCPUS[id].0.get()).take(),
-            Core::new(id, state),
-        )
-    };
+    // SAFETY: the boot core has set `IT02_READY`, and this is core `id`.
+    let (machine, mut core) = unsafe { ((*IT02_MACHINE.0.get()).as_ref(), Core::new(id, state)) };
     let machine = machine.expect("IT02: the machine is set up");
-    if let Some(vcpu) = vcpu {
-        run_vcpus(machine, &mut core, &mut [vcpu], None);
-    }
+    let vcpu = loop {
+        // SAFETY: this is the core of this vCPU. Interrupts are off, and nothing here holds a
+        // lock. The interrupt for a vCPU comes after the vCPU, and wakes up `hlt` even if it
+        // arrives before that.
+        unsafe {
+            if let Some(vcpu) = IT02_VCPUS[id].take() {
+                break vcpu;
+            }
+            halt_until_interrupt();
+        }
+    };
+    run_vcpus(machine, &mut core, &mut [vcpu], None);
     cvm_hv::halt_loop()
 }
 
@@ -1767,15 +1915,12 @@ fn run_vcpu(
     vcpu: &mut Vcpu,
     devices: Option<&mut Devices>,
 ) -> Stop {
-    // One core keeps the time: that of the agent, or the only one.
-    let is_timed = vcpu.is_agent() || !machine.parallel;
-    if is_timed {
-        timing::switch_to(if vcpu.is_agent() {
-            timing::Bucket::Kernel
-        } else {
-            timing::Bucket::P0
-        });
-    }
+    let bucket = if vcpu.is_agent() {
+        timing::Bucket::Kernel
+    } else {
+        timing::Bucket::P0
+    };
+    timing::switch_to(core.id, bucket);
     // SAFETY: this core runs on its `hv_cr3[c]` with IF=0 and HV04/HV06/HV07/HV14 installed.
     let exit = unsafe {
         execute_user_asid_via_trampoline(
@@ -1791,11 +1936,12 @@ fn run_vcpu(
     let is_syscall = exit.reason == UserExitReason::Syscall;
     if vcpu.is_agent() {
         let runs_user = is_syscall && exit.gprs.rax == HvCallNumber::RunUserAsid.as_u64();
-        timing::switch_to(if runs_user {
+        let bucket = if runs_user {
             timing::Bucket::HvRunUser
         } else {
             timing::Bucket::HvAgent
-        });
+        };
+        timing::switch_to(core.id, bucket);
     }
     core::mem::swap(&mut vcpu.xsave, &mut vcpu.out_xsave);
     vcpu.segs = exit.segments;
@@ -1902,11 +2048,32 @@ fn hypercall(
                 Err(err) => err.into(),
             },
         ),
-        _ => {
+        HvCall::StartVcpu {
+            vcpu: index,
+            entry,
+            stack,
+            arg,
+        } => HypercallResult::status(start_vcpu(machine, index, entry, stack, arg)),
+        HvCall::InterruptVcpu { vcpu: index } => HypercallResult::status(
+            handle_interrupt_vcpu(
+                machine.map,
+                vcpu.partition,
+                vcpu.core,
+                index,
+                machine.agent_shared(),
+                &IT02_ACTIVE_USERS,
+                &mut Ipi(machine),
+            )
+            .err()
+            .unwrap_or(HvStatus::Ok),
+        ),
+        HvCall::MmuMap { asid, .. }
+        | HvCall::MmuUnmap { asid, .. }
+        | HvCall::MmuBatch { asid, .. } => {
             let Memory {
                 space_set, pt_mem, ..
             } = &mut *IT02_MEMORY.lock();
-            dispatch_mmu_call(
+            let result = dispatch_mmu_call(
                 space_set,
                 pt_mem,
                 &mut machine.agent_dma(),
@@ -1915,10 +2082,30 @@ fn hypercall(
                 },
                 vcpu.partition,
                 &call,
-            )
-            .unwrap_or(HypercallResult::status(HvStatus::Enosys))
+            );
+            pt_mem.flush_other_cores(machine, core.id, vcpu.partition, asid);
+            result.unwrap_or(HypercallResult::status(HvStatus::Enosys))
         }
+        _ => HypercallResult::status(HvStatus::Enosys),
     }
+}
+
+/// Handles `StartVcpu`.
+fn start_vcpu(machine: &Machine, index: u16, entry: u64, stack: u64, arg: u64) -> HvStatus {
+    let index = usize::from(index);
+    if index >= machine.agent_vcpus || !is_canonical_user_va(entry) || !is_canonical_user_va(stack)
+    {
+        return HvStatus::Einval;
+    }
+    let mut gprs = SavedGprs::new_user_entry(entry, stack, RFLAGS_IF | RFLAGS_ALWAYS_1);
+    gprs.rdi = arg;
+    let core = AGENT_CORE + index;
+    // SAFETY: the slot takes only one vCPU with this number.
+    if !IT02_VCPUS[core].start(|| unsafe { Vcpu::new_agent(machine, index, gprs) }) {
+        return HvStatus::Ebusy;
+    }
+    machine.interrupt(core);
+    HvStatus::Ok
 }
 
 /// Handles `PollOrHalt`.
@@ -1929,12 +2116,13 @@ fn wait(
     devices: Option<&mut Devices>,
     regs: &HypercallRegs,
 ) -> HypercallResult {
+    let core_id = core.id;
     let mut until_ns = vcpu.timer_ns();
     let mut spins = true;
     if vcpu.is_agent() {
-        timing::agent_halts();
+        timing::agent_halts(core.id);
         if machine.parallel {
-            timing::switch_to(timing::Bucket::P0);
+            timing::switch_to(core.id, timing::Bucket::P0);
         }
     } else {
         // The disk sends no interrupts either, and it is fast.
@@ -1960,13 +2148,14 @@ fn wait(
             machine,
             core,
             partition: vcpu.partition,
+            vcpu: vcpu.index,
             shared: vcpu.shared,
             until_ns,
             spins,
         },
     );
     if vcpu.is_agent() && machine.parallel {
-        timing::switch_to(timing::Bucket::HvAgent);
+        timing::switch_to(core_id, timing::Bucket::HvAgent);
     }
     result.unwrap_or(HypercallResult::status(HvStatus::Enosys))
 }
@@ -2001,7 +2190,7 @@ fn p0_call(
         0,
         machine.p0_rodata_end,
         regs,
-        &[None, Some(machine.agent_shared)],
+        &[&[], machine.agent_shared()],
         None,
         &IT02_ACTIVE_USERS,
         &IT02_ACK_QUEUES,
@@ -2027,6 +2216,16 @@ fn run_user(
     vcpu: &mut Vcpu,
     mut regs: HypercallRegs,
 ) -> HypercallResult {
+    match RunUserXsaveTag::decode_update(
+        regs.rax, regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9,
+    ) {
+        Err(status) => return HypercallResult::status(status),
+        Ok(Some(tag)) => {
+            let result = clone_and_free_user_xsave(&mut IT02_MEMORY.lock().user_xsave, &tag);
+            return HypercallResult::status(result.err().unwrap_or(HvStatus::Ok));
+        }
+        Ok(None) => {}
+    }
     match RunUserXsaveSyncOp::decode_regs(
         regs.rax, regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9,
     ) {
@@ -2049,22 +2248,53 @@ fn run_user(
         Err(status) => return HypercallResult::status(status),
     };
 
-    let (xsave, root) = {
-        let mut memory = IT02_MEMORY.lock();
-        let Some(xsave) = user_xsave_of(&mut memory.user_xsave, &tag) else {
-            return HypercallResult::status(HvStatus::Enomem);
-        };
-        let root = resolve_user_root(
-            &memory.space_set,
-            machine.map,
-            vcpu.partition,
-            asid,
-            regs_gpa,
-        );
-        (xsave, root)
+    let slot = take_user_xsave(&mut IT02_MEMORY.lock().user_xsave, &tag);
+    let result = match slot {
+        Err(status) => Err(status),
+        Ok(None) => {
+            let xsave = init_clean_xsave(core.no_slot_xsave);
+            run_user_asid(machine, core, vcpu, asid, regs_gpa, xsave)
+        }
+        Ok(Some(slot)) => {
+            // SAFETY: the buffer was filled in when it was allocated, reset or cloned. It is
+            // marked as in use, so no other core touches it until the mark is gone.
+            let xsave = unsafe { (*IT02_USER_XSAVE_SLOTS[slot].0.get()).assume_init_mut() };
+            let result = run_user_asid(machine, core, vcpu, asid, regs_gpa, xsave);
+            IT02_USER_XSAVE_IN_USE[slot].store(false, Ordering::Release);
+            result
+        }
     };
-    let result = root.and_then(|root| {
-        run_unless_event_pending(
+    run_user_result_to_hypercall(result)
+}
+
+/// Runs user code of the agent until it needs the guest kernel, or there is an event for it.
+fn run_user_asid(
+    machine: &Machine,
+    core: &mut Core,
+    vcpu: &mut Vcpu,
+    asid: u16,
+    regs_gpa: u64,
+    xsave: &mut XsaveArea,
+) -> Result<UserExitInfo, HvStatus> {
+    loop {
+        let root = {
+            let memory = IT02_MEMORY.lock();
+            let root = resolve_user_root(
+                &memory.space_set,
+                machine.map,
+                vcpu.partition,
+                asid,
+                regs_gpa,
+            )?;
+            let core_root = &IT02_USER_ROOTS[core.id];
+            core_root.copy_guest_half(memory.pt_mem.table(root.root_hpa));
+            IT02_USER_CORES.enter(core.id, vcpu.partition, asid);
+            AsidRoot {
+                root_hpa: core_root.hpa(),
+                ..root
+            }
+        };
+        let result = run_unless_event_pending(
             &IT02_ACTIVE_USERS,
             vcpu.core,
             vcpu.partition,
@@ -2077,46 +2307,74 @@ fn run_user(
                 };
                 run_user_root(&mut backend, root, regs_gpa, xsave, &XSAVE_CONFIG)
             },
-        )
-    });
-    // If the timer has stopped the user code, its event has to be there when the guest looks.
-    if core.take_timer_fired() {
-        vcpu.service_timer(machine, core);
+        );
+        IT02_USER_CORES.leave(core.id);
+        // If the timer has stopped the user code, its event has to be there when the guest looks.
+        if core.take_timer_fired() {
+            vcpu.service_timer(machine, core);
+        }
+        let was_interrupted =
+            result.is_ok_and(|exit| exit.reason == UserExitReason::PendingEvent as u32);
+        let has_event = has_unmasked_pending_event(
+            vcpu.shared.load_pending_events(Ordering::Acquire),
+            u32::from(vcpu.shared.load_evt_masked()),
+        );
+        // Other cores also interrupt this one when they change page tables. The guest doesn't need
+        // to know that.
+        if !machine.parallel || !was_interrupted || has_event {
+            return result;
+        }
     }
-    run_user_result_to_hypercall(result)
 }
 
-/// Returns the `XSAVE` state of the thread that `tag` names, or `None` if there are too many.
-fn user_xsave_of(
+/// Copies and frees `XSAVE` states as `tag` says. No core can run one of the threads meanwhile.
+fn clone_and_free_user_xsave(
     table: &mut UserXsaveSlotTable<IT02_USER_XSAVE_SLOT_COUNT>,
     tag: &RunUserXsaveTag,
-) -> Option<&'static mut XsaveArea> {
+) -> Result<(), HvStatus> {
+    let in_use = |ctx_id| {
+        let slot = table.slot_of(ctx_id);
+        slot.is_some_and(|slot| IT02_USER_XSAVE_IN_USE[slot].load(Ordering::Acquire))
+    };
     let (_, _, clone_pair) = tag.encode_r10_r8_r9();
+    let others = [clone_pair >> 32, clone_pair & 0xFFFF_FFFF, tag.free_ctx_id];
+    if in_use(tag.ctx_id) || others.into_iter().any(in_use) {
+        return Err(HvStatus::Ebusy);
+    }
+    let has_slot = table.clone_and_free(tag.free_ctx_id, clone_pair, |parent, child| {
+        // SAFETY: two different buffers, which no core uses. The one of `parent` was filled in
+        // when it was allocated or reset.
+        unsafe {
+            let src = (*IT02_USER_XSAVE_SLOTS[parent].0.get()).as_ptr();
+            let dst = (*IT02_USER_XSAVE_SLOTS[child].0.get()).as_mut_ptr();
+            core::ptr::copy_nonoverlapping(src, dst, 1);
+        }
+    });
+    if has_slot {
+        Ok(())
+    } else {
+        Err(HvStatus::Enomem)
+    }
+}
+
+/// Does what `tag` says, and returns the slot with the state of its thread, marked as in use. The
+/// thread has none if it has no ID.
+fn take_user_xsave(
+    table: &mut UserXsaveSlotTable<IT02_USER_XSAVE_SLOT_COUNT>,
+    tag: &RunUserXsaveTag,
+) -> Result<Option<usize>, HvStatus> {
+    clone_and_free_user_xsave(table, tag)?;
     if tag.ctx_id == 0 {
-        // Legacy caller without per-task ctx_id: dedicated slot 0.
-        return Some(init_clean_xsave(&IT02_USER_XSAVE_SLOTS[0]));
+        return Ok(None);
     }
-    let (slot, needs_init) = table.apply_run_user_tags(
-        tag.ctx_id,
-        tag.reset,
-        tag.free_ctx_id,
-        clone_pair,
-        |parent, child| {
-            // SAFETY: two different buffers. The agent has one vCPU, so neither thread runs, and
-            // the one of `parent` was filled in when it was allocated or reset.
-            unsafe {
-                let src = (*IT02_USER_XSAVE_SLOTS[parent].0.get()).as_ptr();
-                let dst = (*IT02_USER_XSAVE_SLOTS[child].0.get()).as_mut_ptr();
-                core::ptr::copy_nonoverlapping(src, dst, 1);
-            }
-        },
-    )?;
+    let (slot, needs_init) = table
+        .select_or_alloc(tag.ctx_id, tag.reset)
+        .ok_or(HvStatus::Enomem)?;
     if needs_init {
-        return Some(init_clean_xsave(&IT02_USER_XSAVE_SLOTS[slot]));
+        init_clean_xsave(&IT02_USER_XSAVE_SLOTS[slot]);
     }
-    // SAFETY: the buffer was filled in when it was allocated, reset or cloned. The agent has one
-    // vCPU, so nothing else uses it until this thread stops.
-    Some(unsafe { (*IT02_USER_XSAVE_SLOTS[slot].0.get()).assume_init_mut() })
+    IT02_USER_XSAVE_IN_USE[slot].store(true, Ordering::Relaxed);
+    Ok(Some(slot))
 }
 
 /// Copies the `XSAVE` state of a stopped thread from or to the kernel memory of the agent.
@@ -2136,30 +2394,35 @@ fn sync_user_xsave(
         return HvStatus::Einval;
     }
     let mut memory = IT02_MEMORY.lock();
+    let (RunUserXsaveSyncOp::Read { ctx_id } | RunUserXsaveSyncOp::Write { ctx_id }) = op;
+    let slot = memory.user_xsave.slot_of(ctx_id);
+    if slot.is_some_and(|slot| IT02_USER_XSAVE_IN_USE[slot].load(Ordering::Acquire)) {
+        return HvStatus::Ebusy;
+    }
     match op {
-        RunUserXsaveSyncOp::Read { ctx_id } => {
+        RunUserXsaveSyncOp::Read { .. } => {
             let mut bytes = [0u8; XSAVE_SYNC_BYTES];
             memory
                 .user_xsave
                 .read_sync_bytes(ctx_id, &mut bytes, |slot, dst| {
-                    // SAFETY: as in `user_xsave_of`.
+                    // SAFETY: filled in when it was allocated, and no core uses it now.
                     let src = unsafe { (*IT02_USER_XSAVE_SLOTS[slot].0.get()).assume_init_ref() };
                     dst.copy_from_slice(&src.as_bytes()[..XSAVE_SYNC_BYTES]);
                 });
             // SAFETY: checked above that the range is in the kernel memory of the agent.
             unsafe {
-                let dst = machine.agent_ram().add(buf_gpa as usize);
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, XSAVE_SYNC_BYTES);
+                write_shared(machine.agent_ram().add(buf_gpa as usize), &bytes);
             }
             HvStatus::Ok
         }
-        RunUserXsaveSyncOp::Write { ctx_id } => {
+        RunUserXsaveSyncOp::Write { .. } => {
             let mut staged = XsaveArea::new_clean();
             // SAFETY: checked above that the range is in the kernel memory of the agent.
             unsafe {
-                let src = machine.agent_ram().add(buf_gpa as usize);
-                let dst = staged.as_bytes_mut().as_mut_ptr();
-                core::ptr::copy_nonoverlapping(src, dst, XSAVE_SYNC_BYTES);
+                read_shared(
+                    machine.agent_ram().add(buf_gpa as usize),
+                    &mut staged.as_bytes_mut()[..XSAVE_SYNC_BYTES],
+                );
             }
             // `XRSTOR` must never fault in the hypervisor.
             if staged.validate(&XSAVE_CONFIG).is_err() {
@@ -2168,7 +2431,7 @@ fn sync_user_xsave(
             let Some((slot, _)) = memory.user_xsave.select_or_alloc(ctx_id, false) else {
                 return HvStatus::Enomem;
             };
-            // SAFETY: as in `user_xsave_of`.
+            // SAFETY: no core uses it now.
             unsafe { (*IT02_USER_XSAVE_SLOTS[slot].0.get()).write(staged) };
             HvStatus::Ok
         }

@@ -893,6 +893,7 @@ mod tests {
             dma_offset: 0,
             kernel_typed_len: 0,
             core_id: 0,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 256,
         });
@@ -903,6 +904,7 @@ mod tests {
             dma_offset: AGENT_FIXED_KERNEL_MEM,
             kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
             core_id: 2,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 256,
         });
@@ -913,6 +915,7 @@ mod tests {
             dma_offset: AGENT_FIXED_KERNEL_MEM,
             kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
             core_id: 3,
+            vcpu_count: 1,
             p0_worker_id: 1,
             pt_quota_frames: 256,
         });
@@ -923,6 +926,7 @@ mod tests {
             dma_offset: AGENT_FIXED_KERNEL_MEM,
             kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
             core_id: 4,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 256,
         });
@@ -933,6 +937,7 @@ mod tests {
             dma_offset: AGENT_FIXED_KERNEL_MEM,
             kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
             core_id: 5,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 256,
         });
@@ -1043,6 +1048,10 @@ mod tests {
 
         fn store_poll_active(&self, active: bool) {
             self.inner.store_poll_active(active);
+        }
+
+        fn load_device_event_vcpu(&self) -> u32 {
+            self.inner.load_device_event_vcpu()
         }
 
         fn load_seq(&self, ordering: Ordering) -> u32 {

@@ -2,11 +2,12 @@
 //!
 //! Runs the `#![no_std]` zero-heap `FR02` contract suite (`frame_mock::contract`)
 //! over `ostd-hv`'s [`OstdFrame`] inside an isolated `CPL3` agent partition under
-//! `cvm-hv`, then explicitly exercises every remaining agent hypercall (`0..=7`),
+//! `cvm-hv`, then explicitly exercises every remaining agent hypercall (`0..=9`),
 //! their error paths (including `RunUserAsid` `SYSCALL`/`#PF` user exits,
-//! `DmaNotify`, `SetTimer`, `PollOrHalt`, and `SnapCommitAck` bad-offset/tag/
-//! reserved-byte rejections), unknown call numbers, and uniform `Eperm`
-//! rejection of Partition 0 hypercalls (`0x0100..=0x0106`).
+//! `DmaNotify`, `SetTimer`, `PollOrHalt`, `SnapCommitAck` bad-offset/tag/
+//! reserved-byte rejections, and the two calls for other vCPUs), unknown call
+//! numbers, and uniform `Eperm` rejection of Partition 0 hypercalls
+//! (`0x0100..=0x0106`).
 //!
 //! Reports diagnostic output and exit status through `CONSOLE_RING` in
 //! `[STATIC_DMA_ARENA]` (`exit_status = 0` on pass, nonzero on fail), then
@@ -987,9 +988,25 @@ mod guest {
         );
     }
 
+    /// The calls for other vCPUs, in a partition that has only one.
+    fn check_vcpu_calls(frame: &mut OstdFrame) {
+        let start = HvCallNumber::StartVcpu as u64;
+        assert_raw_err(140, "StartVcpu", [start, 1, 0, 0, 0], HvStatus::Enosys);
+        let interrupt = HvCallNumber::InterruptVcpu as u64;
+        for regs in [[1, 0, 0, 0], [1 << 16, 0, 0, 0], [0, 1, 0, 0]] {
+            let [vcpu, rsi, rdx, r10] = regs;
+            let regs = [interrupt, vcpu, rsi, rdx, r10];
+            assert_raw_err(141, "invalid InterruptVcpu", regs, HvStatus::Einval);
+        }
+        assert_raw_err(142, "InterruptVcpu", [interrupt, 0, 0, 0, 0], HvStatus::Ok);
+        if hv_poll_or_halt() != Ok(()) || !frame.take_pending_events().contains(EventMask::VCPU) {
+            fail_msg(143, "EV_VCPU missing after InterruptVcpu");
+        }
+    }
+
     fn check_unknown_and_p0_rejected() {
         // Unknown agent hypercall numbers must return Enosys.
-        for bad_nr in [8u64, 0x00FF] {
+        for bad_nr in [10u64, 0x00FF] {
             assert_raw_err(
                 95,
                 "unknown agent hypercall",
@@ -1041,10 +1058,11 @@ mod guest {
             finish(1, out.as_bytes());
         }
 
-        // 2. Explicitly exercise all 8 hypercalls, error paths, unknown calls, and P0 Eperm.
+        // 2. Explicitly exercise all 10 hypercalls, error paths, unknown calls, and P0 Eperm.
         check_mmu_error_paths(&mut frame);
         check_run_user_asid(&mut frame);
         check_dma_timer_poll_and_snap_ack(&mut frame);
+        check_vcpu_calls(&mut frame);
         check_unknown_and_p0_rejected();
 
         finish(0, b"hv30-guest: all checks ok\n")

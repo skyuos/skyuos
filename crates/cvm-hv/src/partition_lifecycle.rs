@@ -158,6 +158,8 @@ pub enum LifecycleError {
     NotPartition0 { caller_partition_id: u16 },
     /// Target ID is `0` (Partition 0), out of range, or absent from `StaticPartitionMap`.
     InvalidTargetPartition { partition_id: u16 },
+    /// The target partition has several vCPUs, which these operations can't stop yet.
+    SeveralVcpus { partition_id: u16 },
     /// Target partition's core ID is invalid or does not match the supplied scheduler.
     InvalidTargetCore {
         partition_id: u16,
@@ -253,6 +255,9 @@ impl fmt::Display for LifecycleError {
                 f,
                 "partition {caller_partition_id} may not invoke PartitionControl"
             ),
+            Self::SeveralVcpus { partition_id } => {
+                write!(f, "agent {partition_id} has several vCPUs")
+            }
             Self::InvalidTargetPartition { partition_id } => {
                 write!(f, "invalid or unmapped target agent slot {partition_id}")
             }
@@ -393,6 +398,7 @@ impl From<LifecycleError> for HvStatus {
     fn from(err: LifecycleError) -> Self {
         match err {
             LifecycleError::NotPartition0 { .. } => Self::Eperm,
+            LifecycleError::SeveralVcpus { .. } => Self::Enosys,
             LifecycleError::SlotUnscrubbed { .. }
             | LifecycleError::PartitionActiveOnCore { .. }
             | LifecycleError::BounceIoNotQuiesced { .. }
@@ -1227,7 +1233,7 @@ impl PartitionLifecycleTable {
         // Transition to Quiescing immediately so concurrent/retried Scrub, LoadElf,
         // or Start cannot proceed until off-core and bounce quiescence succeed.
         self.slots[idx].state = LifecycleSlotState::Quiescing;
-        active_users.mark_halted(target_partition);
+        active_users.mark_halted(target_partition, 0);
 
         // Reject while target is executing on its core in EITHER a user ASID
         // (`active_users`) OR its kernel ASID (`scheduler.current()`). Never
@@ -1326,7 +1332,7 @@ impl PartitionLifecycleTable {
         self.slots[idx].state = LifecycleSlotState::Scrubbing;
         self.slots[idx].scrub_required = true;
         self.slots[idx].loaded = None;
-        active_users.mark_halted(target_partition);
+        active_users.mark_halted(target_partition, 0);
 
         if scheduler.slot(target_partition).is_some() {
             let _ = scheduler.unregister(target_partition);
@@ -1711,7 +1717,7 @@ impl PartitionLifecycleTable {
             }
         }
 
-        active_users.clear_halted(target_partition);
+        active_users.clear_halted(target_partition, 0);
         self.slots[idx].state = LifecycleSlotState::Running;
         Ok(())
     }
@@ -2084,6 +2090,11 @@ pub fn validate_target_agent(
             actual_core_id: slice.core_id,
         });
     }
+    if slice.vcpu_count != 1 {
+        return Err(LifecycleError::SeveralVcpus {
+            partition_id: target_partition,
+        });
+    }
     Ok(slice)
 }
 
@@ -2352,6 +2363,7 @@ mod tests {
             dma_offset: 0,
             kernel_typed_len: 0,
             core_id: 0,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: P0_PT_QUOTA_FRAMES,
         });
@@ -2365,6 +2377,7 @@ mod tests {
             dma_offset: AGENT_FIXED_KERNEL_MEM,
             kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
             core_id: 1,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 2048,
         });
@@ -2378,6 +2391,7 @@ mod tests {
             dma_offset: AGENT_FIXED_KERNEL_MEM,
             kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
             core_id: 1,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 2048,
         });
@@ -2882,7 +2896,7 @@ mod tests {
             0,
             0x10_0000,
             &regs,
-            &agent_shared,
+            &[] as &[&[&AtomicVcpuSharedState]],
             None,
             &active,
             &ack_queues,
@@ -2947,7 +2961,7 @@ mod tests {
         assert_eq!(HvStatus::from(err), HvStatus::Ebusy);
         assert_eq!(table.state(1), Some(LifecycleSlotState::Quiescing));
         assert_eq!(ipi.sent_to, vec![1]);
-        assert!(active.is_halted(1));
+        assert!(active.is_halted(1, 0));
 
         // While Quiescing, Scrub and Start are refused with Ebusy.
         let scrub_err = table
@@ -3487,7 +3501,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(table.abi_state(1), Some(PartitionState::Running));
-        assert!(!active.is_halted(1));
+        assert!(!active.is_halted(1, 0));
         assert_eq!(contexts[1].gprs.rip, 0x0010_0000);
         assert_eq!(contexts[1].gprs.rsp, INITIAL_RSP);
         assert_eq!(contexts[1].gprs.rflags, INITIAL_CPL3_RFLAGS);
@@ -4100,7 +4114,7 @@ mod tests {
             0,
             0x10_0000,
             &regs,
-            &agent_shared,
+            &[] as &[&[&AtomicVcpuSharedState]],
             None,
             &active,
             &ack_queues,

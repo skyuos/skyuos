@@ -13,6 +13,7 @@ VERUS_FILES=(
     "verify/verus/hv_mmu_bounds.rs"
     "verify/verus/hv_context_quantum.rs"
     "verify/verus/hv_entry_return.rs"
+    "verify/verus/hv_tlb_shootdown.rs"
     "verify/verus/hv_swiotlb_confinement.rs"
     "verify/verus/hv_p0_gate_lifecycle.rs"
     "verify/verus/snapfs_pool_model.rs"

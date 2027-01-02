@@ -84,7 +84,7 @@ pub const STATIC_DMA_ARENA_SIZE: u64 = 16 * 1024 * 1024;
 pub const PARTITION_ZERO_ID: u16 = 0;
 pub const P0_CALL_BASE: u64 = 0x0100;
 
-pub const EV_ALL_VALID: u32 = 0x0F;
+pub const EV_ALL_VALID: u32 = 0x1F;
 pub const SNAP_CTRL_G2P_SLOTS: usize = 32;
 
 pub const RFLAGS_ALWAYS_1: u64 = 1u64 << 1;
@@ -1203,7 +1203,7 @@ pub open spec fn check_p0_caller(caller_id: u16) -> bool {
 }
 
 pub open spec fn is_known_agent_call(call_nr: u64) -> bool {
-    call_nr <= 4 || call_nr == 7
+    call_nr <= 4 || (call_nr >= 7 && call_nr <= 9)
 }
 
 pub open spec fn is_known_p0_call(call_nr: u64, test_console_enabled: bool) -> bool {
@@ -2226,7 +2226,7 @@ pub proof fn theorem_p0_unknown_call_enosys(
         }) == HV_ENOSYS,
 {}
 
-/// Theorem 1e: Partition 0 is rejected with `HV_EPERM` on agent-only calls `0..=4, 7`.
+/// Theorem 1e: Partition 0 is rejected with `HV_EPERM` on agent-only calls `0..=4, 7..=9`.
 pub proof fn theorem_p0_rejected_on_agent_only_calls(
     s: HvState,
     call_nr: u64,
