@@ -98,12 +98,15 @@ pub const DIRENT64_HEADER_LEN: usize = 19;
 /// Maximum per-iteration kernel scratch buffer size for file read/write loops (64 KiB).
 pub const MAX_IO_CHUNK: usize = PREEMPT_COPY_CHUNK;
 
-/// Maximum payload staged atomically for a single `O_APPEND` `write`/`writev` call (16 MiB).
+/// Maximum payload staged atomically for a single `O_APPEND` `write`/`writev` call (128 KiB).
 ///
 /// Larger `O_APPEND` requests perform a short write of at most this many bytes so
 /// staging remains bounded while EOF selection and `FsOps::write` stay atomic
-/// across cooperative preemption points (design §4.2).
-pub const MAX_APPEND_STAGE_BYTES: usize = 16 * 1024 * 1024;
+/// across cooperative preemption points (design §4.2). If the kernel heap has no
+/// block of that size, a short write is at least as long as a part of
+/// [`MAX_IO_CHUNK`]. The agent kernel writes the rest of a larger request itself,
+/// because no other task runs in between there.
+pub const MAX_APPEND_STAGE_BYTES: usize = 2 * MAX_IO_CHUNK;
 
 /// Number of entries fetched per `FsOps::readdir` pagination call.
 const READDIR_BATCH_SIZE: usize = 32;
@@ -1482,6 +1485,17 @@ where
 
     if is_append {
         let mut staged = Vec::new();
+        // At once, because a buffer that grows needs up to twice as much. If that fails, it is a
+        // short write.
+        let most = usize::try_from(total_len).unwrap_or(usize::MAX);
+        if staged
+            .try_reserve_exact(most.min(MAX_APPEND_STAGE_BYTES))
+            .is_err()
+        {
+            staged
+                .try_reserve_exact(MAX_IO_CHUNK)
+                .map_err(|_| Errno::ENOMEM)?;
+        }
         for iov in iovs {
             if iov.iov_len == 0 {
                 continue;

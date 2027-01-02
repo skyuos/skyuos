@@ -10,7 +10,7 @@
 >
 > On 100% pass, `/init` prints `LX30_SUITE_OK` alongside `IT02_FIRST_BOOT_MARKER` (retained solely so `cvm-hv`'s existing `It02SerialConsoleSink` detects completion without changing `it02_runner.rs`) and exits via `exit_group(42)`. Any failure exits `1`.
 
-## Included Cases (42 Cases, 5 Categories)
+## Included Cases (43 Cases, 5 Categories)
 
 ### 1. Filesystem & SnapFS (14)
 
@@ -31,7 +31,7 @@
 | `fs_truncate_unlink_large` | `ftruncate01`, `unlinkat01` | `ftruncate` to half its size and `unlinkat` of a file that has more blocks (128 MiB) than the kernel heap can list at once. Debug builds use 256 KiB |
 | `fs_negative_errnos` | `openat01`, `read01` | Negative errno contract: `ENOENT`, `EEXIST`, `EISDIR`, `ENOTDIR`, `EBADF`, `EFAULT` |
 
-### 2. Memory (5)
+### 2. Memory (6)
 
 | Case name | Upstream LTP `runtest/syscalls` ID(s) | Coverage |
 |---|---|---|
@@ -40,6 +40,7 @@
 | `mm_shared_file_map` | `mmap01`, `mmap12`, `msync01`, `fallocate01`, `futex_wake04`, `linkat01` | Two processes with their own `MAP_SHARED` mappings of a file in `/dev/shm` take turns with a futex in it, and see each other's changes in memory, `pread64` and `pwrite64`. `msync` and `munmap` keep them in the file; access behind the end is `SIGBUS`; a read-only descriptor gives `-EACCES`. `fallocate` sets the size. The file is made as `sem_open` does it, with `linkat` |
 | `mm_mprotect_munmap` | `mprotect01`, `munmap01` | `RW -> R -> RW` transitions verifying `PROT_READ` rejects writes (`SIGSEGV` in forked child) and `munmap` rejects reads (`SIGSEGV` in forked child) |
 | `mm_brk` | `brk01` | `brk(0)` query, grow 2 pages, verify demand-zero bytes before writing, shrink back |
+| `mm_full_kernel_heap` | `mmap18`, `open04`, `fork14` | Children take all pipes and terminals, then map and open a file until the kernel has no memory for more, and get `ENOMEM`. `open` then fails in other processes too, while `close`, `stat`, `brk` and `munmap` work. After the children are gone, a program can start again |
 
 ### 3. Descriptors, Pipes, Terminals, Sockets & Event Loop (7)
 

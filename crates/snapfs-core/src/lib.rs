@@ -33,6 +33,7 @@ pub mod tree;
 pub mod txg;
 pub mod types;
 pub mod uberblock;
+mod unlinked;
 
 pub use alloc_tree::{
     decode_alloc_leaf, encode_alloc_leaf, total_tree_blocks, AllocError, Extent, PoolAllocator,
@@ -71,16 +72,16 @@ pub use cow::{
 };
 pub use dir::{
     create, decode_dir_entries, encode_dir_entries, is_empty, lookup, readdir, rename, rmdir,
-    unlink, validate_entry_name, would_create_cycle, DirCommit, DirEntry, DirEntryKind, DirError,
-    DirFailure, ReaddirPage, RenameCommit, UnlinkCommit, DIR_ENTRY_HEADER_LEN, DIR_HEADER_LEN,
-    DIR_MAGIC, DIR_VERSION, MAX_DIR_NAME_LEN,
+    unlink, validate_entry_name, DirCommit, DirEntry, DirEntryKind, DirError, DirFailure,
+    ReaddirPage, RenameCommit, UnlinkCommit, DIR_ENTRY_HEADER_LEN, DIR_HEADER_LEN, DIR_MAGIC,
+    DIR_VERSION, MAX_DIR_NAME_LEN,
 };
 pub use dnode::{
     decode_dnode_block, encode_dnode_block, logical_blake3_dnode_block, max_blocks_for_nlevels,
     Dnode, DnodeError, DNODES_PER_BLOCK, DNODE_LEN, LOGICAL_DNODE_PROJECTION_LEN, MAX_NLEVELS,
 };
 pub use fs::{
-    CreateAttrs, FileAttr, FilePlace, FsError, FsOps, NameChange, SetAttr, SnapFs,
+    CreateAttrs, FileAttr, FilePlace, FsError, FsOps, HeapCheck, NameChange, SetAttr, SnapFs,
     DEFAULT_ROOT_MODE, EXIT_NAMES, MAX_FILE_SIZE, MAX_PATH_LEN, MAX_PENDING_LOG_BYTES,
     MAX_SYMLINK_DEPTH, MAX_UNCOMMITTED_TXG_BYTES, RECLAIM_STEP_BLOCKS,
 };

@@ -133,6 +133,35 @@ impl<const N: usize> BumpFreeListAllocator<N> {
         Some(count)
     }
 
+    /// Returns `true` if the free blocks of at least `block` bytes have `total` bytes together.
+    ///
+    /// `total` alone would not say much: a heap can have a lot of free memory, but only in
+    /// small pieces.
+    pub fn has_room(&self, block: usize, total: usize) -> bool {
+        let Some(_guard) = AllocGuard::try_acquire(&self.in_use) else {
+            return false;
+        };
+        // SAFETY: Exclusive access is guaranteed by `_guard`.
+        let state = unsafe { &*self.state.get() };
+        let mut found = 0usize;
+        let mut add = |size: usize| {
+            if size >= block {
+                found += size;
+            }
+            found >= total
+        };
+        // The end of the heap comes first: as long as it is large, the list need not be read.
+        let mut is_enough = add(N - state.cursor);
+        let mut cur = state.free_head;
+        while !is_enough && !cur.is_null() {
+            // SAFETY: Every node on `free_head` is a valid, aligned `FreeBlock` inside `self.buf`.
+            let (size, next) = unsafe { ((*cur).size, (*cur).next) };
+            is_enough = add(size);
+            cur = next;
+        }
+        is_enough
+    }
+
     /// Inserts `[ptr, ptr + size)` into the address-ordered free list and coalesces
     /// with adjacent preceding/following free blocks.
     ///
@@ -493,6 +522,41 @@ mod tests {
             assert_eq!(heap.bump_cursor(), Some(192));
             assert_eq!(heap.free_list_len(), Some(0));
             heap.dealloc(merged, l192);
+        }
+    }
+
+    #[test]
+    fn has_room_counts_only_large_enough_blocks() {
+        let heap = BumpFreeListAllocator::<1024>::new();
+        assert!(heap.has_room(1024, 1024));
+        assert!(!heap.has_room(1025, 1) && !heap.has_room(1, 1025));
+        assert!(heap.has_room(2048, 0), "nothing always fits");
+
+        let layout = Layout::from_size_align(128, 8).unwrap();
+        // SAFETY: each block is freed once, with the layout it was allocated with.
+        unsafe {
+            let blocks: Vec<*mut u8> = (0..7).map(|_| heap.alloc(layout)).collect();
+            assert!(blocks.iter().all(|block| !block.is_null()));
+            // Only the end of the heap is left.
+            assert!(heap.has_room(128, 128));
+            assert!(!heap.has_room(128, 129) && !heap.has_room(129, 1));
+
+            // Three free blocks that don't touch each other, and the end.
+            for i in [0, 2, 4] {
+                heap.dealloc(blocks[i], layout);
+            }
+            assert!(heap.has_room(128, 4 * 128));
+            assert!(!heap.has_room(128, 4 * 128 + 1) && !heap.has_room(129, 1));
+
+            // This joins all three, and the end is too small to count with them.
+            heap.dealloc(blocks[1], layout);
+            heap.dealloc(blocks[3], layout);
+            assert!(heap.has_room(5 * 128, 5 * 128));
+            assert!(!heap.has_room(129, 5 * 128 + 1));
+            assert!(heap.has_room(128, 6 * 128));
+
+            heap.dealloc(blocks[5], layout);
+            heap.dealloc(blocks[6], layout);
         }
     }
 

@@ -64,8 +64,12 @@ mod p0_entry {
     // Track linker script as a build input so edits trigger a rebuild and relink.
     const _: &str = include_str!("../../p0-kernel.ld");
 
-    /// Static heap size for `p0-kernel` (6 MiB).
-    const P0_HEAP_SIZE: usize = 6 * 1024 * 1024;
+    /// Static heap size for `p0-kernel` (8 MiB).
+    ///
+    /// The most that checkpoints need is about 6 MiB: 3 MiB while the buffer of a checkpoint with
+    /// [`P0_MAX_STAGED_BYTES`] grows, 2 MiB for the one before in the test build's store
+    /// ([`MOCK_STORE_MAX_BYTES`]), and less than 1 MiB for everything else.
+    const P0_HEAP_SIZE: usize = 8 * 1024 * 1024;
 
     /// Disjoint staging layout used when `info.net_enabled != 0`.
     const NET_MIN_STAGING_LEN: usize = 1024 * 1024;
@@ -364,8 +368,15 @@ mod p0_entry {
     const CKPT_READ_TIMEOUT_NS: u64 = 5_000_000_000;
 
     /// Bounded P0 staged ciphertext limit so staging fits comfortably in P0's heap.
+    ///
+    /// The limit is checked after each part of up to 64 KiB is added to a buffer that doubles when
+    /// it is full. The last part must still fit into 2 MiB, or the buffer would grow to 4 MiB.
     #[cfg_attr(not(feature = "test-console"), allow(dead_code))]
-    const P0_MAX_STAGED_BYTES: usize = 2 * 1024 * 1024;
+    const P0_MAX_STAGED_BYTES: usize = (2 * 1024 - 128) * 1024;
+    /// How much the test build's store in the heap keeps. It drops the oldest checkpoints beyond
+    /// that, because nothing restores them, and a guest that keeps writing would fill the heap.
+    #[cfg(feature = "test-console")]
+    const MOCK_STORE_MAX_BYTES: usize = 1024 * 1024;
     /// Default wall-clock Unix epoch floor for TLS certificate validity.
     const DEFAULT_NOW_UNIX_SECS: u64 = 1_766_800_000;
 
@@ -1742,7 +1753,9 @@ mod p0_entry {
                     emit_p0_msg(&mut frame, b"p0-kernel: CheckpointService enabled (mock)\n");
                     Some(P0CheckpointRuntime {
                         service,
-                        store: P0StoreBackend::Mock(MockObjectStore::new()),
+                        store: P0StoreBackend::Mock(MockObjectStore::with_limit(
+                            MOCK_STORE_MAX_BYTES,
+                        )),
                         coordinator: P0CoordBackend::Mock(coordinator),
                         coord_session,
                         rng,

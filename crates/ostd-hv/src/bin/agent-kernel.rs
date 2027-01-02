@@ -40,6 +40,10 @@ mod kernel_entry {
     #[global_allocator]
     static AGENT_HEAP: BumpFreeListAllocator<{ 32 * 1024 * 1024 }> = BumpFreeListAllocator::new();
 
+    /// How much of [`AGENT_HEAP`] is free.
+    const HEAP_ROOM: linux_abi::HeapRoom =
+        linux_abi::HeapRoom::new(|block, total| AGENT_HEAP.has_room(block, total));
+
     /// Recorded `[STATIC_DMA_ARENA]` base address for best-effort panic diagnostics.
     static DMA_BASE: AtomicUsize = AtomicUsize::new(0);
 
@@ -132,7 +136,8 @@ mod kernel_entry {
         let mut device = NetDevice::try_new(adapter, l3_cfg.ext_mtu(), l3_cfg.ext_mss()).ok()?;
         let iface = L3Interface::new(l3_cfg, &mut device, instant_from_nanos(monotonic_ns)).ok()?;
         let table_cfg = linux_abi::agent_socket_table_config(&l3_cfg);
-        let stack = SocketStack::new(iface, device, table_cfg).ok()?;
+        let mut stack = SocketStack::new(iface, device, table_cfg).ok()?;
+        stack.set_memory_check(|| HEAP_ROOM.has(0, linux_abi::heap::HEAP_RESERVE));
         Some(stack)
     }
 
@@ -584,6 +589,7 @@ mod kernel_entry {
                 let cfg = linux_abi::agent_kernel::AgentKernelConfig {
                     lineage_id: boot_info.lineage_id,
                     max_total_pipe_bytes: heap_bytes / 4,
+                    heap: HEAP_ROOM,
                     #[cfg(feature = "xl-heap")]
                     snapfs_cache_capacity: 1024,
                     #[cfg(feature = "xl-heap")]

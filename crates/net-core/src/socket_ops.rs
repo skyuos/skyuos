@@ -1056,6 +1056,8 @@ pub struct SmoltcpSocketTable {
     open_count: usize,
     backing_socket_count: usize,
     next_ephemeral_port: u16,
+    /// Returns `true` if there is memory for the next connection to a listener.
+    has_memory: fn() -> bool,
 }
 
 impl SmoltcpSocketTable {
@@ -1079,7 +1081,14 @@ impl SmoltcpSocketTable {
             open_count: 0,
             backing_socket_count: 0,
             next_ephemeral_port,
+            has_memory: || true,
         })
+    }
+
+    /// While `has_memory` returns `false`, listeners don't prepare for more connections than one
+    /// that a new listener starts with. By default, there is always memory.
+    pub fn set_memory_check(&mut self, has_memory: fn() -> bool) {
+        self.has_memory = has_memory;
     }
 
     /// Creates a new [`SmoltcpSocketTable`] using defaults derived from `l3_config`.
@@ -1606,7 +1615,7 @@ impl SmoltcpSocketTable {
         // Pre-populate remaining backlog slots using only the extra listener budget so we never
         // steal the 1-per-handle slots reserved for future `socket()` calls.
         while slots_vec.len() < effective_backlog {
-            if !self.can_alloc_extra_listener_slot() {
+            if !self.can_alloc_extra_listener_slot() || !(self.has_memory)() {
                 break;
             }
             let h = match self.add_tcp_listener_extra_socket(current_options) {
@@ -3280,7 +3289,7 @@ impl SmoltcpSocketTable {
             }) = self.slots[slot_idx].as_ref()
             {
                 let current_total = slots.len() + accept_queue.len();
-                if current_total >= backlog {
+                if current_total >= backlog || !(self.has_memory)() {
                     break;
                 }
                 if !self.can_alloc_extra_listener_slot() {
@@ -3636,6 +3645,11 @@ impl<T: NetTokenTransport> SocketStack<T> {
     pub fn from_interface(iface: L3Interface, device: NetDevice<T>) -> Result<Self, SocketError> {
         let config = SocketTableConfig::from_l3_config(iface.config());
         Self::new(iface, device, config)
+    }
+
+    /// See [`SmoltcpSocketTable::set_memory_check`].
+    pub fn set_memory_check(&mut self, has_memory: fn() -> bool) {
+        self.table.set_memory_check(has_memory);
     }
 
     /// Polls ingress/egress and reconciles socket readiness at `now_ns`.

@@ -37,6 +37,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::ops::Bound;
 
 use frame_api::{FrameError, VmSpaceOps};
 use hv_abi::{HvStatus, MmuOp, MmuProgress, ProtFlags, MMU_WORK_BUDGET, PAGE_SIZE, USER_VA_LIMIT};
@@ -310,22 +311,9 @@ impl FilePageCache {
         space: &mut S,
         alloc: &mut FrameAllocator,
     ) -> Result<usize, Errno> {
-        let victims: Vec<(FileCacheKey, PageFrame)> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| alloc.ref_count(entry.frame.gpa()) == Ok(1))
-            .map(|(&key, entry)| (key, entry.frame))
-            .collect();
-
-        let mut evicted = 0usize;
-        for (key, frame) in victims {
-            alloc
-                .dec_ref_and_scrub(frame.gpa(), space)
-                .map_err(Errno::from)?;
-            self.entries.remove(&key);
-            self.stats.evictions = self.stats.evictions.saturating_add(1);
-            evicted += 1;
-        }
+        let evicted = self.release_where(space, alloc, |alloc, _, frame| {
+            alloc.ref_count(frame.gpa()) == Ok(1)
+        })?;
         self.evict_skip_remaining = 0;
         Ok(evicted)
     }
@@ -340,8 +328,7 @@ impl FilePageCache {
         space: &mut S,
         alloc: &mut FrameAllocator,
     ) -> Result<usize, Errno> {
-        let keys: Vec<FileCacheKey> = self.entries.keys().copied().collect();
-        self.release_keys(&keys, space, alloc)
+        self.release_where(space, alloc, |_, _, _| true)
     }
 
     /// Invalidates all cached pages belonging to `handle` (e.g., after unlink or overwrite).
@@ -365,13 +352,9 @@ impl FilePageCache {
         space: &mut S,
         alloc: &mut FrameAllocator,
     ) -> Result<usize, Errno> {
-        let keys: Vec<FileCacheKey> = self
-            .entries
-            .keys()
-            .copied()
-            .filter(|k| k.handle == handle && k.page_index >= first_page)
-            .collect();
-        self.release_keys(&keys, space, alloc)
+        self.release_where(space, alloc, |_, key, _| {
+            key.handle == handle && key.page_index >= first_page
+        })
     }
 
     /// Invalidates cached pages for `handle` overlapping byte range `[offset, offset + len)`.
@@ -393,36 +376,35 @@ impl FilePageCache {
         let first_page = offset / PAGE_SIZE;
         let last_byte = offset.saturating_add(len - 1);
         let last_page = last_byte / PAGE_SIZE;
-        let keys: Vec<FileCacheKey> = self
-            .entries
-            .keys()
-            .copied()
-            .filter(|k| {
-                k.handle == handle && k.page_index >= first_page && k.page_index <= last_page
-            })
-            .collect();
-        self.release_keys(&keys, space, alloc)
+        self.release_where(space, alloc, |_, key, _| {
+            key.handle == handle && (first_page..=last_page).contains(&key.page_index)
+        })
     }
 
-    fn release_keys<S: VmSpaceOps>(
+    /// Releases the cache's reference on the entries for which `is_wanted` returns `true`, one by
+    /// one, so that it needs no list of them. Returns how many there were.
+    fn release_where<S: VmSpaceOps>(
         &mut self,
-        keys: &[FileCacheKey],
         space: &mut S,
         alloc: &mut FrameAllocator,
+        is_wanted: impl Fn(&FrameAllocator, FileCacheKey, PageFrame) -> bool,
     ) -> Result<usize, Errno> {
         let mut released = 0usize;
-        for &key in keys {
-            let Some(entry) = self.entries.get(&key).copied() else {
-                continue;
+        let mut from = Bound::Unbounded;
+        loop {
+            let mut entries = self.entries.range((from, Bound::Unbounded));
+            let wanted = entries.find(|(&key, entry)| is_wanted(alloc, key, entry.frame));
+            let Some((&key, &CacheEntry { frame, .. })) = wanted else {
+                return Ok(released);
             };
             alloc
-                .dec_ref_and_scrub(entry.frame.gpa(), space)
+                .dec_ref_and_scrub(frame.gpa(), space)
                 .map_err(Errno::from)?;
             self.entries.remove(&key);
             self.stats.evictions = self.stats.evictions.saturating_add(1);
             released += 1;
+            from = Bound::Excluded(key);
         }
-        Ok(released)
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -953,7 +935,13 @@ pub fn resolve_file_page_fault<S: VmSpaceOps, F: FsOps>(
         return Err(Errno::EACCES);
     }
 
-    if vma.is_shared_file() {
+    let is_shared = vma.is_shared_file();
+    if !slot.is_present() {
+        // For the page tables and the lists of pages.
+        vmas.heap().check_for_paging(0, 0)?;
+    }
+
+    if is_shared {
         if ec.is_present() != slot.is_present() {
             return Err(Errno::EFAULT);
         }

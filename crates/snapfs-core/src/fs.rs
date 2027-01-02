@@ -39,10 +39,10 @@
 //!   (`birth_txg <= latest_snap_txg`) remain excluded by `FS11`.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::{fmt, mem};
+use core::fmt;
+use core::mem::{self, size_of};
 
 use crate::alloc_tree::AllocError;
 use crate::blkptr::BlkPtr;
@@ -69,6 +69,7 @@ use crate::tree::{find_tail, read_object_block, TreeError};
 use crate::txg::{Pool, TxgCommitResult, TxgError, VolumeState};
 use crate::types::{BlockIoError, ObjectId, Txg, BLOCK_SIZE};
 use crate::uberblock::{ObjectType, PoolLayout, Uberblock, UberblockError};
+use crate::unlinked::UnlinkedObjects;
 
 /// Maximum accepted pathname length in bytes (Linux `PATH_MAX`).
 pub const MAX_PATH_LEN: usize = 4096;
@@ -96,6 +97,9 @@ pub const MAX_UNCOMMITTED_TXG_BYTES: usize = 512 * 1024;
 /// bounds the memory needed to free a file of any size.
 pub const RECLAIM_STEP_BLOCKS: u64 = 2048;
 
+/// Like [`RECLAIM_STEP_BLOCKS`] (512 KiB), while there is too little heap for larger steps.
+const SMALL_RECLAIM_STEP_BLOCKS: u64 = 128;
+
 /// Most blocks (24 MiB) in the list of freed blocks when a file is freed at once,
 /// because there is no space for the blocks that a step has to write. A longer
 /// list may not fit in the agent kernel's heap.
@@ -116,6 +120,16 @@ const MIN_BLOCKS_FOR_COMMIT: u64 = 12;
 /// Least headroom for a step of a large delete or truncate: the indirect blocks
 /// above the cut, and what the blocks it frees add to the next commit.
 const RECLAIM_STEP_HEADROOM: i64 = 16;
+
+/// Heap that [`SnapFs`] leaves free for small allocations, whatever else it needs.
+const HEAP_MARGIN: usize = 128 * 1024;
+
+/// Smallest block that counts as free heap for [`SnapFs`]. Most of its buffers are smaller.
+const MIN_HEAP_BLOCK: usize = 64 * 1024;
+
+/// Tells whether the free blocks of the heap of at least `block` bytes have `total` bytes
+/// together.
+pub type HeapCheck = fn(block: usize, total: usize) -> bool;
 
 /// Maximum symbolic link expansion depth during path traversal (Linux `SYMLOOP_MAX`).
 pub const MAX_SYMLINK_DEPTH: usize = 40;
@@ -271,6 +285,9 @@ pub enum FsError {
     StaleHandle,
     /// Pool has insufficient free blocks to complete the operation (`ENOSPC`).
     NoSpace,
+    /// Too little of the heap is free for the operation (`ENOMEM`). See
+    /// [`SnapFs::set_heap_check`].
+    OutOfMemory,
     /// Volume permanently entered [`VolumeState::Failed`] (`EIO`).
     VolumeFailed,
     /// Underlying block device I/O error (`EIO`).
@@ -359,6 +376,7 @@ impl fmt::Display for FsError {
             Self::Exit => f.write_str("a symbolic link leads out of the file system"),
             Self::StaleHandle => f.write_str("stale object handle"),
             Self::NoSpace => f.write_str("no space left on device"),
+            Self::OutOfMemory => f.write_str("not enough free heap"),
             Self::VolumeFailed => f.write_str("volume is permanently failed"),
             Self::Io(err) => write!(f, "filesystem I/O error: {err}"),
             Self::Txg(err) => write!(f, "filesystem TXG error: {err}"),
@@ -485,6 +503,7 @@ impl From<IntentOpCodecError> for FsError {
 fn map_checkpoint_to_fs_error(err: CheckpointError) -> FsError {
     match err {
         CheckpointError::Txg(txg) => FsError::from(txg),
+        CheckpointError::OutOfMemory => FsError::OutOfMemory,
         CheckpointError::IntentLog(log) => FsError::from(log),
         CheckpointError::Hold(crate::holds::HoldError::Release(
             crate::release::ReleaseError::Alloc(AllocError::Io(io)),
@@ -1320,7 +1339,7 @@ pub struct SnapFs<D: BlockIo> {
     external_holds: bool,
     pending_revokes: Vec<hv_abi::snap_ctrl::SnapRevoke>,
     /// Live objects with `nlink == 0`, which [`Self::reap_unlinked`] frees.
-    unlinked: BTreeSet<ObjHandle>,
+    unlinked: UnlinkedObjects,
     /// See [`Self::keep_unlinked`].
     keep_unlinked: bool,
     reports_exits: bool,
@@ -1329,6 +1348,8 @@ pub struct SnapFs<D: BlockIo> {
     dir_parents: DirParents,
     /// See [`FsOps::take_name_changes`]. `None` while no one wants them.
     name_changes: Option<Vec<NameChange>>,
+    /// See [`Self::set_heap_check`].
+    heap_has_room: HeapCheck,
     #[cfg(test)]
     inject_post_dir_fault: Option<(PostDirStep, FsError)>,
 }
@@ -1396,12 +1417,13 @@ impl<D: BlockIo> SnapFs<D> {
             checkpoint_step: None,
             external_holds: false,
             pending_revokes: Vec::new(),
-            unlinked: BTreeSet::new(),
+            unlinked: UnlinkedObjects::default(),
             keep_unlinked: false,
             reports_exits: false,
             held_blocks: 0,
             dir_parents: DirParents::default(),
             name_changes: None,
+            heap_has_room: |_, _| true,
             #[cfg(test)]
             inject_post_dir_fault: None,
         })
@@ -1467,12 +1489,13 @@ impl<D: BlockIo> SnapFs<D> {
             checkpoint_step: None,
             external_holds: false,
             pending_revokes: Vec::new(),
-            unlinked: BTreeSet::new(),
+            unlinked: UnlinkedObjects::default(),
             keep_unlinked: false,
             reports_exits: false,
             held_blocks: 0,
             dir_parents: DirParents::default(),
             name_changes: None,
+            heap_has_room: |_, _| true,
             #[cfg(test)]
             inject_post_dir_fault: None,
         };
@@ -1607,6 +1630,47 @@ impl<D: BlockIo> SnapFs<D> {
     #[inline]
     pub fn set_try_lz4(&mut self, try_lz4: bool) {
         self.try_lz4 = try_lz4;
+    }
+
+    /// Sets how this instance finds out how much of the heap is free. Without it, there is
+    /// always room.
+    ///
+    /// A failed allocation would stop the agent kernel. An operation therefore checks that there
+    /// is room for what it may need, and for the next TXG commit after it. If there isn't, it
+    /// first commits the open TXG, which releases most of what this instance holds, and then
+    /// fails with [`FsError::OutOfMemory`].
+    pub fn set_heap_check(&mut self, check: HeapCheck) {
+        self.heap_has_room = check;
+    }
+
+    /// Returns what the next TXG commit needs of the heap: the largest block, and everything
+    /// together. This is an upper bound.
+    pub fn commit_heap(&self) -> (usize, usize) {
+        let state = self.pool.uncommitted_bytes();
+        // A commit copies the lists of free extents, and merges the freed blocks into them.
+        let extents = self.pool.allocator().on_disk_free_extents().len();
+        let block = state.max(32 * extents).max(MIN_HEAP_BLOCK);
+        (block, 2 * state + 96 * extents + MIN_HEAP_BLOCK)
+    }
+
+    /// Returns about how much of the heap [`Self::release_heap`] would release.
+    pub fn releasable_heap(&self) -> usize {
+        self.pool.uncommitted_bytes() + self.pending_log_bytes
+    }
+
+    /// Commits the open TXG to release heap. Does nothing if there is no room for the commit, or
+    /// if [`Self::caller_routes_frees`].
+    pub fn release_heap(&mut self, now_ns: u64) -> Result<(), FsError> {
+        if !self.pending_log_ops.is_empty() {
+            self.drop_log_queue();
+        }
+        if self.pool.uncommitted_bytes() == 0 || self.caller_routes_frees() {
+            return Ok(());
+        }
+        match self.checkpoint_and_sync(now_ns, false) {
+            Err(err) if !err.is_no_space() && err != FsError::OutOfMemory => Err(err),
+            _ => Ok(()),
+        }
     }
 
     /// Returns an immutable reference to the underlying [`Pool`].
@@ -1755,6 +1819,9 @@ impl<D: BlockIo> SnapFs<D> {
             let wire = ack.encode()?;
             return Ok(CheckpointAck::Skipped { ack, wire });
         }
+        if self.make_room_for_commit().is_err() {
+            return Err(CheckpointError::OutOfMemory);
+        }
         if let Err(err) = self.writer.prepare_checkpoint(&mut self.pool) {
             if matches!(err, IntentLogError::Io(_) | IntentLogError::VolumeFailed) {
                 self.pool.fail_volume();
@@ -1828,14 +1895,61 @@ impl<D: BlockIo> SnapFs<D> {
         self.latch_if_io(fs_err)
     }
 
+    /// Fails unless the heap has room for `bytes` in blocks of up to `block` bytes, and for the
+    /// next TXG commit after that.
+    fn check_heap(&self, block: usize, bytes: usize) -> Result<(), FsError> {
+        let (commit_block, commit_bytes) = self.commit_heap();
+        let total = commit_bytes + bytes + HEAP_MARGIN;
+        if (self.heap_has_room)(commit_block.max(block), total) {
+            Ok(())
+        } else {
+            Err(FsError::OutOfMemory)
+        }
+    }
+
+    /// Fails unless the heap has room for the next TXG commit. The queue for `fsync` makes way
+    /// for it, as the commit replaces it.
+    fn make_room_for_commit(&mut self) -> Result<(), FsError> {
+        let (block, bytes) = self.commit_heap();
+        if !(self.heap_has_room)(block, bytes) && !self.pending_log_ops.is_empty() {
+            self.drop_log_queue();
+        }
+        if (self.heap_has_room)(block, bytes) {
+            Ok(())
+        } else {
+            Err(FsError::OutOfMemory)
+        }
+    }
+
+    /// Checks that the heap has room for a mutation that frees up to `freed_blocks` blocks.
+    fn check_heap_for_mutation(&self, freed_blocks: u64) -> Result<(), FsError> {
+        // A list that grows is copied to one of twice the size.
+        let lists = self.pool.uncommitted_bytes() + freed_blocks as usize * size_of::<BlkPtr>();
+        let block = (2 * lists).min(MAX_UNCOMMITTED_TXG_BYTES);
+        // It also takes a copy of the lists of free extents, to undo a mutation that fails.
+        let extents = self.pool.allocator().on_disk_free_extents().len();
+        self.check_heap(block, 2 * block + 64 * extents + MIN_HEAP_BLOCK)
+    }
+
+    /// Checks that the heap has room to change all of `dirs` in one mutation.
+    fn check_heap_to_change_dirs(&mut self, dirs: &[ObjHandle]) -> Result<(), FsError> {
+        let mut size = 0;
+        for &dir in dirs {
+            // One entry can come in addition.
+            size += self.read_checked_mut(dir)?.size as usize + dir::MAX_DIR_ENTRY_LEN;
+        }
+        // The old and the new contents are in memory, in one block each.
+        self.check_heap(size, 2 * size)
+    }
+
     /// Queues a completed mutation for the next `fsync`. `data_len` is what it
     /// needs in the log besides metadata, that is, file data or a link target.
     ///
     /// Without a committed session key, or once the queue would need more than
-    /// [`MAX_PENDING_LOG_BYTES`] of log, drops the queue without building `op`
-    /// and leaves durability to a full TXG commit. Later operations are not
-    /// queued either until that commit, because logging them alone would lose
-    /// the dropped ones.
+    /// [`MAX_PENDING_LOG_BYTES`] of log or too much of the heap, drops the queue
+    /// without building `op` and leaves durability to a full TXG commit. Later
+    /// operations are not queued either until that commit, because logging them
+    /// alone would lose the dropped ones.
     fn record_intent_op(&mut self, data_len: usize, op: impl FnOnce() -> IntentOp) {
         self.log_covers_dirty = false;
         if !self.needs_txg_commit && self.writer.is_key_committed() {
@@ -1844,13 +1958,20 @@ impl<D: BlockIo> SnapFs<D> {
                 .ok()
                 .and_then(|blocks| (blocks as usize).checked_mul(BLOCK_SIZE))
                 .and_then(|len| len.checked_add(self.pending_log_bytes))
-                .filter(|&total| total <= MAX_PENDING_LOG_BYTES);
+                .filter(|&total| total <= MAX_PENDING_LOG_BYTES)
+                // `fsync` makes two more copies.
+                .filter(|&total| self.check_heap(total, data_len + 2 * total).is_ok());
             if let Some(bytes) = bytes {
                 self.pending_log_ops.push(op());
                 self.pending_log_bytes = bytes;
                 return;
             }
         }
+        self.drop_log_queue();
+    }
+
+    /// Empties the `fsync` queue, and leaves durability to a full TXG commit.
+    fn drop_log_queue(&mut self) {
         self.clear_pending_log();
         self.needs_txg_commit = true;
     }
@@ -1875,8 +1996,8 @@ impl<D: BlockIo> SnapFs<D> {
     /// or if free space is low and the commit gives some back. Does nothing if
     /// [`Self::caller_routes_frees`].
     ///
-    /// Having no space for the commit is not an error here: the TXG stays open,
-    /// and `fsync` or `sync` reports it. Every other error is returned.
+    /// Having no space or no heap for the commit is not an error here: the TXG stays
+    /// open, and `fsync` or `sync` reports it. Every other error is returned.
     fn commit_oversized_txg(&mut self, now_ns: u64, limit: usize) -> Result<(), FsError> {
         if self.caller_routes_frees() {
             return Ok(());
@@ -1887,7 +2008,7 @@ impl<D: BlockIo> SnapFs<D> {
             return Ok(());
         }
         match self.checkpoint_and_sync(now_ns, false) {
-            Err(err) if !err.is_no_space() => Err(err),
+            Err(err) if !err.is_no_space() && err != FsError::OutOfMemory => Err(err),
             _ => Ok(()),
         }
     }
@@ -1901,7 +2022,18 @@ impl<D: BlockIo> SnapFs<D> {
     /// file that is not too large is freed at once, which takes none.
     fn prepare_shrink(&mut self, handle: ObjHandle, now_ns: u64) -> Result<u64, FsError> {
         let used_blocks = self.read_checked_mut(handle)?.used_blocks;
-        if used_blocks <= RECLAIM_STEP_BLOCKS || self.caller_routes_frees() {
+        if self.caller_routes_frees() {
+            return Ok(RECLAIM_STEP_BLOCKS);
+        }
+        let first_step = used_blocks.min(RECLAIM_STEP_BLOCKS);
+        if self.check_heap_for_mutation(first_step).is_err() {
+            self.release_heap(now_ns)?;
+            if self.check_heap_for_mutation(first_step).is_err() {
+                self.check_heap_for_mutation(used_blocks.min(SMALL_RECLAIM_STEP_BLOCKS))?;
+                return Ok(SMALL_RECLAIM_STEP_BLOCKS);
+            }
+        }
+        if used_blocks <= RECLAIM_STEP_BLOCKS {
             return Ok(RECLAIM_STEP_BLOCKS);
         }
         let limit = MAX_UNCOMMITTED_TXG_BYTES / 2;
@@ -1911,6 +2043,7 @@ impl<D: BlockIo> SnapFs<D> {
         }
         let freed = used_blocks + self.pool.pending_freed().len() as u64;
         if freed <= MAX_RECLAIM_AT_ONCE_BLOCKS && self.pool.headroom() < RECLAIM_STEP_HEADROOM {
+            self.check_heap_for_mutation(freed)?;
             return Ok(used_blocks);
         }
         Ok(RECLAIM_STEP_BLOCKS)
@@ -1948,7 +2081,8 @@ impl<D: BlockIo> SnapFs<D> {
     /// permanently latches [`VolumeState::Failed`].
     ///
     /// An oversized open TXG is committed first, so memory use stays bounded
-    /// without an `fsync`.
+    /// without an `fsync`. So is any TXG if there is too little heap for the
+    /// operation, which then fails with [`FsError::OutOfMemory`] if that was not enough.
     ///
     /// An operation that uses space fails with [`FsError::NoSpace`] rather than
     /// leave less than `least_headroom` for others, or 0 if it unlinks an object
@@ -1962,14 +2096,19 @@ impl<D: BlockIo> SnapFs<D> {
     ) -> Result<T, FsError> {
         self.ensure_mut_clean()?;
         self.commit_oversized_txg(now_ns, MAX_UNCOMMITTED_TXG_BYTES)?;
+        let mut can_release_heap = true;
+        if self.check_heap_for_mutation(0).is_err() {
+            can_release_heap = false;
+            self.release_heap(now_ns)?;
+            self.check_heap_for_mutation(0)?;
+        }
         loop {
             let snap = self.pool.txn_snapshot();
-            let unlinked = self.unlinked.clone();
+            self.unlinked.start_changes();
             let before = self.pool.headroom();
             let held = self.held_blocks;
             let result = f(self).and_then(|val| {
-                let unlinks = self.unlinked.len() > unlinked.len();
-                let least = if unlinks || least_headroom == 0 {
+                let least = if self.unlinked.has_new() || least_headroom == 0 {
                     0
                 } else {
                     least_headroom.saturating_add_unsigned(held)
@@ -1988,7 +2127,12 @@ impl<D: BlockIo> SnapFs<D> {
                         return Err(err);
                     }
                     self.pool.restore_txn_snapshot(snap);
-                    self.unlinked = unlinked;
+                    self.unlinked.undo_changes();
+                    if err == FsError::OutOfMemory && can_release_heap {
+                        can_release_heap = false;
+                        self.release_heap(now_ns)?;
+                        continue;
+                    }
                     if err == FsError::NoSpace
                         && self
                             .checkpoint_step
@@ -2111,6 +2255,7 @@ impl<D: BlockIo> SnapFs<D> {
         if parent_dnode.obj_type != ObjectType::Directory {
             return Err(FsError::NotDirectory);
         }
+        self.check_heap_to_change_dirs(&[parent])?;
 
         // Check existence before allocating so EEXIST never wastes an object ID
         // or advances `next_generation`.
@@ -2138,8 +2283,7 @@ impl<D: BlockIo> SnapFs<D> {
             Some(expected) => {
                 // The slot was free when this was logged, so an unlinked object
                 // still in it had been freed by then.
-                let reused = self.unlinked.iter().find(|h| h.id == expected.id);
-                if let Some(&old) = reused {
+                if let Some(old) = self.unlinked.in_slot(expected.id) {
                     self.free_unlinked(old)?;
                 }
                 self.pool
@@ -2261,6 +2405,7 @@ impl<D: BlockIo> SnapFs<D> {
                 Err(lookup_err) => lookup_err,
             });
         }
+        self.check_heap_to_change_dirs(&[parent])?;
         let dir_res = {
             let try_lz4 = self.try_lz4;
             let (objset, mut ctx) = self.pool.split_cow_mut(&mut self.io, try_lz4);
@@ -2474,6 +2619,7 @@ impl<D: BlockIo> SnapFs<D> {
         now_ns: u64,
     ) -> Result<DirEntry, FsError> {
         validate_component(name)?;
+        self.check_heap_to_change_dirs(&[parent])?;
         let res = {
             let try_lz4 = self.try_lz4;
             let (objset, mut ctx) = self.pool.split_cow_mut(&mut self.io, try_lz4);
@@ -2498,6 +2644,7 @@ impl<D: BlockIo> SnapFs<D> {
         now_ns: u64,
     ) -> Result<DirEntry, FsError> {
         validate_component(name)?;
+        self.check_heap_to_change_dirs(&[parent])?;
         let res = {
             let try_lz4 = self.try_lz4;
             let (objset, mut ctx) = self.pool.split_cow_mut(&mut self.io, try_lz4);
@@ -2530,12 +2677,21 @@ impl<D: BlockIo> SnapFs<D> {
         validate_component(src_name)?;
         validate_component(dst_name)?;
 
+        let is_same_dir = src_dir.id == dst_dir.id;
+        let dirs = [src_dir, dst_dir];
+        self.check_heap_to_change_dirs(&dirs[usize::from(is_same_dir)..])?;
         let src_entry = {
             let (objset, cache, layout) = self.pool.split_dir_read();
             dir::lookup(objset, src_dir, src_name, &mut self.io, cache, layout)
         }
         .map_err(|e| self.latch_if_io(FsError::from(e)))?
         .ok_or(FsError::NotFound)?;
+        if src_entry.kind == DirEntryKind::Directory
+            && !is_same_dir
+            && self.is_inside(dst_dir, src_entry.handle)?
+        {
+            return Err(FsError::InvalidArgument);
+        }
 
         let res = {
             let try_lz4 = self.try_lz4;
@@ -2583,6 +2739,24 @@ impl<D: BlockIo> SnapFs<D> {
             self.drop_link(old.handle, now_ns)?;
         }
         Ok(Some((src_entry, commit.replaced)))
+    }
+
+    /// Returns `true` if directory `dir` is `ancestor` or somewhere below it.
+    ///
+    /// Goes up from `dir`, which needs no list of directories however many there are below
+    /// `ancestor`.
+    fn is_inside(&mut self, mut dir: ObjHandle, ancestor: ObjHandle) -> Result<bool, FsError> {
+        // In a damaged volume, the way up can be a loop.
+        for _ in 0..self.pool.objset().object_count() {
+            if dir == ancestor {
+                return Ok(true);
+            }
+            if dir == self.root_handle {
+                return Ok(false);
+            }
+            dir = self.parent_dir(dir).map_err(|e| self.latch_if_io(e))?;
+        }
+        Err(FsError::InvalidArgument)
     }
 
     /// Searches for the directory that `dir` is in, and remembers it.
@@ -2663,7 +2837,11 @@ impl<D: BlockIo> SnapFs<D> {
                 dst_name,
                 now_ns,
             } => {
-                self.rename_inner(src_dir, &src_name, dst_dir, &dst_name, now_ns)?;
+                let moved = self.rename_inner(src_dir, &src_name, dst_dir, &dst_name, now_ns)?;
+                // The next rename may have looked up where this directory was.
+                if let Some((moved, _)) = moved {
+                    self.dir_parents.record(moved.handle, dst_dir);
+                }
             }
             IntentOp::SetAttr { handle, attr } => {
                 self.setattr_inner(handle, attr)?;
@@ -2728,10 +2906,12 @@ impl<D: BlockIo> SnapFs<D> {
         if self.keep_unlinked {
             return Ok(());
         }
-        self.reap_unlinked(now_ns, &BTreeSet::new())
+        self.reap_unlinked(now_ns, |_| {})
     }
 
-    /// Frees every object that no directory names any more, except those `in_use`.
+    /// Frees every object that no directory names any more, except those in use.
+    /// `mark_used` has to call the function that it gets with each object in use. It
+    /// may do so more than once, and with others too.
     ///
     /// Large objects are freed in steps of [`RECLAIM_STEP_BLOCKS`], and the open
     /// TXG is committed between steps as for any other mutation. After a crash the
@@ -2744,16 +2924,18 @@ impl<D: BlockIo> SnapFs<D> {
     pub fn reap_unlinked(
         &mut self,
         now_ns: u64,
-        in_use: &BTreeSet<ObjHandle>,
+        mark_used: impl FnOnce(&mut dyn FnMut(ObjHandle)),
     ) -> Result<(), FsError> {
-        let unused: Vec<ObjHandle> = self.unlinked.difference(in_use).copied().collect();
-        for handle in unused {
+        self.unlinked.clear_marks();
+        mark_used(&mut |handle| self.unlinked.mark_used(handle));
+        let mut last = None;
+        while let Some(handle) = self.unlinked.next_unused(last) {
             match self.reap_object(handle, now_ns) {
                 Err(err) if !err.is_no_space() => {
-                    self.unlinked.remove(&handle);
+                    self.unlinked.remove(handle);
                     return Err(err);
                 }
-                _ => {}
+                _ => last = Some(handle),
             }
         }
         Ok(())
@@ -2769,7 +2951,7 @@ impl<D: BlockIo> SnapFs<D> {
         if self.unlinked.is_empty() {
             return Ok(());
         }
-        while let Err(err) = self.reap_unlinked(now_ns, &BTreeSet::new()) {
+        while let Err(err) = self.reap_unlinked(now_ns, |_| {}) {
             if err.is_io_error() {
                 return Err(err);
             }
@@ -2808,7 +2990,7 @@ impl<D: BlockIo> SnapFs<D> {
         self.pool
             .free_object(&mut self.io, handle)
             .map_err(|e| self.latch_if_io(FsError::from(e)))?;
-        self.unlinked.remove(&handle);
+        self.unlinked.remove(handle);
         Ok(())
     }
 
@@ -2831,6 +3013,7 @@ impl<D: BlockIo> SnapFs<D> {
         clear_ring: bool,
     ) -> Result<TxgCommitResult, FsError> {
         self.pool.ensure_clean().map_err(FsError::from)?;
+        self.make_room_for_commit()?;
         self.writer
             .prepare_checkpoint(&mut self.pool)
             .map_err(|e| self.latch_if_intent_io(e))?;
@@ -2915,6 +3098,12 @@ impl<D: BlockIo> SnapFs<D> {
         // §6.4: never append new intent-log records under an uncommitted old
         // session key (e.g., opened with `SnapFs::open` before rotating keys).
         if !self.writer.is_key_committed() {
+            return self.checkpoint_and_sync(now_ns, false);
+        }
+
+        let queued = self.pending_log_bytes;
+        if self.check_heap(queued, 2 * queued).is_err() {
+            self.drop_log_queue();
             return self.checkpoint_and_sync(now_ns, false);
         }
 
@@ -4785,11 +4974,11 @@ mod tests {
         // Only a file that is not in use is freed, and its slot is then free too.
         let c = fs.create_path(b"/c", file_meta(17)).unwrap();
         assert_ne!(c.id, a.id);
-        let in_use = BTreeSet::from([a, b]);
-        fs.reap_unlinked(18, &in_use).unwrap();
+        fs.reap_unlinked(18, |mark| [a, b, a].into_iter().for_each(mark))
+            .unwrap();
         assert!(fs.has_unlinked());
         fs.fsync(a, 18).unwrap();
-        fs.reap_unlinked(19, &BTreeSet::from([b])).unwrap();
+        fs.reap_unlinked(19, |mark| mark(b)).unwrap();
         assert!(!fs.has_unlinked());
         assert_eq!(fs.getattr(a), Err(FsError::NotFound));
         let d = fs.create_path(b"/d", file_meta(20)).unwrap();

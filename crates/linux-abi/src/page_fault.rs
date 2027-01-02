@@ -189,6 +189,8 @@ pub fn resolve_page_fault_with_rip<S: VmSpaceOps>(
             if ec.is_present() {
                 return Err(Errno::EFAULT);
             }
+            // For the page tables and the lists of pages.
+            vmas.heap().check_for_paging(0, 0)?;
             let is_rwx = vma_prot.contains(ProtFlags::WRITE) && vma_prot.contains(ProtFlags::EXEC);
             let initial_rwx_mode = if ec.is_instr_fetch() {
                 RwxPageMode::Exec
@@ -383,6 +385,7 @@ pub fn resolve_page_fault_with_rip<S: VmSpaceOps>(
                 } else {
                     return Err(Errno::EACCES);
                 };
+                vmas.heap().check_for_paging(0, 0)?;
                 check_single_mmu_progress(space.protect(asid, page_va, frame.gpa(), target_prot))
                     .map_err(Errno::from)?;
                 vmas.set_rwx_state(page_va, target_mode, fault_rip);

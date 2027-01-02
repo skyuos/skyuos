@@ -20,6 +20,7 @@ use snapfs_core::ObjHandle;
 
 use crate::errno::Errno;
 use crate::fd_table::{ObjectId, OfdKind, OpenFileDesc};
+use crate::heap::HeapRoom;
 use crate::scheduler::{Scheduler, NSEC_PER_SEC};
 use crate::task::TaskId;
 use crate::wait_queue::{
@@ -519,6 +520,8 @@ pub struct UnixTable {
     /// Files of the calls that send, until messages have them.
     held_files: Vec<HeldFiles>,
     dropped_files: Vec<OpenFileDesc>,
+    /// How much of the kernel heap is free.
+    heap: HeapRoom,
 }
 
 impl Default for UnixTable {
@@ -543,7 +546,14 @@ impl UnixTable {
             closed_queues: Vec::new(),
             held_files: Vec::new(),
             dropped_files: Vec::new(),
+            heap: HeapRoom::UNLIMITED,
         }
+    }
+
+    /// Sets what tells how much of the kernel heap is free. Without room for a message, sending it
+    /// fails with [`Errno::ENOBUFS`].
+    pub(crate) fn set_heap(&mut self, heap: HeapRoom) {
+        self.heap = heap;
     }
 
     fn socket(&self, id: ObjectId) -> Result<&Socket, Errno> {
@@ -1179,6 +1189,9 @@ impl UnixTable {
                     .min(socket.send_buffer / 2 - 64)
                     .min(STREAM_MESSAGE_SIZE);
             }
+            self.heap
+                .check_for_paging(0, len)
+                .map_err(|_| Errno::ENOBUFS)?;
             let done = send.done;
             // Memory that can't be read is an error even if nobody can get the message.
             let data = Payload::new(len, &mut |at, piece| read(done + at, piece))?;

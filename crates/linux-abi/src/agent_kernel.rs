@@ -4,6 +4,7 @@
 //! Strictly `#![no_std]` (`extern crate alloc`) and `#![forbid(unsafe_code)]`.
 //! Bare-metal entry glue lives in `crates/ostd-hv/src/bin/agent-kernel.rs`.
 
+mod heap_calls;
 mod message_batches;
 mod path_calls;
 mod proc_calls;
@@ -15,8 +16,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::fmt;
-use core::hint::black_box;
 use core::mem::offset_of;
+use heap_calls::is_undone_by_enomem;
 use path_calls::Caller;
 use unix_calls::{IoBuffers, UnixIo, UserMemory};
 
@@ -46,7 +47,9 @@ use crate::console::{
     sys_read_stdin, sys_write_stdio, sys_writev_stdio, ConsoleRingWriter, IoVec, IOVEC_SIZE,
     UIO_MAXIOV,
 };
-use crate::epoll::{EpollEvent, EpollSource, EpollTable, EpollWaitOutcome, EPOLL_EVENT_SIZE};
+use crate::epoll::{
+    EpollEvent, EpollSource, EpollTable, EpollWaitOutcome, EPOLL_EVENT_SIZE, MAX_EPOLL_EVENTS,
+};
 use crate::errno::Errno;
 use crate::event_objects::EventObjects;
 use crate::execve::{
@@ -81,6 +84,7 @@ use crate::futex_rseq::{
     FUTEX_WAIT_BITSET, ROBUST_LIST_HEAD_SIZE, ROBUST_LIST_LIMIT, SYS_GET_ROBUST_LIST,
     SYS_SET_ROBUST_LIST,
 };
+use crate::heap::{zeroed_buffer, HeapRoom, HEAP_RESERVE, PAGING_RESERVE};
 use crate::inotify::{
     FileEvent, IN_ACCESS, IN_ATTRIB, IN_CREATE, IN_DELETE, IN_DONT_FOLLOW, IN_EXCL_UNLINK,
     IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO, IN_MOVE_SELF, IN_ONLYDIR, IN_OPEN,
@@ -266,11 +270,11 @@ const PROT_VALID_MASK: u32 = PROT_READ | PROT_WRITE | PROT_EXEC;
 /// Default `struct timeval` byte size (`tv_sec: i64`, `tv_usec: i64`).
 const TIMEVAL_SIZE: usize = 16;
 
+/// Most events that one `epoll_wait` returns. The next one starts with those that are left.
+const MOST_EVENTS_PER_WAIT: i32 = 1024;
+
 /// Maximum path length accepted when resolving `init` or `execve` paths.
 const MAX_EXEC_PATH_LEN: usize = 4096;
-
-/// Blocks that have to be free in the kernel heap for all other objects of a new program.
-const EXEC_RESERVE: [usize; 8] = [32 * 1024; 8];
 
 /// Error returned when validating and parsing [`BootInfo::init_cmdline`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -595,6 +599,9 @@ pub struct AgentKernelConfig {
     pub uts: UtsName,
     /// Global pipe ring-buffer byte budget (default [`MAX_TOTAL_PIPE_BYTES`] = 1 MiB).
     pub max_total_pipe_bytes: usize,
+    /// How much of the kernel heap is free (by default, there is always room). See
+    /// [`crate::heap`].
+    pub heap: HeapRoom,
 }
 
 impl Default for AgentKernelConfig {
@@ -612,6 +619,7 @@ impl Default for AgentKernelConfig {
             max_steps: None,
             uts: UtsName::skyuos_default(),
             max_total_pipe_bytes: MAX_TOTAL_PIPE_BYTES,
+            heap: HeapRoom::default(),
         }
     }
 }
@@ -620,6 +628,7 @@ impl Default for AgentKernelConfig {
 struct PendingEpollWait {
     epfd: i32,
     events_va: u64,
+    /// Up to [`MOST_EVENTS_PER_WAIT`].
     maxevents: i32,
     sigmask: Option<u64>,
     deadline_ns: Option<u64>,
@@ -856,6 +865,8 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     init_exit_code: Option<i32>,
     init_exit_published: bool,
     next_xsave_ctx_id: u64,
+    /// How much of the kernel heap is free.
+    heap: HeapRoom,
 }
 
 impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
@@ -897,6 +908,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         }
         .map_err(AgentKernelError::SnapFs)?
         .ok_or(AgentKernelError::MissingRootVolume)?;
+        fs.set_heap_check(config.heap.as_check());
         if !config.read_only {
             fs.recover_unlinked(frame.wall_clock_ns())
                 .map_err(AgentKernelError::SnapFs)?;
@@ -987,6 +999,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             &exec_params,
         )
         .map_err(AgentKernelError::InitLoad)?;
+        init_vmas.set_heap(config.heap);
         init_vmas.set_program(Program {
             file: init_handle,
             place: init_place,
@@ -1023,6 +1036,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         task_runtime.insert(init_tid, init_rt);
         // `handle_syscall` takes care of them.
         fs.report_exits(true);
+        let mut events = EventObjects::default();
+        events.unix.set_heap(config.heap);
+        events.inotify.set_heap(config.heap);
 
         Ok(Self {
             frame,
@@ -1035,7 +1051,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             sched,
             signals: SignalTable::new(),
             pipes: PipeTable::with_max_total_bytes(config.max_total_pipe_bytes),
-            events: EventObjects::default(),
+            events,
             process_timers: ProcessTimers::default(),
             last_syscall_nr: 0,
             epolls: EpollTable::new(),
@@ -1066,6 +1082,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             init_exit_code: None,
             init_exit_published: false,
             next_xsave_ctx_id: 2,
+            heap: config.heap,
         })
     }
 
@@ -2308,7 +2325,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     buf_va,
                     len,
                 )?;
-                let mut kbuf = vec![0u8; len];
+                let mut kbuf = zeroed_buffer(len)?;
                 let res = {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                     self.pipes.read_fd_for_task_with_hook(
@@ -2347,7 +2364,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 }
             }
             PendingSyscall::PipeWrite { fd, buf_va, len } => {
-                let mut kbuf = vec![0u8; len];
+                let mut kbuf = zeroed_buffer(len)?;
                 self.read_again(as_id, asid, buf_va, &mut kbuf)?;
                 let res = {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -2754,6 +2771,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 addrlen_va,
                 flags,
             } => {
+                self.require_heap_after_wait()?;
                 // P2-3: Fault sockaddr/addrlen output pages BEFORE dequeuing a connection.
                 if addr_va != 0 {
                     if addrlen_va == 0 {
@@ -2868,7 +2886,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 msg_flags,
                 dest,
             } => {
-                let mut kbuf = vec![0u8; len];
+                let mut kbuf = zeroed_buffer(len)?;
                 self.read_again(as_id, asid, buf_va, &mut kbuf)?;
                 // P1-2: Poll before attempting/parking; never poll AFTER parking.
                 let _ = self.poll_network();
@@ -2966,7 +2984,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         )?;
                     }
                 }
-                let mut kbuf = vec![0u8; len];
+                let mut kbuf = zeroed_buffer(len)?;
                 let res = {
                     let sockets = self.sockets.as_mut().ok_or(Errno::ENODEV)?;
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -3133,7 +3151,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         total_cap = total_cap.saturating_add(l);
                     }
                 }
-                let mut kbuf = vec![0u8; total_cap];
+                let mut kbuf = zeroed_buffer(total_cap)?;
                 let res = {
                     let sockets = self.sockets.as_mut().ok_or(Errno::ENODEV)?;
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -3241,7 +3259,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 if total_cap == 0 {
                     return Ok(Some(0));
                 }
-                let mut kbuf = vec![0u8; total_cap];
+                let mut kbuf = zeroed_buffer(total_cap)?;
                 let res = {
                     let sockets = self.sockets.as_mut().ok_or(Errno::ENODEV)?;
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -3452,8 +3470,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let fd_id = self.procs.process(tid).ok_or(Errno::ESRCH)?.fd_table;
         let now_ns = self.frame.monotonic_ns();
         let timed_out = wait.deadline_ns.is_some_and(|d| now_ns >= d);
-        let cap = (wait.maxevents as usize).min(crate::epoll::MAX_EPOLL_EVENTS as usize);
-        let mut ev_buf = vec![EpollEvent::new(0, 0); cap];
+        let mut ev_buf = vec![EpollEvent::new(0, 0); wait.maxevents as usize];
         let outcome = {
             let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
             let mut src = CombinedEpollSource {
@@ -3956,8 +3973,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         for event in log {
             self.send_file_event(event);
         }
-        for file in self.events.inotify.unlinked_files() {
+        let inotify = &mut self.events.inotify;
+        inotify.send_lost(&mut self.sched, &mut self.epolls);
+        let mut last = None;
+        while let Some(file) = self.events.inotify.next_unlinked(last) {
             self.report_deleted(file);
+            last = Some(file);
         }
         let _ = self.epolls.flush_wakeups(&mut self.sched);
     }
@@ -4002,17 +4023,19 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         if !self.fs.has_unlinked() {
             return;
         }
-        let sockets = &self.events.unix;
-        let in_messages = sockets
-            .files_in_messages()
-            .filter_map(|file| match file.kind {
-                OfdKind::File(handle) => Some(handle),
-                _ => None,
-            });
-        let in_use = self.procs.files_in_use().chain(in_messages).collect();
+        let (procs, sockets) = (&self.procs, &self.events.unix);
+        let mark_used = |mark: &mut dyn FnMut(ObjHandle)| {
+            procs.files_in_use().for_each(&mut *mark);
+            for file in sockets.files_in_messages() {
+                if let OfdKind::File(handle) = file.kind {
+                    mark(handle);
+                }
+            }
+        };
         // The call that led here has done its work, so there is no one to give an
         // error to. After an I/O error, SnapFS fails every later call.
-        let _ = self.fs.reap_unlinked(self.frame.wall_clock_ns(), &in_use);
+        let now_ns = self.frame.wall_clock_ns();
+        let _ = self.fs.reap_unlinked(now_ns, mark_used);
         self.file_cache.shared.forget_deleted(
             self.frame.user_space_mut(),
             &mut self.frame_alloc,
@@ -4549,6 +4572,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             .get(&step_tid)
             .map_or(0, |rt| rt.xsave_ctx_id);
         self.frame.user_space_mut().set_current_task_ctx(ctx_id);
+        let mut processes_released = false;
 
         let raw_outcome = {
             let mut kloop = KernelLoop::new(
@@ -4583,6 +4607,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     read_only: self.read_only,
                     init_exit_published: &mut self.init_exit_published,
                     next_xsave_ctx_id: &mut self.next_xsave_ctx_id,
+                    heap: self.heap,
+                    processes_released: &mut processes_released,
                 },
                 CaptureFaultHandler(&captured_fault),
                 CaptureEventHandler(&captured_events),
@@ -4606,16 +4632,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let result = if pending_exit.is_some() {
             (raw_outcome, pending_exit)
         } else if let Some((fault_addr, error_code)) = captured_fault.get() {
-            let res = resolve_fault_with_state(
-                &mut self.procs,
-                &mut self.frame_alloc,
-                &mut self.file_cache,
-                &mut self.fs,
-                &mut self.frame,
-                task,
-                fault_addr,
-                error_code,
-            );
+            let res = self.resolve_fault(task, fault_addr, error_code);
             match res {
                 Ok(()) => (
                     StepOutcome::PageFaultHandled {
@@ -4663,7 +4680,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             if ret == Errno::EPIPE.to_linux_ret() {
                 self.signal_broken_pipe(task, nr);
             }
-            if has_closed || may_drop_a_file(nr) {
+            if has_closed || processes_released || may_drop_a_file(nr) {
                 self.release_unused_files();
             } else {
                 self.finish_file_changes();
@@ -5035,8 +5052,13 @@ fn files_to_msync(
     }
     let mapped = vmas.iter().filter(|vma| vma.overlaps(addr, end));
     let shared = mapped.filter(|vma| vma.is_shared_file());
-    let files = shared.filter_map(|vma| Some(vma.file_backing?.handle));
-    Ok((files.collect(), covered))
+    let mut files = BTreeSet::new();
+    for handle in shared.filter_map(|vma| Some(vma.file_backing?.handle)) {
+        if files.insert(handle) && files.len() % 256 == 0 {
+            vmas.heap().check_for_paging(0, 0)?;
+        }
+    }
+    Ok((files, covered))
 }
 
 /// Checks `fallocate(fd, mode, offset, len)` and that there is enough space. Returns the file and
@@ -5519,7 +5541,7 @@ fn validate_msg_control<F: VerifiedFrame>(
     if ctrl_va == 0 {
         return Err(Errno::EFAULT);
     }
-    let mut scratch = vec![0u8; len];
+    let mut scratch = zeroed_buffer(len)?;
     copy_from_user_chunked(frame, asid, ctrl_va, &mut scratch, |_, _| Ok(()))?;
     Ok(())
 }
@@ -5715,18 +5737,6 @@ fn copy_cstr_from_user_faulting<F: VerifiedFrame, B: BlockIo>(
         cur = cur.checked_add(take as u64).ok_or(Errno::EFAULT)?;
     }
     Err(Errno::ENAMETOOLONG)
-}
-
-/// Fails if the kernel heap has no free blocks of these sizes.
-fn check_free_heap<const N: usize>(sizes: [usize; N]) -> Result<(), Errno> {
-    let mut blocks = [const { Vec::<u8>::new() }; N];
-    for (block, size) in blocks.iter_mut().zip(sizes) {
-        let reserved = block.try_reserve_exact(size);
-        reserved.map_err(|_| Errno::ENOMEM)?;
-        // The compiler could leave out memory that nothing uses.
-        black_box(block);
-    }
-    Ok(())
 }
 
 fn as_slices(strings: &[Vec<u8>]) -> Result<Vec<&[u8]>, Errno> {
@@ -6321,6 +6331,9 @@ struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
     read_only: bool,
     init_exit_published: &'a mut bool,
     next_xsave_ctx_id: &'a mut u64,
+    heap: HeapRoom,
+    /// Set when the call has released memory of processes that have ended. See [`release_heap`].
+    processes_released: &'a mut bool,
 }
 
 impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
@@ -7145,6 +7158,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 return Ok(strings);
             }
             *left = left.checked_sub(EXEC_STRING_COST).ok_or(Errno::E2BIG)?;
+            self.require_heap(frame, PAGING_RESERVE)?;
             // Linux counts the NUL at the end.
             let max_len = (MAX_ARG_STR_LEN - 1).min(*left);
             let text = match self.copy_cstr_faulting(frame, as_id, asid, va, max_len) {
@@ -7287,6 +7301,79 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         shared.save(self.procs, frame.user_space_mut(), self.fs, now_ns, file)
     }
 
+    /// Writes `len` bytes to the open file `fd` in parts of [`MAX_IO_CHUNK`]. With `O_APPEND`, each
+    /// part comes behind the one before, because no other task runs until the call ends.
+    #[allow(clippy::too_many_arguments)]
+    fn write_file_parts<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        task: &Task,
+        as_id: AddrSpaceId,
+        fd_id: FdTableId,
+        fd: i32,
+        buf_va: u64,
+        len: usize,
+    ) -> Result<u64, Errno> {
+        let mut total = 0;
+        while total < len {
+            let chunk = (len - total).min(MAX_IO_CHUNK);
+            let va = buf_va.saturating_add(total as u64);
+            let part = self
+                .ensure_readable(frame, as_id, task.asid(), va, chunk)
+                .and_then(|()| {
+                    let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
+                    sys_write_file(frame, task, fds, self.fs, fd, va, chunk)
+                });
+            match part {
+                Ok(written) => {
+                    total += written as usize;
+                    if (written as usize) < chunk {
+                        break;
+                    }
+                }
+                Err(_) if total > 0 => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(total as u64)
+    }
+
+    /// Goes on with a `writev` to a file with `O_APPEND` after the first `written` bytes, which were
+    /// written at once. Returns how much more it wrote.
+    #[allow(clippy::too_many_arguments)]
+    fn append_rest<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        task: &Task,
+        as_id: AddrSpaceId,
+        fd_id: FdTableId,
+        fd: i32,
+        iov_va: u64,
+        iovcnt: i32,
+        written: u64,
+    ) -> u64 {
+        let iovs = Self::read_iovecs(frame, task.asid(), iov_va, iovcnt).unwrap_or_default();
+        let mut skip = written;
+        let mut total = 0;
+        for iov in iovs {
+            let done = skip.min(iov.iov_len);
+            skip -= done;
+            let len = iov.iov_len - done;
+            let Ok(part) = usize::try_from(len) else {
+                break;
+            };
+            let va = iov.iov_base.saturating_add(done);
+            let Ok(written) = self.write_file_parts(frame, task, as_id, fd_id, fd, va, part) else {
+                break;
+            };
+            total += written;
+            if written < len {
+                break;
+            }
+        }
+        total
+    }
+
     /// Prepares for a write to `file`. Returns its size for [`Self::finish_file_write`].
     fn prepare_file_write<F: VerifiedFrame>(
         &mut self,
@@ -7417,6 +7504,17 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> SyscallHandler<F>
             self.fs.report_exits(false);
             result = self.run_syscall(frame, task, args);
             self.fs.report_exits(true);
+        } else if matches!(result, Err(Errno::ENOMEM)) && is_undone_by_enomem(args.nr) {
+            if self.release_heap(frame) {
+                result = self.run_syscall(frame, task, args);
+            }
+            if args.nr == SYS_BRK && matches!(result, Err(Errno::ENOMEM)) {
+                // It has no errors, but returns where the heap of the program still ends.
+                let space = self.procs.process(task.tid).map(|rec| rec.addr_space);
+                let space = space.and_then(|id| self.procs.addr_space(id));
+                let end = space.map_or(0, |(_, vmas, _)| vmas.brk_current());
+                result = Ok(SyscallOutcome::Return(end));
+            }
         }
         let outcome = result?;
         if let SyscallOutcome::Return(ret) = outcome {
@@ -7473,6 +7571,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             cwd_path: &cwd_path,
             pseudo_cwd,
         };
+        if let Some(errno) = self.error_without_heap(fd_id, args) {
+            let has_heap = self.require_heap(frame, HEAP_RESERVE);
+            has_heap.map_err(|_| errno)?;
+        }
         self.load_arguments(frame, task, args);
         self.ensure_results_writable(frame, as_id, asid, args);
 
@@ -7592,7 +7694,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     OfdKind::Pipe(_) => {
                         let chunk = len.min(64 * 1024);
                         self.ensure_writable(frame, as_id, asid, buf_va, chunk)?;
-                        let mut kbuf = vec![0u8; chunk];
+                        let mut kbuf = zeroed_buffer(chunk)?;
                         let res = {
                             let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                             self.pipes.read_fd_for_task_with_hook(
@@ -7708,7 +7810,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             return Ok(SyscallOutcome::Return(0));
                         }
                         self.ensure_writable(frame, as_id, asid, buf_va, chunk)?;
-                        let mut kbuf = vec![0u8; chunk];
+                        let mut kbuf = zeroed_buffer(chunk)?;
                         let res = {
                             let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
                             let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -7784,81 +7886,16 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     }
                     OfdKind::File(handle) => {
                         self.check_rw()?;
-                        let (is_append, can_write) = {
-                            let ofd = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
-                            (
-                                ofd.flags().contains(crate::fd_table::OpenFlags::APPEND),
-                                ofd.flags().is_writable(),
-                            )
-                        };
-                        if !can_write {
+                        let ofd = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
+                        if !ofd.flags().is_writable() {
                             return Err(Errno::EBADF);
                         }
                         if len == 0 {
                             0
-                        } else if is_append {
-                            let to_stage = len.min(crate::file_syscalls::MAX_APPEND_STAGE_BYTES);
-                            let mut off = 0usize;
-                            let mut valid_len = 0usize;
-                            while off < to_stage {
-                                let chunk = (to_stage - off).min(MAX_IO_CHUNK);
-                                if let Err(err) = self.ensure_readable(
-                                    frame,
-                                    as_id,
-                                    asid,
-                                    buf_va.saturating_add(off as u64),
-                                    chunk,
-                                ) {
-                                    if valid_len > 0 {
-                                        break;
-                                    }
-                                    return Err(err);
-                                }
-                                valid_len += chunk;
-                                off += chunk;
-                            }
-                            let old_size = self.prepare_file_write(frame, handle)?;
-                            let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                            let written =
-                                sys_write_file(frame, task, fds, self.fs, fd, buf_va, valid_len)?;
-                            let end = self.file_offset(fd_id, fd);
-                            self.finish_file_write(frame, handle, old_size, written, end)?;
-                            written
                         } else {
                             let old_size = self.prepare_file_write(frame, handle)?;
-                            let mut total = 0u64;
-                            let mut rem = len;
-                            let mut cur_va = buf_va;
-                            while rem > 0 {
-                                let chunk = rem.min(MAX_IO_CHUNK);
-                                if let Err(err) =
-                                    self.ensure_readable(frame, as_id, asid, cur_va, chunk)
-                                {
-                                    if total > 0 {
-                                        break;
-                                    }
-                                    return Err(err);
-                                }
-                                let (fds, _) =
-                                    self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                                let w = match sys_write_file(
-                                    frame, task, fds, self.fs, fd, cur_va, chunk,
-                                ) {
-                                    Ok(w) => w,
-                                    Err(err) => {
-                                        if total > 0 {
-                                            break;
-                                        }
-                                        return Err(err);
-                                    }
-                                };
-                                total = total.saturating_add(w);
-                                cur_va = cur_va.saturating_add(w);
-                                rem = rem.saturating_sub(w as usize);
-                                if (w as usize) < chunk {
-                                    break;
-                                }
-                            }
+                            let total =
+                                self.write_file_parts(frame, task, as_id, fd_id, fd, buf_va, len)?;
                             if total > 0 {
                                 let end = self.file_offset(fd_id, fd);
                                 self.finish_file_write(frame, handle, old_size, total, end)?;
@@ -7869,7 +7906,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     OfdKind::Pipe(_) => {
                         let chunk = len.min(64 * 1024);
                         self.ensure_readable(frame, as_id, asid, buf_va, chunk)?;
-                        let mut kbuf = vec![0u8; chunk];
+                        let mut kbuf = zeroed_buffer(chunk)?;
                         copy_from_user_chunked(frame, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
                         let res = {
                             let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -7915,7 +7952,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     OfdKind::Socket(_) => {
                         let chunk = len.min(MAX_SOCKET_IO_BYTES);
                         self.ensure_readable(frame, as_id, asid, buf_va, chunk)?;
-                        let mut kbuf = vec![0u8; chunk];
+                        let mut kbuf = zeroed_buffer(chunk)?;
                         copy_from_user_chunked(frame, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
                         // P1-2: Poll BEFORE attempting/parking; never poll after parking.
                         self.poll_net(frame);
@@ -8023,7 +8060,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                                 continue;
                             }
                             let chunk = l.min(64 * 1024);
-                            let mut kbuf = vec![0u8; chunk];
+                            let mut kbuf = zeroed_buffer(chunk)?;
                             let read_res = self.pipe_read_wake(fd_id, fd, &mut kbuf);
                             match read_res {
                                 Ok(got) => {
@@ -8170,7 +8207,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         if total_cap == 0 {
                             return Ok(SyscallOutcome::Return(0));
                         }
-                        let mut kbuf = vec![0u8; total_cap];
+                        let mut kbuf = zeroed_buffer(total_cap)?;
                         let res = {
                             let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
                             let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -8282,8 +8319,14 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         self.check_rw()?;
                         let old_size = self.prepare_file_write(frame, handle)?;
                         let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                        let written =
+                        let is_append = fds.get(fd)?.flags().contains(OpenFlags::APPEND);
+                        let mut written =
                             sys_writev_file(frame, task, fds, self.fs, fd, iov_va, iovcnt)?;
+                        if is_append {
+                            written += self.append_rest(
+                                frame, task, as_id, fd_id, fd, iov_va, iovcnt, written,
+                            );
+                        }
                         let end = self.file_offset(fd_id, fd);
                         self.finish_file_write(frame, handle, old_size, written, end)?;
                         written
@@ -8297,7 +8340,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                                 continue;
                             }
                             let chunk = l.min(64 * 1024);
-                            let mut kbuf = vec![0u8; chunk];
+                            let mut kbuf = zeroed_buffer(chunk)?;
                             copy_from_user_chunked(
                                 frame,
                                 asid,
@@ -9037,6 +9080,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             }
                             Ok(SyscallOutcome::Return(0))
                         } else {
+                            let has_heap = self.require_heap(frame, HEAP_RESERVE);
+                            has_heap.map_err(|_| Errno::ENOLCK)?;
                             let req = FileLockEntry {
                                 owner,
                                 exclusive: fl.l_type == 1,
@@ -9326,11 +9371,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 } else {
                     None
                 };
-                if maxevents <= 0 {
+                if !(1..=MAX_EPOLL_EVENTS).contains(&maxevents) {
                     return Err(Errno::EINVAL);
                 }
-                let cap = (maxevents as usize).min(crate::epoll::MAX_EPOLL_EVENTS as usize);
-                let mut ev_buf = vec![EpollEvent::new(0, 0); cap];
+                let maxevents = maxevents.min(MOST_EVENTS_PER_WAIT);
+                let mut ev_buf = vec![EpollEvent::new(0, 0); maxevents as usize];
                 let outcome = {
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
                     let mut src = CombinedEpollSource {
@@ -9623,7 +9668,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 if chunk > 0 {
                     self.ensure_readable(frame, as_id, asid, buf_va, chunk)?;
                 }
-                let mut kbuf = vec![0u8; chunk];
+                let mut kbuf = zeroed_buffer(chunk)?;
                 if chunk > 0 {
                     copy_from_user_chunked(frame, asid, buf_va, &mut kbuf, |_, _| Ok(()))?;
                 }
@@ -9679,7 +9724,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     self.ensure_writable(frame, as_id, asid, buf_va, chunk)?;
                 }
                 self.preflight_sockaddr_out(frame, as_id, asid, src_va, srclen_va)?;
-                let mut kbuf = vec![0u8; chunk];
+                let mut kbuf = zeroed_buffer(chunk)?;
                 let res = {
                     let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -9848,7 +9893,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         total_cap = total_cap.saturating_add(l);
                     }
                 }
-                let mut kbuf = vec![0u8; total_cap];
+                let mut kbuf = zeroed_buffer(total_cap)?;
                 let res = {
                     let sockets = self.sockets.as_deref_mut().ok_or(Errno::ENODEV)?;
                     let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
@@ -10280,10 +10325,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let mut argv = self.copy_exec_strings(frame, as_id, asid, argv_va, &mut left)?;
                 let envp = self.copy_exec_strings(frame, as_id, asid, envp_va, &mut left)?;
                 // The arguments can have filled the heap, and finding the program takes memory too.
-                check_free_heap(EXEC_RESERVE)?;
+                self.require_heap(frame, PAGING_RESERVE)?;
                 let program = self.find_program(&caller, &raw_path, &mut argv, &mut left)?;
                 let (argv_refs, envp_refs) = (as_slices(&argv)?, as_slices(&envp)?);
-                check_free_heap(EXEC_RESERVE)?;
+                self.require_heap(frame, PAGING_RESERVE)?;
                 let mut random16 = [0u8; 16];
                 self.entropy
                     .fill_bytes(&mut random16, EntropyMode::NonBlock)
@@ -11810,6 +11855,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     }
                     return Ok(SyscallOutcome::Return(ready as u64));
                 }
+                self.require_heap_to_poll(frame, &pfds)?;
                 let saved_sigmask = if let Some(new_mask) = temp_sigmask {
                     let old = self.procs.process(tid).map(|r| r.sigmask).unwrap_or(0);
                     let _ = self.procs.set_sigmask(tid, new_mask);
@@ -12009,6 +12055,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     return Ok(SyscallOutcome::Return(total as u64));
                 }
 
+                self.require_heap_to_poll(frame, &pfds)?;
                 let saved_sigmask = if let Some(new_mask) = temp_sigmask {
                     let old = self.procs.process(tid).map(|r| r.sigmask).unwrap_or(0);
                     let _ = self.procs.set_sigmask(tid, new_mask);
@@ -12111,6 +12158,8 @@ pub fn run_agent_kernel<F: VerifiedFrame, B: BlockIo>(
 #[cfg(test)]
 mod tests {
     extern crate std;
+
+    mod low_heap;
 
     use alloc::format;
     use alloc::rc::Rc;
@@ -12592,6 +12641,7 @@ mod tests {
             log_blocks,
             read_only,
             max_steps: Some(200),
+            heap: low_heap::TEST_HEAP,
             ..AgentKernelConfig::default()
         }
     }
@@ -13485,7 +13535,7 @@ mod tests {
         check(&mut p, &want);
         assert_eq!(p.call(SYS_CLOSE, &[new]), Ok(0));
         check(&mut p, &[(1, IN_CLOSE_WRITE, "new")]);
-        assert!(p.kernel.events.inotify.unlinked_files().is_empty());
+        assert_eq!(p.kernel.events.inotify.next_unlinked(None), None);
     }
 
     #[test]
@@ -14001,15 +14051,6 @@ mod tests {
         assert_eq!(p.call(SYS_MPROTECT, &[map, PAGE_SIZE, 3]), Ok(0));
         p.store(map, b"x").unwrap();
         assert_eq!(p.contents("/data")[0], 7);
-    }
-
-    #[test]
-    fn a_full_heap_is_noticed() {
-        assert_eq!(check_free_heap([1000, 1000]), Ok(()));
-        let too_much = isize::MAX as usize;
-        for sizes in [[1000, too_much], [too_much, 1000]] {
-            assert_eq!(check_free_heap(sizes), Err(Errno::ENOMEM));
-        }
     }
 
     #[test]

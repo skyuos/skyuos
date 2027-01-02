@@ -33,13 +33,14 @@ use crate::file_mmap::{
     FileFaultOutcome, FileMmapBacking, FilePageCache, FileStamp,
 };
 use crate::frame_alloc::{FrameAllocator, PageFrame};
+use crate::heap::HeapRoom;
 use crate::page_fault::PF_ERR_USER;
 use crate::process::Credentials;
 use crate::task::{is_valid_user_asid, Task, TaskState};
 use crate::user_copy::validate_user_range;
 use crate::vm_mappings::{
     align_down_page, align_up_page, run_map_batch_resumable, InitialStack, MmapFlags, PageSlot,
-    VmMapSet, VmMapping, USER_MMAP_MIN,
+    VmMapSet, VmMapping, NEW_PAGE_HEAP, USER_MMAP_MIN,
 };
 
 // -----------------------------------------------------------------------------
@@ -1205,9 +1206,11 @@ struct StagedImage {
 }
 
 impl StagedImage {
-    fn new() -> Self {
+    fn new(heap: HeapRoom) -> Self {
+        let mut vmas = VmMapSet::new();
+        vmas.set_heap(heap);
         Self {
-            vmas: VmMapSet::new(),
+            vmas,
             frames: Vec::new(),
         }
     }
@@ -1421,14 +1424,14 @@ fn stage_elf_segments<S: VmSpaceOps, F: FsOps>(
                 (PageSlot::DemandZero, None)
             };
 
-            let same_run = match (cur_backing, page_backing) {
+            let is_same_run = match (cur_backing, page_backing) {
                 (None, None) => cur_start.is_some(),
                 (Some(prev), Some(next)) => {
                     cur_start.is_some_and(|s| prev.is_contiguous_with(va - s, next))
                 }
                 _ => false,
             };
-            if !same_run && !cur_slots.is_empty() {
+            if !is_same_run && !cur_slots.is_empty() {
                 let start = cur_start.take().ok_or(Errno::EINVAL)?;
                 let slots = core::mem::take(&mut cur_slots);
                 push_segment_vma(staged, start, va, seg.prot, cur_backing.take(), slots)?;
@@ -1436,8 +1439,16 @@ fn stage_elf_segments<S: VmSpaceOps, F: FsOps>(
             if cur_start.is_none() {
                 cur_start = Some(va);
                 cur_backing = page_backing;
+                // Only whole pages of the file have a backing, and they are all in one run.
+                let run_end = match page_backing {
+                    Some(_) => align_down_page(file_data_end_va),
+                    None if va < align_down_page(file_data_end_va) => page_end,
+                    None => seg.va_end,
+                };
+                let pages = ((run_end - va) / PAGE_SIZE) as usize;
+                let reserved = cur_slots.try_reserve_exact(pages);
+                reserved.map_err(|_| Errno::ENOMEM)?;
             }
-            cur_slots.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
             cur_slots.push(slot);
             va = page_end;
         }
@@ -1750,17 +1761,32 @@ fn run_map_batch_counted<S: VmSpaceOps>(
     (applied, calls, Ok(()))
 }
 
+/// Unmaps every page that `ops` maps, also if that fails for some.
 fn unmap_prefix<S: VmSpaceOps>(space: &mut S, asid: u16, ops: &[MmuOp]) {
+    for chunk in ops.chunks(MMU_WORK_BUDGET as usize) {
+        let _ = unmap_all(space, asid, chunk);
+    }
+}
+
+/// Unmaps every page that `ops` maps, up to the first that fails. Returns how many it has unmapped.
+fn unmap_all<S: VmSpaceOps>(
+    space: &mut S,
+    asid: u16,
+    ops: &[MmuOp],
+) -> (usize, Result<(), FrameError>) {
     let mut buf = [MmuOp::unmap(0); MMU_WORK_BUDGET as usize];
-    let mut idx = 0usize;
-    while idx < ops.len() {
-        let count = (ops.len() - idx).min(buf.len());
-        for (dst, src) in buf[..count].iter_mut().zip(&ops[idx..idx + count]) {
+    let mut unmapped = 0;
+    for chunk in ops.chunks(buf.len()) {
+        for (dst, src) in buf.iter_mut().zip(chunk) {
             *dst = MmuOp::unmap(src.vaddr);
         }
-        let _ = run_map_batch_resumable(space, asid, &buf[..count]);
-        idx += count;
+        let (count, res) = run_map_batch_resumable(space, asid, &buf[..chunk.len()]);
+        unmapped += count;
+        if res.is_err() {
+            return (unmapped, res);
+        }
     }
+    (unmapped, Ok(()))
 }
 
 fn check_no_overlap_with_segments(a: &ParsedElf, b: &ParsedElf) -> Result<(), Errno> {
@@ -1778,6 +1804,28 @@ fn check_no_overlap_with_segments(a: &ParsedElf, b: &ParsedElf) -> Result<(), Er
 // Public staging & execve entry points
 // -----------------------------------------------------------------------------
 
+/// Fails unless the heap has room for the page lists of a new program with these segments.
+fn check_heap_for_image<'a>(
+    heap: HeapRoom,
+    segments: impl Iterator<Item = &'a LoadSegment>,
+    params: &ExecveParams<'_>,
+) -> Result<(), Errno> {
+    let mut largest = params.stack_size;
+    let mut total = params.stack_size;
+    // All pages that are present from the start: these, and up to two partial ones in each segment.
+    let mut present = params.max_prepop_pages + MAX_STACK_BYTES / PAGE_SIZE as usize;
+    for segment in segments {
+        let size = segment.va_end - segment.va_start;
+        largest = largest.max(size);
+        total = total.saturating_add(size);
+        present += 2;
+    }
+    let slots = |size: u64| ((size / PAGE_SIZE) as usize).saturating_mul(size_of::<PageSlot>());
+    // The list of frames can have twice the memory that it needs, and is copied when it grows.
+    let frames = present * (3 * size_of::<StagedFrame>() + NEW_PAGE_HEAP);
+    heap.check_for_paging(slots(largest), slots(total).saturating_add(frames))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_full_image<S: VmSpaceOps, F: FsOps>(
     space: &mut S,
@@ -1786,6 +1834,7 @@ fn stage_full_image<S: VmSpaceOps, F: FsOps>(
     fs: &mut F,
     main_handle: ObjHandle,
     params: &ExecveParams<'_>,
+    heap: HeapRoom,
 ) -> Result<(StagedImage, LoadedImageInfo), Errno> {
     validate_exec_strings(params)?;
 
@@ -1816,8 +1865,15 @@ fn stage_full_image<S: VmSpaceOps, F: FsOps>(
             .as_ref()
             .is_some_and(|(_, e, ..)| e.stack_executable);
 
+    let interp_segments = interp_pair.iter().flat_map(|(_, e, ..)| &e.load_segments);
+    check_heap_for_image(
+        heap,
+        main_elf.load_segments.iter().chain(interp_segments),
+        params,
+    )?;
+
     let mut scratch = alloc_page_scratch()?;
-    let mut staged = StagedImage::new();
+    let mut staged = StagedImage::new(heap);
     let mut prepop_remaining = params.max_prepop_pages;
 
     if let Err(err) = stage_elf_segments(
@@ -1923,7 +1979,8 @@ pub fn load_elf_image<S: VmSpaceOps, F: FsOps>(
         return Err(Errno::EINVAL);
     }
 
-    let (staged, mut info) = stage_full_image(space, alloc, cache, fs, main_handle, params)?;
+    let heap = HeapRoom::default();
+    let (staged, mut info) = stage_full_image(space, alloc, cache, fs, main_handle, params, heap)?;
     let ops = match staged.vmas.collect_all_mapped_ops() {
         Ok(o) => o,
         Err(err) => {
@@ -2008,7 +2065,8 @@ pub fn execve_elf_file<S: VmSpaceOps, F: FsOps>(
         return Err(ExecveError::Recoverable(Errno::EINVAL));
     }
     let old_asid = task.asid();
-    let (staged, mut info) = stage_full_image(space, alloc, cache, fs, file, params)?;
+    let heap = old_vmas.heap();
+    let (staged, mut info) = stage_full_image(space, alloc, cache, fs, file, params, heap)?;
     let new_ops = match staged.vmas.collect_all_mapped_ops() {
         Ok(o) => o,
         Err(err) => {
@@ -2052,15 +2110,7 @@ pub fn execve_elf_file<S: VmSpaceOps, F: FsOps>(
             }
         };
         if !old_saved.is_empty() {
-            let mut unmap_ops = Vec::new();
-            if unmap_ops.try_reserve_exact(old_saved.len()).is_err() {
-                staged.rollback(space, alloc, cache);
-                return Err(ExecveError::Recoverable(Errno::ENOMEM));
-            }
-            for op in &old_saved {
-                unmap_ops.push(MmuOp::unmap(op.vaddr));
-            }
-            let (unmapped, unmap_res) = run_map_batch_resumable(space, old_asid, &unmap_ops);
+            let (unmapped, unmap_res) = unmap_all(space, old_asid, &old_saved);
             if let Err(err) = unmap_res {
                 let (_, restore_res) =
                     run_map_batch_resumable(space, old_asid, &old_saved[..unmapped]);
