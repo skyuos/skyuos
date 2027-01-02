@@ -656,18 +656,18 @@ pub fn run_user_root<B: UserRunBackend>(
 
     // Copy-on-success: write back updated UserRegs (and XSAVE) only after the
     // exit has been validated as deliverable.
-    // x86-64 hardware (and QEMU >= 9 TCG) sets RFLAGS.RF (bit 16) in the saved
-    // interrupt frame on fault-class exceptions (e.g., #PF) and on interrupts
-    // delivered during `rep` string instructions. Clear RF on exit capture so
-    // resuming the returned UserRegs passes validate_user_regs_frame (§3.3)
-    // without relaxing entry validation. This is inert because SkyuOS does not
-    // expose guest debug registers (DR0–DR3/DR7); if guest hardware breakpoints
-    // were ever exposed, clearing RF here would risk double-firing an
-    // instruction breakpoint on resume. Policy: only hardware-pushed RF is
-    // cleared on exit; TF/AC (e.g., set via CPL3 `popf`), IOPL, NT, and IF=0
-    // remain strictly enforced and rejected on direct entry.
+    // User code can have flags that the next entry rejects. Any exit would then
+    // end the program, and the timer can cause one at any time. So clear them:
+    // - RF: hardware sets it in the saved flags of a fault or of an interrupted
+    //   `rep` instruction. It only matters with debug registers, which guests
+    //   don't have.
+    // - AC and NT: `popf` can set them, but without CR0.AM and task switches they
+    //   have no effect in user code.
+    // - TF: `popf` can set this too, and the next instruction raises #DB. That is
+    //   an exit of its own, so the flag is not needed any more.
+    use crate::syscall::{RFLAGS_AC, RFLAGS_NT, RFLAGS_RF, RFLAGS_TF};
     let mut exit_gprs = exit_gprs;
-    exit_gprs.rflags &= !crate::syscall::RFLAGS_RF;
+    exit_gprs.rflags &= !(RFLAGS_RF | RFLAGS_AC | RFLAGS_NT | RFLAGS_TF);
     let exit_regs = exit_gprs.to_user_regs(exit_segments.fs_base, exit_segments.gs_base);
     let out_bytes = encode_user_regs_le(&exit_regs);
     backend.write_user_regs(regs_gpa, &out_bytes)?;
@@ -2303,38 +2303,44 @@ mod tests {
     }
 
     #[test]
-    fn fault_exit_clears_rflags_rf_while_direct_entry_still_rejects_it() {
-        use crate::syscall::{RFLAGS_DF, RFLAGS_RF};
+    fn exits_clear_the_flags_that_direct_entry_rejects() {
+        use crate::syscall::RFLAGS_DF;
 
         let (map, mut mem, mut set, user_root) = setup_env();
         let cfg = XsaveConfig::sse_default();
         let mut xsave = XsaveArea::new_init(&cfg).unwrap();
         let entry_regs = valid_user_regs();
-        // Arithmetic (CF/PF/AF/ZF/SF/OF) + DF + IF + hardware-pushed RF.
+        // Arithmetic (CF/PF/AF/ZF/SF/OF) + DF + IF.
         let preserved_flags = VALID_USER_RFLAGS | RFLAGS_DF | 0x08D5;
-        let fault_rflags = preserved_flags | RFLAGS_RF;
+        // RF comes from the hardware, and user code can set the others with `popf`.
+        let cleared = [RFLAGS_RF, RFLAGS_AC, RFLAGS_NT, RFLAGS_TF];
+        let fault_rflags = cleared
+            .iter()
+            .fold(preserved_flags, |flags, flag| flags | flag);
 
-        // Direct entry with RFLAGS.RF set MUST still fail with HvStatus::Einval.
-        let mut rf_entry = entry_regs;
-        rf_entry.rflags = fault_rflags;
-        let mut rf_backend = MockBackend::new(&rf_entry, None);
-        assert_eq!(
-            run_user_asid(
-                &set,
-                &map,
-                &mut rf_backend,
-                1,
-                1,
-                TEST_REGS_GPA,
-                &mut xsave,
-                &cfg,
-            ),
-            Err(HvStatus::Einval)
-        );
-        assert!(rf_backend.entered_user_roots.is_empty());
+        // Direct entry with any of them MUST still fail with HvStatus::Einval.
+        for flag in cleared {
+            let mut bad_entry = entry_regs;
+            bad_entry.rflags = preserved_flags | flag;
+            let mut backend = MockBackend::new(&bad_entry, None);
+            assert_eq!(
+                run_user_asid(
+                    &set,
+                    &map,
+                    &mut backend,
+                    1,
+                    1,
+                    TEST_REGS_GPA,
+                    &mut xsave,
+                    &cfg,
+                ),
+                Err(HvStatus::Einval)
+            );
+            assert!(backend.entered_user_roots.is_empty());
+        }
 
         // All exit trap variants (PageFault, Exception, PendingEvent, Syscall)
-        // clear RF on write-back while preserving all other user flags, and
+        // clear them on write-back while preserving all other user flags, and
         // resuming with the written-back UserRegs succeeds.
         for trap in [
             {
@@ -2404,7 +2410,6 @@ mod tests {
             let mut out_buf = [0u8; USER_REGS_SIZE];
             backend.read_user_regs(TEST_REGS_GPA, &mut out_buf).unwrap();
             let written_back = decode_user_regs_le(&out_buf);
-            assert_eq!(written_back.rflags & RFLAGS_RF, 0);
             assert_eq!(written_back.rflags, preserved_flags);
 
             // Resume call with the exact written-back UserRegs must succeed.

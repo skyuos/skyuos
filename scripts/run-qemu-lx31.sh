@@ -14,6 +14,8 @@ EXPECTED_CASES=(
   proc_threads_futex_rseq
   sig_altstack_and_timers
   ipc_poll_and_ppoll
+  user_flags
+  console_output_larger_than_its_ring
 )
 EXPECTED_SUITE_OK="LX31_SUITE_OK"
 EXPECTED_SUMMARY="LX31_RUNTIME_SUMMARY: ${#EXPECTED_CASES[@]}/${#EXPECTED_CASES[@]} TPASS"

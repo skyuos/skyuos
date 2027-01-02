@@ -1,6 +1,7 @@
 //! A lock for state that several cores use.
 
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -36,13 +37,31 @@ impl<T> SpinLock<T> {
                 core::hint::spin_loop();
             }
         }
-        SpinGuard { lock: self }
+        SpinGuard {
+            lock: self,
+            value: PhantomData,
+        }
     }
 }
 
 /// The value of a [`SpinLock`], until this is dropped.
+///
+/// Like a `&mut T`, it can only be shared between threads if `T` can:
+///
+/// ```compile_fail,E0277
+/// fn share<T: Sync>(_: T) {}
+/// let lock = cvm_hv::spin_lock::SpinLock::new(core::cell::Cell::new(0));
+/// share(lock.lock());
+/// ```
+///
+/// ```
+/// fn share<T: Sync>(_: T) {}
+/// let lock = cvm_hv::spin_lock::SpinLock::new(0);
+/// share(lock.lock());
+/// ```
 pub struct SpinGuard<'a, T> {
     lock: &'a SpinLock<T>,
+    value: PhantomData<&'a mut T>,
 }
 
 impl<T> Deref for SpinGuard<'_, T> {
