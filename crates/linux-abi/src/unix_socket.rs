@@ -20,7 +20,7 @@ use snapfs_core::ObjHandle;
 
 use crate::errno::Errno;
 use crate::fd_table::{ObjectId, OfdKind, OpenFileDesc};
-use crate::heap::HeapRoom;
+use crate::heap::{HeapRoom, HEAP_RESERVE};
 use crate::scheduler::{Scheduler, NSEC_PER_SEC};
 use crate::task::TaskId;
 use crate::wait_queue::{
@@ -800,6 +800,12 @@ impl UnixTable {
             is_used
         });
         dropped
+    }
+
+    /// Returns `true` if there is room for the copies of files that a call with `peek` returns. A
+    /// program can get any number of them from one message.
+    pub fn has_heap_to_copy_files(&self) -> bool {
+        self.heap.has(0, HEAP_RESERVE)
     }
 
     /// Returns the open files in messages, and those that a call waits to send.

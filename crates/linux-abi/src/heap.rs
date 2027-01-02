@@ -16,26 +16,17 @@ use alloc::vec::Vec;
 pub use snapfs_core::HeapCheck;
 
 use crate::errno::Errno;
-use crate::futex_rseq::{SYS_GET_ROBUST_LIST, SYS_SET_ROBUST_LIST};
 use crate::syscall::{
-    SYS_ACCESS, SYS_ALARM, SYS_ARCH_PRCTL, SYS_BRK, SYS_CAPGET, SYS_CLOCK_GETRES,
-    SYS_CLOCK_GETTIME, SYS_CLOCK_NANOSLEEP, SYS_CLOSE, SYS_EPOLL_PWAIT, SYS_EPOLL_WAIT, SYS_EXIT,
-    SYS_EXIT_GROUP, SYS_FACCESSAT, SYS_FACCESSAT2, SYS_FDATASYNC, SYS_FGETXATTR, SYS_FLISTXATTR,
-    SYS_FSTAT, SYS_FSYNC, SYS_FUTEX, SYS_GETCPU, SYS_GETCWD, SYS_GETDENTS64, SYS_GETEGID,
-    SYS_GETEUID, SYS_GETGID, SYS_GETGROUPS, SYS_GETITIMER, SYS_GETPEERNAME, SYS_GETPGID,
-    SYS_GETPGRP, SYS_GETPID, SYS_GETPPID, SYS_GETRANDOM, SYS_GETRESGID, SYS_GETRESUID,
-    SYS_GETRLIMIT, SYS_GETRUSAGE, SYS_GETSID, SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_GETTID,
-    SYS_GETTIMEOFDAY, SYS_GETUID, SYS_GETXATTR, SYS_INOTIFY_RM_WATCH, SYS_IOCTL, SYS_LGETXATTR,
-    SYS_LISTXATTR, SYS_LLISTXATTR, SYS_LSEEK, SYS_LSTAT, SYS_MADVISE, SYS_MSYNC, SYS_MUNMAP,
-    SYS_NANOSLEEP, SYS_NEWFSTATAT, SYS_PAUSE, SYS_POLL, SYS_PPOLL, SYS_PRCTL, SYS_PREAD64,
-    SYS_PRLIMIT64, SYS_PSELECT6, SYS_READ, SYS_READLINK, SYS_READLINKAT, SYS_RECVFROM,
-    SYS_RECVMMSG, SYS_RECVMSG, SYS_RSEQ, SYS_RT_SIGACTION, SYS_RT_SIGPENDING, SYS_RT_SIGPROCMASK,
-    SYS_RT_SIGRETURN, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, SYS_SCHED_GETAFFINITY,
-    SYS_SCHED_SETAFFINITY, SYS_SCHED_YIELD, SYS_SELECT, SYS_SETGID, SYS_SETITIMER, SYS_SETPGID,
-    SYS_SETREGID, SYS_SETRESGID, SYS_SETRESUID, SYS_SETREUID, SYS_SETRLIMIT, SYS_SETSID,
-    SYS_SETSOCKOPT, SYS_SETUID, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SIGALTSTACK, SYS_STAT,
-    SYS_STATX, SYS_SYSINFO, SYS_TIME, SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TIMER_DELETE,
-    SYS_TIMER_GETOVERRUN, SYS_TIMER_GETTIME, SYS_TIMER_SETTIME, SYS_UMASK, SYS_UNAME, SYS_WAIT4,
+    SYS_ACCEPT, SYS_ACCEPT4, SYS_BIND, SYS_CHDIR, SYS_CHMOD, SYS_CHOWN, SYS_CLONE, SYS_CLONE3,
+    SYS_CONNECT, SYS_CREAT, SYS_DUP, SYS_DUP2, SYS_DUP3, SYS_EPOLL_CREATE, SYS_EPOLL_CREATE1,
+    SYS_EVENTFD2, SYS_EXECVE, SYS_FALLOCATE, SYS_FCHDIR, SYS_FCHMOD, SYS_FCHMODAT, SYS_FCHOWN,
+    SYS_FCHOWNAT, SYS_FORK, SYS_FREMOVEXATTR, SYS_FSETXATTR, SYS_FTRUNCATE, SYS_INOTIFY_ADD_WATCH,
+    SYS_INOTIFY_INIT, SYS_INOTIFY_INIT1, SYS_LCHOWN, SYS_LINK, SYS_LINKAT, SYS_LISTEN,
+    SYS_LREMOVEXATTR, SYS_LSETXATTR, SYS_MKDIR, SYS_MKDIRAT, SYS_MMAP, SYS_MPROTECT, SYS_OPEN,
+    SYS_OPENAT, SYS_PIPE, SYS_PIPE2, SYS_PWRITE64, SYS_REMOVEXATTR, SYS_RENAME, SYS_RENAMEAT,
+    SYS_RENAMEAT2, SYS_RMDIR, SYS_SETGROUPS, SYS_SETXATTR, SYS_SOCKET, SYS_SOCKETPAIR, SYS_SYMLINK,
+    SYS_SYMLINKAT, SYS_TIMERFD_CREATE, SYS_TIMER_CREATE, SYS_TRUNCATE, SYS_UNLINK, SYS_UNLINKAT,
+    SYS_UTIMENSAT, SYS_VFORK,
 };
 
 /// Free heap in bytes that a system call needs in order to start, if it may keep memory.
@@ -88,133 +79,84 @@ impl HeapRoom {
     }
 }
 
-/// Returns `true` for the system calls that work without [`HEAP_RESERVE`].
+/// Returns `true` for the system calls that fail without [`HEAP_RESERVE`], because they may keep
+/// memory.
 ///
-/// They free something, wait, or read or set a value. If they keep memory at all, there is a low
-/// limit for it, such as one entry for each task. Some other calls work too, depending on their
-/// arguments: see `KernelSyscallDispatch::error_without_heap`.
-///
+/// For some other calls, that depends on their arguments: see
+/// `KernelSyscallDispatch::error_without_heap`. The rest free something, wait, or read or set a
+/// value. If they keep memory at all, there is a low limit for it, such as one entry for each task.
 /// `brk` is one of them because it has no errors. It fails if there is no room for the new pages.
-pub(crate) const fn works_on_low_heap(nr: u64) -> bool {
+///
+/// An unknown call is not one of these, because it fails with [`Errno::ENOSYS`] in any case.
+pub(crate) const fn needs_reserve(nr: u64) -> bool {
     matches!(
         nr,
-        // Files.
-        SYS_ACCESS
-            | SYS_CLOSE
-            | SYS_FACCESSAT
-            | SYS_FACCESSAT2
-            | SYS_FDATASYNC
-            | SYS_FGETXATTR
-            | SYS_FLISTXATTR
-            | SYS_FSTAT
-            | SYS_FSYNC
-            | SYS_GETCWD
-            | SYS_GETDENTS64
-            | SYS_GETXATTR
-            | SYS_INOTIFY_RM_WATCH
-            | SYS_IOCTL
-            | SYS_LGETXATTR
-            | SYS_LISTXATTR
-            | SYS_LLISTXATTR
-            | SYS_LSEEK
-            | SYS_LSTAT
-            | SYS_MSYNC
-            | SYS_NEWFSTATAT
-            | SYS_PREAD64
-            | SYS_READ
-            | SYS_READLINK
-            | SYS_READLINKAT
-            | SYS_STAT
-            | SYS_STATX
-            | SYS_UMASK
-            // Memory.
-            | SYS_BRK
-            | SYS_MADVISE
-            | SYS_MUNMAP
-            // Processes and threads.
-            | SYS_ARCH_PRCTL
-            | SYS_CAPGET
-            | SYS_EXIT
-            | SYS_EXIT_GROUP
-            | SYS_FUTEX
-            | SYS_GETCPU
-            | SYS_GETEGID
-            | SYS_GETEUID
-            | SYS_GETGID
-            | SYS_GETGROUPS
-            | SYS_GETPGID
-            | SYS_GETPGRP
-            | SYS_GETPID
-            | SYS_GETPPID
-            | SYS_GETRESGID
-            | SYS_GETRESUID
-            | SYS_GETRLIMIT
-            | SYS_GETRUSAGE
-            | SYS_GETSID
-            | SYS_GETTID
-            | SYS_GETUID
-            | SYS_GET_ROBUST_LIST
-            | SYS_PRCTL
-            | SYS_PRLIMIT64
-            | SYS_RSEQ
-            | SYS_SCHED_GETAFFINITY
-            | SYS_SCHED_SETAFFINITY
-            | SYS_SCHED_YIELD
-            | SYS_SETGID
-            | SYS_SETPGID
-            | SYS_SETREGID
-            | SYS_SETRESGID
-            | SYS_SETRESUID
-            | SYS_SETREUID
-            | SYS_SETRLIMIT
-            | SYS_SETSID
-            | SYS_SETUID
-            | SYS_SET_ROBUST_LIST
-            | SYS_SET_TID_ADDRESS
-            | SYS_WAIT4
-            // Signals and time.
-            | SYS_ALARM
-            | SYS_CLOCK_GETRES
-            | SYS_CLOCK_GETTIME
-            | SYS_CLOCK_NANOSLEEP
-            | SYS_GETITIMER
-            | SYS_GETTIMEOFDAY
-            | SYS_NANOSLEEP
-            | SYS_PAUSE
-            | SYS_RT_SIGACTION
-            | SYS_RT_SIGPENDING
-            | SYS_RT_SIGPROCMASK
-            | SYS_RT_SIGRETURN
-            | SYS_RT_SIGSUSPEND
-            | SYS_RT_SIGTIMEDWAIT
-            | SYS_SETITIMER
-            | SYS_SIGALTSTACK
-            | SYS_TIME
-            | SYS_TIMERFD_GETTIME
-            | SYS_TIMERFD_SETTIME
-            | SYS_TIMER_DELETE
-            | SYS_TIMER_GETOVERRUN
-            | SYS_TIMER_GETTIME
-            | SYS_TIMER_SETTIME
-            // Sockets, and waiting for several files.
-            | SYS_EPOLL_PWAIT
-            | SYS_EPOLL_WAIT
-            | SYS_GETPEERNAME
-            | SYS_GETSOCKNAME
-            | SYS_GETSOCKOPT
-            | SYS_POLL
-            | SYS_PPOLL
-            | SYS_PSELECT6
-            | SYS_RECVFROM
-            | SYS_RECVMMSG
-            | SYS_RECVMSG
-            | SYS_SELECT
-            | SYS_SETSOCKOPT
-            | SYS_SHUTDOWN
-            // The system.
-            | SYS_GETRANDOM
-            | SYS_SYSINFO
-            | SYS_UNAME
+        // Names, attributes and contents of files.
+        SYS_CHDIR
+            | SYS_CHMOD
+            | SYS_CHOWN
+            | SYS_CREAT
+            | SYS_FALLOCATE
+            | SYS_FCHDIR
+            | SYS_FCHMOD
+            | SYS_FCHMODAT
+            | SYS_FCHOWN
+            | SYS_FCHOWNAT
+            | SYS_FREMOVEXATTR
+            | SYS_FSETXATTR
+            | SYS_FTRUNCATE
+            | SYS_LCHOWN
+            | SYS_LINK
+            | SYS_LINKAT
+            | SYS_LREMOVEXATTR
+            | SYS_LSETXATTR
+            | SYS_MKDIR
+            | SYS_MKDIRAT
+            | SYS_OPEN
+            | SYS_OPENAT
+            | SYS_PWRITE64
+            | SYS_REMOVEXATTR
+            | SYS_RENAME
+            | SYS_RENAMEAT
+            | SYS_RENAMEAT2
+            | SYS_RMDIR
+            | SYS_SETXATTR
+            | SYS_SYMLINK
+            | SYS_SYMLINKAT
+            | SYS_TRUNCATE
+            | SYS_UNLINK
+            | SYS_UNLINKAT
+            | SYS_UTIMENSAT
+            // Descriptors and what they refer to.
+            | SYS_ACCEPT
+            | SYS_ACCEPT4
+            | SYS_BIND
+            | SYS_CONNECT
+            | SYS_DUP
+            | SYS_DUP2
+            | SYS_DUP3
+            | SYS_EPOLL_CREATE
+            | SYS_EPOLL_CREATE1
+            | SYS_EVENTFD2
+            | SYS_INOTIFY_ADD_WATCH
+            | SYS_INOTIFY_INIT
+            | SYS_INOTIFY_INIT1
+            | SYS_LISTEN
+            | SYS_PIPE
+            | SYS_PIPE2
+            | SYS_SOCKET
+            | SYS_SOCKETPAIR
+            | SYS_TIMERFD_CREATE
+            | SYS_TIMER_CREATE
+            // Processes and their memory.
+            | SYS_CLONE
+            | SYS_CLONE3
+            | SYS_EXECVE
+            | SYS_FORK
+            | SYS_MMAP
+            | SYS_MPROTECT
+            | SYS_SETGROUPS
+            | SYS_VFORK
     )
 }
 
@@ -224,4 +166,68 @@ pub(crate) fn zeroed_buffer(len: usize) -> Result<Vec<u8>, Errno> {
     buffer.try_reserve_exact(len).map_err(|_| Errno::ENOMEM)?;
     buffer.resize(len, 0);
     Ok(buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::collections::BTreeMap;
+
+    use super::*;
+
+    /// Calls that work on a low heap, see [`needs_reserve`].
+    const WORK: &str = "
+        ACCESS ALARM ARCH_PRCTL BRK CAPGET CLOCK_GETRES CLOCK_GETTIME CLOCK_NANOSLEEP CLOSE
+        EPOLL_PWAIT EPOLL_WAIT EXIT EXIT_GROUP FACCESSAT FACCESSAT2 FDATASYNC FGETXATTR
+        FLISTXATTR FSTAT FSYNC FUTEX GETCPU GETCWD GETDENTS64 GETEGID GETEUID GETGID
+        GETGROUPS GETITIMER GETPEERNAME GETPGID GETPGRP GETPID GETPPID GETRANDOM GETRESGID
+        GETRESUID GETRLIMIT GETRUSAGE GETSID GETSOCKNAME GETSOCKOPT GETTID GETTIMEOFDAY
+        GETUID GETXATTR GET_ROBUST_LIST INOTIFY_RM_WATCH LGETXATTR LISTXATTR LLISTXATTR
+        LSEEK LSTAT MADVISE MSYNC MUNMAP NANOSLEEP NEWFSTATAT PAUSE POLL PPOLL PRCTL PREAD64
+        PRLIMIT64 PSELECT6 READ READLINK READLINKAT RECVFROM RECVMMSG RECVMSG RSEQ
+        RT_SIGACTION RT_SIGPENDING RT_SIGPROCMASK RT_SIGRETURN RT_SIGSUSPEND RT_SIGTIMEDWAIT
+        SCHED_GETAFFINITY SCHED_SETAFFINITY SCHED_YIELD SELECT SETGID SETITIMER SETPGID
+        SETREGID SETRESGID SETRESUID SETREUID SETRLIMIT SETSID SETSOCKOPT SETUID
+        SET_ROBUST_LIST SET_TID_ADDRESS SHUTDOWN SIGALTSTACK STAT STATX SYSINFO TIME
+        TIMERFD_GETTIME TIMERFD_SETTIME TIMER_DELETE TIMER_GETOVERRUN TIMER_GETTIME
+        TIMER_SETTIME UMASK UNAME WAIT4
+    ";
+
+    /// Calls with a case of their own in `KernelSyscallDispatch::error_without_heap`.
+    const DEPEND_ON_ARGUMENTS: &str = "
+        EPOLL_CTL FCNTL FLOCK IOCTL KILL READV SENDMMSG SENDMSG SENDTO TGKILL TKILL WRITE
+        WRITEV
+    ";
+
+    /// Returns all calls that the kernel implements, as in `tests/linux_calls_doc.rs`.
+    fn implemented() -> BTreeMap<&'static str, u64> {
+        let sources = [include_str!("syscall.rs"), include_str!("futex_rseq.rs")];
+        let lines = sources.iter().flat_map(|source| source.lines());
+        let rest = lines.filter_map(|line| line.strip_prefix("pub const SYS_"));
+        let parts = rest.map(|rest| rest.split_once(": u64 = ").unwrap());
+        let calls = parts.map(|(name, nr)| (name, nr.trim_end_matches(';').parse().unwrap()));
+        calls.collect()
+    }
+
+    /// For a new call, someone has to decide if it can work on a low heap.
+    #[test]
+    fn every_call_is_in_one_of_the_lists() {
+        let is_in = |list: &str, name| list.split_whitespace().any(|call| call == name);
+        let calls = implemented();
+        assert!(calls.len() > 180);
+        for (&name, &nr) in &calls {
+            let found = [
+                needs_reserve(nr),
+                is_in(WORK, name),
+                is_in(DEPEND_ON_ARGUMENTS, name),
+            ];
+            let count = found.iter().filter(|&&is_found| is_found).count();
+            assert_eq!(count, 1, "{name}: {found:?}");
+        }
+        let named = [WORK, DEPEND_ON_ARGUMENTS].map(|list| list.split_whitespace());
+        for name in named.into_iter().flatten() {
+            assert!(calls.contains_key(name), "{name}");
+        }
+        let unknown = (0..1000).filter(|nr| !calls.values().any(|known| known == nr));
+        assert_eq!(unknown.filter(|&nr| needs_reserve(nr)).count(), 0);
+    }
 }

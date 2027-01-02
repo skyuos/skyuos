@@ -373,8 +373,9 @@ mod p0_entry {
     /// it is full. The last part must still fit into 2 MiB, or the buffer would grow to 4 MiB.
     #[cfg_attr(not(feature = "test-console"), allow(dead_code))]
     const P0_MAX_STAGED_BYTES: usize = (2 * 1024 - 128) * 1024;
-    /// How much the test build's store in the heap keeps. It drops the oldest checkpoints beyond
-    /// that, because nothing restores them, and a guest that keeps writing would fill the heap.
+    /// How much the test build's store in the heap keeps. It drops the oldest objects beyond that,
+    /// which can be parts of the newest checkpoint if that is larger. Nothing restores them, and a
+    /// guest that keeps writing would fill the heap.
     #[cfg(feature = "test-console")]
     const MOCK_STORE_MAX_BYTES: usize = 1024 * 1024;
     /// Default wall-clock Unix epoch floor for TLS certificate validity.

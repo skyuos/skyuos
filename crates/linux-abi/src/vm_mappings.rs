@@ -550,14 +550,35 @@ impl VmMapping {
         Ok(())
     }
 
+    /// Gives most of the page list back if at least half of it is unused. Leaves it if the heap is
+    /// too full to make a shorter one.
+    fn give_back_slots(&mut self, heap: HeapRoom) {
+        let bytes = self.pages.len() * size_of::<PageSlot>();
+        if self.pages.capacity() / 2 >= self.pages.len()
+            && heap.check_for_paging(bytes, bytes).is_ok()
+        {
+            self.pages.shrink_to_fit();
+        }
+    }
+
     /// Cuts the mapping in two at `at`, which is a page inside it, and returns the second part.
-    fn split_off(&mut self, at: u64) -> Self {
+    ///
+    /// The larger part keeps the page list, and the smaller one gets a new list of its own length.
+    /// So the lists don't get much longer in all, however often a mapping is cut.
+    fn split_off(&mut self, at: u64, heap: HeapRoom) -> Self {
         let first_pages = self.pages_before(at);
         let all_pages = self.pages_before(self.end);
         let pages = if self.is_sparse() {
             Vec::new()
+        } else if first_pages < all_pages - first_pages {
+            let first = self.pages[..first_pages].to_vec();
+            self.pages.drain(..first_pages);
+            self.give_back_slots(heap);
+            core::mem::replace(&mut self.pages, first)
         } else {
-            self.pages.split_off(first_pages)
+            let second = self.pages.split_off(first_pages);
+            self.give_back_slots(heap);
+            second
         };
         let file_backing = self.file_backing.map(|b| {
             debug_assert!(b.checked_advance(at - self.start).is_some());
@@ -582,9 +603,10 @@ impl VmMapping {
     }
 
     /// Takes the pages from `at` on, which is inside the mapping, out of it.
-    fn truncate(&mut self, at: u64) {
+    fn truncate(&mut self, at: u64, heap: HeapRoom) {
         let pages = self.pages_before(at);
         self.pages.truncate(pages);
+        self.give_back_slots(heap);
         self.narrow_shared_anon(0, pages);
         self.end = at;
     }
@@ -595,11 +617,7 @@ impl VmMapping {
         let left = self.pages_before(self.end) - dropped;
         if !self.is_sparse() {
             self.pages.drain(..dropped);
-            // Give most of the list back, unless the heap is too full to make a shorter one.
-            let bytes = left * size_of::<PageSlot>();
-            if self.pages.capacity() / 2 >= left && heap.check_for_paging(bytes, bytes).is_ok() {
-                self.pages.shrink_to_fit();
-            }
+            self.give_back_slots(heap);
         }
         let backing = self.file_backing;
         self.file_backing = backing.and_then(|b| b.checked_advance(at - self.start));
@@ -955,7 +973,7 @@ impl VmMapSet {
             let present = self.overlapping(start, end);
             let present: usize = present.map(|vma| vma.present_pages_in(start, end)).sum();
             bytes += present * (size_of::<SavedPageState>() + 2 * size_of::<MmuOp>());
-            bytes += self.pages_behind_cut(start, end) * size_of::<PageSlot>();
+            bytes += self.slots_to_cut(start, end) * size_of::<PageSlot>();
         }
         self.check_heap_for_pages(slots, bytes)
     }
@@ -974,12 +992,15 @@ impl VmMapSet {
         self.check_heap_for_pages(slots, lists)
     }
 
-    /// Returns the length of the page list that it takes to unmap `start..end`. That is not 0
+    /// Returns the length of the new page list that it takes to unmap `start..end`. That is not 0
     /// only if the range is in the middle of a mapping, which makes two of it.
-    fn pages_behind_cut(&self, start: u64, end: u64) -> usize {
+    fn slots_to_cut(&self, start: u64, end: u64) -> usize {
         let vma = self.find(start);
         let vma = vma.filter(|vma| vma.start < start && vma.end > end && !vma.is_sparse());
-        vma.map_or(0, |vma| ((vma.end - end) / PAGE_SIZE) as usize)
+        vma.map_or(0, |vma| {
+            let before = vma.pages_before(end);
+            before.min(vma.pages_before(vma.end) - before)
+        })
     }
 
     /// Returns the program that runs here, which `/proc/<pid>/exe` leads to.
@@ -1798,9 +1819,9 @@ impl VmMapSet {
         }
 
         self.check_vma_count_for_munmap(addr, end)?;
-        let behind = self.pages_behind_cut(addr, end);
-        if behind > 0 {
-            self.check_heap_for_pages(behind, 0)?;
+        let slots = self.slots_to_cut(addr, end);
+        if slots > 0 {
+            self.check_heap_for_pages(slots, 0)?;
         }
 
         let mut first_err: Option<Errno> = None;
@@ -2858,9 +2879,10 @@ impl VmMapSet {
 
             if cut_start > key {
                 if cut_end < vma_end {
-                    self.mappings.insert(cut_end, vma.split_off(cut_end));
+                    let behind = vma.split_off(cut_end, self.heap);
+                    self.mappings.insert(cut_end, behind);
                 }
-                vma.truncate(cut_start);
+                vma.truncate(cut_start, self.heap);
                 self.mappings.insert(key, vma);
             } else if cut_end < vma_end {
                 vma.drop_front(cut_end, self.heap);
@@ -2983,8 +3005,8 @@ impl VmMapSet {
             if vma.prot == new_prot {
                 continue;
             }
-            let behind = (vma_end > end).then(|| vma.split_off(end));
-            let middle = (key < start).then(|| vma.split_off(start));
+            let behind = (vma_end > end).then(|| vma.split_off(end, self.heap));
+            let middle = (key < start).then(|| vma.split_off(start, self.heap));
             if let Some(mut middle) = middle {
                 middle.prot = new_prot;
                 self.mappings.insert(start, middle);
@@ -3567,6 +3589,109 @@ mod tests {
         );
         // Unmapped valid range is a no-op.
         assert_eq!(vmas.munmap(vm, &mut alloc, ASID, base, PAGE_SIZE), Ok(()));
+    }
+
+    /// A mapping that is cut again and again must not leave long page lists behind.
+    #[test]
+    fn page_lists_stay_short_when_mappings_are_cut() {
+        const PAGES: u64 = 1024;
+        let (mut frame, mut alloc, mut vmas) = setup();
+        let space = frame.user_space_mut();
+        let base = USER_MMAP_MIN + 0x10_0000;
+        let fixed = ANON_PRIV.union(MmapFlags::FIXED);
+        let len = PAGES * PAGE_SIZE;
+        let slots = |vmas: &VmMapSet| -> [usize; 2] {
+            let lists = || vmas.mappings.values().map(|vma| &vma.pages);
+            [
+                lists().map(Vec::len).sum(),
+                lists().map(Vec::capacity).sum(),
+            ]
+        };
+        // From the start, from the end, and in the middle of what is left.
+        let orders: [&dyn Fn(u64) -> u64; 3] =
+            [&|i| i, &|i| PAGES - 1 - i, &|i| (2 * i + 1) * PAGES / 64];
+        for order in orders {
+            vmas.mmap(space, &mut alloc, ASID, base, len, RW, fixed)
+                .unwrap();
+            for i in 0..32 {
+                let prot = [ProtFlags::READ, ProtFlags::NONE][i as usize % 2];
+                let va = base + order(i) * PAGE_SIZE;
+                vmas.mprotect(space, ASID, va, PAGE_SIZE, prot).unwrap();
+            }
+            let [used, all] = slots(&vmas);
+            assert_eq!(used, PAGES as usize);
+            assert!(all <= 2 * used, "{all}");
+            // Only the first page stays.
+            let rest = [base + PAGE_SIZE, len - PAGE_SIZE];
+            vmas.munmap(space, &mut alloc, ASID, rest[0], rest[1])
+                .unwrap();
+            assert_eq!(slots(&vmas), [1, 1]);
+            vmas.munmap(space, &mut alloc, ASID, base, PAGE_SIZE)
+                .unwrap();
+        }
+    }
+
+    /// `slots_to_cut` counts on this.
+    #[test]
+    fn a_cut_copies_the_shorter_part_of_the_page_list() {
+        for pages in [7, 8] {
+            for cut in 1..pages {
+                let (mut frame, mut alloc, mut vmas) = setup();
+                let space = frame.user_space_mut();
+                let base = USER_MMAP_MIN + 0x10_0000;
+                let fixed = ANON_PRIV.union(MmapFlags::FIXED);
+                let len = pages * PAGE_SIZE;
+                vmas.mmap(space, &mut alloc, ASID, base, len, RW, fixed)
+                    .unwrap();
+                let at = base + cut * PAGE_SIZE;
+                let copied = vmas.slots_to_cut(at - 1, at) as u64;
+                assert_eq!(copied, cut.min(pages - cut));
+                let first = vmas.mappings.get_mut(&base).unwrap();
+                let list = first.pages.as_ptr();
+                let second = first.split_off(at, HeapRoom::UNLIMITED);
+                let parts = [&first.pages, &second.pages];
+                assert_eq!(parts.map(|part| part.len() as u64), [cut, pages - cut]);
+                // A list that keeps its place was not copied, unless it was shortened.
+                let larger = parts[usize::from(cut < pages - cut)];
+                let is_short = larger.len() * 2 <= pages as usize;
+                assert!(larger.as_ptr() == list || is_short, "{pages}, {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_parts_of_a_cut_mapping_keep_their_pages() {
+        let (mut frame, mut alloc, mut vmas) = setup();
+        let space = frame.user_space_mut();
+        let base = USER_MMAP_MIN + 0x10_0000;
+        let fixed = ANON_PRIV.union(MmapFlags::FIXED);
+        for cut in 1..8 {
+            for hole in [0, 1] {
+                let len = 8 * PAGE_SIZE;
+                vmas.mmap(space, &mut alloc, ASID, base, len, RW, fixed)
+                    .unwrap();
+                let at = base + cut * PAGE_SIZE;
+                let frames: Vec<_> = (0..8)
+                    .map(|i| {
+                        vmas.find(base + i * PAGE_SIZE)
+                            .unwrap()
+                            .page_slot(base + i * PAGE_SIZE)
+                    })
+                    .collect();
+                if hole == 1 {
+                    vmas.munmap(space, &mut alloc, ASID, at, PAGE_SIZE).unwrap();
+                } else {
+                    vmas.mprotect(space, ASID, at, PAGE_SIZE, RX).unwrap();
+                }
+                for (i, slot) in (0..8).zip(frames) {
+                    let va = base + i * PAGE_SIZE;
+                    let found = vmas.find(va).map(|vma| vma.page_slot(va));
+                    let expected = (hole == 0 || i != cut).then_some(slot);
+                    assert_eq!(found, expected, "cut {cut}, hole {hole}, page {i}");
+                }
+                vmas.munmap(space, &mut alloc, ASID, base, len).unwrap();
+            }
+        }
     }
 
     #[test]

@@ -4,7 +4,8 @@
 use super::*;
 use crate::epoll::EPOLL_CTL_ADD;
 use crate::fd_table::{F_DUPFD, F_DUPFD_CLOEXEC};
-use crate::heap::works_on_low_heap;
+use crate::heap::needs_reserve;
+use crate::pty::TIOCGPTPEER;
 use crate::signals::is_rt_signal;
 
 /// SnapFS has to hold at least this many bytes for a commit to be worth it.
@@ -50,7 +51,7 @@ fn release_heap<S: VmSpaceOps, B: BlockIo>(
 /// Returns `true` if the heap has `reserve` bytes, and room for the next commit of SnapFS besides.
 fn has_reserve<B: BlockIo>(heap: HeapRoom, fs: &SnapFs<B>, reserve: usize) -> bool {
     let (block, bytes) = fs.commit_heap();
-    heap.has(block, bytes) && heap.has(0, reserve + bytes)
+    heap.has(block, bytes) && heap.has(0, reserve.saturating_add(bytes))
 }
 
 /// Returns `true` if the system call `nr` has changed nothing when it fails with
@@ -201,12 +202,14 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 let is_dup = matches!(args[1] as i32, F_DUPFD | F_DUPFD_CLOEXEC);
                 is_dup.then_some(Errno::ENOMEM)
             }
+            // This opens the other end of the terminal.
+            SYS_IOCTL => (args[1] as u32 == TIOCGPTPEER).then_some(Errno::ENOMEM),
             SYS_FLOCK => (args[1] as i32 & LOCK_UN == 0).then_some(Errno::ENOLCK),
             SYS_EPOLL_CTL => (args[1] as i32 == EPOLL_CTL_ADD).then_some(Errno::ENOMEM),
             // Other signals are only a bit in a mask.
             SYS_KILL | SYS_TKILL => is_realtime(args[1]).then_some(Errno::EAGAIN),
             SYS_TGKILL => is_realtime(args[2]).then_some(Errno::EAGAIN),
-            nr => (!works_on_low_heap(nr)).then_some(Errno::ENOMEM),
+            nr => needs_reserve(nr).then_some(Errno::ENOMEM),
         }
     }
 }

@@ -652,7 +652,11 @@ impl<B: BlockIo> UnixKernel<'_, B> {
         let got = &mut io.got;
         let result = got.full_len.unwrap_or(got.done) as u64;
         let mut files = core::mem::take(&mut got.files);
+        let mut most_files = usize::MAX;
         if io.how.peek {
+            if !self.table().has_heap_to_copy_files() {
+                most_files = 0;
+            }
             // The message still has them.
             let mut counted = files.iter().map(|file| self.hook.retain_ofd(file));
             let count = counted.position(|result| result.is_err());
@@ -686,6 +690,7 @@ impl<B: BlockIo> UnixKernel<'_, B> {
                     cred,
                     cloexec,
                     &mut files,
+                    most_files,
                 )
             }
         };
@@ -695,7 +700,7 @@ impl<B: BlockIo> UnixKernel<'_, B> {
     }
 
     /// Stores what `recvmsg` returns besides the data. Takes the files from `files` that the
-    /// program gets.
+    /// program gets, which are at most `most_files`.
     #[allow(clippy::too_many_arguments)]
     fn store_message<F: VerifiedFrame>(
         &mut self,
@@ -707,6 +712,7 @@ impl<B: BlockIo> UnixKernel<'_, B> {
         cred: Option<UnixCred>,
         cloexec: bool,
         files: &mut Vec<OpenFileDesc>,
+        most_files: usize,
     ) -> Result<(), Errno> {
         let start = header.msg_control;
         let room = if start == 0 { 0 } else { header.msg_controllen };
@@ -735,7 +741,7 @@ impl<B: BlockIo> UnixKernel<'_, B> {
             } else {
                 FdFlags::EMPTY
             };
-            let most = room.saturating_sub(CMSG_HEADER_SIZE) / 4;
+            let most = (room.saturating_sub(CMSG_HEADER_SIZE) / 4).min(most_files);
             let (fds, _) = self.procs.fd_table(fd_table).ok_or(Errno::EBADF)?;
             let count = files.len().min(most).min(fds.max_fds() - fds.len());
             is_cut |= count < files.len();

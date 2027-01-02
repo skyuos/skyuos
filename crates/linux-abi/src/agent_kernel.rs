@@ -76,7 +76,7 @@ use crate::file_mmap::{
 use crate::file_syscalls::{
     renameat2_with_bases, resolve_base_dir, sys_fdatasync, sys_fsync, sys_ftruncate,
     sys_getdents64, sys_linkat, sys_lseek, sys_mkdirat, sys_pwrite64, sys_symlinkat, sys_unlinkat,
-    sys_write_file, sys_writev_file, FsContext, AT_FDCWD, AT_REMOVEDIR, MAX_IO_CHUNK,
+    sys_write_file, write_iovecs_to_file, FsContext, AT_FDCWD, AT_REMOVEDIR, MAX_IO_CHUNK,
 };
 use crate::frame_alloc::FrameAllocator;
 use crate::futex_rseq::{
@@ -5087,7 +5087,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             if processes_released {
                 self.file_cache.pages_were_unmapped();
             }
-            if has_closed || processes_released || may_drop_a_file(nr) {
+            if has_closed || processes_released || may_drop_a_file(nr) || self.fs.can_reap_again() {
                 self.release_unused_files();
             } else {
                 self.finish_file_changes();
@@ -7737,8 +7737,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         Ok(total as u64)
     }
 
-    /// Goes on with a `writev` to a file with `O_APPEND` after the first `written` bytes, which were
-    /// written at once. Returns how much more it wrote.
+    /// Goes on with a `writev` of `iovs` to a file with `O_APPEND` after the first `written` bytes,
+    /// which were written at once. Returns how much more it wrote.
     #[allow(clippy::too_many_arguments)]
     fn append_rest<F: VerifiedFrame>(
         &mut self,
@@ -7747,11 +7747,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         as_id: AddrSpaceId,
         fd_id: FdTableId,
         fd: i32,
-        iov_va: u64,
-        iovcnt: i32,
+        iovs: &[IoVec],
         written: u64,
     ) -> u64 {
-        let iovs = Self::read_iovecs(frame, task.asid(), iov_va, iovcnt).unwrap_or_default();
         let mut skip = written;
         let mut total = 0;
         for iov in iovs {
@@ -8610,10 +8608,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 if !(0..=1024).contains(&iovcnt) {
                     return Err(Errno::EINVAL);
                 }
+                // Read once, because another thread can change the array during the call.
+                let mut iovs = Vec::new();
                 if iovcnt > 0 {
                     let iov_bytes = (iovcnt as usize).saturating_mul(16);
                     self.ensure_readable(frame, as_id, asid, iov_va, iov_bytes)?;
-                    let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
+                    iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
                     let mut is_first = true;
                     for iov in &iovs {
                         let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
@@ -8646,19 +8646,25 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         let old_size = self.prepare_file_write(frame, handle)?;
                         let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
                         let is_append = fds.get(fd)?.flags().contains(OpenFlags::APPEND);
-                        let mut written =
-                            sys_writev_file(frame, task, fds, self.fs, fd, iov_va, iovcnt)?;
+                        let ignore_events = |_: &mut F, _| Ok(());
+                        let mut written = write_iovecs_to_file(
+                            frame,
+                            task,
+                            fds,
+                            self.fs,
+                            fd,
+                            &iovs,
+                            ignore_events,
+                        )?;
                         if is_append {
-                            written += self.append_rest(
-                                frame, task, as_id, fd_id, fd, iov_va, iovcnt, written,
-                            );
+                            written +=
+                                self.append_rest(frame, task, as_id, fd_id, fd, &iovs, written);
                         }
                         let end = self.file_offset(fd_id, fd);
                         self.finish_file_write(frame, handle, old_size, written, end)?;
                         written
                     }
                     OfdKind::Pipe(_) => {
-                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
                         let mut total = 0u64;
                         for iov in &iovs {
                             let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
@@ -8689,7 +8695,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         total
                     }
                     OfdKind::EventFd(_) => {
-                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
                         let target = iovs.iter().find(|v| v.iov_len > 0).ok_or(Errno::EINVAL)?;
                         if target.iov_len < 8 {
                             return Err(Errno::EINVAL);
@@ -8701,7 +8706,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         self.eventfd_write_wake(fd_id, fd, &kbuf)? as u64
                     }
                     OfdKind::Custom(_) => {
-                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
                         let mut total = 0u64;
                         for iov in &iovs {
                             let l = usize::try_from(iov.iov_len).map_err(|_| Errno::EINVAL)?;
@@ -8720,7 +8724,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         total
                     }
                     OfdKind::Socket(_) => {
-                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
                         let mut payload = Vec::new();
                         for iov in &iovs {
                             let avail = MAX_SOCKET_IO_BYTES.saturating_sub(payload.len());
@@ -12677,6 +12680,8 @@ mod tests {
         }
     }
 
+    type OtherThread = Box<dyn FnOnce(&mut MockFrame)>;
+
     struct TestFrame {
         inner: MockFrame,
         boot_info: BootInfo,
@@ -12686,6 +12691,9 @@ mod tests {
         preempt_inject: Option<(Arc<std::sync::atomic::AtomicBool>, EventMask)>,
         /// Set by user code that computes until the armed timer interrupts it.
         computing: Arc<std::sync::atomic::AtomicBool>,
+        /// Runs once when the kernel looks for events, as another thread could in the middle of a
+        /// call.
+        other_thread: Option<OtherThread>,
         /// How far the clock moves on each time that the kernel reads it.
         ns_per_look: u64,
         looked_ns: std::sync::atomic::AtomicU64,
@@ -12717,6 +12725,7 @@ mod tests {
                 inject_ack_error: None,
                 preempt_inject: None,
                 computing: Arc::default(),
+                other_thread: None,
                 ns_per_look: 0,
                 looked_ns: Default::default(),
                 vcpus: 1,
@@ -12750,6 +12759,9 @@ mod tests {
         }
 
         fn take_pending_events(&mut self) -> EventMask {
+            if let Some(run) = self.other_thread.take() {
+                run(&mut self.inner);
+            }
             let is_computing = self.computing.swap(false, Ordering::SeqCst);
             if is_computing {
                 self.inner.halt_until_event();

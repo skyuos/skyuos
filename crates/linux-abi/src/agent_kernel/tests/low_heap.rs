@@ -7,6 +7,7 @@ use crate::epoll::{EPOLL_CTL_ADD, EPOLL_CTL_DEL};
 use crate::fd_table::{F_DUPFD, F_GETFD};
 use crate::heap::{HEAP_RESERVE, MIN_HEAP_BLOCK, PAGING_RESERVE};
 use crate::inotify::IN_Q_OVERFLOW;
+use crate::pty::{TIOCGPTN, TIOCGPTPEER, TIOCSPTLCK};
 
 /// The heap that the kernels in these tests think they have.
 #[derive(Clone, Copy)]
@@ -48,6 +49,8 @@ const LOCK_EX: u64 = 2;
 const LOCK_UN: u64 = 8;
 const F_SETLK: u64 = 6;
 const MAP_ANON: u64 = 0x22;
+const CLOSE_RANGE: u64 = 436;
+const EPOLL_PWAIT2: u64 = 441;
 
 fn err<T>(errno: Errno) -> Result<T, i64> {
     Err(errno as i64)
@@ -69,6 +72,11 @@ fn calls_that_keep_memory_fail_without_reserve() {
         [0, 4].map(|i| u64::from(u32::from_le_bytes(pipe[i..i + 4].try_into().unwrap())));
     let epoll = p.call(SYS_EPOLL_CREATE1, &[0]).unwrap();
     let inotify = p.call(SYS_INOTIFY_INIT1, &[0]).unwrap();
+    let path = p.path(0, "/dev/ptmx");
+    let terminal = p.call(SYS_OPEN, &[path, RDWR, 0]).unwrap();
+    p.store(out, &[0; 4]).unwrap();
+    let unlock = [terminal, TIOCSPTLCK.into(), out];
+    assert_eq!(p.call(SYS_IOCTL, &unlock), Ok(0));
     let child = p.fork();
     let pid = u64::from(child.tid.get());
 
@@ -111,6 +119,7 @@ fn calls_that_keep_memory_fail_without_reserve() {
         (SYS_INOTIFY_INIT1, &[0], enomem),
         (SYS_INOTIFY_ADD_WATCH, &[inotify, data, 2], enomem),
         (SYS_TIMER_CREATE, &[1, 0, out], enomem),
+        (SYS_IOCTL, &[terminal, TIOCGPTPEER.into(), RDWR], enomem),
         (SYS_WRITE, &[fd, data, 3], enomem),
         (SYS_PWRITE64, &[fd, data, 3, 0], enomem),
         (SYS_WRITEV, &[fd, iov, 2], enomem),
@@ -123,6 +132,11 @@ fn calls_that_keep_memory_fail_without_reserve() {
         (SYS_KILL, &[pid, SIGRTMIN], Errno::EAGAIN),
         (SYS_TKILL, &[pid, SIGRTMIN], Errno::EAGAIN),
         (SYS_TGKILL, &[pid, pid, SIGRTMIN], Errno::EAGAIN),
+        // A program has to learn that these don't exist, or it won't use others instead.
+        (CLOSE_RANGE, &[3, 5, 0], Errno::ENOSYS),
+        (EPOLL_PWAIT2, &[epoll, out, 1, 0, 0], Errno::ENOSYS),
+        (999, &[], Errno::ENOSYS),
+        (u64::MAX, &[], Errno::ENOSYS),
     ];
     for &(nr, args, errno) in full {
         assert_eq!(
@@ -155,6 +169,7 @@ fn calls_that_keep_memory_fail_without_reserve() {
             &[epoll, EPOLL_CTL_DEL as u64, read_end, event],
             0,
         ),
+        (SYS_IOCTL, &[terminal, TIOCGPTN.into(), out], 0),
         (SYS_KILL, &[pid, SIGUSR1 as u64], 0),
         (SYS_KILL, &[pid, 0], 0),
         (SYS_FSYNC, &[fd], 0),
@@ -550,4 +565,99 @@ fn long_appends_are_complete() {
     assert_eq!(p.call(SYS_WRITE, &[fd, map, 150_000]), Ok(150_000));
     let expected = [b"start", &data[..total as usize], &data[..150_000]].concat();
     assert!(p.contents("/log") == expected);
+}
+
+/// Another thread can change the `iovec` array while the kernel writes what it has read first.
+#[test]
+fn an_append_reads_the_iovec_array_once() {
+    let mut p = Stepped::boot(&[("/log", b"")]);
+    let fd = p.open("/log", O_APPEND);
+    let map = 0x6000_0000;
+    let args = [map, 64 * PAGE_SIZE, 3, MAP_PRIVATE_ANON_FIXED, u64::MAX];
+    assert_eq!(p.call(SYS_MMAP, &args), Ok(map));
+    let data: Vec<u8> = (0..64 * PAGE_SIZE).map(|i| (i / 9) as u8).collect();
+    p.store(map, &data).unwrap();
+    let asid = p.task.asid();
+    // One part that fits in the first step, and one that doesn't.
+    for len in [70_000, 150_000u64] {
+        let before = p.contents("/log").len();
+        p.store(SCRATCH, &[map, len].map(u64::to_le_bytes).concat())
+            .unwrap();
+        p.kernel.frame.other_thread = Some(Box::new(move |frame| {
+            let changed = [map + 5, len + 30_000].map(u64::to_le_bytes).concat();
+            let space = frame.user_space_mut();
+            space.copy_to_user(asid, SCRATCH, &changed).unwrap();
+        }));
+        assert_eq!(p.call(SYS_WRITEV, &[fd, SCRATCH, 1]), Ok(len));
+        assert!(p.kernel.frame.other_thread.is_none());
+        assert!(p.contents("/log")[before..] == data[..len as usize]);
+    }
+}
+
+/// A program can get copies of the files in one message again and again.
+#[test]
+fn files_of_a_message_are_not_copied_without_reserve() {
+    const MSG_PEEK: u64 = 2;
+    const MSG_CTRUNC: u32 = 8;
+    let mut p = Stepped::boot(&[("/data", b"data")]);
+    let file = p.open("/data", 0);
+    assert_eq!(p.call(SYS_SOCKETPAIR, &[1, 1, 0, SCRATCH]), Ok(0));
+    let pair = p.load(SCRATCH, 8).unwrap();
+    let [a, b] = [0, 4].map(|i| u64::from(pair[i]));
+    let [header, iov, data, control] = [0, 64, 80, 96].map(|at| SCRATCH + at);
+    let prepare = |p: &mut Stepped| {
+        let words = [0, 0, iov, 1, control, 24, 0];
+        p.store(header, &words.map(u64::to_le_bytes).concat())
+            .unwrap();
+        p.store(iov, &[data, 1].map(u64::to_le_bytes).concat())
+            .unwrap();
+        let message = [20, 1 | 1 << 32, file].map(u64::to_le_bytes);
+        p.store(control, &message.concat()).unwrap();
+    };
+    prepare(&mut p);
+    assert_eq!(p.call(SYS_SENDMSG, &[a, header, 0]), Ok(1));
+    let mut receive = |heap, flags: u64| {
+        prepare(&mut p);
+        let received = with_heap(heap, || p.call(SYS_RECVMSG, &[b, header, flags]));
+        assert_eq!(received, Ok(1));
+        let flags = p.load(header + 48, 4).unwrap();
+        let is_cut = u32::from_le_bytes(flags.try_into().unwrap()) & MSG_CTRUNC != 0;
+        let fd = p.load(control + 16, 1).unwrap()[0].into();
+        (is_cut, (!is_cut).then_some(fd))
+    };
+    let all = TestHeap::Free(usize::MAX, usize::MAX);
+    let low = TestHeap::Free(usize::MAX, HEAP_RESERVE - 1);
+    let next = b + 1;
+    assert_eq!(receive(all, MSG_PEEK), (false, Some(next)));
+    assert_eq!(receive(low, MSG_PEEK), (true, None));
+    assert_eq!(receive(low, MSG_PEEK), (true, None));
+    // The message still has the file, and giving it away takes no more room.
+    assert_eq!(receive(low, 0), (false, Some(next + 1)));
+    assert_eq!(p.call(SYS_DUP, &[file]), Ok(next + 2));
+}
+
+/// The space of a deleted file must come back, even if the heap was full when it was closed.
+#[test]
+fn a_deleted_file_is_freed_once_there_is_heap() {
+    let data = vec![5; 64 * PAGE_SIZE as usize];
+    let mut p = Stepped::boot(&[("/data", &data), ("/kept", &data)]);
+    let fds = ["/data", "/kept"].map(|path| p.open(path, 0));
+    for path in ["/data", "/kept"] {
+        let path = p.path(0, path);
+        assert_eq!(p.call(SYS_UNLINK, &[path]), Ok(0));
+    }
+    let used = |p: &Stepped| p.kernel.fs.pool().objset().object_count();
+    let before = used(&p);
+    let low = TestHeap::Free(usize::MAX, PAGING_RESERVE);
+    assert_eq!(with_heap(low, || p.call(SYS_CLOSE, &[fds[0]])), Ok(0));
+    assert_eq!(with_heap(low, || p.call(SYS_GETPID, &[])), Ok(1));
+    assert_eq!(used(&p), before);
+    // Any call will do, but a file that is open stays.
+    assert_eq!(p.call(SYS_GETPID, &[]), Ok(1));
+    assert_eq!(used(&p), before - 1);
+    assert!(!p.kernel.fs.can_reap_again());
+    assert_eq!(p.call(SYS_PREAD64, &[fds[1], SCRATCH, 4, 0]), Ok(4));
+    assert_eq!(p.call(SYS_CLOSE, &[fds[1]]), Ok(0));
+    assert_eq!(used(&p), before - 2);
+    assert!(!p.kernel.fs.has_unlinked());
 }

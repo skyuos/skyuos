@@ -158,7 +158,7 @@ commit of the file system:
 - **Calls that can take more memory fail**, mostly with `ENOMEM`: for example `open`, `mmap`, `fork`,
   `execve`, `pipe`, `socket`, `mkdir`, `unlink`, and a `write` to a file. New file locks fail with
   `ENOLCK`, queued real-time signals with `EAGAIN`, and messages between Unix sockets can fail with
-  `ENOBUFS`.
+  `ENOBUFS`. A `recvmsg` with `MSG_PEEK` gets a message without its files, and `MSG_CTRUNC`.
 - **Calls that release something, wait, or read still work**, such as `close`, `munmap`, `exit`,
   `kill` with other signals, `wait4`, `read`, `poll` and `fsync`. So does a `write` to a pipe or a
   TCP socket. Only a `poll` or `select` that waits for many files, and a `readv` with many buffers,
@@ -167,6 +167,8 @@ commit of the file system:
   access ends the program with `SIGSEGV`.
 - `inotify` reports lost events with `IN_Q_OVERFLOW`, and a listening TCP socket can refuse
   connections until there is memory again.
+- **The space of a deleted file** comes back once the last process has closed the file and there is
+  memory again.
 
 ## Limits
 

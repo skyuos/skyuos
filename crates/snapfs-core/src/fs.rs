@@ -1356,6 +1356,8 @@ pub struct SnapFs<D: BlockIo> {
     pending_revokes: Vec<hv_abi::snap_ctrl::SnapRevoke>,
     /// Live objects with `nlink == 0`, which [`Self::reap_unlinked`] frees.
     unlinked: UnlinkedObjects,
+    /// See [`Self::can_reap_again`].
+    reap_waits_for_heap: bool,
     /// See [`Self::keep_unlinked`].
     keep_unlinked: bool,
     reports_exits: bool,
@@ -1442,6 +1444,7 @@ impl<D: BlockIo> SnapFs<D> {
             dir_parents: DirParents::default(),
             name_changes: None,
             heap_has_room: |_, _| true,
+            reap_waits_for_heap: false,
             background: BackgroundReads::default(),
             #[cfg(test)]
             inject_post_dir_fault: None,
@@ -1515,6 +1518,7 @@ impl<D: BlockIo> SnapFs<D> {
             dir_parents: DirParents::default(),
             name_changes: None,
             heap_has_room: |_, _| true,
+            reap_waits_for_heap: false,
             background: BackgroundReads::default(),
             #[cfg(test)]
             inject_post_dir_fault: None,
@@ -3000,10 +3004,11 @@ impl<D: BlockIo> SnapFs<D> {
     /// TXG is committed between steps as for any other mutation. After a crash the
     /// next mount finds what is left through the object set's `unlinked_count`.
     ///
-    /// An object that cannot be freed for lack of space is tried again by the next
-    /// call, which every `unlink` and `rename` leads to. Any other error is
-    /// returned, and the object is then left alone until the next mount, so that
-    /// one damaged object does not fail every later `unlink`.
+    /// An object that cannot be freed for lack of space or heap is tried again by
+    /// the next call, which every `unlink` and `rename` leads to. See also
+    /// [`Self::can_reap_again`]. Any other error is returned, and the object is then
+    /// left alone until the next mount, so that one damaged object does not fail
+    /// every later `unlink`.
     pub fn reap_unlinked(
         &mut self,
         now_ns: u64,
@@ -3011,17 +3016,27 @@ impl<D: BlockIo> SnapFs<D> {
     ) -> Result<(), FsError> {
         self.unlinked.clear_marks();
         mark_used(&mut |handle| self.unlinked.mark_used(handle));
+        self.reap_waits_for_heap = false;
         let mut last = None;
         while let Some(handle) = self.unlinked.next_unused(last) {
             match self.reap_object(handle, now_ns) {
+                Err(FsError::OutOfMemory) => self.reap_waits_for_heap = true,
                 Err(err) if !err.is_no_space() => {
                     self.unlinked.remove(handle);
                     return Err(err);
                 }
-                _ => last = Some(handle),
+                _ => {}
             }
+            last = Some(handle);
         }
         Ok(())
+    }
+
+    /// Returns `true` if the last [`Self::reap_unlinked`] could not free an object
+    /// for lack of heap, and there is enough for any object now.
+    pub fn can_reap_again(&self) -> bool {
+        self.reap_waits_for_heap
+            && (self.check_heap_for_mutation(MAX_RECLAIM_AT_ONCE_BLOCKS)).is_ok()
     }
 
     /// Frees the unlinked objects that a crash left behind, and commits so that
@@ -5268,6 +5283,41 @@ mod tests {
         assert_eq!(fs.getattr(files[1]), Err(FsError::NotFound));
         assert_eq!(fs.pool().objset().unlinked_count(), 0);
         assert_eq!(fs.pool().objset().object_count(), objects);
+    }
+
+    #[test]
+    fn files_that_could_not_be_freed_for_lack_of_heap_are_tried_again() {
+        let layout = PoolLayout::new(1600, 512).unwrap();
+        let io = FaultMemIo::new(layout.total_blocks());
+        let mut fs = SnapFs::format(io, layout, [0x3C; 32], 64, 1_000, false).unwrap();
+        fs.keep_unlinked();
+        let files = [&b"/a"[..], b"/b"].map(|path| {
+            let file = fs.create_path(path, file_meta(10)).unwrap();
+            fs.write(file, 0, &[7; 64 * BLOCK_SIZE], 11).unwrap();
+            file
+        });
+        fs.sync(12).unwrap();
+        for path in [&b"/a"[..], b"/b"] {
+            fs.unlink_path(path, 13).unwrap();
+        }
+        fs.sync(14).unwrap();
+        let free = fs.pool().headroom();
+
+        fs.set_heap_check(|_, total| total <= 256 * 1024);
+        fs.reap_unlinked(15, |_| {}).unwrap();
+        for file in files {
+            assert_eq!(fs.getattr(file).unwrap().used_blocks, 65);
+        }
+        assert!(!fs.can_reap_again());
+        fs.set_heap_check(|_, _| true);
+        assert!(fs.can_reap_again());
+        fs.reap_unlinked(16, |_| {}).unwrap();
+        assert!(!fs.has_unlinked() && !fs.can_reap_again());
+        for file in files {
+            assert_eq!(fs.getattr(file), Err(FsError::NotFound));
+        }
+        fs.sync(17).unwrap();
+        assert!(fs.pool().headroom() >= free + 128);
     }
 
     #[test]
