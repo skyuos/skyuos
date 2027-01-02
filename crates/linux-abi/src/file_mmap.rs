@@ -1203,7 +1203,9 @@ mod tests {
     use super::*;
     use crate::fd_table::{OpenFlags, O_DIRECTORY, O_RDONLY, O_RDWR, O_WRONLY};
     use crate::file_syscalls::{sys_openat, FsContext, AT_FDCWD};
-    use crate::page_fault::{PF_ERR_INSTR_FETCH, PF_ERR_PRESENT, PF_ERR_USER, PF_ERR_WRITE};
+    use crate::page_fault::{
+        current_error_code, PF_ERR_INSTR_FETCH, PF_ERR_PRESENT, PF_ERR_USER, PF_ERR_WRITE,
+    };
     use crate::task::{Task, TaskId};
 
     const ASID_A: u16 = 1;
@@ -3642,5 +3644,41 @@ mod tests {
             2 * PAGE_SIZE,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn two_cpus_can_write_to_a_new_page_of_an_executable_file_mapping() {
+        for flags in [MmapFlags::PRIVATE, MmapFlags::SHARED] {
+            let mut env = Env::new(64, 64, 16);
+            env.create_file(b"code", &[7; PAGE_SIZE as usize]);
+            let args = MmapArgs {
+                addr: 0,
+                len: PAGE_SIZE,
+                prot: RW.union(ProtFlags::EXEC),
+                flags,
+                fd: env.open_path(b"/code", O_RDWR),
+                offset: 0,
+            };
+            let (vm, alloc, mut vmas) = (&mut env.vm, &mut env.alloc, VmMapSet::new());
+            let va = mmap_file(vm, alloc, &mut vmas, &env.fds, ASID_A, &args).unwrap();
+            // Returns whether there was something to do.
+            let mut fault = |error_code| {
+                let error_code = current_error_code(&vmas, va, error_code)?;
+                let (cache, fs) = (&mut env.cache, &mut env.fs);
+                resolve_file_page_fault(vm, alloc, &mut vmas, cache, fs, ASID_A, va, error_code)
+                    .unwrap();
+                Some(error_code)
+            };
+            assert_eq!(fault(ERR_WRITE_NP), Some(ERR_WRITE_NP));
+            assert_eq!(fault(ERR_WRITE_NP), None);
+            if flags == MmapFlags::SHARED {
+                const ERR_EXEC_P: u64 = ERR_EXEC_NP | PF_ERR_PRESENT;
+                const ERR_WRITE_P: u64 = ERR_WRITE_NP | PF_ERR_PRESENT;
+                for error_code in [ERR_EXEC_P, ERR_WRITE_P, ERR_EXEC_P] {
+                    assert_eq!(fault(error_code), Some(error_code));
+                    assert_eq!(fault(error_code), None);
+                }
+            }
+        }
     }
 }

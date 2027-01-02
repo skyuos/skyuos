@@ -654,8 +654,15 @@ static void run_new_code(int index)
 		memcpy(function + 1, &value, sizeof(value));
 		function[5] = 0xc3; /* ret */
 		int result = ((int (*)(void))function)();
-		if (result != value)
-			fail("thread %d: %d instead of %d", index, result, value);
+		if (result != value) {
+			unsigned char stored[4];
+			for (int i = 0; i < 4; i++)
+				stored[i] = ((volatile unsigned char *)function)[1 + i];
+			int in_memory;
+			memcpy(&in_memory, stored, sizeof(stored));
+			fail("thread %d: %d instead of %d, and the memory has %d", index, result, value,
+			     in_memory);
+		}
 		if (index == 0 && round % 16 == 0) {
 			pid_t pid = fork();
 			if (pid == 0)
@@ -668,8 +675,21 @@ static void run_new_code(int index)
 
 static void code_in_writable_memory(void)
 {
+	int prot = PROT_READ | PROT_WRITE | PROT_EXEC;
 	code = map_pages(1);
-	CHECK(mprotect(code, PAGE, PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+	CHECK(mprotect(code, PAGE, prot) == 0);
+	run_for_a_while(2 * cpus, run_new_code);
+	CHECK(munmap(code, PAGE) == 0);
+
+	/* The page of a shared file mapping stays the same after a fork. */
+	int fd = open("/tmp-smp-code", O_CREAT | O_TRUNC | O_RDWR, 0700);
+	CHECK(fd >= 0 && ftruncate(fd, PAGE) == 0 && unlink("/tmp-smp-code") == 0);
+	code = mmap(NULL, PAGE, prot, MAP_SHARED, fd, 0);
+	CHECK(close(fd) == 0);
+	if (code == MAP_FAILED) {
+		fail("mmap of a file: %s", strerror(errno));
+		return;
+	}
 	run_for_a_while(2 * cpus, run_new_code);
 	CHECK(munmap(code, PAGE) == 0);
 }
