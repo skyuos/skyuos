@@ -52,7 +52,6 @@ use hv_abi::{BounceIoComp, BounceIoDesc, BounceIoOp, HvStatus, P0Call, PAGE_SIZE
 
 use crate::p0_gate::{P0ExtensionHandler, P0MemIo};
 use crate::partition_map::{HpaRange, PartitionMapError, StaticPartitionMap, MAX_PARTITIONS};
-use crate::shared_copy::zero_shared;
 use crate::syscall::HypercallResult;
 
 /// Granularity of `L0_SWIOTLB` allocation frames (4 KiB).
