@@ -53,6 +53,8 @@ jobs:
           cargo test --workspace
           cargo test -p ostd-hv --features test-util
           cargo test --locked -p snapfs-tools --features fixture
+          # Also as in release builds, which leave out what is inside a debug_assert!.
+          cargo test --locked --release -p partition0-io
           python3 -m unittest tests/lx31c-musl/test_stage_alpine_musl.py
           python3 -m unittest tests/lx31b-runtime/test_copy_python_stdlib.py
           python3 -m unittest tests/benchmarks/test_gvisor_ref_report.py
