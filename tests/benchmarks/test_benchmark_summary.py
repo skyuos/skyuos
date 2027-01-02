@@ -340,6 +340,28 @@ class FormatBenchmarkSummaryTests(unittest.TestCase):
         self.assertIn("**No times for this version**, runs: 1.", md)
         self.assertNotIn("| Command |", md)
 
+    def test_parallel_build_shows_how_much_faster_more_vcpus_are(self) -> None:
+        def log(*times: str) -> str:
+            line = "Finished `dev` profile [unoptimized] target(s) in "
+            return self.passed_case("parallel", "\n".join(line + time for time in times))
+
+        logs = {
+            "vcpus-1-1": log("1m 30s", "20.00s"),
+            "vcpus-1-2": log("1m 10s", "22.00s"),
+            "vcpus-2-1": log("40.00s", "14.00s"),
+            "vcpus-2-2": log("1.00s", "1.00s").split("==>")[0],
+            "vcpus-4-1": "agent-kernel: panic",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            os.mkdir(os.path.join(td, "parallel"))
+            for name, text in logs.items():
+                write(os.path.join(td, "parallel", f"{name}.log"), text)
+            command = [sys.executable, self.script, "--bench-dir", td]
+            proc = subprocess.run(command, capture_output=True, text=True, check=True)
+        self.assertIn("| 1 | 80.0 | 1.00x | 21.0 | 1.00x | 2 of 2 |", proc.stdout)
+        self.assertIn("| 2 | 40.0 | 2.00x | 14.0 | 1.50x | 1 of 2 |", proc.stdout)
+        self.assertIn("| 4 | – | – | – | – | 0 of 1 |", proc.stdout)
+
     def test_partial_bench_dir_exits_zero(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             write(os.path.join(td, "host-info.txt"), "CPU: Test CPU\n")
