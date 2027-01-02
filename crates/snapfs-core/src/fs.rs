@@ -42,6 +42,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 use core::{fmt, mem};
 
 use crate::alloc_tree::AllocError;
@@ -65,7 +66,7 @@ use crate::intent_log::{
 };
 use crate::intent_log_replay::{replay_intent_log, ReplayStopReason};
 use crate::objset::{ObjHandle, ObjSetError, MAX_OBJECT_COUNT};
-use crate::tree::{find_tail, read_object_block, TreeError};
+use crate::tree::{find_tail, prefetch_object_blocks, read_object_block, TreeError};
 use crate::txg::{Pool, TxgCommitResult, TxgError, VolumeState};
 use crate::types::{BlockIoError, ObjectId, Txg, BLOCK_SIZE};
 use crate::uberblock::{ObjectType, PoolLayout, Uberblock, UberblockError};
@@ -1051,6 +1052,14 @@ pub trait FsOps {
     /// Reads up to `buf.len()` bytes from regular file `handle` starting at
     /// `offset`, returning the number of bytes copied (`0` at or past EOF).
     fn read(&mut self, handle: ObjHandle, offset: u64, buf: &mut [u8]) -> Result<usize, FsError>;
+
+    /// Says that `len` bytes of a regular file from `offset` on will be read next, so that they can
+    /// come from the device together.
+    ///
+    /// Reports no errors, because the read will.
+    fn will_read(&mut self, handle: ObjHandle, offset: u64, len: u64) {
+        let _ = (handle, offset, len);
+    }
 
     /// Writes `data` to regular file `handle` starting at `offset` (creating
     /// sparse zeros across any gap past old EOF), returning `data.len()`.
@@ -2078,6 +2087,12 @@ impl<D: BlockIo> SnapFs<D> {
         read_object_block(&mut self.io, cache, layout, dnode, block_idx, out).map_err(FsError::from)
     }
 
+    /// Like [`prefetch_object_blocks`].
+    fn prefetch(&mut self, dnode: &Dnode, blocks: Range<u64>) -> u64 {
+        let (_objset, cache, layout) = self.pool.split_dir_read();
+        prefetch_object_blocks(&mut self.io, cache, layout, dnode, blocks)
+    }
+
     fn touch_dir_timestamps(
         &mut self,
         handle: ObjHandle,
@@ -3103,6 +3118,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         let max_span_blocks = max_blocks_for_nlevels(dnode.nlevels).unwrap_or(0);
         let mut block_buf = Box::new([0u8; BLOCK_SIZE]);
         let mut copied = 0usize;
+        let mut prefetched_to = 0;
 
         while copied < remaining {
             let cur_off = offset + copied as u64;
@@ -3113,6 +3129,10 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
             if dnode.root_bp.is_hole() || block_idx >= max_span_blocks {
                 buf[copied..copied + chunk].fill(0);
             } else {
+                if block_idx >= prefetched_to {
+                    let end = (offset + remaining as u64).div_ceil(BLOCK_SIZE as u64);
+                    prefetched_to = self.prefetch(&dnode, block_idx..end);
+                }
                 self.read_block_raw(&dnode, block_idx, &mut block_buf)?;
                 buf[copied..copied + chunk].copy_from_slice(&block_buf[in_block..in_block + chunk]);
             }
@@ -3120,6 +3140,17 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
         }
 
         Ok(copied)
+    }
+
+    fn will_read(&mut self, handle: ObjHandle, offset: u64, len: u64) {
+        let Ok(dnode) = self.read_checked(handle) else {
+            return;
+        };
+        if dnode.obj_type == ObjectType::FileData {
+            let end = offset.saturating_add(len).min(dnode.size);
+            let blocks = offset / BLOCK_SIZE as u64..end.div_ceil(BLOCK_SIZE as u64);
+            self.prefetch(&dnode, blocks);
+        }
     }
 
     fn write(
@@ -3347,6 +3378,8 @@ mod tests {
         fail_next_flush: bool,
         fail_write_at: Option<usize>,
         fail_read_block: Option<crate::types::BlockId>,
+        /// Number of blocks of every read request.
+        reads: Vec<usize>,
     }
 
     impl FaultMemIo {
@@ -3360,6 +3393,7 @@ mod tests {
                 fail_next_flush: false,
                 fail_write_at: None,
                 fail_read_block: None,
+                reads: Vec::new(),
             }
         }
 
@@ -3395,6 +3429,7 @@ mod tests {
             buf: &mut [u8],
         ) -> Result<(), BlockIoError> {
             let count = validate_block_range(self.num_blocks(), start, buf.len())? as usize;
+            self.reads.push(count);
             for i in 0..count {
                 let blk = crate::types::BlockId::new(start.get() + i as u64);
                 if self.fail_read_block == Some(blk) {
@@ -3865,6 +3900,33 @@ mod tests {
         fs.rmdir_path(b"/d2", 133).unwrap();
         assert_eq!(fs.getattr(root).unwrap().nlink, 2);
         assert_eq!(fs.readdir(root, None, 16).unwrap().entries.len(), 0);
+    }
+
+    #[test]
+    fn a_large_read_needs_few_requests() {
+        let mut fs = mount_fresh(false);
+        let f = fs.create_path(b"/data.bin", file_meta(10)).unwrap();
+        let data: Vec<u8> = (0..BLOCK_SIZE * 40).map(|i| (i % 253) as u8).collect();
+        fs.write(f, 0, &data, 20).unwrap();
+        fs.sync(30).unwrap();
+        let (_, io) = fs.into_parts();
+        let mut fs = SnapFs::open(io, test_layout(), None, 128, false)
+            .unwrap()
+            .unwrap();
+        let f = fs.lookup_path(b"/data.bin").unwrap().handle;
+
+        fs.io_mut().reads.clear();
+        let mut out = vec![0; BLOCK_SIZE * 40 - 200];
+        assert_eq!(fs.read(f, 100, &mut out).unwrap(), out.len());
+        assert_eq!(out, data[100..data.len() - 100]);
+        // Two requests would do for the 40 blocks if all of them were neighbors on the device.
+        assert!(fs.io().reads.len() <= 5, "{:?}", fs.io().reads);
+
+        // What is in the cache is not read again, and neither is anything past the end.
+        fs.io_mut().reads.clear();
+        fs.will_read(f, 0, u64::MAX);
+        fs.will_read(f, u64::MAX, 1);
+        assert_eq!(fs.io().reads, []);
     }
 
     #[test]
