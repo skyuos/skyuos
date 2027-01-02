@@ -661,8 +661,10 @@ mod kernel_entry {
                     max_total_pipe_bytes: heap_bytes / 4,
                     #[cfg(feature = "xl-heap")]
                     snapfs_cache_capacity: 1024,
+                    // Enough for a compiler and its libraries. At about 150 bytes for each page,
+                    // the cache takes up to 19 MiB of the heap.
                     #[cfg(feature = "xl-heap")]
-                    file_page_cache_capacity: 32768,
+                    file_page_cache_capacity: 512 * 1024 / 4,
                     ..AgentKernelConfig::default()
                 };
                 let kernel = AgentKernel::boot(wrapped, blk, cfg, entropy);
