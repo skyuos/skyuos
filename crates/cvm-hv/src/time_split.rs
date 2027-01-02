@@ -69,12 +69,25 @@ const TOP_CAUSES: usize = 12;
 
 #[derive(Clone, Copy)]
 struct CauseTotal {
+    /// All kernel time, also the waiting part.
     cycles: u64,
+    waiting: u64,
+    /// Time of Partition 0 while the kernel was at this.
+    p0: u64,
     count: u64,
+}
+
+impl CauseTotal {
+    /// The time in which the kernel did something for this cause.
+    const fn work(&self) -> u64 {
+        self.cycles.saturating_sub(self.waiting)
+    }
 }
 
 const NO_CAUSE: CauseTotal = CauseTotal {
     cycles: 0,
+    waiting: 0,
+    p0: 0,
     count: 0,
 };
 
@@ -82,6 +95,8 @@ const NO_CAUSE: CauseTotal = CauseTotal {
 pub struct TimeSplit {
     last_tsc: u64,
     bucket: Bucket,
+    /// User code has run since the agent kernel did.
+    ran_user: bool,
     totals: [u64; BUCKETS],
     /// Kernel time since the agent last halted or ran user code.
     since_halt: u64,
@@ -106,6 +121,7 @@ impl TimeSplit {
         Self {
             last_tsc: 0,
             bucket: Bucket::P0,
+            ran_user: false,
             totals: [0; BUCKETS],
             since_halt: 0,
             waiting: 0,
@@ -139,13 +155,30 @@ impl TimeSplit {
 
     /// Charges the time since the last call to the current bucket, and the time
     /// from `tsc` on to `bucket`.
+    ///
+    /// [`Bucket::HvRunUser`] becomes [`Bucket::HvAgent`] if the call ends before
+    /// any user code has run, for example because an event is pending.
     pub fn switch_to(&mut self, bucket: Bucket, tsc: u64) {
         let elapsed = tsc.saturating_sub(self.last_tsc);
         self.last_tsc = self.last_tsc.max(tsc);
-        self.totals[self.bucket as usize] += elapsed;
-        if matches!(self.bucket, Bucket::Kernel | Bucket::HvAgent) {
-            self.since_halt += elapsed;
-            self.causes[self.cause].cycles += elapsed;
+        let last = match (self.bucket, bucket) {
+            (Bucket::HvRunUser, Bucket::Kernel | Bucket::P0) if !self.ran_user => Bucket::HvAgent,
+            (last, _) => last,
+        };
+        match bucket {
+            Bucket::User => self.ran_user = true,
+            Bucket::Kernel => self.ran_user = false,
+            _ => {}
+        }
+        self.totals[last as usize] += elapsed;
+        let cause = &mut self.causes[self.cause];
+        match last {
+            Bucket::Kernel | Bucket::HvAgent => {
+                self.since_halt += elapsed;
+                cause.cycles += elapsed;
+            }
+            Bucket::P0 => cause.p0 += elapsed,
+            Bucket::User | Bucket::HvRunUser => {}
         }
         self.bucket = bucket;
     }
@@ -170,6 +203,7 @@ impl TimeSplit {
     pub fn agent_halts(&mut self) {
         if !self.ran_user_since_halt {
             self.waiting += self.since_halt;
+            self.causes[self.cause].waiting += self.since_halt;
         }
         self.since_halt = 0;
         self.ran_user_since_halt = false;
@@ -219,7 +253,8 @@ impl TimeSplit {
 }
 
 /// Prints a [`TimeSplit`], one line for the buckets and one for each of the
-/// causes that took the most kernel time.
+/// causes that gave the kernel the most work. The time in which the kernel
+/// waited is separate, as is that of Partition 0 meanwhile.
 pub struct Report<'a> {
     split: &'a TimeSplit,
     tsc_khz: u64,
@@ -255,17 +290,24 @@ impl fmt::Display for Report<'_> {
         for rank in 0..TOP_CAUSES {
             let next = (0..CAUSE_SLOTS)
                 .filter(|slot| s.causes[*slot].cycles > 0 && !shown[..rank].contains(slot))
-                .max_by_key(|&slot| s.causes[slot].cycles);
+                .max_by_key(|&slot| (s.causes[slot].work(), s.causes[slot].cycles));
             let Some(slot) = next else { break };
             shown[rank] = slot;
-            let CauseTotal { cycles, count } = s.causes[slot];
+            let cause = s.causes[slot];
             write!(f, "TIME_SPLIT {} ", s.label())?;
             match slot {
                 PAGE_FAULT_SLOT => write!(f, "page_fault")?,
                 OTHER_SLOT => write!(f, "other")?,
                 nr => write!(f, "syscall_{nr}")?,
             }
-            writeln!(f, " us={} count={count}", self.us(cycles))?;
+            writeln!(
+                f,
+                " us={} waiting={} p0={} count={}",
+                self.us(cause.work()),
+                self.us(cause.waiting),
+                self.us(cause.p0),
+                cause.count
+            )?;
         }
         Ok(())
     }
@@ -277,6 +319,27 @@ mod tests {
     use std::string::ToString;
 
     use super::*;
+
+    #[test]
+    fn a_call_that_runs_no_user_code_counts_as_kernel_work() {
+        let mut s = TimeSplit::new();
+        s.restart(b"run", 0);
+        s.switch_to(Bucket::Kernel, 0);
+        s.switch_to(Bucket::HvRunUser, 10);
+        s.switch_to(Bucket::User, 13);
+        s.switch_to(Bucket::HvRunUser, 20);
+        s.user_exit(Cause::Syscall(1));
+        s.switch_to(Bucket::Kernel, 24);
+        assert_eq!(s.total(Bucket::HvRunUser), 3 + 4);
+
+        // An event is pending, so this one returns at once.
+        s.switch_to(Bucket::HvRunUser, 30);
+        s.switch_to(Bucket::Kernel, 35);
+        assert_eq!(s.total(Bucket::HvRunUser), 3 + 4);
+        assert_eq!(s.total(Bucket::HvAgent), 5);
+        assert_eq!(s.causes[1].cycles, 6 + 5);
+        assert_eq!(s.serial(), 10 + 6 + 5);
+    }
 
     #[test]
     fn buckets_add_up_to_the_elapsed_time() {
@@ -329,6 +392,10 @@ mod tests {
         s.agent_halts();
         assert_eq!(s.waiting(), 10);
         assert_eq!(s.serial(), 50 + 20);
+        assert_eq!(s.causes[0].waiting, 10);
+        assert_eq!(s.causes[0].p0, 90 - 57);
+        assert_eq!(s.causes[0].work(), 50 + 20);
+        assert_eq!(s.causes[PAGE_FAULT_SLOT].waiting, 0);
     }
 
     #[test]
@@ -346,12 +413,21 @@ mod tests {
             s.switch_to(Bucket::Kernel, s.last_tsc + 5_000);
             s.switch_to(Bucket::HvRunUser, s.last_tsc + cycles);
         }
+        // The most time of all, but the kernel waits.
+        s.switch_to(Bucket::User, s.last_tsc);
+        s.user_exit(Cause::Syscall(0));
+        s.agent_halts();
+        s.switch_to(Bucket::Kernel, s.last_tsc);
+        s.switch_to(Bucket::P0, s.last_tsc + 10_000);
+        s.agent_halts();
+        s.switch_to(Bucket::Kernel, s.last_tsc + 30_000);
         assert_eq!(
             s.report(1_000).to_string(),
-            "TIME_SPLIT gcc user=20000 run_user=0 kernel=15000 mmu=0 waiting=0 p0=0 us exits=4 serial=42.8%\n\
-             TIME_SPLIT gcc page_fault us=9000 count=1\n\
-             TIME_SPLIT gcc syscall_9 us=5000 count=2\n\
-             TIME_SPLIT gcc other us=1000 count=1\n"
+            "TIME_SPLIT gcc user=20000 run_user=0 kernel=25000 mmu=0 waiting=10000 p0=30000 us exits=5 serial=42.8%\n\
+             TIME_SPLIT gcc page_fault us=9000 waiting=0 p0=0 count=1\n\
+             TIME_SPLIT gcc syscall_9 us=5000 waiting=0 p0=0 count=2\n\
+             TIME_SPLIT gcc other us=1000 waiting=0 p0=0 count=1\n\
+             TIME_SPLIT gcc syscall_0 us=0 waiting=10000 p0=30000 count=1\n"
         );
     }
 
