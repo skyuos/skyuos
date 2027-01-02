@@ -18,8 +18,9 @@ use core::fmt;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
 use hv_abi::{
-    BootInfo, HvStatus, MmuOp, MmuProgress, ProtFlags, SnapAck, SnapCtrlError, UserExitInfo,
-    UserRegs, EV_ALL_VALID, EV_SNAP_DOORBELL, EV_TIMER, EV_VCPU, EV_VIRTIO_BLK, EV_VIRTIO_NET,
+    BootInfo, HvStatus, MmuOp, MmuProgress, ProtFlags, RunUserXsaveTag, SnapAck, SnapCtrlError,
+    UserExitInfo, UserRegs, EV_ALL_VALID, EV_SNAP_DOORBELL, EV_TIMER, EV_VCPU, EV_VIRTIO_BLK,
+    EV_VIRTIO_NET,
 };
 
 /// Bitmask of pending guest events mirrored from [`hv_abi::VcpuSharedState::pending_events`].
@@ -336,6 +337,39 @@ pub trait VmSpaceOps {
     /// `regs` is left unmodified (design §3.2).
     fn run_user(&mut self, asid: u16, regs: &mut UserRegs) -> Result<UserExitInfo, FrameError>;
 
+    /// Returns what [`Vcpu::run_user`] needs to run the current task in `asid` once the calling
+    /// vCPU has given back the kernel lock.
+    ///
+    /// The saved SIMD state of all tasks is up to date when this returns. So another vCPU may run
+    /// one of them at the same time.
+    fn prepare_user_run(&mut self, asid: u16) -> Result<UserRun, FrameError> {
+        let xsave = RunUserXsaveTag::default();
+        Ok(UserRun { asid, xsave })
+    }
+
+    /// Makes all other vCPUs leave user code of `asid`, and waits until they have.
+    ///
+    /// They can't start any again before the caller gives back the kernel lock.
+    fn stop_user_code(&mut self, _asid: u16) {}
+
+    /// Stores `new` in the aligned `u32` at `user_vaddr` if it is `current`, in one atomic step
+    /// for user code on other vCPUs. Returns what was there before.
+    fn compare_exchange_user(
+        &mut self,
+        asid: u16,
+        user_vaddr: u64,
+        current: u32,
+        new: u32,
+    ) -> Result<u32, FrameError> {
+        let mut old = [0; 4];
+        self.copy_from_user(asid, user_vaddr, &mut old)?;
+        let old = u32::from_le_bytes(old);
+        if old == current {
+            self.copy_to_user(asid, user_vaddr, &new.to_le_bytes())?;
+        }
+        Ok(old)
+    }
+
     /// Copies `dst.len()` bytes from `user_vaddr` in user `asid` into `dst`.
     ///
     /// Enforces ASID validity, range bounds, and read mapping permissions.
@@ -412,6 +446,45 @@ pub trait VmSpaceOps {
     }
 }
 
+/// What a vCPU runs after it has given back the kernel lock. [`VmSpaceOps::prepare_user_run`]
+/// makes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserRun {
+    /// The user address space.
+    pub asid: u16,
+    /// Whose SIMD state to load, and what else to do with the saved ones.
+    pub xsave: RunUserXsaveTag,
+}
+
+/// What a vCPU can do while it does not hold the kernel lock.
+pub trait Vcpu {
+    /// Number of this vCPU, from 0.
+    fn index(&self) -> usize;
+
+    /// Runs user code until an exit occurs. Events of this vCPU end it too.
+    ///
+    /// `regs` is updated in place **only** when `Ok(exit_info)` is returned.
+    fn run_user(&mut self, run: &UserRun, regs: &mut UserRegs) -> Result<UserExitInfo, FrameError>;
+
+    /// Waits for an event of this vCPU, or the time that it has set with
+    /// [`VerifiedFrame::arm_timer`].
+    fn halt_until_event(&mut self);
+
+    /// Waits until another vCPU calls [`Self::interrupt`] for this one, or has done so since the
+    /// last wait. Can end earlier. All other events stay pending.
+    fn wait_for_interrupt(&mut self);
+
+    /// Ends [`Self::wait_for_interrupt`] of `vcpu`.
+    fn interrupt(&mut self, vcpu: usize);
+}
+
+/// A kernel that only one vCPU at a time can use.
+pub trait KernelLock<K> {
+    /// Waits until no other vCPU is in the kernel, and calls `call` with it. Only data that any vCPU
+    /// can use gets in or out. `vcpu` is the one that calls this.
+    fn with<R: Send>(&self, vcpu: &mut impl Vcpu, call: impl FnOnce(&mut K) -> R + Send) -> R;
+}
+
 /// Core contract implemented by the trusted guest frame (`ostd-hv` or `frame-mock`).
 ///
 /// Safe guest crates (`virtio-guest`, `net-core`, `linux-abi`) depend solely on this trait
@@ -465,6 +538,22 @@ pub trait VerifiedFrame {
     /// Yields the vCPU until a pending event arrives or the armed timer expires
     /// (`HvCall::PollOrHalt`).
     fn halt_until_event(&mut self);
+
+    /// Number of vCPUs of this guest.
+    fn vcpu_count(&self) -> usize {
+        1
+    }
+
+    /// Has to be the first call after vCPU `vcpu` has taken the kernel lock. Events, timers and
+    /// waiting are then those of this vCPU, and devices send their events to it.
+    fn enter_vcpu(&mut self, _vcpu: usize) {}
+
+    /// Makes devices send their events to vCPU `vcpu`. Has to be the last call before the caller
+    /// gives back the kernel lock.
+    fn send_device_events_to(&mut self, _vcpu: usize) {}
+
+    /// Sends [`EventMask::VCPU`] to another vCPU, which makes it enter the kernel.
+    fn interrupt_vcpu(&mut self, _vcpu: usize) {}
 
     /// Encodes `ack` into the next slot of [`hv_abi::arena::SNAP_CTRL_G2P_RING`] and invokes
     /// `HvCall::SnapCommitAck` with that slot's DMA arena offset.

@@ -798,6 +798,25 @@ impl<'a> OstdUserSpace<'a> {
         Ok(())
     }
 
+    /// Stores `new` in the aligned `u32` at `gpa` if it is `current`, in one atomic step for user
+    /// code. Returns what was there before.
+    pub fn compare_exchange_untyped(
+        &mut self,
+        gpa: u64,
+        current: u32,
+        new: u32,
+    ) -> Result<u32, FrameError> {
+        if !gpa.is_multiple_of(size_of::<u32>() as u64) {
+            return Err(FrameError::InvalidRange);
+        }
+        let offset = self.untyped_offset(gpa, size_of::<u32>())?;
+        // SAFETY: `untyped_offset` has checked that the word is in the mapped user memory, and it
+        // is aligned. This kernel accesses that memory only with atomic operations or assembly.
+        let word = unsafe { AtomicU32::from_ptr(self.untyped_base_va.add(offset).cast()) };
+        let old = word.compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst);
+        Ok(old.unwrap_or_else(|old| old))
+    }
+
     /// Stages arbitrarily large slices of [`MmuOp`] entries in `<= 64`-op chunks
     /// into [`MMU_BATCH_STAGING`], invoking `HvCall::MmuBatch` and resuming from
     /// [`MmuProgress::done`] until all entries complete or a stopping error occurs.
@@ -936,6 +955,25 @@ impl VmSpaceOps for OstdUserSpace<'_> {
             pos += chunk;
         }
         Ok(())
+    }
+
+    fn compare_exchange_user(
+        &mut self,
+        asid: u16,
+        user_vaddr: u64,
+        current: u32,
+        new: u32,
+    ) -> Result<u32, FrameError> {
+        Self::check_asid(asid)?;
+        Self::check_user_range(user_vaddr, size_of::<u32>())?;
+        let offset = user_vaddr % PAGE_SIZE;
+        let page = self.shadow.lookup(asid, user_vaddr - offset);
+        match page {
+            Some((gpa, prot)) if prot.contains(ProtFlags::WRITE) => {
+                self.compare_exchange_untyped(gpa + offset, current, new)
+            }
+            _ => Err(FrameError::Fault),
+        }
     }
 
     fn read_untyped(&self, gpa: u64, dst: &mut [u8]) -> Result<(), FrameError> {
