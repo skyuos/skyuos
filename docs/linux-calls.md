@@ -172,7 +172,7 @@ commit of the file system:
 
 | What | Limit |
 |---|---|
-| Processes and threads | 256 in an agent |
+| Processes and threads | 63 processes in an agent, with 256 threads in all |
 | Open files | 1,024 in a process |
 | Arguments and variables for `execve` | 128 KiB each, as on Linux, and 1 MiB in all. Each counts 64 bytes more than its length. Those from `#!` lines count too. More gives `E2BIG`, though Linux usually allows 2 MiB. Less can give `ENOMEM`, see [kernel memory](#kernel-memory) |
 | Paths | 4,096 bytes, as on Linux. Through symbolic links, a path can lead at most 2,048 directories below its start |
