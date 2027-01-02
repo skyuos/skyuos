@@ -21,7 +21,7 @@ mod kernel_entry {
     use net_core::{
         instant_from_nanos, L3Config, L3Interface, NetDevice, SocketStack, VirtioNetAdapter,
     };
-    use ostd_hv::allocator::{BumpFreeListAllocator, DEFAULT_AGENT_HEAP_SIZE};
+    use ostd_hv::allocator::{KernelHeap, DEFAULT_AGENT_HEAP_SIZE};
     use ostd_hv::{
         boot_with_entry, hv_poll_or_halt, OstdFrame, OstdNetDmaRegion, RdseedRdrandEntropy,
     };
@@ -31,14 +31,13 @@ mod kernel_entry {
 
     #[cfg(not(feature = "large-heap"))]
     #[global_allocator]
-    static AGENT_HEAP: BumpFreeListAllocator<DEFAULT_AGENT_HEAP_SIZE> =
-        BumpFreeListAllocator::new();
+    static AGENT_HEAP: KernelHeap<DEFAULT_AGENT_HEAP_SIZE> = KernelHeap::new();
     #[cfg(all(feature = "large-heap", not(feature = "xl-heap")))]
     #[global_allocator]
-    static AGENT_HEAP: BumpFreeListAllocator<{ 8 * 1024 * 1024 }> = BumpFreeListAllocator::new();
+    static AGENT_HEAP: KernelHeap<{ 8 * 1024 * 1024 }> = KernelHeap::new();
     #[cfg(feature = "xl-heap")]
     #[global_allocator]
-    static AGENT_HEAP: BumpFreeListAllocator<{ 32 * 1024 * 1024 }> = BumpFreeListAllocator::new();
+    static AGENT_HEAP: KernelHeap<{ 32 * 1024 * 1024 }> = KernelHeap::new();
 
     /// Recorded `[STATIC_DMA_ARENA]` base address for best-effort panic diagnostics.
     static DMA_BASE: AtomicUsize = AtomicUsize::new(0);
