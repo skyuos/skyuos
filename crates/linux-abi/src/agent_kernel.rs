@@ -3860,6 +3860,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             ptys.leave_session(&mut self.procs, group_tgid);
             self.settle_terminals();
             self.settle_unix_sockets();
+            self.file_cache.pages_were_unmapped();
             for pgid in outcome.orphaned_groups {
                 let is_stopped = |(&tgid, tg): (&TaskId, &ThreadGroup)| {
                     tg.pgid == pgid && self.signals.is_group_stopped(tgid)
@@ -13986,6 +13987,31 @@ mod tests {
 
         let map = p.call(SYS_MMAP, &private).unwrap();
         assert_eq!(p.load(map, 2).unwrap(), b"C\x07");
+    }
+
+    #[test]
+    fn a_full_page_cache_uses_the_pages_of_a_process_that_has_ended() {
+        const PAGES: u64 = 300;
+        let mut p = Stepped::boot(&[("/data", b"")]);
+        p.kernel.file_cache = FilePageCache::new(PAGES as usize - 2);
+        let fd = p.open("/data", 0);
+        assert_eq!(p.call(SYS_FTRUNCATE, &[fd, PAGES * PAGE_SIZE]), Ok(0));
+        let mut child = p.fork();
+        let read = |p: &mut Stepped, first: u64, pages: u64| {
+            p.task.regs.r9 = first * PAGE_SIZE;
+            let map = [0, pages * PAGE_SIZE, 1, 2, fd];
+            let map = p.call(SYS_MMAP, &map).unwrap();
+            for page in 0..pages {
+                assert_eq!(p.load(map + page * PAGE_SIZE, 1).unwrap(), [0]);
+            }
+        };
+        // The cache is full of mapped pages, so it stops looking for others for a while.
+        p.on(&mut child, |p| read(p, 0, PAGES - 1));
+        assert_eq!(p.kernel.file_cache.stats().evictions, 0);
+
+        p.kernel.handle_task_exit(child.tid, 0, true);
+        read(&mut p, PAGES - 1, 1);
+        assert_eq!(p.kernel.file_cache.stats().evictions, 1);
     }
 
     #[test]
