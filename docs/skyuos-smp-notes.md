@@ -37,4 +37,8 @@ What follows from this:
 - **Most of the time is storage, not the kernel.** These small builds mostly wait for Partition 0 to read and decrypt programs and libraries. The agent kernel drops all unmapped file pages whenever a process exits, so each `rustc` or `cc1` is read again.
 - **Page faults are the largest cost in the kernel** for `gcc`, `npm` and `cargo`: 85% of its time in the `cargo` build.
 
-Every cycle is counted, but two things limit what the numbers say. `user` includes the switches, so user code itself takes less than that, and `serial` would be higher without them. And the times in the report can be off. Where the processor doesn't report its TSC frequency, as on this runner, `cvm-hv` assumes 2 GHz. Here the real one is about 2.4 GHz, so the report shows 37 s for a `cargo` guest that ran for 31 s.
+Every cycle is counted, but two things limit what the numbers say. `user` includes the switches, so user code itself takes less than that, and `serial` would be higher without them. And the times in the report can be off. Where the processor doesn't report its TSC frequency, as on this runner, `cvm-hv` assumed 2 GHz when this was measured. Here the real one is about 2.4 GHz, so the report shows 37 s for a `cargo` guest that ran for 31 s.
+
+## The TSC frequency without CPUID
+
+`cvm-hv` reads the frequency of the TSC from CPUID leaves `0x15` and `0x16`. AMD processors don't have them, so there it assumed 2 GHz, and the clock of every guest ran up to 1.3 times too fast. Now it measures the TSC for about 10 ms with channel 2 of the PIT. It assumes 2 GHz only if that fails too, for example in a machine without a PIT. The boot log of the IT02 guests shows the frequency.

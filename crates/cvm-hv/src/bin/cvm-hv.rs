@@ -3238,11 +3238,13 @@ mod boot {
         #[cfg(feature = "it02-first-boot")]
         {
             let _ = (start_info_phys, bsp_apic_id, topo);
+            let tsc_khz = cvm_hv::events_timer::arch::detect_tsc_khz();
+            cvm_hv::serial::write_fmt(format_args!("cvm-hv: TSC {tsc_khz} kHz\n"));
             crate::it02::run_first_boot(
                 hv_cr3_0,
                 entry_area_pdpt_hpa,
                 core::ptr::addr_of!(__boot_pdpt) as u64,
-                cvm_hv::events_timer::arch::detect_tsc_khz(),
+                tsc_khz,
             );
             cvm_hv::exit_qemu(cvm_hv::EXIT_SUCCESS)
         }

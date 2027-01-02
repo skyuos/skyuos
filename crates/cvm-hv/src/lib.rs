@@ -112,11 +112,11 @@ pub use events_timer::arch::{detect_tsc_khz, rdtsc, HardwareHaltCpu};
 pub use events_timer::{
     deliver_timer_tick_events, dispatch_timer_or_halt_call, handle_set_timer,
     handle_set_timer_with_backend, has_unmasked_pending_events, inject_guest_event,
-    map_vcpu_shared_state_page, poll_or_halt_with_backend, tsc_khz_from_cpuid,
+    map_vcpu_shared_state_page, poll_or_halt_with_backend, tsc_khz_from_cpuid, tsc_khz_from_pit,
     valid_event_mask_for_partition, validate_vcpu_shared_state_gpa,
     verify_vcpu_shared_state_mapping, AtomicVcpuSharedState, EventsError, HaltCpuBackend,
-    PollOrHaltOutcome, PvClockParams, RawVcpuSharedState, SetTimerOutcome, SharedStateOps,
-    TscScale, DEFAULT_FALLBACK_TSC_KHZ,
+    PitSample, PollOrHaltOutcome, PvClockParams, RawVcpuSharedState, SetTimerOutcome,
+    SharedStateOps, TscScale, DEFAULT_FALLBACK_TSC_KHZ,
 };
 pub use iommu::*;
 pub use lapic::*;
