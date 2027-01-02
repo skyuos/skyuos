@@ -382,11 +382,6 @@ impl FreedList {
         }
     }
 
-    fn clear(&mut self) {
-        self.list.clear();
-        self.blocks.clear();
-    }
-
     /// Returns how many runs of adjacent blocks the list consists of.
     fn runs(&self) -> usize {
         let mut next = None;
@@ -2247,8 +2242,10 @@ impl Pool {
         self.curr_txg = curr_txg.next().unwrap_or(curr_txg);
         self.last_uberblock = Some(ub.clone());
         self.alloc_tree_bps = alloc_bps;
-        self.pending_allocated.clear();
-        self.pending_freed.clear();
+        // Not `clear`, which would keep the memory: after a large TXG, that is a good part of the
+        // agent kernel's heap.
+        self.pending_allocated = Vec::new();
+        self.pending_freed = FreedList::default();
         self.metadata_dirty = false;
 
         Ok((

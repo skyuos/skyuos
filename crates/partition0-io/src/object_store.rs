@@ -8,7 +8,7 @@
 //!   be tested against partial uploads, corrupted confirmation checksums, and
 //!   transient I/O errors.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -119,10 +119,30 @@ fn build_object_ref(key: &str, data: &[u8]) -> Result<ObjectRef, ObjectStoreErro
 #[derive(Debug, Default)]
 pub struct MockObjectStore {
     objects: BTreeMap<String, Vec<u8>>,
+    /// Set by [`MockObjectStore::with_limit`].
+    limit: Option<SizeLimit>,
     next_put_error: Option<ObjectStoreError>,
     partial_uploads: BTreeSet<String>,
     corrupt_reported_checksums: BTreeSet<String>,
     get_errors: BTreeMap<String, ObjectStoreError>,
+}
+
+/// The size limit of a [`MockObjectStore`].
+#[derive(Debug)]
+struct SizeLimit {
+    max_bytes: usize,
+    /// What the stored objects take, as [`object_cost`] counts it.
+    used: usize,
+    /// The keys in the order in which they were last written, oldest first.
+    written: VecDeque<String>,
+}
+
+/// What an object counts toward the limit of a [`MockObjectStore`]: its data, its key, which is
+/// stored twice, and about what the entries for it take. Most checkpoints of an idle agent
+/// are so small that the data alone is less than half of it.
+fn object_cost(key: &str, data_len: usize) -> usize {
+    const ENTRIES: usize = 192;
+    data_len.saturating_add(2 * key.len() + ENTRIES)
 }
 
 impl MockObjectStore {
@@ -130,6 +150,59 @@ impl MockObjectStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty `MockObjectStore` that takes about `max_bytes` of memory at most.
+    ///
+    /// A write that would exceed the limit first drops the objects that were
+    /// written the longest ago. An object larger than the limit drops all
+    /// others and is still stored, so that a write can always be read back.
+    ///
+    /// For a store that lives in a small heap and must not fill it, when
+    /// nobody restores its older checkpoints.
+    #[must_use]
+    pub fn with_limit(max_bytes: usize) -> Self {
+        Self {
+            limit: Some(SizeLimit {
+                max_bytes,
+                used: 0,
+                written: VecDeque::new(),
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Removes the object at `key` and returns whether there was one.
+    fn remove(&mut self, key: &str) -> bool {
+        let Some(data) = self.objects.remove(key) else {
+            return false;
+        };
+        if let Some(limit) = &mut self.limit {
+            limit.used -= object_cost(key, data.len());
+            limit.written.retain(|other| other != key);
+        }
+        true
+    }
+
+    /// Drops the oldest objects until one of `len` bytes at `key` fits into the limit, and notes
+    /// that it is the newest.
+    fn make_room(&mut self, key: &str, len: usize) {
+        // The new data replaces what the key held.
+        self.remove(key);
+        let Some(limit) = &mut self.limit else {
+            return;
+        };
+        let cost = object_cost(key, len);
+        while limit.used.saturating_add(cost) > limit.max_bytes {
+            let Some(oldest) = limit.written.pop_front() else {
+                break;
+            };
+            if let Some(data) = self.objects.remove(&oldest) {
+                limit.used -= object_cost(&oldest, data.len());
+            }
+        }
+        limit.used = limit.used.saturating_add(cost);
+        limit.written.push_back(String::from(key));
     }
 
     /// Fails the next valid `put_object` call with `err` (one-shot).
@@ -214,6 +287,7 @@ impl ObjectStore for MockObjectStore {
         }
 
         let mut obj_ref = build_object_ref(key, data)?;
+        self.make_room(key, data.len());
         self.objects.insert(String::from(key), data.to_vec());
 
         if self.corrupt_reported_checksums.remove(key) {
@@ -246,7 +320,7 @@ impl ObjectStore for MockObjectStore {
     fn delete_object(&mut self, key: &str) -> Result<(), ObjectStoreError> {
         validate_key(key)?;
 
-        if self.objects.remove(key).is_some() {
+        if self.remove(key) {
             Ok(())
         } else {
             Err(ObjectStoreError::NotFound)
@@ -265,6 +339,51 @@ mod tests {
 
     fn expected_hash(data: &[u8]) -> [u8; DIGEST_256_LEN] {
         *blake3::hash(data).as_bytes()
+    }
+
+    #[test]
+    fn a_limited_store_drops_the_oldest_objects() {
+        // Room for four objects with 25 bytes each.
+        let limit = 4 * object_cost("a", 25);
+        let mut store = MockObjectStore::with_limit(limit);
+        for key in ["a", "b", "c", "d"] {
+            store.put_object(key, &[1; 25]).unwrap();
+        }
+        assert_eq!(store.keys(), ["a", "b", "c", "d"], "exactly full");
+
+        // Writing "a" again makes it the newest object and needs no more room.
+        store.put_object("a", &[2; 25]).unwrap();
+        assert_eq!(store.keys(), ["a", "b", "c", "d"]);
+        store.put_object("e", &[1; 26]).unwrap();
+        assert_eq!(store.keys(), ["a", "d", "e"]);
+        assert_eq!(store.get_object("b"), Err(ObjectStoreError::NotFound));
+        assert_eq!(store.get_object("a"), Ok(vec![2; 25]));
+
+        // A deleted object no longer counts.
+        store.delete_object("d").unwrap();
+        store.put_object("f", &[1; 25]).unwrap();
+        store.put_object("g", &[1; 24]).unwrap();
+        assert_eq!(store.keys(), ["a", "e", "f", "g"]);
+
+        // A write can always be read back, even if it is larger than the limit.
+        let big = vec![3; limit];
+        store.put_object("big", &big).unwrap();
+        assert_eq!(store.keys(), ["big"]);
+        assert_eq!(store.get_object("big"), Ok(big));
+        store.put_object("h", b"1").unwrap();
+        assert_eq!(store.keys(), ["h"]);
+
+        // A failed write drops nothing.
+        store.fail_next_put(ObjectStoreError::IoError);
+        assert!(store.put_object("i", &vec![1; limit]).is_err());
+        assert_eq!(store.keys(), ["h"]);
+
+        // Empty objects count too.
+        for i in 0..1000 {
+            store.put_object(&i.to_string(), b"").unwrap();
+        }
+        assert!(store.len() <= 5, "{} objects", store.len());
+        assert!(store.contains_key("999"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -714,6 +714,39 @@ fn tcp_listen_backlog_limit_enforced_and_replenishes() {
     let (_a2, _) = server.accept(srv).unwrap();
     let (_a3, _) = server.accept(srv).unwrap();
     assert_eq!(server.accept(srv), Err(SocketError::WouldBlock));
+}
+
+#[test]
+fn listeners_without_memory_wait_to_refill() {
+    thread_local!(static ROOM: Cell<bool> = const { Cell::new(false) });
+    let (mut client, mut server, _) = make_pair(1500, 1460, |_| {});
+    server.set_memory_check(|| ROOM.get());
+    let addr = SocketAddrV4::new(SERVER_IP, 8181);
+    let srv = server.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+    server.bind(srv, addr).unwrap();
+    server.listen(srv, 4).unwrap();
+
+    let mut now = 0;
+    let mut connect = |server: &mut SocketStack<LoopbackTransport>| {
+        let cli = client.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+        assert_eq!(client.connect(cli, addr), Err(SocketError::InProgress));
+        pump_pair(&mut client, server, &mut now, 10);
+        client.connect(cli, addr)
+    };
+    // A new listener can always take one connection. The next one is refused, also after `accept`.
+    assert_eq!(connect(&mut server), Ok(()));
+    assert_eq!(connect(&mut server), Err(SocketError::ConnectionRefused));
+    server.accept(srv).unwrap();
+    assert_eq!(connect(&mut server), Err(SocketError::ConnectionRefused));
+
+    // The next poll with memory prepares for the whole backlog.
+    ROOM.set(true);
+    let _ = server.poll(20_000_000_000);
+    ROOM.set(false);
+    for _ in 0..4 {
+        assert_eq!(connect(&mut server), Ok(()));
+    }
+    assert_eq!(connect(&mut server), Err(SocketError::ConnectionRefused));
 }
 
 #[test]

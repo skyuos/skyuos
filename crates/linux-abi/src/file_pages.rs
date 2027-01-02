@@ -6,7 +6,6 @@
 //! [`FrameAllocator`]: crate::frame_alloc::FrameAllocator
 
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::vec::Vec;
 
 use crate::file_mmap::{FileCacheKey, FileStamp};
 use crate::frame_alloc::PageFrame;
@@ -89,19 +88,23 @@ impl FilePages {
         self.pages.remove(&key).map(|page| page.frame)
     }
 
-    /// Pages from `first` to `last`, both included.
-    pub(crate) fn keys_between(
+    /// Returns the first page of all.
+    pub(crate) fn first(&self) -> Option<(FileCacheKey, PageFrame)> {
+        let first = self.pages.first_key_value();
+        first.map(|(&key, page)| (key, page.frame))
+    }
+
+    /// Returns the first of the pages from `first` to `last`, both included.
+    pub(crate) fn first_between(
         &self,
         first: FileCacheKey,
         last: FileCacheKey,
-    ) -> Vec<FileCacheKey> {
+    ) -> Option<(FileCacheKey, PageFrame)> {
         if first > last {
-            return Vec::new();
+            return None;
         }
-        self.pages
-            .range(first..=last)
-            .map(|(&key, _)| key)
-            .collect()
+        let mut pages = self.pages.range(first..=last);
+        pages.next().map(|(&key, page)| (key, page.frame))
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (FileCacheKey, PageFrame)> + '_ {
@@ -223,9 +226,11 @@ mod tests {
                 insert(&mut pages, key(file, i), file * 10 + i);
             }
         }
-        let keys = pages.keys_between(key(3, 1), key(3, 2));
-        assert_eq!(keys, [key(3, 1), key(3, 2)]);
-        assert_eq!(pages.keys_between(key(3, 0), key(3, u64::MAX)).len(), 4);
-        assert_eq!(pages.keys_between(key(3, 2), key(3, 1)), []);
+        for i in 1..3 {
+            let first = pages.first_between(key(3, i), key(3, 2));
+            assert_eq!(first, Some((key(3, i), frame(30 + i))));
+        }
+        assert_eq!(pages.first_between(key(3, 4), key(3, u64::MAX)), None);
+        assert_eq!(pages.first_between(key(3, 2), key(3, 1)), None);
     }
 }

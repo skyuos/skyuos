@@ -214,6 +214,7 @@ impl From<FsError> for Errno {
     /// - [`FsError::InvalidArgument`] → [`Errno::EINVAL`]
     /// - [`FsError::NameTooLong`] → [`Errno::ENAMETOOLONG`]
     /// - [`FsError::NoSpace`] → [`Errno::ENOSPC`]
+    /// - [`FsError::OutOfMemory`] → [`Errno::ENOMEM`]
     /// - [`FsError::VolumeFailed`] | [`FsError::Io`] | wrapped I/O or structural errors
     ///   → [`Errno::EIO`]
     fn from(err: FsError) -> Self {
@@ -229,6 +230,7 @@ impl From<FsError> for Errno {
             FsError::TooManySymlinks => Self::ELOOP,
             FsError::Exit => Self::LeavesFs,
             FsError::NoSpace => Self::ENOSPC,
+            FsError::OutOfMemory => Self::ENOMEM,
             FsError::VolumeFailed
             | FsError::Io(_)
             | FsError::Txg(_)

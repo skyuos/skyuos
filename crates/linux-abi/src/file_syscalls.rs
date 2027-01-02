@@ -98,12 +98,15 @@ pub const DIRENT64_HEADER_LEN: usize = 19;
 /// Maximum per-iteration kernel scratch buffer size for file read/write loops (64 KiB).
 pub const MAX_IO_CHUNK: usize = PREEMPT_COPY_CHUNK;
 
-/// Maximum payload staged atomically for a single `O_APPEND` `write`/`writev` call (16 MiB).
+/// Maximum payload staged atomically for a single `O_APPEND` `write`/`writev` call (128 KiB).
 ///
 /// Larger `O_APPEND` requests perform a short write of at most this many bytes so
 /// staging remains bounded while EOF selection and `FsOps::write` stay atomic
-/// across cooperative preemption points (design §4.2).
-pub const MAX_APPEND_STAGE_BYTES: usize = 16 * 1024 * 1024;
+/// across cooperative preemption points (design §4.2). If the kernel heap has no
+/// block of that size, a short write is at least as long as a part of
+/// [`MAX_IO_CHUNK`]. The agent kernel writes the rest of a larger request itself,
+/// because no other task runs in between there.
+pub const MAX_APPEND_STAGE_BYTES: usize = 2 * MAX_IO_CHUNK;
 
 /// Number of entries fetched per `FsOps::readdir` pagination call.
 const READDIR_BATCH_SIZE: usize = 32;
@@ -1301,6 +1304,14 @@ where
     )
 }
 
+/// Returns how many bytes `iovs` have in all, or [`Errno::EINVAL`] if that is too much for one call.
+pub(crate) fn total_iovec_len(iovs: &[IoVec]) -> Result<u64, Errno> {
+    let mut lens = iovs.iter().map(|iov| iov.iov_len);
+    let total = lens.try_fold(0u64, u64::checked_add);
+    let total = total.filter(|&total| i64::try_from(total).is_ok());
+    total.ok_or(Errno::EINVAL)
+}
+
 fn copy_and_validate_iovecs<F, P>(
     frame: &mut F,
     task: &Task,
@@ -1336,15 +1347,9 @@ where
 
     let mut iovs = Vec::new();
     iovs.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
-    let mut total_len: u64 = 0;
-    for &entry in raw_iovs.as_chunks::<IOVEC_SIZE>().0 {
-        let iov = IoVec::from_le_bytes(entry);
-        total_len = total_len.checked_add(iov.iov_len).ok_or(Errno::EINVAL)?;
-        if total_len > i64::MAX as u64 {
-            return Err(Errno::EINVAL);
-        }
-        iovs.push(iov);
-    }
+    let entries = raw_iovs.as_chunks::<IOVEC_SIZE>().0;
+    iovs.extend(entries.iter().copied().map(IoVec::from_le_bytes));
+    let total_len = total_iovec_len(&iovs)?;
     Ok((iovs, total_len))
 }
 
@@ -1473,15 +1478,46 @@ where
     S: FsOps,
     P: FnMut(&mut F, EventMask) -> Result<(), Errno>,
 {
+    validate_file_writable(fds, fd)?;
+    let (iovs, _) = copy_and_validate_iovecs(frame, task, iov_va, iovcnt, &mut on_preempt_point)?;
+    write_iovecs_to_file(frame, task, fds, fs, fd, &iovs, on_preempt_point)
+}
+
+/// Like [`sys_writev_file_with_preempt`], for an array that is in the kernel already. A program can
+/// change its own at any time, so a call that goes on with a long append needs to keep the copy.
+pub(crate) fn write_iovecs_to_file<F, S, P>(
+    frame: &mut F,
+    task: &Task,
+    fds: &mut FDTable,
+    fs: &mut S,
+    fd: i32,
+    iovs: &[IoVec],
+    mut on_preempt_point: P,
+) -> Result<u64, Errno>
+where
+    F: VerifiedFrame,
+    S: FsOps,
+    P: FnMut(&mut F, EventMask) -> Result<(), Errno>,
+{
     let (handle, is_append) = validate_file_writable(fds, fd)?;
-    let (iovs, total_len) =
-        copy_and_validate_iovecs(frame, task, iov_va, iovcnt, &mut on_preempt_point)?;
+    let total_len = total_iovec_len(iovs)?;
     if total_len == 0 {
         return Ok(0);
     }
 
     if is_append {
         let mut staged = Vec::new();
+        // At once, because a buffer that grows needs up to twice as much. If that fails, it is a
+        // short write.
+        let most = usize::try_from(total_len).unwrap_or(usize::MAX);
+        if staged
+            .try_reserve_exact(most.min(MAX_APPEND_STAGE_BYTES))
+            .is_err()
+        {
+            staged
+                .try_reserve_exact(MAX_IO_CHUNK)
+                .map_err(|_| Errno::ENOMEM)?;
+        }
         for iov in iovs {
             if iov.iov_len == 0 {
                 continue;

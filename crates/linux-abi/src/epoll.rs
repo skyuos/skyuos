@@ -10,6 +10,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
+use core::ops::Bound;
 
 use frame_api::VerifiedFrame;
 
@@ -94,6 +95,11 @@ pub const MAX_EPOLL_EVENTS: i32 = i32::MAX / (EPOLL_EVENT_SIZE as i32);
 /// Cycles and chains deeper than this bound are rejected with [`Errno::EINVAL`], guaranteeing
 /// termination and deadlock-free readiness propagation (matching Linux `EP_MAX_NESTS`).
 pub const MAX_EPOLL_NESTING_DEPTH: usize = 4;
+
+/// Maximum number of `epoll` instances. Linux has such a limit for each user, in
+/// `/proc/sys/fs/epoll/max_user_instances` of older versions. An event can wake all of them, and the
+/// kernel must have memory for that whenever it happens.
+pub const MAX_EPOLL_INSTANCES: usize = 1024;
 
 /// Validates `epoll_create1` flags, rejecting any unknown bit with [`Errno::EINVAL`].
 pub const fn validate_epoll_create_flags(flags: u32) -> Result<FdFlags, Errno> {
@@ -711,6 +717,9 @@ impl EpollTable {
         if self.instances.contains_key(&id) {
             return Err(Errno::EEXIST);
         }
+        if self.instances.len() >= MAX_EPOLL_INSTANCES {
+            return Err(Errno::EMFILE);
+        }
         let instance = EpollInstance::new(id, qid);
         let ofd = OpenFileDesc::new(OfdKind::Epoll(id), OpenFlags::RDWR);
         let fd = fds.alloc(ofd, fd_flags)?;
@@ -779,19 +788,20 @@ impl EpollTable {
         ofd_id: OfdId,
         source: &mut S,
     ) -> usize {
-        let ep_ids: Vec<ObjectId> = self.instances.keys().copied().collect();
+        let key = (fd, ofd_id);
         let mut removed = 0usize;
-        for ep_id in ep_ids {
-            let key = (fd, ofd_id);
-            let matches_entry = self
-                .instances
-                .get(&ep_id)
-                .is_some_and(|inst| inst.interests.contains_key(&key));
-            if matches_entry && self.remove_entry_from_instance(ep_id, key, None, source) {
+        let mut from = Bound::Unbounded;
+        loop {
+            let mut instances = self.instances.range((from, Bound::Unbounded));
+            let watching = instances.find(|(_, inst)| inst.interests.contains_key(&key));
+            let Some((&ep_id, _)) = watching else {
+                return removed;
+            };
+            if self.remove_entry_from_instance(ep_id, key, None, source) {
                 removed += 1;
             }
+            from = Bound::Excluded(ep_id);
         }
-        removed
     }
 
     /// Removes every interest entry referencing `ofd_id` across all `epoll` instances (even if the
@@ -803,23 +813,36 @@ impl EpollTable {
         ofd_id: OfdId,
         source: &mut S,
     ) -> usize {
-        let targets: Vec<(ObjectId, EpollKey)> = self
-            .instances
-            .iter()
-            .flat_map(|(&ep_id, inst)| {
-                inst.interests
-                    .iter()
-                    .filter(|(_, e)| e.ofd_id == ofd_id)
-                    .map(move |(&key, _)| (ep_id, key))
-            })
-            .collect();
         let mut removed = 0usize;
-        for (ep_id, key) in targets {
+        // One by one, without a list of them: this has to work when there is no memory for one.
+        let mut from = None;
+        while let Some((ep_id, key)) = self.next_entry_of(ofd_id, from) {
             if self.remove_entry_from_instance(ep_id, key, None, source) {
                 removed += 1;
             }
+            from = Some((ep_id, key));
         }
         removed
+    }
+
+    /// Returns the next interest entry after `last` that references `ofd_id`. Without `last`, it
+    /// starts from the first.
+    fn next_entry_of(
+        &self,
+        ofd_id: OfdId,
+        last: Option<(ObjectId, EpollKey)>,
+    ) -> Option<(ObjectId, EpollKey)> {
+        let first = last.map_or(Bound::Unbounded, |(ep_id, _)| Bound::Included(ep_id));
+        let instances = self.instances.range((first, Bound::Unbounded));
+        instances.into_iter().find_map(|(&ep_id, inst)| {
+            let from = match last {
+                Some((last_id, key)) if last_id == ep_id => Bound::Excluded(key),
+                _ => Bound::Unbounded,
+            };
+            let mut entries = inst.interests.range((from, Bound::Unbounded));
+            let (&key, _) = entries.find(|(_, entry)| entry.ofd_id == ofd_id)?;
+            Some((ep_id, key))
+        })
     }
 
     /// Executes `epoll_ctl(epfd, op, fd, event)`.
@@ -901,7 +924,12 @@ impl EpollTable {
                     self.remove_entry_from_instance(ep_id, dead_key, Some(fds), source);
                 }
 
-                let watcher_id = self.instances.get(&ep_id).ok_or(Errno::EINVAL)?.watcher_id;
+                let inst = self.instances.get_mut(&ep_id).ok_or(Errno::EINVAL)?;
+                let watcher_id = inst.watcher_id;
+                // An event needs no memory then. There may be none when it happens.
+                let more = inst.interests.len() + 1 - inst.ready_list.len();
+                let reserved = inst.ready_list.try_reserve(more);
+                reserved.map_err(|_| Errno::ENOMEM)?;
 
                 let (queue_id, live_ready) = if let OfdKind::Epoll(child_id) = target_kind {
                     if !self.instances.contains_key(&child_id) {
@@ -2823,5 +2851,66 @@ mod tests {
             ),
             Err(Errno::EINVAL)
         );
+    }
+
+    /// Two `epoll` instances watch the same file through two descriptors, and another file.
+    #[test]
+    fn closing_a_watched_file_removes_only_its_entries() {
+        let mut fds = FDTable::new(1024);
+        let mut epolls = EpollTable::new();
+        let mut eventfds = EventFdTable::new();
+        let fd = eventfds.eventfd2(&mut fds, 0, 0).unwrap();
+        let other = eventfds.eventfd2(&mut fds, 0, 0).unwrap();
+        let dup = fds.dup(fd).unwrap();
+        let eps = [(); 2].map(|()| epolls.epoll_create1(&mut fds, 0).unwrap());
+        for ep in eps {
+            for fd in [fd, dup, other] {
+                let event = Some(EpollEvent::new(EPOLLIN, fd as u64));
+                let added = epolls.epoll_ctl(&fds, ep, EPOLL_CTL_ADD, fd, event, &mut eventfds);
+                assert_eq!(added, Ok(()));
+            }
+        }
+        let ofd_id = fds.ofd_id(fd).unwrap();
+        assert_eq!(epolls.detach_closed_fd(dup, ofd_id, &mut eventfds), 2);
+        assert_eq!(epolls.detach_closed_fd(dup, ofd_id, &mut eventfds), 0);
+        assert_eq!(epolls.detach_closed_ofd(ofd_id, &mut eventfds), 2);
+        for ep in eps {
+            let inst = epolls.get(epolls.lookup_fd(&fds, ep).unwrap()).unwrap();
+            assert_eq!(inst.entries().map(|e| e.fd).collect::<Vec<_>>(), [other]);
+        }
+    }
+
+    /// The kernel may have no memory left when a file becomes ready.
+    #[test]
+    fn events_need_no_memory_in_the_ready_list() {
+        let mut fds = FDTable::new(1024);
+        let mut epolls = EpollTable::new();
+        let mut eventfds = EventFdTable::new();
+        let ep = epolls.epoll_create1(&mut fds, 0).unwrap();
+        for count in 1..=100 {
+            // Every second one is ready at once.
+            let fd = eventfds.eventfd2(&mut fds, count % 2, 0).unwrap();
+            let event = Some(EpollEvent::new(EPOLLIN, 0));
+            epolls
+                .epoll_ctl(&fds, ep, EPOLL_CTL_ADD, fd, event, &mut eventfds)
+                .unwrap();
+            let inst = epolls.get(epolls.lookup_fd(&fds, ep).unwrap()).unwrap();
+            assert_eq!(inst.ready_count(), count.div_ceil(2) as usize);
+            assert!(inst.ready_list.capacity() >= inst.interest_count());
+        }
+    }
+
+    #[test]
+    fn number_of_instances_is_limited() {
+        let mut epolls = EpollTable::new();
+        let mut fds = FDTable::new(2048);
+        let mut last = 0;
+        for _ in 0..MAX_EPOLL_INSTANCES {
+            last = epolls.epoll_create1(&mut fds, 0).unwrap();
+        }
+        assert_eq!(epolls.epoll_create1(&mut fds, 0), Err(Errno::EMFILE));
+        let mut eventfds = EventFdTable::new();
+        epolls.close_fd(&mut fds, last, &mut eventfds).unwrap();
+        assert!(epolls.epoll_create1(&mut fds, 0).is_ok());
     }
 }

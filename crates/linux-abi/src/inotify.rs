@@ -7,12 +7,14 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
-use core::mem;
+use core::mem::{self, size_of};
+use core::ops::Bound;
 
 use snapfs_core::{DirEntry, DirEntryKind, FilePlace, ObjHandle};
 
 use crate::errno::Errno;
 use crate::fd_table::{FDTable, FdFlags, ObjectId, OfdKind, OpenFileDesc, OpenFlags};
+use crate::heap::HeapRoom;
 use crate::process::ProcessTable;
 use crate::scheduler::Scheduler;
 use crate::task::TaskId;
@@ -266,13 +268,28 @@ impl Inotify {
             (len / 4).max(4).min(MAX_INOTIFY_EVENTS + 1 - len)
         };
         let memory = growth * ENTRY_MEMORY + event.name_memory();
-        if len < MAX_INOTIFY_EVENTS && totals.event_memory + memory <= MAX_EVENT_MEMORY {
+        // To grow, the queue is copied.
+        let copy = (len + growth) * usize::from(growth > 0) * ENTRY_MEMORY;
+        let has_heap = totals.has_heap(copy + event.name_memory());
+        if len < MAX_INOTIFY_EVENTS && totals.event_memory + memory <= MAX_EVENT_MEMORY && has_heap
+        {
             self.add_entry(event, growth, totals);
             return;
         }
+        self.push_overflow(has_heap, totals);
+    }
+
+    /// Adds the event that says that others are lost, unless it is the last one already.
+    fn push_overflow(&mut self, has_heap: bool, totals: &mut Totals) {
         let overflow = QueuedEvent::new(-1, IN_Q_OVERFLOW);
-        if self.queue.back() != Some(&overflow) {
-            self.add_entry(overflow, 1, totals);
+        match self.queue.back_mut() {
+            Some(last) if *last == overflow => {}
+            // The last event is lost too.
+            Some(last) if !has_heap => {
+                totals.event_memory -= last.name_memory();
+                *last = overflow;
+            }
+            _ => self.add_entry(overflow, 1, totals),
         }
     }
 
@@ -289,8 +306,9 @@ impl Inotify {
         let event = self.queue.pop_front()?;
         let old_memory = self.entry_memory();
         let len = self.queue.len();
-        if 2 * len < self.queue.capacity() {
-            self.queue.shrink_to(len + len / 4);
+        let enough = len + len / 4;
+        if 2 * len < self.queue.capacity() && totals.has_heap(enough * ENTRY_MEMORY) {
+            self.queue.shrink_to(enough);
         }
         totals.event_memory -= old_memory - self.entry_memory() + event.name_memory();
         Some(event)
@@ -364,6 +382,15 @@ struct Totals {
     watches: usize,
     /// Kernel heap that the unread events take.
     event_memory: usize,
+    /// How much of the kernel heap is free.
+    heap: HeapRoom,
+}
+
+impl Totals {
+    /// Returns `true` if the kernel heap has room for a block of `size` bytes.
+    fn has_heap(&self, size: usize) -> bool {
+        self.heap.check_for_paging(size, size).is_ok()
+    }
 }
 
 /// All `inotify` objects.
@@ -376,6 +403,8 @@ pub struct InotifyTable {
     last_cookie: u32,
     /// What happened during the current call.
     log: Vec<FileEvent>,
+    /// There was no room in the log for everything that happened.
+    has_lost_events: bool,
     /// Watched files that have no name any more but are still in use.
     unlinked: BTreeSet<ObjHandle>,
     /// By the [`OpenFileDesc::lock_id`] that the mappings know. Up to [`MAX_MAPPED_FILES`].
@@ -391,6 +420,7 @@ impl Default for InotifyTable {
             totals: Totals::default(),
             last_cookie: 0,
             log: Vec::new(),
+            has_lost_events: false,
             unlinked: BTreeSet::new(),
             still_mapped: BTreeMap::new(),
         }
@@ -398,6 +428,12 @@ impl Default for InotifyTable {
 }
 
 impl InotifyTable {
+    /// Sets what tells how much of the kernel heap is free. Without room for more events, they are
+    /// lost, as if the queue were full.
+    pub(crate) fn set_heap(&mut self, heap: HeapRoom) {
+        self.totals.heap = heap;
+    }
+
     /// Handles `inotify_init1(flags)`.
     pub fn init(&mut self, fds: &mut FDTable, flags: u32) -> Result<i32, Errno> {
         if flags & !(IN_NONBLOCK | IN_CLOEXEC) != 0 {
@@ -516,7 +552,25 @@ impl InotifyTable {
     /// Notes what the current call did to a file, for [`Self::take_log`].
     pub fn log(&mut self, event: FileEvent) {
         if self.has_watches() {
+            self.add_to_log(event);
+        }
+    }
+
+    /// Adds `event` to the log. It is lost if the kernel heap has no room for it.
+    fn add_to_log(&mut self, event: FileEvent) {
+        let len = self.log.len();
+        let more = if len < self.log.capacity() {
+            0
+        } else {
+            len.max(8)
+        };
+        // To grow, the log is copied.
+        let copy = (len + more) * usize::from(more > 0) * size_of::<FileEvent>();
+        let name = event.place.as_ref().map_or(0, |place| place.name.len());
+        if self.totals.has_heap(copy + name) && self.log.try_reserve_exact(more).is_ok() {
             self.log.push(event);
+        } else {
+            self.has_lost_events = true;
         }
     }
 
@@ -527,7 +581,7 @@ impl InotifyTable {
         }
         if let Some(mut event) = FileEvent::of_open_file(event, ofd) {
             event.by_open_file = true;
-            self.log.push(event);
+            self.add_to_log(event);
         }
     }
 
@@ -571,13 +625,16 @@ impl InotifyTable {
                 }
             }
         }
-        let is_reported = self.has_watches();
-        self.still_mapped.retain(|_, file| {
-            if is_reported && !file.is_mapped {
-                self.log.push(file.event.clone());
+        let mut files = mem::take(&mut self.still_mapped);
+        files.retain(|_, file| {
+            if !file.is_mapped {
+                let place = file.event.place.take();
+                let event = file.event.clone();
+                self.log(FileEvent { place, ..event });
             }
             file.is_mapped
         });
+        self.still_mapped = files;
     }
 
     /// Makes closed files that are still mapped know a new name, like
@@ -627,17 +684,39 @@ impl InotifyTable {
         }
     }
 
-    /// Remembers that the watched `file` has no name any more, for [`Self::unlinked_files`].
+    /// If events were lost because the log was full, tells so all objects that watch anything.
+    pub fn send_lost<H: ReadinessHook + ?Sized>(&mut self, sched: &mut Scheduler, hook: &mut H) {
+        if !mem::take(&mut self.has_lost_events) {
+            return;
+        }
+        let has_heap = self.totals.has_heap(ENTRY_MEMORY);
+        for object in self.objects.values_mut() {
+            if !object.watches.is_empty() {
+                object.push_overflow(has_heap, &mut self.totals);
+                object
+                    .wait_queue
+                    .notify_with_hook(sched, PollEvents::READABLE, hook);
+            }
+        }
+    }
+
+    /// Remembers that the watched `file` has no name any more, for [`Self::next_unlinked`].
     pub fn add_unlinked(&mut self, file: ObjHandle) {
         self.unlinked.insert(file);
     }
 
-    /// Returns the watched files that have no name any more and were not deleted yet.
-    pub fn unlinked_files(&mut self) -> Vec<ObjHandle> {
-        let mut files = mem::take(&mut self.unlinked);
-        files.retain(|&file| self.is_watched(file));
-        self.unlinked = files;
-        self.unlinked.iter().copied().collect()
+    /// Returns the next watched file after `last` that has no name any more and was not deleted
+    /// yet. Without `last`, it starts from the first.
+    pub fn next_unlinked(&mut self, last: Option<ObjHandle>) -> Option<ObjHandle> {
+        let from = last.map_or(Bound::Unbounded, Bound::Excluded);
+        loop {
+            let mut files = self.unlinked.range((from, Bound::Unbounded));
+            let file = *files.next()?;
+            if self.is_watched(file) {
+                return Some(file);
+            }
+            self.unlinked.remove(&file);
+        }
     }
 
     /// Reports that `file` was deleted, and removes its watches.
@@ -763,6 +842,7 @@ impl InotifyTable {
         self.objects.remove(&id);
         if !self.has_watches() {
             self.log.clear();
+            self.has_lost_events = false;
             self.unlinked.clear();
         }
     }
@@ -1009,10 +1089,12 @@ mod tests {
         // A file without a name is forgotten when nothing watches it any more.
         t.table.add_unlinked(file(5));
         t.table.add_unlinked(file(6));
-        assert_eq!(t.table.unlinked_files(), [file(5), file(6)]);
+        assert_eq!(t.table.next_unlinked(None), Some(file(5)));
+        assert_eq!(t.table.next_unlinked(Some(file(5))), Some(file(6)));
+        assert_eq!(t.table.next_unlinked(Some(file(6))), None);
         let removed = t.table.remove_watch(&t.fds, fd, 1, &mut t.sched, hook);
         assert_eq!(removed, Ok(()));
-        assert_eq!(t.table.unlinked_files(), [file(6)]);
+        assert_eq!(t.table.next_unlinked(None), Some(file(6)));
 
         t.table.file_deleted(file(6), &mut t.sched, hook);
         assert!(!t.table.is_watched(file(6)));

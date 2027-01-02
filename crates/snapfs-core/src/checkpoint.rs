@@ -172,6 +172,8 @@ pub enum CheckpointError {
     RingEmpty,
     /// Snapshot control ring occupancy exceeded capacity (`head.wrapping_sub(tail) > SLOTS`).
     RingCorrupt,
+    /// Too little of the heap is free for a commit. See [`crate::SnapFs::set_heap_check`].
+    OutOfMemory,
     /// Supplied ring data slice was shorter than the required ring capacity.
     RingBufferTooSmall {
         /// Minimum required byte length.
@@ -220,6 +222,7 @@ impl fmt::Display for CheckpointError {
             Self::RingFull => f.write_str("snapshot control ring is full"),
             Self::RingEmpty => f.write_str("snapshot control ring is empty"),
             Self::RingCorrupt => f.write_str("snapshot control ring occupancy exceeds capacity"),
+            Self::OutOfMemory => f.write_str("not enough free heap for a commit"),
             Self::RingBufferTooSmall { expected, actual } => write!(
                 f,
                 "snapshot control ring buffer too small: expected at least {expected} bytes, got {actual}"

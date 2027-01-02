@@ -101,6 +101,7 @@ fn write_then_shrink(name: &str, shrink: impl FnOnce(&mut SnapFs<FileIo>, ObjHan
     fs.sync(3).unwrap();
     let before = fs.pool().used_blocks();
     let data = vec![7u8; 64 * 1024];
+    let heap_before = HEAP.allocated_bytes();
     for i in 0..2048 {
         fs.write(f, i * data.len() as u64, &data, 3).unwrap();
     }
@@ -109,6 +110,9 @@ fn write_then_shrink(name: &str, shrink: impl FnOnce(&mut SnapFs<FileIo>, ObjHan
     shrink(&mut fs, f);
     fs.sync(6).unwrap();
     assert!(fs.pool().used_blocks() <= before);
+    // The lists of blocks that changed are gone.
+    let heap_kept = HEAP.allocated_bytes() - heap_before;
+    assert!(heap_kept < 128 * 1024, "{heap_kept}");
 }
 
 /// Fills a volume until fewer blocks are free than `SnapFs` itself ever leaves,
@@ -198,6 +202,127 @@ fn follow_long_links() {
     }
 }
 
+/// Sets the check that the agent kernel uses.
+fn check_heap(fs: &mut SnapFs<FileIo>) {
+    fs.set_heap_check(|block, total| HEAP.has_room(block, total));
+}
+
+/// Calls `run` while something else fills the heap, except for `free` bytes in each of two blocks.
+fn with_full_heap<T>(free: usize, run: impl FnOnce() -> T) -> T {
+    let gaps: [Vec<u8>; 2] = std::array::from_fn(|_| Vec::with_capacity(free));
+    let mut ballast = Vec::with_capacity(64);
+    let mut size = DEFAULT_AGENT_HEAP_SIZE;
+    while size >= 4096 {
+        // `try_reserve` fails without a panic.
+        let mut block: Vec<u8> = Vec::new();
+        if block.try_reserve_exact(size).is_ok() {
+            ballast.push(block);
+        } else {
+            size /= 2;
+        }
+    }
+    drop(gaps);
+    let result = run();
+    drop(ballast);
+    result
+}
+
+/// Makes `/many` with `count` directories and as many files, and renames in it. Finding out if a
+/// directory would move into itself used to collect all entries of the directories on the way.
+fn use_a_large_directory(count: usize) {
+    let mut fs = mount("many", true);
+    check_heap(&mut fs);
+    let dir_attrs = CreateAttrs::new(0o040_755, 0, 0, 2);
+    let many = fs.mkdir_path(b"/many", dir_attrs).unwrap();
+    // Long names make it large without taking a long time. Each one goes to the end.
+    let name = |kind: &str, i: usize| format!("{kind}-{i:0200}");
+    for i in 0..2 * count {
+        if i < count {
+            fs.mkdir(many, name("dir", i).as_bytes(), dir_attrs)
+                .unwrap();
+        } else {
+            let attrs = CreateAttrs::new(0o100_644, 0, 0, 2);
+            fs.create(many, name("file", i).as_bytes(), attrs).unwrap();
+        }
+        // As the periodic commit does.
+        if i % 500 == 499 {
+            fs.sync(3).unwrap();
+        }
+    }
+    let size = fs.getattr(many).unwrap().size;
+    println!("{count} directories and files in a directory of {size} bytes");
+    let path = |dirs: &[&str]| format!("/many/{}", dirs.join("/"));
+    let first = path(&[&name("dir", 0)]);
+    let second = path(&[&name("dir", 1)]);
+    let inside = path(&[&name("dir", 1), "x"]);
+    let too_deep = path(&[&name("dir", 1), "x", "y"]);
+    fs.rename_path(first.as_bytes(), inside.as_bytes(), 4)
+        .unwrap();
+    assert_eq!(fs.lookup_path(first.as_bytes()), Err(FsError::NotFound));
+    fs.lookup_path(inside.as_bytes()).unwrap();
+    let into_itself = fs.rename_path(second.as_bytes(), too_deep.as_bytes(), 4);
+    assert_eq!(into_itself, Err(FsError::InvalidArgument));
+    let into_itself = fs.rename_path(b"/many", too_deep.as_bytes(), 4);
+    assert_eq!(into_itself, Err(FsError::InvalidArgument));
+    fs.rename_path(inside.as_bytes(), b"/x", 4).unwrap();
+    fs.sync(5).unwrap();
+
+    // With almost no heap, changes of the directory fail, and it can still be read.
+    let (renamed, entries) = with_full_heap(48 * 1024, || {
+        let renamed = fs.rename_path(b"/x", b"/many/x", 6);
+        let mut entries = 0;
+        let mut cursor = None;
+        loop {
+            let page = fs.readdir(many, cursor.as_deref(), 32).unwrap();
+            entries += page.entries.len();
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        (renamed, entries)
+    });
+    assert_eq!(renamed, Err(FsError::OutOfMemory));
+    assert_eq!(entries, 2 * count - 1);
+    fs.rename_path(b"/x", b"/many/x", 6).unwrap();
+}
+
+/// Makes each kind of change with a full heap, which must fail and change nothing, and goes on
+/// afterwards.
+fn change_with_a_full_heap() {
+    println!("change a volume while the heap is full");
+    let mut fs = mount("no-heap", true);
+    check_heap(&mut fs);
+    let file_attrs = CreateAttrs::new(0o100_644, 0, 0, 2);
+    let link_attrs = CreateAttrs::new(0o120_777, 0, 0, 2);
+    let root = fs.root();
+    let f = fs.create_path(b"/f", file_attrs).unwrap();
+    let data = vec![7u8; 8 * BLOCK_SIZE];
+    fs.write(f, 0, &data, 3).unwrap();
+    let mut read = vec![0; data.len()];
+    with_full_heap(48 * 1024, || {
+        let full = Err(FsError::OutOfMemory);
+        assert_eq!(fs.create(root, b"g", file_attrs), full);
+        assert_eq!(fs.mkdir(root, b"g", file_attrs), full);
+        assert_eq!(fs.symlink(root, b"g", b"f", link_attrs), full);
+        assert_eq!(fs.link(f, root, b"g", 3), Err(FsError::OutOfMemory));
+        assert_eq!(fs.rename_path(b"/f", b"/g", 3), Err(FsError::OutOfMemory));
+        assert_eq!(fs.write(f, 0, &data[..1], 3), Err(FsError::OutOfMemory));
+        assert_eq!(fs.read(f, 0, &mut read), Ok(read.len()));
+    });
+    assert!(read == data);
+    assert_eq!(fs.lookup_path(b"/g"), Err(FsError::NotFound));
+
+    // The failed changes had released all that a commit can. Later changes take some again.
+    assert_eq!(fs.releasable_heap(), 0);
+    fs.write(f, 0, &data, 4).unwrap();
+    assert!(fs.releasable_heap() > data.len());
+    fs.release_heap(4).unwrap();
+    assert_eq!(fs.releasable_heap(), 0);
+    fs.rename_path(b"/f", b"/g", 5).unwrap();
+    fs.fsync(f, 5).unwrap();
+}
+
 fn main() {
     // Without a session key nothing is queued. 24 MiB is six times the heap.
     let mut fs = mount("no-key", false);
@@ -221,6 +346,8 @@ fn main() {
     write_then_shrink("truncate it", |fs, f| fs.truncate(f, 0, 5).unwrap());
     delete_on_a_full_volume();
     follow_long_links();
+    change_with_a_full_heap();
+    use_a_large_directory(1_500);
 
     let used = HEAP.peak_bytes();
     println!("ok, using at most {used} of {DEFAULT_AGENT_HEAP_SIZE} heap bytes");

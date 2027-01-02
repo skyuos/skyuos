@@ -1319,7 +1319,7 @@ impl ProcessTable {
         &mut self,
         tid: TaskId,
     ) -> Result<Option<(AddrSpaceId, u16, AddrSpaceId, u16)>, Errno> {
-        let (old_as_id, old_asid, refcount) = {
+        let (old_as_id, old_asid, refcount, heap) = {
             let rec = self.tasks.get(&tid).ok_or(Errno::ESRCH)?;
             let as_id = rec.addr_space;
             let entry = self
@@ -1327,13 +1327,15 @@ impl ProcessTable {
                 .get(as_id.0)
                 .and_then(Option::as_ref)
                 .ok_or(Errno::EINVAL)?;
-            (as_id, entry.asid, entry.refcount)
+            (as_id, entry.asid, entry.refcount, entry.vmas.heap())
         };
         if refcount <= 1 {
             return Ok(None);
         }
         let new_asid = self.asids.alloc()?;
-        let new_as_id = self.insert_addr_space(new_asid, VmMapSet::new());
+        let mut new_vmas = VmMapSet::new();
+        new_vmas.set_heap(heap);
+        let new_as_id = self.insert_addr_space(new_asid, new_vmas);
         if let Some(old_entry) = self
             .addr_spaces
             .get_mut(old_as_id.0)

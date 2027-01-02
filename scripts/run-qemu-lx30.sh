@@ -26,6 +26,7 @@ EXPECTED_CASES=(
   mm_shared_file_map
   mm_mprotect_munmap
   mm_brk
+  mm_full_kernel_heap
   ipc_dup_and_fcntl
   ipc_pipe2
   ipc_eventfd2
@@ -258,7 +259,8 @@ fi
 
 OUT_FILE="${WORK_DIR}/qemu-com1.log"
 set +e
-timeout 240 qemu-system-x86_64 \
+# Without KVM, the debug build can need about 230 s on a slow runner.
+timeout 480 qemu-system-x86_64 \
   -machine q35 \
   "${CPU_ARG[@]}" \
   "${ACCEL_ARGS[@]}" \
@@ -289,9 +291,9 @@ fi
 
 if [[ "${QEMU_EXIT}" -eq 124 ]]; then
   if grep -qE 'exited with status [0-9]+' "${CLEAN_OUT}"; then
-    echo "error: agent exited before completing suite (QEMU subsequently timed out at 240s)" >&2
+    echo "error: agent exited before completing suite (QEMU subsequently timed out at 480s)" >&2
   else
-    echo "error: QEMU timed out after 240s" >&2
+    echo "error: QEMU timed out after 480s" >&2
   fi
   exit 1
 fi

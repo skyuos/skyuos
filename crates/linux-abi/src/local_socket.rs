@@ -15,6 +15,7 @@ use net_core::{
     SOCK_STREAM,
 };
 
+use crate::heap::HeapRoom;
 use crate::socket_syscalls::{SocketPollOps, DEFAULT_IP_TTL};
 
 /// Local IPv4 loopback address (`127.0.0.1`).
@@ -419,6 +420,12 @@ pub const LOCAL_DGRAM_OVERHEAD: usize = 64;
 /// Global memory cap (bytes) across all queued local datagrams.
 pub const LOCAL_TOTAL_MEM_CAP: usize = 1024 * 1024;
 
+/// Returns [`SocketError::NoBufferSpace`] unless `heap` has room to keep `len` bytes of data.
+fn check_room(heap: HeapRoom, len: usize) -> Result<(), SocketError> {
+    heap.check_for_paging(0, len)
+        .map_err(|_| SocketError::NoBufferSpace)
+}
+
 /// Pure in-kernel table for `127.0.0.1` loopback TCP/UDP sockets.
 #[derive(Debug)]
 pub struct LocalSocketState {
@@ -430,6 +437,8 @@ pub struct LocalSocketState {
     dirty: Vec<SocketHandleId>,
     total_dgram_mem: usize,
     global_mem_waiters: BTreeMap<u64, usize>,
+    /// How much of the kernel heap is free.
+    heap: HeapRoom,
     #[cfg(test)]
     fail_next_stream_allocs: Option<usize>,
 }
@@ -452,9 +461,16 @@ impl LocalSocketState {
             dirty: Vec::new(),
             total_dgram_mem: 0,
             global_mem_waiters: BTreeMap::new(),
+            heap: HeapRoom::UNLIMITED,
             #[cfg(test)]
             fail_next_stream_allocs: None,
         }
+    }
+
+    /// Sets what tells how much of the kernel heap is free. Without room for some data, sending it
+    /// fails with [`SocketError::NoBufferSpace`].
+    pub(crate) fn set_heap(&mut self, heap: HeapRoom) {
+        self.heap = heap;
     }
 
     /// Returns `true` if any local sockets are currently open.
@@ -984,6 +1000,7 @@ impl LocalSocketState {
                 return Err(SocketError::WouldBlock);
             }
             let n = data.len().min(max_send);
+            check_room(self.heap, n)?;
             let cap_before = target.rx_stream.heap_capacity();
             #[cfg(test)]
             let written = {
@@ -1056,6 +1073,7 @@ impl LocalSocketState {
                     .or_insert(charge);
                 return Err(SocketError::WouldBlock);
             }
+            check_room(self.heap, charge)?;
             let mut payload = Vec::new();
             payload
                 .try_reserve_exact(data.len())

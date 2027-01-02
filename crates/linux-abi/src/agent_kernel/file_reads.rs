@@ -221,10 +221,16 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
     /// Returns the reads that wait for the disk. They still use their files.
     pub(super) fn waiting_file_reads(&self) -> impl Iterator<Item = &FileRead> {
-        let pending = self.pending_syscall.values();
-        pending.filter_map(|pending| match pending {
-            PendingSyscall::FileRead(read) => Some(&**read),
-            _ => None,
-        })
+        file_reads_in(&self.pending_syscall)
     }
+}
+
+/// Returns the calls that [`AgentKernel::waiting_file_reads`] returns.
+pub(super) fn file_reads_in(
+    pending: &BTreeMap<TaskId, PendingSyscall>,
+) -> impl Iterator<Item = &FileRead> {
+    pending.values().filter_map(|pending| match pending {
+        PendingSyscall::FileRead(read) => Some(&**read),
+        _ => None,
+    })
 }

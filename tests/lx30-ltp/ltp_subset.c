@@ -124,6 +124,7 @@ typedef i64 ssize_t;
 #define SYS_INOTIFY_RM_WATCH  255
 #define SYS_OPENAT         257
 #define SYS_MKDIRAT        258
+#define SYS_NEWFSTATAT     262
 #define SYS_UNLINKAT       263
 #define SYS_LINKAT         265
 #define SYS_SYMLINKAT      266
@@ -1803,6 +1804,91 @@ static int case_mm_brk(void) {
     }
     long shrunk = sc1(SYS_BRK, cur);
     if (shrunk != cur) return fail_val("brk shrink", shrunk);
+    return 0;
+}
+
+#define HEAP_TAKERS 56
+#define TAKE_AT_MOST 900
+
+/* Maps and opens a file until the kernel has no memory left for that, reports the last result and
+ * waits for the end. */
+static void __attribute__((noreturn)) take_kernel_memory(long report_fd) {
+    const char *path = "/bin/echo_exit";
+    int ends[2];
+    /* All pipes and terminals that there can be take about half of the memory in few calls. */
+    while (sc2(SYS_PIPE2, (long)ends, 0) == 0) {}
+    while (sc4(SYS_OPENAT, AT_FDCWD, (long)"/dev/ptmx", O_RDWR, 0) >= 0) {}
+    long fd = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_RDONLY, 0);
+    long r = fd;
+    for (int i = 0; i < TAKE_AT_MOST && r >= 0; i++) {
+        r = sc6(SYS_MMAP, 0, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+    }
+    r = fd;
+    for (int i = 0; i < TAKE_AT_MOST && r >= 0; i++) {
+        r = sc4(SYS_OPENAT, AT_FDCWD, (long)path, O_RDONLY, 0);
+    }
+    (void)sc3(SYS_WRITE, report_fd, (long)&r, sizeof(r));
+    for (;;) (void)sc0(SYS_PAUSE);
+}
+
+/* `map` is a mapping of one page from before. */
+static int full_heap_checks(long map) {
+    long fds[16], r = 0;
+    int count = 0;
+    /* There may be room for a few. */
+    while (count < 16) {
+        r = sc4(SYS_OPENAT, AT_FDCWD, (long)"/bin/echo_exit", O_RDONLY, 0);
+        if (r < 0) break;
+        fds[count++] = r;
+    }
+    if (r != -ENOMEM) return fail_val("open with a full heap", r);
+    while (count > 0) {
+        r = sc1(SYS_CLOSE, fds[--count]);
+        if (r != 0) return fail_val("close with a full heap", r);
+    }
+    struct linux_stat st;
+    r = sc4(SYS_NEWFSTATAT, AT_FDCWD, (long)"/bin/echo_exit", (long)&st, 0);
+    if (r != 0) return fail_val("stat with a full heap", r);
+    long end = sc1(SYS_BRK, 0);
+    r = sc1(SYS_BRK, end + 4096);
+    if (r != end && r != end + 4096) return fail_val("brk with a full heap", r);
+    if (r != end) (void)sc1(SYS_BRK, end);
+    r = sc2(SYS_MUNMAP, map, 4096);
+    if (r != 0) return fail_val("munmap with a full heap", r);
+    return 0;
+}
+
+/* What all processes have mapped and open needs more memory than the kernel has. */
+static int case_mm_full_kernel_heap(void) {
+    int report[2];
+    long pids[HEAP_TAKERS], last = 0;
+    int count = 0;
+    long r = sc2(SYS_PIPE2, (long)report, 0);
+    if (r != 0) return fail_val("pipe2", r);
+    long map = sc6(SYS_MMAP, 0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    while (count < HEAP_TAKERS && last >= 0) {
+        long pid = sc0(SYS_FORK);
+        if (pid == 0) take_kernel_memory(report[1]);
+        if (pid < 0) {
+            last = pid;
+            break;
+        }
+        pids[count++] = pid;
+        r = sc3(SYS_READ, report[0], (long)&last, sizeof(last));
+        if (r != sizeof(last)) break;
+    }
+    int rc = last == -ENOMEM ? full_heap_checks(map) : fail_val("fill the heap", last);
+    for (int i = 0; i < count; i++) {
+        (void)sc2(SYS_KILL, pids[i], SIGKILL);
+        r = sc4(SYS_WAIT4, pids[i], 0, 0, 0);
+        if (rc == 0 && r != pids[i]) rc = fail_val("wait4", r);
+    }
+    (void)sc1(SYS_CLOSE, report[0]);
+    (void)sc1(SYS_CLOSE, report[1]);
+    if (rc != 0) return rc;
+    /* Everything works again. */
+    int status = run_echo("/bin/echo_exit", "skyuos");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 73) return fail_val("program", status);
     return 0;
 }
 
@@ -3638,6 +3724,7 @@ void __attribute__((noreturn)) ltp_main(void) {
     run_case("mm_shared_file_map", case_mm_shared_file_map);
     run_case("mm_mprotect_munmap", case_mm_mprotect_munmap);
     run_case("mm_brk", case_mm_brk);
+    run_case("mm_full_kernel_heap", case_mm_full_kernel_heap);
 
     /* 3. Descriptors, pipes & event loop */
     run_case("ipc_dup_and_fcntl", case_ipc_dup_and_fcntl);

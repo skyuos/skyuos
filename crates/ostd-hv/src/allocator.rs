@@ -143,6 +143,42 @@ impl<const N: usize> KernelHeap<N> {
         self.lock().peak as usize * GRANULE
     }
 
+    /// Returns `true` if the free blocks of at least `block` bytes have `total` bytes together.
+    ///
+    /// `total` alone would not say much: a heap can have a lot of free memory, but only in
+    /// small pieces.
+    #[must_use]
+    pub fn has_room(&self, block: usize, total: usize) -> bool {
+        let heap = self.lock();
+        let mut missing = total;
+        let mut is_enough = |granules: u32| {
+            let size = granules as usize * GRANULE;
+            if size >= block {
+                missing = missing.saturating_sub(size);
+            }
+            missing == 0
+        };
+        // The end of the heap comes first: as long as it is large, no list has to be read.
+        if is_enough(Self::GRANULES - heap.top) {
+            return true;
+        }
+        let granules = u32::try_from(block.div_ceil(GRANULE)).unwrap_or(u32::MAX);
+        let (level, class) = class_of(granules);
+        let lists = &heap.heads.as_flattened()[level * CLASSES + class..];
+        for &head in lists.iter().rev() {
+            let mut block = head;
+            while block != NONE {
+                // SAFETY: `block` is in a list.
+                let (next, size) = unsafe { (heap.read(block, NEXT), heap.read(block, SIZE)) };
+                if is_enough(size) {
+                    return true;
+                }
+                block = next;
+            }
+        }
+        false
+    }
+
     fn lock(&self) -> Locked<'_, N> {
         while self
             .locked
@@ -593,6 +629,66 @@ mod tests {
             assert!(!p.is_null());
             assert!(heap.alloc(layout(0, 1)).is_null());
         }
+    }
+
+    #[test]
+    fn has_room_counts_only_large_enough_blocks() {
+        let heap = KernelHeap::<1024>::new();
+        // The bitmaps take 16 bytes.
+        assert!(heap.has_room(1008, 1008));
+        assert!(!heap.has_room(1009, 1) && !heap.has_room(1, 1009));
+        assert!(heap.has_room(2048, 0), "nothing always fits");
+        assert!(!heap.has_room(usize::MAX, 1) && !heap.has_room(1, usize::MAX));
+
+        let l = layout(128, 8);
+        // SAFETY: each block is freed once, with the layout it was allocated with.
+        unsafe {
+            let blocks: Vec<*mut u8> = (0..7).map(|_| heap.alloc(l)).collect();
+            assert!(blocks.iter().all(|block| !block.is_null()));
+            // Only the end of the heap is left.
+            assert!(heap.has_room(112, 112));
+            assert!(!heap.has_room(112, 113) && !heap.has_room(113, 1));
+
+            // Three free blocks that don't touch each other, and the end.
+            for i in [0, 2, 4] {
+                heap.dealloc(blocks[i], l);
+            }
+            assert!(heap.has_room(128, 3 * 128) && !heap.has_room(128, 3 * 128 + 1));
+            assert!(heap.has_room(112, 3 * 128 + 112) && !heap.has_room(112, 3 * 128 + 113));
+            assert!(!heap.has_room(129, 1));
+
+            // This joins all three.
+            heap.dealloc(blocks[1], l);
+            heap.dealloc(blocks[3], l);
+            assert!(heap.has_room(5 * 128, 5 * 128) && !heap.has_room(5 * 128 + 1, 1));
+            assert!(!heap.has_room(113, 5 * 128 + 1));
+
+            heap.dealloc(blocks[5], l);
+            heap.dealloc(blocks[6], l);
+            assert!(heap.has_room(1008, 1008));
+        }
+    }
+
+    /// Blocks in the same list differ in size.
+    #[test]
+    fn has_room_looks_at_the_size_of_blocks_in_the_first_list() {
+        let heap = KernelHeap::<8192>::new();
+        let sizes = [32 * 16, 33 * 16];
+        assert_eq!(class_of(32), class_of(33));
+        unsafe {
+            let blocks = sizes.map(|size| {
+                let block = heap.alloc(layout(size, 16));
+                assert!(!heap.alloc(layout(16, 16)).is_null());
+                block
+            });
+            assert!(!heap.allocate_rest().is_null());
+            for (block, size) in blocks.into_iter().zip(sizes) {
+                heap.dealloc(block, layout(size, 16));
+            }
+        }
+        assert!(heap.has_room(32 * 16, 65 * 16) && !heap.has_room(32 * 16, 65 * 16 + 1));
+        assert!(heap.has_room(33 * 16, 33 * 16) && !heap.has_room(33 * 16, 33 * 16 + 1));
+        assert!(!heap.has_room(33 * 16 + 1, 1));
     }
 
     /// The fast search looks at the first blocks of this size class only, because all of them can be

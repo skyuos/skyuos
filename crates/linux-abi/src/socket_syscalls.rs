@@ -29,6 +29,7 @@ pub use net_core::{
 use crate::epoll::EpollSource;
 use crate::errno::Errno;
 use crate::fd_table::{FDTable, FdFlags, ObjectId, OfdKind, OpenFileDesc, OpenFlags};
+use crate::heap::HeapRoom;
 use crate::local_socket::{is_local_handle, is_loopback_or_unspec, LocalSocketState};
 use crate::scheduler::Scheduler;
 use crate::task::TaskId;
@@ -607,6 +608,23 @@ impl<S: SocketOps> SocketTable<S> {
             wildcard_mirrors: BTreeMap::new(),
             connected_peers: BTreeMap::new(),
         }
+    }
+
+    /// Sets what tells how much of the kernel heap is free. Without room for data that stays in this
+    /// machine, sending it fails with [`Errno::ENOBUFS`].
+    pub(crate) fn set_heap(&mut self, heap: HeapRoom) {
+        self.local.set_heap(heap);
+    }
+
+    /// Returns `true` if sending with socket `id` takes kernel heap, because the socket is on
+    /// 127.0.0.1, or has to move to the network first.
+    ///
+    /// The buffers of a network socket have a fixed size. If it is bound to all addresses, it can
+    /// send to 127.0.0.1 too, but this returns `false`, because only the call knows where it sends
+    /// to. Then there is only the check that [`Self::set_heap`] is for.
+    pub(crate) fn needs_heap_to_send(&self, id: ObjectId) -> bool {
+        let entry = self.entries.get(&id);
+        entry.is_some_and(|entry| is_local_handle(entry.handle))
     }
 
     /// Borrows the underlying [`SocketOps`] implementation.

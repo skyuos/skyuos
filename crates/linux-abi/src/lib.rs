@@ -19,6 +19,7 @@ mod file_pages;
 pub mod file_syscalls;
 pub mod frame_alloc;
 pub mod futex_rseq;
+pub mod heap;
 pub mod inotify;
 pub mod line_discipline;
 pub mod local_socket;
@@ -126,6 +127,7 @@ pub use futex_rseq::{
     RSEQ_CS_FLAG_NO_RESTART_ON_SIGNAL, RSEQ_FLAG_UNREGISTER, SYS_GET_ROBUST_LIST,
     SYS_SET_ROBUST_LIST,
 };
+pub use heap::HeapRoom;
 pub use inotify::{
     FileEvent, InotifyTable, INOTIFY_EVENT_SIZE, IN_ACCESS, IN_ALL_EVENTS, IN_ATTRIB, IN_CLOEXEC,
     IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_DONT_FOLLOW,

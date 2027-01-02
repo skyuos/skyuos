@@ -36,6 +36,7 @@
 //!   `ENOENT`/`EIO`.
 
 use alloc::vec::Vec;
+use core::ops::RangeInclusive;
 
 use frame_api::{FrameError, VmSpaceOps};
 use hv_abi::{HvStatus, MmuOp, MmuProgress, ProtFlags, MMU_WORK_BUDGET, PAGE_SIZE, USER_VA_LIMIT};
@@ -260,10 +261,12 @@ impl FilePageCache {
         alloc: &mut FrameAllocator,
     ) -> Result<usize, Errno> {
         let unmapped = |(_, frame): &(_, PageFrame)| alloc.ref_count(frame.gpa()) == Ok(1);
-        let pages = alloc.file_pages.iter().filter(unmapped);
-        let keys: Vec<FileCacheKey> = pages.map(|(key, _)| key).collect();
+        let pages: Vec<_> = alloc.file_pages.iter().filter(unmapped).collect();
+        for &(key, frame) in &pages {
+            self.release_page(key, frame, space, alloc)?;
+        }
         self.evict_skip_remaining = 0;
-        self.release_keys(&keys, space, alloc)
+        Ok(pages.len())
     }
 
     /// Releases the cache's reference on every resident entry.
@@ -276,8 +279,12 @@ impl FilePageCache {
         space: &mut S,
         alloc: &mut FrameAllocator,
     ) -> Result<usize, Errno> {
-        let keys: Vec<FileCacheKey> = alloc.file_pages.iter().map(|(key, _)| key).collect();
-        self.release_keys(&keys, space, alloc)
+        let mut released = 0;
+        while let Some((key, frame)) = alloc.file_pages.first() {
+            self.release_page(key, frame, space, alloc)?;
+            released += 1;
+        }
+        Ok(released)
     }
 
     /// Invalidates all cached pages belonging to `handle` (e.g., after unlink or overwrite).
@@ -301,10 +308,7 @@ impl FilePageCache {
         space: &mut S,
         alloc: &mut FrameAllocator,
     ) -> Result<usize, Errno> {
-        let [first, last] =
-            [first_page, u64::MAX].map(|page_index| FileCacheKey { handle, page_index });
-        let keys = alloc.file_pages.keys_between(first, last);
-        self.release_keys(&keys, space, alloc)
+        self.release_pages(handle, first_page..=u64::MAX, space, alloc)
     }
 
     /// Invalidates cached pages for `handle` overlapping byte range `[offset, offset + len)`.
@@ -326,31 +330,42 @@ impl FilePageCache {
         let first_page = offset / PAGE_SIZE;
         let last_byte = offset.saturating_add(len - 1);
         let last_page = last_byte / PAGE_SIZE;
-        let [first, last] =
-            [first_page, last_page].map(|page_index| FileCacheKey { handle, page_index });
-        let keys = alloc.file_pages.keys_between(first, last);
-        self.release_keys(&keys, space, alloc)
+        self.release_pages(handle, first_page..=last_page, space, alloc)
     }
 
-    fn release_keys<S: VmSpaceOps>(
+    /// Releases the cache's reference on these pages of a file, one by one, so that it needs no
+    /// list of them. Returns how many there were.
+    fn release_pages<S: VmSpaceOps>(
         &mut self,
-        keys: &[FileCacheKey],
+        handle: ObjHandle,
+        pages: RangeInclusive<u64>,
         space: &mut S,
         alloc: &mut FrameAllocator,
     ) -> Result<usize, Errno> {
-        let mut released = 0usize;
-        for &key in keys {
-            let Some(page) = alloc.file_pages.get(key) else {
-                continue;
-            };
-            alloc
-                .dec_ref_and_scrub(page.frame.gpa(), space)
-                .map_err(Errno::from)?;
-            alloc.file_pages.remove(key);
-            self.stats.evictions = self.stats.evictions.saturating_add(1);
+        let [first, last] =
+            [*pages.start(), *pages.end()].map(|page_index| FileCacheKey { handle, page_index });
+        let mut released = 0;
+        while let Some((key, frame)) = alloc.file_pages.first_between(first, last) {
+            self.release_page(key, frame, space, alloc)?;
             released += 1;
         }
         Ok(released)
+    }
+
+    /// Releases the cache's reference on one page.
+    fn release_page<S: VmSpaceOps>(
+        &mut self,
+        key: FileCacheKey,
+        frame: PageFrame,
+        space: &mut S,
+        alloc: &mut FrameAllocator,
+    ) -> Result<(), Errno> {
+        alloc
+            .dec_ref_and_scrub(frame.gpa(), space)
+            .map_err(Errno::from)?;
+        alloc.file_pages.remove(key);
+        self.stats.evictions = self.stats.evictions.saturating_add(1);
+        Ok(())
     }
 
     /// Reads a page of a file as processes see it, zero-filled behind the end of the file.
@@ -847,7 +862,13 @@ pub fn resolve_file_page_fault<S: VmSpaceOps, F: FsOps>(
         return Err(Errno::EACCES);
     }
 
-    if vma.is_shared_file() {
+    let is_shared = vma.is_shared_file();
+    if !slot.is_present() {
+        // For the page tables and the lists of pages.
+        vmas.heap().check_for_paging(0, 0)?;
+    }
+
+    if is_shared {
         if ec.is_present() != slot.is_present() {
             return Err(Errno::EFAULT);
         }

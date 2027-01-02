@@ -40,15 +40,13 @@
 //!   without calling `ObjSet::flush` or `BlockIo::flush`. On any error,
 //!   [`DirFailure`] returns every block allocated prior to (or at) the error
 //!   so `FS11` / `FS12` can roll them back without leaking space.
-//! - [`rename`] rejects direct self-parenting in O(1) and walks descendant
-//!   subdirectories via [`would_create_cycle`] on cross-directory directory
-//!   renames to prevent disconnecting subtrees.
+//! - Callers of [`rename`] must not move a directory below itself. [`rename`]
+//!   only rejects moving it directly into itself.
 //! - `entry.generation` is stored inside the directory leaf bytes hashed by
 //!   `DOMAIN_LEAF` (unlike `Dnode::generation`, which is excluded from
 //!   `DOMAIN_DNODE_BLOCK`) and is replayed verbatim by `send`/`recv` `WRITE`
 //!   records (§6.3).
 
-use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -75,6 +73,9 @@ pub const DIR_HEADER_LEN: usize = 32;
 
 /// Fixed byte length of each directory entry header before `name` (`24` bytes).
 pub const DIR_ENTRY_HEADER_LEN: usize = 24;
+
+/// Most bytes that one entry takes in a directory.
+pub(crate) const MAX_DIR_ENTRY_LEN: usize = DIR_ENTRY_HEADER_LEN + MAX_DIR_NAME_LEN;
 
 /// Maximum valid POSIX filename length in bytes (`255`).
 pub const MAX_DIR_NAME_LEN: usize = 255;
@@ -157,6 +158,14 @@ pub struct DirEntry {
 }
 
 impl DirEntry {
+    fn as_ref(&self) -> EntryRef<'_> {
+        EntryRef {
+            name: &self.name,
+            handle: self.handle,
+            kind: self.kind,
+        }
+    }
+
     /// Constructs a new [`DirEntry`] after validating its fields.
     pub fn new(name: Vec<u8>, handle: ObjHandle, kind: DirEntryKind) -> Result<Self, DirError> {
         let entry = Self { name, handle, kind };
@@ -535,26 +544,21 @@ pub fn encode_dir_entries(entries: &[DirEntry]) -> Result<Vec<u8>, DirError> {
     let cap = usize::try_from(total_len).map_err(|_| DirError::SizeOverflow)?;
     let mut out = Vec::with_capacity(cap);
 
-    let mut hdr = [0u8; DIR_HEADER_LEN];
-    hdr[HDR_MAGIC_RANGE].copy_from_slice(&DIR_MAGIC);
-    hdr[HDR_VERSION_RANGE].copy_from_slice(&DIR_VERSION.to_le_bytes());
-    hdr[HDR_ENTRY_COUNT_RANGE].copy_from_slice(&entry_count.to_le_bytes());
-    hdr[HDR_RESERVED_RANGE].fill(0);
-    out.extend_from_slice(&hdr);
-
+    out.extend_from_slice(&encode_dir_header(entry_count));
     for entry in entries {
-        let mut rec = [0u8; DIR_ENTRY_HEADER_LEN];
-        rec[ENT_OBJECT_ID_RANGE].copy_from_slice(&entry.handle.id.get().to_le_bytes());
-        rec[ENT_GENERATION_RANGE].copy_from_slice(&entry.handle.generation.to_le_bytes());
-        rec[ENT_TYPE_OFFSET] = entry.kind.as_u8();
-        rec[ENT_NAME_LEN_OFFSET] = entry.name.len() as u8;
-        rec[ENT_RESERVED_RANGE].fill(0);
-        out.extend_from_slice(&rec);
-        out.extend_from_slice(&entry.name);
+        entry.as_ref().encode_into(&mut out);
     }
 
     debug_assert_eq!(out.len(), cap);
     Ok(out)
+}
+
+fn encode_dir_header(entry_count: u32) -> [u8; DIR_HEADER_LEN] {
+    let mut hdr = [0u8; DIR_HEADER_LEN];
+    hdr[HDR_MAGIC_RANGE].copy_from_slice(&DIR_MAGIC);
+    hdr[HDR_VERSION_RANGE].copy_from_slice(&DIR_VERSION.to_le_bytes());
+    hdr[HDR_ENTRY_COUNT_RANGE].copy_from_slice(&entry_count.to_le_bytes());
+    hdr
 }
 
 /// Strictly decodes and validates a canonical `SKYUDR01` byte stream.
@@ -567,56 +571,107 @@ pub fn decode_dir_entries(bytes: &[u8]) -> Result<Vec<DirEntry>, DirError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    if bytes.len() < DIR_HEADER_LEN {
-        return Err(DirError::TruncatedData);
-    }
+    let header = bytes.get(..DIR_HEADER_LEN).ok_or(DirError::TruncatedData)?;
+    let entry_count = parse_dir_header(header)? as usize;
+    let most = (bytes.len() - DIR_HEADER_LEN) / DIR_ENTRY_HEADER_LEN;
+    let mut entries = Vec::with_capacity(entry_count.min(most));
+    visit_encoded(bytes, |_, entry| entries.push(entry.to_entry()))?;
+    Ok(entries)
+}
 
-    let entry_count = parse_dir_header(&bytes[..DIR_HEADER_LEN])?;
+/// Checks the contents of a directory as [`decode_dir_entries`] does, and calls `visit` with the
+/// position and the value of each entry in order.
+fn visit_encoded<'a>(
+    bytes: &'a [u8],
+    mut visit: impl FnMut(Range<usize>, EntryRef<'a>),
+) -> Result<(), DirError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let header = bytes.get(..DIR_HEADER_LEN).ok_or(DirError::TruncatedData)?;
     let mut pos = DIR_HEADER_LEN;
-    let mut entries: Vec<DirEntry> = Vec::with_capacity((entry_count as usize).min(256));
-
-    for _ in 0..entry_count {
-        let Some(rec_end) = pos.checked_add(DIR_ENTRY_HEADER_LEN) else {
-            return Err(DirError::TruncatedData);
-        };
-        if rec_end > bytes.len() {
-            return Err(DirError::TruncatedData);
+    let mut last_name: &[u8] = &[];
+    for _ in 0..parse_dir_header(header)? {
+        let entry = EntryRef::parse(&bytes[pos..])?;
+        if last_name >= entry.name {
+            return Err(DirError::UnsortedOrDuplicateEntry);
         }
-
-        let (handle, kind, name_len) = parse_entry_header(&bytes[pos..rec_end])?;
-
-        let Some(name_end) = rec_end.checked_add(name_len) else {
-            return Err(DirError::TruncatedData);
-        };
-        if name_end > bytes.len() {
-            return Err(DirError::TruncatedData);
-        }
-
-        let name = &bytes[rec_end..name_end];
-        validate_entry_name(name)?;
-
-        if let Some(prev) = entries.last() {
-            if prev.name.as_slice() >= name {
-                return Err(DirError::UnsortedOrDuplicateEntry);
-            }
-        }
-
-        entries.push(DirEntry {
-            name: name.to_vec(),
-            handle,
-            kind,
-        });
-        pos = name_end;
+        last_name = entry.name;
+        let end = pos + entry.encoded_len();
+        visit(pos..end, entry);
+        pos = end;
     }
-
     if pos != bytes.len() {
         return Err(DirError::NonCanonicalSize {
             expected: pos as u64,
             found: bytes.len() as u64,
         });
     }
+    Ok(())
+}
 
-    Ok(entries)
+/// Looks up `name` in the contents of a directory, all of which it checks. Returns where the entry
+/// is, or where it would have to be added, which is an empty range.
+fn find_encoded<'a>(
+    bytes: &'a [u8],
+    name: &[u8],
+) -> Result<(Range<usize>, Option<EntryRef<'a>>), DirError> {
+    let end = bytes.len().max(DIR_HEADER_LEN);
+    let mut found = (end..end, None);
+    let mut is_past = false;
+    visit_encoded(bytes, |range, entry| {
+        if !is_past && entry.name >= name {
+            is_past = true;
+            found = if entry.name == name {
+                (range, Some(entry))
+            } else {
+                (range.start..range.start, None)
+            };
+        }
+    })?;
+    Ok(found)
+}
+
+/// Returns the contents `bytes` of a directory with changes. Each change replaces the entry at a
+/// position from [`find_encoded`], or none, by another entry, or none.
+///
+/// This works on the encoded entries, so that it takes no more memory than the result. Decoded,
+/// the entries of a large directory would take several times as much.
+fn change_encoded(
+    bytes: &[u8],
+    mut changes: [Option<(Range<usize>, Option<EntryRef<'_>>)>; 2],
+) -> Result<Vec<u8>, DirError> {
+    // An entry added right before one that goes comes first.
+    changes.sort_by_key(|change| change.as_ref().map(|(at, _)| (at.start, at.end)));
+    let mut count = match bytes.get(..DIR_HEADER_LEN) {
+        Some(header) => u64::from(parse_dir_header(header)?),
+        None => 0,
+    };
+    let mut len = bytes.len().max(DIR_HEADER_LEN);
+    for (at, entry) in changes.iter().flatten() {
+        count = count + u64::from(entry.is_some()) - u64::from(!at.is_empty());
+        len = len + entry.as_ref().map_or(0, EntryRef::encoded_len) - at.len();
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let count = u32::try_from(count).map_err(|_| DirError::EntryCountOverflow)?;
+    if len as u64 > MAX_DIR_BYTES {
+        return Err(DirError::SizeOverflow);
+    }
+    let mut out = Vec::with_capacity(len);
+    out.extend_from_slice(&encode_dir_header(count));
+    let mut pos = DIR_HEADER_LEN;
+    for (at, entry) in changes.iter().flatten() {
+        out.extend_from_slice(bytes.get(pos..at.start).unwrap_or_default());
+        if let Some(entry) = entry {
+            entry.encode_into(&mut out);
+        }
+        pos = at.end;
+    }
+    out.extend_from_slice(bytes.get(pos..).unwrap_or_default());
+    debug_assert_eq!(out.len(), len);
+    Ok(out)
 }
 
 fn parse_entry_header(rec: &[u8]) -> Result<(ObjHandle, DirEntryKind, usize), DirError> {
@@ -877,11 +932,15 @@ pub fn lookup<D: crate::block_io::BlockIo>(
     if dnode.size == 0 && dnode.root_bp.is_hole() {
         return Ok(None);
     }
-    let (_, entries) = read_and_decode_dir(&dnode, io, cache, layout)?;
-    Ok(entries
-        .binary_search_by(|e| e.name.as_slice().cmp(name))
-        .ok()
-        .map(|idx| entries[idx].clone()))
+    let mut found = None;
+    visit_entries(&dnode, io, cache, layout, |entry| {
+        if entry.name == name {
+            found = Some(entry.to_entry());
+        }
+        // The names are in order.
+        entry.name < name
+    })?;
+    Ok(found)
 }
 
 /// Inserts a new `(name, target_handle, kind)` entry into `dir_handle`.
@@ -916,22 +975,17 @@ pub fn create<D: crate::block_io::BlockIo, A: BlockAllocator>(
         .into());
     }
 
-    let (old_bytes, mut entries) = read_and_decode_dir(&dir_dnode, ctx.io, ctx.cache, ctx.layout)?;
-    let insert_idx = match entries.binary_search_by(|e| e.name.as_slice().cmp(name)) {
-        Ok(_) => return Err(DirError::AlreadyExists.into()),
-        Err(idx) => idx,
+    let old_bytes = read_dir_bytes(&dir_dnode, ctx.io, ctx.cache, ctx.layout)?;
+    let (at, found) = find_encoded(&old_bytes, name)?;
+    if found.is_some() {
+        return Err(DirError::AlreadyExists.into());
+    }
+    let added = EntryRef {
+        name,
+        handle: target_handle,
+        kind,
     };
-
-    entries.insert(
-        insert_idx,
-        DirEntry {
-            name: name.to_vec(),
-            handle: target_handle,
-            kind,
-        },
-    );
-
-    let new_bytes = encode_dir_entries(&entries)?;
+    let new_bytes = change_encoded(&old_bytes, [Some((at, Some(added))), None])?;
     let commit = persist_dir_bytes(&dir_dnode, &old_bytes, &new_bytes, ctx)?;
     if let Err(err) = objset.update_dnode(dir_handle, commit.dnode, ctx.io, ctx.cache, ctx.layout) {
         return Err(DirFailure {
@@ -956,18 +1010,13 @@ pub fn unlink<D: crate::block_io::BlockIo, A: BlockAllocator>(
 ) -> Result<UnlinkCommit, DirFailure> {
     validate_entry_name(name)?;
     let dir_dnode = get_dir_dnode(objset, dir_handle, ctx.io, ctx.cache, ctx.layout)?;
-    let (old_bytes, mut entries) = read_and_decode_dir(&dir_dnode, ctx.io, ctx.cache, ctx.layout)?;
-
-    let idx = entries
-        .binary_search_by(|e| e.name.as_slice().cmp(name))
-        .map_err(|_| DirError::NotFound)?;
-
-    if entries[idx].kind == DirEntryKind::Directory {
-        return Err(DirError::IsDirectory(entries[idx].handle.id).into());
+    let old_bytes = read_dir_bytes(&dir_dnode, ctx.io, ctx.cache, ctx.layout)?;
+    let (at, found) = find_encoded(&old_bytes, name)?;
+    let removed = found.ok_or(DirError::NotFound)?.to_entry();
+    if removed.kind == DirEntryKind::Directory {
+        return Err(DirError::IsDirectory(removed.handle.id).into());
     }
-
-    let removed = entries.remove(idx);
-    let new_bytes = encode_dir_entries(&entries)?;
+    let new_bytes = change_encoded(&old_bytes, [Some((at, None)), None])?;
     let commit = persist_dir_bytes(&dir_dnode, &old_bytes, &new_bytes, ctx)?;
     if let Err(err) = objset.update_dnode(dir_handle, commit.dnode, ctx.io, ctx.cache, ctx.layout) {
         return Err(DirFailure {
@@ -997,23 +1046,16 @@ pub fn rmdir<D: crate::block_io::BlockIo, A: BlockAllocator>(
 ) -> Result<UnlinkCommit, DirFailure> {
     validate_entry_name(name)?;
     let dir_dnode = get_dir_dnode(objset, dir_handle, ctx.io, ctx.cache, ctx.layout)?;
-    let (old_bytes, mut entries) = read_and_decode_dir(&dir_dnode, ctx.io, ctx.cache, ctx.layout)?;
-
-    let idx = entries
-        .binary_search_by(|e| e.name.as_slice().cmp(name))
-        .map_err(|_| DirError::NotFound)?;
-
-    let target = &entries[idx];
-    if target.kind != DirEntryKind::Directory {
-        return Err(DirError::NotDirectory(target.handle.id).into());
+    let old_bytes = read_dir_bytes(&dir_dnode, ctx.io, ctx.cache, ctx.layout)?;
+    let (at, found) = find_encoded(&old_bytes, name)?;
+    let removed = found.ok_or(DirError::NotFound)?.to_entry();
+    if removed.kind != DirEntryKind::Directory {
+        return Err(DirError::NotDirectory(removed.handle.id).into());
     }
-
-    if !is_empty(objset, target.handle, ctx.io, ctx.cache, ctx.layout)? {
-        return Err(DirError::DirectoryNotEmpty(target.handle.id).into());
+    if !is_empty(objset, removed.handle, ctx.io, ctx.cache, ctx.layout)? {
+        return Err(DirError::DirectoryNotEmpty(removed.handle.id).into());
     }
-
-    let removed = entries.remove(idx);
-    let new_bytes = encode_dir_entries(&entries)?;
+    let new_bytes = change_encoded(&old_bytes, [Some((at, None)), None])?;
     let commit = persist_dir_bytes(&dir_dnode, &old_bytes, &new_bytes, ctx)?;
     if let Err(err) = objset.update_dnode(dir_handle, commit.dnode, ctx.io, ctx.cache, ctx.layout) {
         return Err(DirFailure {
@@ -1030,50 +1072,6 @@ pub fn rmdir<D: crate::block_io::BlockIo, A: BlockAllocator>(
     })
 }
 
-/// Checks whether moving directory `moving_dir` into parent `dst_parent` would
-/// create a cycle (`moving_dir` equals `dst_parent` or `dst_parent` is a
-/// descendant of `moving_dir`).
-///
-/// Tracks visited [`ObjectId`]s so already-corrupt cyclic graphs terminate
-/// cleanly instead of looping forever.
-pub fn would_create_cycle<D: crate::block_io::BlockIo>(
-    objset: &ObjSet,
-    moving_dir: ObjHandle,
-    dst_parent: ObjHandle,
-    io: &mut D,
-    cache: &mut crate::cache::BlockCache,
-    layout: &PoolLayout,
-) -> Result<bool, DirError> {
-    if moving_dir.id == dst_parent.id {
-        return Ok(true);
-    }
-
-    let mut visited = BTreeSet::new();
-    let mut stack = vec![moving_dir];
-    visited.insert(moving_dir.id);
-
-    while let Some(cur) = stack.pop() {
-        let dnode = get_dir_dnode(objset, cur, io, cache, layout)?;
-        if dnode.size == 0 && dnode.root_bp.is_hole() {
-            continue;
-        }
-        let (_, entries) = read_and_decode_dir(&dnode, io, cache, layout)?;
-        for entry in entries {
-            if entry.kind != DirEntryKind::Directory {
-                continue;
-            }
-            if entry.handle.id == dst_parent.id {
-                return Ok(true);
-            }
-            if visited.insert(entry.handle.id) {
-                stack.push(entry.handle);
-            }
-        }
-    }
-
-    Ok(false)
-}
-
 /// Atomically renames `(src_dir, src_name)` to `(dst_dir, dst_name)` with
 /// POSIX replacement semantics.
 ///
@@ -1084,8 +1082,8 @@ pub fn would_create_cycle<D: crate::block_io::BlockIo>(
 /// - Replacing an existing destination enforces matching directory vs
 ///   non-directory kinds ([`DirError::TypeMismatch`]) and emptiness for a
 ///   replaced directory ([`DirError::DirectoryNotEmpty`]).
-/// - Moving a directory into itself or any descendant is rejected with
-///   [`DirError::InvalidCycle`].
+/// - Moving a directory into itself is rejected with [`DirError::InvalidCycle`]. The caller
+///   has to check that it is not moved below itself either.
 /// - On cross-directory failure after one directory's CoW write completes,
 ///   all allocated blocks from both directories are returned in
 ///   [`DirFailure::allocated`] and [`ObjSet`] staging remains unchanged.
@@ -1116,61 +1114,43 @@ pub fn rename<D: crate::block_io::BlockIo, A: BlockAllocator>(
         get_dir_dnode(objset, dst_dir, ctx.io, ctx.cache, ctx.layout)?
     };
 
-    let (old_src_bytes, mut src_entries) =
-        read_and_decode_dir(&src_dnode, ctx.io, ctx.cache, ctx.layout)?;
-    let src_idx = src_entries
-        .binary_search_by(|e| e.name.as_slice().cmp(src_name))
-        .map_err(|_| DirError::NotFound)?;
-
+    let no_change = || RenameCommit {
+        replaced: None,
+        freed: Vec::new(),
+        allocated: Vec::new(),
+    };
+    let old_src_bytes = read_dir_bytes(&src_dnode, ctx.io, ctx.cache, ctx.layout)?;
+    let (src_at, moving) = find_encoded(&old_src_bytes, src_name)?;
+    let moving = moving.ok_or(DirError::NotFound)?;
     if same_dir && src_name == dst_name {
-        return Ok(RenameCommit {
-            replaced: None,
-            freed: Vec::new(),
-            allocated: Vec::new(),
-        });
+        return Ok(no_change());
+    }
+    if !same_dir && moving.kind == DirEntryKind::Directory && moving.handle.id == dst_dir.id {
+        return Err(DirError::InvalidCycle.into());
     }
 
+    let other_dst_bytes = if same_dir {
+        None
+    } else {
+        Some(read_dir_bytes(&dst_dnode, ctx.io, ctx.cache, ctx.layout)?)
+    };
+    let old_dst_bytes = other_dst_bytes.as_ref().unwrap_or(&old_src_bytes);
+    let (dst_at, existing) = find_encoded(old_dst_bytes, dst_name)?;
+    if let Some(existing) = &existing {
+        if existing.handle == moving.handle && existing.kind == moving.kind {
+            return Ok(no_change());
+        }
+        check_replace_compat(objset, &moving, existing, ctx.io, ctx.cache, ctx.layout)?;
+    }
+    let replaced = existing.map(EntryRef::to_entry);
+    let moved = EntryRef {
+        name: dst_name,
+        ..moving
+    };
+    let (removal, arrival) = ((src_at, None), (dst_at, Some(moved)));
+
     if same_dir {
-        let moving = src_entries[src_idx].clone();
-        let replaced = match src_entries.binary_search_by(|e| e.name.as_slice().cmp(dst_name)) {
-            Ok(dst_idx) => {
-                let existing = &src_entries[dst_idx];
-                if existing.handle == moving.handle && existing.kind == moving.kind {
-                    return Ok(RenameCommit {
-                        replaced: None,
-                        freed: Vec::new(),
-                        allocated: Vec::new(),
-                    });
-                }
-                check_replace_compat(objset, &moving, existing, ctx.io, ctx.cache, ctx.layout)?;
-                let old_dst = src_entries.remove(dst_idx);
-                let adjusted_src_idx = if src_idx > dst_idx {
-                    src_idx - 1
-                } else {
-                    src_idx
-                };
-                src_entries.remove(adjusted_src_idx);
-                Some(old_dst)
-            }
-            Err(_) => {
-                src_entries.remove(src_idx);
-                None
-            }
-        };
-
-        let insert_idx = src_entries
-            .binary_search_by(|e| e.name.as_slice().cmp(dst_name))
-            .expect_err("destination name was removed before reinsertion");
-        src_entries.insert(
-            insert_idx,
-            DirEntry {
-                name: dst_name.to_vec(),
-                handle: moving.handle,
-                kind: moving.kind,
-            },
-        );
-
-        let new_bytes = encode_dir_entries(&src_entries)?;
+        let new_bytes = change_encoded(&old_src_bytes, [Some(removal), Some(arrival)])?;
         let commit = persist_dir_bytes(&src_dnode, &old_src_bytes, &new_bytes, ctx)?;
         if let Err(err) = objset.update_dnode(src_dir, commit.dnode, ctx.io, ctx.cache, ctx.layout)
         {
@@ -1187,62 +1167,10 @@ pub fn rename<D: crate::block_io::BlockIo, A: BlockAllocator>(
         });
     }
 
-    // Cross-directory rename.
-    let moving = src_entries.remove(src_idx);
-    if moving.kind == DirEntryKind::Directory
-        && would_create_cycle(
-            objset,
-            moving.handle,
-            dst_dir,
-            ctx.io,
-            ctx.cache,
-            ctx.layout,
-        )?
-    {
-        return Err(DirError::InvalidCycle.into());
-    }
+    let new_src_bytes = change_encoded(&old_src_bytes, [Some(removal), None])?;
+    let new_dst_bytes = change_encoded(old_dst_bytes, [Some(arrival), None])?;
 
-    let (old_dst_bytes, mut dst_entries) =
-        read_and_decode_dir(&dst_dnode, ctx.io, ctx.cache, ctx.layout)?;
-    let replaced = match dst_entries.binary_search_by(|e| e.name.as_slice().cmp(dst_name)) {
-        Ok(dst_idx) => {
-            let existing = &dst_entries[dst_idx];
-            if existing.handle == moving.handle && existing.kind == moving.kind {
-                return Ok(RenameCommit {
-                    replaced: None,
-                    freed: Vec::new(),
-                    allocated: Vec::new(),
-                });
-            }
-            check_replace_compat(objset, &moving, existing, ctx.io, ctx.cache, ctx.layout)?;
-            let old = dst_entries.remove(dst_idx);
-            dst_entries.insert(
-                dst_idx,
-                DirEntry {
-                    name: dst_name.to_vec(),
-                    handle: moving.handle,
-                    kind: moving.kind,
-                },
-            );
-            Some(old)
-        }
-        Err(dst_idx) => {
-            dst_entries.insert(
-                dst_idx,
-                DirEntry {
-                    name: dst_name.to_vec(),
-                    handle: moving.handle,
-                    kind: moving.kind,
-                },
-            );
-            None
-        }
-    };
-
-    let new_src_bytes = encode_dir_entries(&src_entries)?;
-    let new_dst_bytes = encode_dir_entries(&dst_entries)?;
-
-    let dst_commit = persist_dir_bytes(&dst_dnode, &old_dst_bytes, &new_dst_bytes, ctx)?;
+    let dst_commit = persist_dir_bytes(&dst_dnode, old_dst_bytes, &new_dst_bytes, ctx)?;
     let src_commit = match persist_dir_bytes(&src_dnode, &old_src_bytes, &new_src_bytes, ctx) {
         Ok(c) => c,
         Err(mut failure) => {
@@ -1312,30 +1240,21 @@ pub fn readdir<D: crate::block_io::BlockIo>(
         });
     }
 
-    let (_, entries) = read_and_decode_dir(&dnode, io, cache, layout)?;
-    let start = match cursor {
-        None => 0,
-        Some(c) => entries.partition_point(|e| e.name.as_slice() <= c),
-    };
-
-    if start >= entries.len() {
-        return Ok(ReaddirPage {
-            entries: Vec::new(),
-            next_cursor: None,
-        });
-    }
-
-    let end = start.saturating_add(max_entries).min(entries.len());
-    let page_entries = entries[start..end].to_vec();
-    let next_cursor = if end < entries.len() {
-        page_entries.last().map(|e| e.name.clone())
-    } else {
-        None
-    };
-
+    let mut entries: Vec<DirEntry> = Vec::new();
+    let mut has_more = false;
+    visit_entries(&dnode, io, cache, layout, |entry| {
+        if cursor.is_none_or(|last| entry.name > last) {
+            has_more = entries.len() == max_entries;
+            if !has_more {
+                entries.push(entry.to_entry());
+            }
+        }
+        !has_more
+    })?;
+    let last = entries.last().filter(|_| has_more);
     Ok(ReaddirPage {
-        entries: page_entries,
-        next_cursor,
+        next_cursor: last.map(|entry| entry.name.clone()),
+        entries,
     })
 }
 
@@ -1349,14 +1268,18 @@ pub(crate) fn holds<D: crate::block_io::BlockIo>(
     layout: &PoolLayout,
 ) -> Result<bool, DirError> {
     let dnode = get_dir_dnode(objset, dir_handle, io, cache, layout)?;
-    let (_, entries) = read_and_decode_dir(&dnode, io, cache, layout)?;
-    Ok(entries.iter().any(|entry| entry.handle == child))
+    let mut found = false;
+    visit_entries(&dnode, io, cache, layout, |entry| {
+        found = entry.handle == child;
+        !found
+    })?;
+    Ok(found)
 }
 
 fn check_replace_compat<D: crate::block_io::BlockIo>(
     objset: &ObjSet,
-    src: &DirEntry,
-    dst: &DirEntry,
+    src: &EntryRef<'_>,
+    dst: &EntryRef<'_>,
     io: &mut D,
     cache: &mut crate::cache::BlockCache,
     layout: &PoolLayout,
@@ -1437,12 +1360,121 @@ fn parse_dir_header(hdr: &[u8]) -> Result<u32, DirError> {
     Ok(entry_count)
 }
 
-fn read_and_decode_dir<D: crate::block_io::BlockIo>(
+/// A [`DirEntry`] whose name is somewhere else, such as in the contents of its directory.
+#[derive(Clone, Copy)]
+struct EntryRef<'a> {
+    name: &'a [u8],
+    handle: ObjHandle,
+    kind: DirEntryKind,
+}
+
+impl<'a> EntryRef<'a> {
+    /// Decodes and checks the entry that `bytes` starts with.
+    fn parse(bytes: &'a [u8]) -> Result<Self, DirError> {
+        let header = bytes.get(..DIR_ENTRY_HEADER_LEN);
+        let (handle, kind, name_len) = parse_entry_header(header.ok_or(DirError::TruncatedData)?)?;
+        let name = bytes.get(DIR_ENTRY_HEADER_LEN..DIR_ENTRY_HEADER_LEN + name_len);
+        let name = name.ok_or(DirError::TruncatedData)?;
+        validate_entry_name(name)?;
+        Ok(Self { name, handle, kind })
+    }
+
+    const fn encoded_len(&self) -> usize {
+        DIR_ENTRY_HEADER_LEN + self.name.len()
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        let mut rec = [0u8; DIR_ENTRY_HEADER_LEN];
+        rec[ENT_OBJECT_ID_RANGE].copy_from_slice(&self.handle.id.get().to_le_bytes());
+        rec[ENT_GENERATION_RANGE].copy_from_slice(&self.handle.generation.to_le_bytes());
+        rec[ENT_TYPE_OFFSET] = self.kind.as_u8();
+        rec[ENT_NAME_LEN_OFFSET] = self.name.len() as u8;
+        out.extend_from_slice(&rec);
+        out.extend_from_slice(self.name);
+    }
+
+    fn to_entry(self) -> DirEntry {
+        DirEntry {
+            name: self.name.to_vec(),
+            handle: self.handle,
+            kind: self.kind,
+        }
+    }
+}
+
+/// Calls `visit` for the entries of a directory in order, until it returns `false`.
+///
+/// Reads one block at a time. So unlike [`read_dir_bytes`], it needs no more memory for a large
+/// directory than for a small one.
+fn visit_entries<D: crate::block_io::BlockIo>(
     dnode: &Dnode,
     io: &mut D,
     cache: &mut crate::cache::BlockCache,
     layout: &PoolLayout,
-) -> Result<(Vec<u8>, Vec<DirEntry>), DirError> {
+    mut visit: impl FnMut(EntryRef<'_>) -> bool,
+) -> Result<(), DirError> {
+    if is_empty_dnode(dnode, io, cache, layout)? {
+        return Ok(());
+    }
+    if dnode.size > MAX_DIR_BYTES {
+        return Err(DirError::SizeOverflow);
+    }
+    // The part of the directory in `bytes[start..end]` was read but not visited.
+    let mut bytes = vec![0u8; MAX_DIR_ENTRY_LEN + BLOCK_SIZE];
+    let [mut start, mut end] = [0, 0];
+    let mut blocks = 0u64;
+    let mut block = [0u8; BLOCK_SIZE];
+    let mut left = dnode.size as usize;
+    let mut last_name = Vec::with_capacity(MAX_DIR_NAME_LEN);
+    let mut entries = None;
+    loop {
+        if end - start < MAX_DIR_ENTRY_LEN && left > 0 {
+            bytes.copy_within(start..end, 0);
+            (start, end) = (0, end - start);
+            read_object_block(io, cache, layout, dnode, blocks, &mut block)?;
+            let len = left.min(BLOCK_SIZE);
+            if block[len..].iter().any(|&byte| byte != 0) {
+                return Err(DirError::NonZeroTrailingPadding);
+            }
+            bytes[end..end + len].copy_from_slice(&block[..len]);
+            (blocks, end, left) = (blocks + 1, end + len, left - len);
+        }
+        let unread = &bytes[start..end];
+        let Some(count) = entries else {
+            // `is_empty_dnode` has checked that there is a header.
+            entries = Some(parse_dir_header(&unread[..DIR_HEADER_LEN])?);
+            start += DIR_HEADER_LEN;
+            continue;
+        };
+        if count == 0 {
+            if !unread.is_empty() {
+                let found = dnode.size;
+                let expected = found - (unread.len() + left) as u64;
+                return Err(DirError::NonCanonicalSize { expected, found });
+            }
+            return Ok(());
+        }
+        let entry = EntryRef::parse(unread)?;
+        if last_name.as_slice() >= entry.name {
+            return Err(DirError::UnsortedOrDuplicateEntry);
+        }
+        if !visit(entry) {
+            return Ok(());
+        }
+        last_name.clear();
+        last_name.extend_from_slice(entry.name);
+        entries = Some(count - 1);
+        start += entry.encoded_len();
+    }
+}
+
+/// Reads the contents of a directory. [`find_encoded`] checks them.
+fn read_dir_bytes<D: crate::block_io::BlockIo>(
+    dnode: &Dnode,
+    io: &mut D,
+    cache: &mut crate::cache::BlockCache,
+    layout: &PoolLayout,
+) -> Result<Vec<u8>, DirError> {
     if dnode.size == 0 {
         if !dnode.root_bp.is_hole() {
             return Err(DirError::NonCanonicalSize {
@@ -1450,7 +1482,7 @@ fn read_and_decode_dir<D: crate::block_io::BlockIo>(
                 found: dnode.size,
             });
         }
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     }
     if dnode.size > MAX_DIR_BYTES {
         return Err(DirError::SizeOverflow);
@@ -1477,8 +1509,7 @@ fn read_and_decode_dir<D: crate::block_io::BlockIo>(
         }
     }
 
-    let entries = decode_dir_entries(&raw)?;
-    Ok((raw, entries))
+    Ok(raw)
 }
 
 fn persist_dir_bytes<D: crate::block_io::BlockIo, A: BlockAllocator>(
@@ -1501,29 +1532,22 @@ fn persist_dir_bytes<D: crate::block_io::BlockIo, A: BlockAllocator>(
     let old_num_blocks = old_size.div_ceil(BLOCK_SIZE as u64);
     let new_num_blocks = new_size.div_ceil(BLOCK_SIZE as u64);
 
-    let mut block_bufs: Vec<(u64, [u8; BLOCK_SIZE])> = Vec::new();
-    for block_idx in 0..new_num_blocks {
-        let start = (block_idx as usize) * BLOCK_SIZE;
-        let end = (start + BLOCK_SIZE).min(new_bytes.len());
-        let mut new_blk = [0u8; BLOCK_SIZE];
-        new_blk[..end - start].copy_from_slice(&new_bytes[start..end]);
-
-        let changed = if block_idx >= old_num_blocks || old_bytes.is_empty() {
-            true
-        } else {
-            let old_end = (start + BLOCK_SIZE).min(old_bytes.len());
-            let mut old_blk = [0u8; BLOCK_SIZE];
-            old_blk[..old_end - start].copy_from_slice(&old_bytes[start..old_end]);
-            new_blk != old_blk
-        };
-
-        if changed {
-            block_bufs.push((block_idx, new_blk));
-        }
-    }
-
-    let write_refs: Vec<(u64, &[u8; BLOCK_SIZE])> =
-        block_bufs.iter().map(|(idx, buf)| (*idx, buf)).collect();
+    // The blocks that have changed, without a copy of them: if an entry is added at the start, that
+    // is all of them.
+    let (blocks, rest) = new_bytes.as_chunks::<BLOCK_SIZE>();
+    let mut last_block = [0u8; BLOCK_SIZE];
+    last_block[..rest.len()].copy_from_slice(rest);
+    let last_block = (!rest.is_empty()).then_some(&last_block);
+    let new_blocks = (0u64..).zip(blocks.iter().chain(last_block));
+    let mut write_refs: Vec<(u64, &[u8; BLOCK_SIZE])> = Vec::with_capacity(new_num_blocks as usize);
+    write_refs.extend(new_blocks.filter(|&(block_idx, block)| {
+        let old = old_bytes.get(block_idx as usize * BLOCK_SIZE..);
+        let old = old.unwrap_or_default();
+        let (data, padding) = block.split_at(old.len().min(BLOCK_SIZE));
+        block_idx >= old_num_blocks
+            || data != &old[..data.len()]
+            || padding.iter().any(|&byte| byte != 0)
+    }));
 
     if new_size >= old_size {
         let new_size_opt = (new_size > old_size).then_some(new_size);
@@ -2186,12 +2210,6 @@ mod tests {
                 .error,
             DirError::InvalidCycle
         );
-        assert_eq!(
-            env.rename(dir_a, b"d_full", d_child, b"cycle", 1)
-                .unwrap_err()
-                .error,
-            DirError::InvalidCycle
-        );
 
         // Same-dir file -> file overwrite returns replaced entry.
         let r1 = env.rename(dir_a, b"f1", dir_a, b"f2", 2).unwrap();
@@ -2599,6 +2617,66 @@ mod tests {
                 StreamingDirError::Dir(DirError::InvalidName),
                 "streaming decoder should reject {bad_name:?}"
             );
+        }
+    }
+
+    /// Renames between all pairs of names in all small directories, and compares the results with
+    /// those of a sorted map.
+    #[test]
+    fn changes_of_encoded_entries_match_a_map() {
+        use alloc::collections::BTreeMap;
+        let handle = |i: u64| ObjHandle {
+            id: ObjectId::new(i + 1),
+            generation: 1,
+        };
+        // Names of different lengths, one of them the start of another.
+        let names: [&[u8]; 5] = [b"a", b"ab", b"b", b"longer name", b"z"];
+        let encode = |map: &BTreeMap<&[u8], ObjHandle>| {
+            let entries: Vec<DirEntry> = map
+                .iter()
+                .map(|(name, &handle)| {
+                    DirEntry::new(name.to_vec(), handle, DirEntryKind::FileData).unwrap()
+                })
+                .collect();
+            encode_dir_entries(&entries).unwrap()
+        };
+        for present in 0..1u64 << names.len() {
+            let mut map = BTreeMap::new();
+            for (i, &name) in (0..).zip(&names) {
+                if present & (1 << i) != 0 {
+                    map.insert(name, handle(i));
+                }
+            }
+            let bytes = encode(&map);
+            for from in names {
+                let (from_at, found) = find_encoded(&bytes, from).unwrap();
+                assert_eq!(found.map(|e| e.handle), map.get(from).copied());
+                let Some(entry) = found else {
+                    assert!(from_at.is_empty());
+                    let added = EntryRef {
+                        name: from,
+                        handle: handle(9),
+                        kind: DirEntryKind::FileData,
+                    };
+                    let added = change_encoded(&bytes, [Some((from_at, Some(added))), None]);
+                    let mut expected = map.clone();
+                    expected.insert(from, handle(9));
+                    assert_eq!(added.unwrap(), encode(&expected));
+                    continue;
+                };
+                let removed = change_encoded(&bytes, [Some((from_at.clone(), None)), None]);
+                let mut without = map.clone();
+                without.remove(from);
+                assert_eq!(removed.unwrap(), encode(&without));
+                for to in names.into_iter().filter(|&to| to != from) {
+                    let (to_at, _) = find_encoded(&bytes, to).unwrap();
+                    let moved = EntryRef { name: to, ..entry };
+                    let changes = [Some((from_at.clone(), None)), Some((to_at, Some(moved)))];
+                    let mut expected = without.clone();
+                    expected.insert(to, entry.handle);
+                    assert_eq!(change_encoded(&bytes, changes).unwrap(), encode(&expected));
+                }
+            }
         }
     }
 }

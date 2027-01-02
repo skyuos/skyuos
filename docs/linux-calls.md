@@ -66,7 +66,7 @@ The last column says where a call does less than on Linux.
 | Calls | Differences |
 |---|---|
 | `poll`, `ppoll`, `select`, `pselect6` | |
-| `epoll_create`, `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait` | |
+| `epoll_create`, `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait` | One call returns at most 1,024 events. The next one starts with the others |
 
 ### Pipes and sockets
 
@@ -148,18 +148,42 @@ These fail with `ENOSYS`. Many programs use something else then, as the last col
   start.
 - There is no **`/sys`**.
 
+## Kernel memory
+
+The kernel has a heap of 4 MiB for what it knows about the processes, files and sockets of an agent.
+Builds for large programs have 8 or 64 MiB. The limits below still allow more than fits, for example
+with many processes that each have many mappings. When less than 512 KiB would be left after the next
+commit of the file system:
+
+- **Calls that can take more memory fail**, mostly with `ENOMEM`: for example `open`, `mmap`, `fork`,
+  `execve`, `pipe`, `socket`, `mkdir`, `unlink`, and a `write` to a file. New file locks fail with
+  `ENOLCK`, queued real-time signals with `EAGAIN`, and what is sent over Unix sockets or to
+  127.0.0.1 can fail with `ENOBUFS`. A `recvmsg` with `MSG_PEEK` gets a message without its files,
+  and `MSG_CTRUNC`.
+- **Calls that release something, wait, or read still work**, such as `close`, `munmap`, `exit`,
+  `kill` with other signals, `wait4`, `read`, `poll` and `fsync`. So does a `write` to a pipe or to a
+  connection with another machine. Only a `poll` or `select` that waits for many files, and a
+  `readv` with many buffers, fail with `ENOMEM`. 4,096 divided by the number of threads in the agent
+  are still possible.
+- **Programs can use new pages** of the memory they have until 256 KiB are left. After that, such an
+  access ends the program with `SIGSEGV`.
+- `inotify` reports lost events with `IN_Q_OVERFLOW`, and a listening TCP socket can refuse
+  connections until there is memory again.
+- **The space of a deleted file** comes back once the last process has closed the file and there is
+  memory again.
+
 ## Limits
 
 | What | Limit |
 |---|---|
-| Processes and threads | 64 in an agent. Chrome needs 50 to 130 |
+| Processes and threads | 63 processes in an agent, with 256 threads in all |
 | Open files | 1,024 in a process |
-| Arguments and variables for `execve` | 128 KiB each, as on Linux, and 1 MiB in all. Each counts 64 bytes more than its length. Those from `#!` lines count too. An agent that uses most of its kernel heap gets `ENOMEM` for less |
+| Arguments and variables for `execve` | 128 KiB each, as on Linux, and 1 MiB in all. Each counts 64 bytes more than its length. Those from `#!` lines count too. More gives `E2BIG`, though Linux usually allows 2 MiB. Less can give `ENOMEM`, see [kernel memory](#kernel-memory) |
 | Paths | 4,096 bytes, as on Linux. Through symbolic links, a path can lead at most 2,048 directories below its start |
 | TCP and UDP sockets | 32 that talk to other hosts, with 8 KiB for each direction. All others share 1 MiB |
 | Unix sockets | 1,024, with 1 MiB of unread messages in all. These can carry 1,024 descriptors in all |
 | Pipes | 64 KiB each, 1 MiB of unread data in all |
 | Pseudo-terminals | 32 |
 | `inotify` | 128 objects, 8,192 watches, and 512 KiB for unread events in all |
-| `epoll` | 4 levels of `epoll` descriptors in each other |
+| `epoll` | 1,024 objects, and 4 levels of them in each other |
 | Shared file maps | They can be larger than the memory for them. When more than 24 MiB of their pages are in memory, the kernel saves and unloads them. One call can use 32 MiB |
