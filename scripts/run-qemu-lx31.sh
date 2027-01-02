@@ -85,7 +85,9 @@ if printf 'void _start(void){}\n' | "${CC}" -x c - -static -nostdlib -no-pie -We
   CFLAGS+=(-no-pie)
 fi
 rm -f "${CC_PROBE}" "${CC_PROBE}.o"
-"${CC}" "${CFLAGS[@]}" "${REPO_ROOT}/tests/lx31-runtime/runtime_smoke.c" -o "${WORK_DIR}/init"
+# One core is for Partition 0, and the others are for the vCPUs of the agent.
+CPUS=$((${QEMU_CORES:-2} > 2 ? QEMU_CORES - 1 : 1))
+"${CC}" "${CFLAGS[@]}" -DCPUS="${CPUS}" "${REPO_ROOT}/tests/lx31-runtime/runtime_smoke.c" -o "${WORK_DIR}/init"
 
 phdrs_file="${WORK_DIR}/init.phdrs"
 relocs_file="${WORK_DIR}/init.relocs"

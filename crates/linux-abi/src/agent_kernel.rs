@@ -867,6 +867,7 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
 
 /// What a CPU does after it has left the kernel.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // There is one per CPU, on its stack.
 enum CpuWork {
     /// It runs a thread, and then comes [`AgentKernel::finish_run`].
     Run(RunningThread),
