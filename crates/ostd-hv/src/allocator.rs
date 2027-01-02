@@ -1,16 +1,21 @@
 //! The heap of the agent kernel: a [`GlobalAlloc`] over a static buffer.
 //!
 //! [`KernelHeap`] sorts free blocks by size into lists, and a bitmap shows which lists have
-//! blocks. So allocating and freeing take the same short time however many free blocks there are.
+//! blocks. So freeing always takes the same short time however many free blocks there are, and so
+//! does allocating, unless the heap is almost full. Then it looks at all blocks that could be
+//! large enough before it fails.
 //!
 //! - The heap consists of granules of 16 bytes. Sizes and alignments are rounded up to them, so
 //!   memory between two allocations always has room for a free block.
 //! - A free block stores its links and its size in itself. Two bitmaps at the start of the buffer
 //!   show where free blocks begin and end. With them, a block that is freed finds the free blocks
 //!   next to it and joins them. Allocated blocks need no header.
+//! - Blocks in the list of a size can be a bit smaller than that size. An allocation looks only at
+//!   the first few blocks there, and then takes one from the next lists, where all are large enough.
 //! - Memory that was never used, or whose blocks were all freed again, is above `top`. It is used
-//!   only when no free block fits.
-//! - Callers on other vCPUs wait for the lock.
+//!   only when that finds no free block.
+//! - Callers on other vCPUs wait for the lock. Nothing in here allocates while it holds the lock,
+//!   because that would wait forever.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
@@ -346,9 +351,16 @@ impl<const N: usize> Locked<'_, N> {
         u32::try_from((aligned - base) / GRANULE).ok()
     }
 
-    /// The first block of a list that may have room for `size` granules at any alignment of up to
-    /// `align` granules.
-    fn find(&self, size: u32, align: u32) -> Option<u32> {
+    /// Returns a free block for `size` granules with this alignment, in bytes. It may miss some.
+    fn find(&self, size: u32, align: usize) -> Option<u32> {
+        // If these blocks were left alone, holes of one size would pile up.
+        const MAX_TRIES: usize = 4;
+        let (level, class) = class_of(size);
+        let same_size = self.heads[level][class];
+        if let Some(block) = self.find_in_list(same_size, size, align, MAX_TRIES) {
+            return Some(block);
+        }
+        let align = u32::try_from(align / GRANULE).ok()?;
         let (level, class) = class_that_fits(size.checked_add(align - 1)?);
         let classes = self.classes.get(level)? & (u16::MAX << class);
         if classes != 0 {
@@ -363,28 +375,32 @@ impl<const N: usize> Locked<'_, N> {
     /// Like [`Self::find`], but looks at every block that could be large enough.
     fn find_slowly(&self, size: u32, align: usize) -> Option<u32> {
         let (level, class) = class_of(size);
-        let lists = self.heads.as_flattened()[level * CLASSES + class..].iter();
-        for &head in lists {
-            let mut block = head;
-            while block != NONE {
-                // SAFETY: `block` is in a list.
-                let (next, block_size) =
-                    unsafe { (self.read(block, NEXT), self.read(block, SIZE)) };
-                let end = self
-                    .align_up(block, align)
-                    .and_then(|start| start.checked_add(size));
-                if end.is_some_and(|end| end <= block + block_size) {
-                    return Some(block);
-                }
-                block = next;
+        let mut lists = self.heads.as_flattened()[level * CLASSES + class..].iter();
+        lists.find_map(|&head| self.find_in_list(head, size, align, usize::MAX))
+    }
+
+    /// Returns the first block that is large enough, among the first `max_tries` of a list.
+    fn find_in_list(&self, head: u32, size: u32, align: usize, max_tries: usize) -> Option<u32> {
+        let mut block = head;
+        for _ in 0..max_tries {
+            if block == NONE {
+                break;
             }
+            // SAFETY: `block` is in a list.
+            let (next, block_size) = unsafe { (self.read(block, NEXT), self.read(block, SIZE)) };
+            let end = self
+                .align_up(block, align)
+                .and_then(|start| start.checked_add(size));
+            if end.is_some_and(|end| end <= block + block_size) {
+                return Some(block);
+            }
+            block = next;
         }
         None
     }
 
     fn allocate(&mut self, size: u32, align: usize) -> Option<u32> {
-        let align_granules = u32::try_from(align / GRANULE).ok()?;
-        let (block, end) = match self.find(size, align_granules) {
+        let (block, end) = match self.find(size, align) {
             // SAFETY: `find` returns blocks that are in a list.
             Some(block) => (block, block + unsafe { self.remove(block) }),
             None => {
@@ -444,7 +460,8 @@ unsafe impl<const N: usize> GlobalAlloc for KernelHeap<N> {
         let Some(size) = granules(layout.size()) else {
             return;
         };
-        let offset = ptr as usize - self.buf.get() as usize;
+        let offset = (ptr as usize).wrapping_sub(self.buf.get() as usize);
+        debug_assert!(offset < N);
         let mut heap = self.lock();
         heap.allocated -= size;
         // SAFETY: the caller guarantees that `alloc` returned `ptr` for this layout, and that
@@ -600,6 +617,29 @@ mod tests {
         fn allocate_rest(&self) -> *mut u8 {
             let size = (Self::GRANULES - self.lock().top) as usize * GRANULE;
             unsafe { self.alloc(layout(size, GRANULE)) }
+        }
+    }
+
+    #[test]
+    fn a_freed_block_is_used_again_for_the_same_size() {
+        const LIVE: usize = 900;
+        let large = layout(32 * 1024, 8);
+        let mut random = Random(7);
+        static HEAPS: [KernelHeap<{ 4 * 1024 * 1024 }>; 4] = [const { KernelHeap::new() }; 4];
+        for (heap, size) in HEAPS.iter().zip([520, 808, 2000, 3488]) {
+            let object = layout(size, 8);
+            let alloc = || unsafe { heap.alloc(object) };
+            let mut live: Vec<*mut u8> = (0..LIVE).map(|_| alloc()).collect();
+            let peak = heap.peak_bytes();
+            for _ in 0..20_000 {
+                let slot = &mut live[random.below(LIVE)];
+                let freed = core::mem::replace(slot, alloc());
+                unsafe { heap.dealloc(freed, object) };
+            }
+            assert!(heap.peak_bytes() < peak + peak / 8, "{size} bytes");
+            for _ in 0..8 {
+                assert!(!unsafe { heap.alloc(large) }.is_null(), "{size} bytes");
+            }
         }
     }
 
