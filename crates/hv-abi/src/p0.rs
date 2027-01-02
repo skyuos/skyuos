@@ -5,11 +5,11 @@
 //! Partition 0 shares the x86-64 `SYSCALL` register calling convention defined
 //! in [`crate::hypercall`], using call numbers starting at [`P0_CALL_BASE`]
 //! (`0x0100`), which are strictly disjoint from the agent hypercall range
-//! (`0..=7`). `cvm-hv` enforces strict caller separation:
+//! (`0..=9`). `cvm-hv` enforces strict caller separation:
 //! - Partition 0 may invoke `0x0100..=0x0106` (when enabled) plus
 //!   [`crate::hypercall::HvCallNumber::SetTimer`] (`5`) and
 //!   [`crate::hypercall::HvCallNumber::PollOrHalt`] (`6`); agent-only calls
-//!   (`0..=4`, `7`) are rejected with [`HvStatus::Eperm`] when called by
+//!   (`0..=4`, `7..=9`) are rejected with [`HvStatus::Eperm`] when called by
 //!   Partition 0.
 //! - Any agent call with `RAX >= P0_CALL_BASE` (`0x0100`) is rejected
 //!   uniformly with [`HvStatus::Eperm`] **before** feature-gated decoding of
@@ -25,7 +25,7 @@ use crate::shared::MIN_EXT_MTU;
 
 /// Base call number for the privileged Partition 0 interface.
 ///
-/// Disjoint from agent hypercalls `0..=7`.
+/// Disjoint from agent hypercalls `0..=9`.
 pub const P0_CALL_BASE: u64 = 0x0100;
 
 /// Partition 0 `VcpuSharedState.pending_events` bit: monotonic timer expired.

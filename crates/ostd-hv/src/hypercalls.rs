@@ -17,8 +17,8 @@ use hv_abi::{HvCall, HvStatus, MmuProgress, ProtFlags, RunUserXsaveTag, UserExit
 ///
 /// Takes input registers `[rax, rdi, rsi, rdx, r10]` and returns `cvm-hv`'s actual
 /// output registers `[rax, rdx, rsi, rdi]` without locally filtering `RAX`. The
-/// 8 typed wrappers (`hv_mmu_map`..`hv_snap_commit_ack`) emit only `HvCallNumber`
-/// (`0..=7`) via [`HvCall::to_raw_regs`]; leaving `raw_hypercall` unguarded lets
+/// typed wrappers (`hv_mmu_map`..`hv_interrupt_vcpu`) emit only `HvCallNumber`
+/// (`0..=9`) via [`HvCall::to_raw_regs`]; leaving `raw_hypercall` unguarded lets
 /// conformance suites such as `HV30` verify that `cvm-hv` itself rejects unknown
 /// numbers and Partition 0 calls (`0x0100..=0x0106`) from agent partitions.
 ///

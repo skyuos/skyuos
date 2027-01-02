@@ -2438,16 +2438,16 @@ mod tests {
                 );
             }
         }
-        // Partition 0 blocked from agent-only calls (0..=4, 7).
-        for call_nr in [0u64, 1, 2, 3, 4, 7] {
+        // Partition 0 blocked from agent-only calls (0..=4, 7..=9).
+        for call_nr in [0u64, 1, 2, 3, 4, 7, 8, 9] {
             assert_eq!(check_caller_permission(0, call_nr), Err(HvStatus::Eperm));
         }
         // Partition 0 allowed SetTimer (5), PollOrHalt (6), and >= 0x0100.
         for call_nr in [5u64, 6, 0x0100, 0x0101, 0x0104, 0x0106] {
             assert_eq!(check_caller_permission(0, call_nr), Ok(()));
         }
-        // Agent allowed 0..=7.
-        for call_nr in 0u64..=7 {
+        // Agent allowed 0..=9.
+        for call_nr in 0u64..=9 {
             assert_eq!(check_caller_permission(1, call_nr), Ok(()));
         }
     }

@@ -93,7 +93,7 @@ impl TryFrom<u64> for HvStatus {
 
 /// Numeric hypercall identifiers passed in `RAX`.
 ///
-/// Values `0..=7` belong to the agent partition ABI (Partitions `1..=N`).
+/// Values `0..=9` belong to the agent partition ABI (Partitions `1..=N`).
 /// Values `0x0100..` are reserved for the privileged Partition 0 interface (`WS06`).
 #[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
