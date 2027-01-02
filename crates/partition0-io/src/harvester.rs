@@ -3479,13 +3479,11 @@ impl<K: VolumeKeyTable> BlockHarvester<K> {
         for (&req_id, item) in req_ids.iter().zip(items) {
             match item {
                 PlannedBatchItem::CoalescedWrite { members, .. } => {
-                    // `UpstreamBlkDriver` issues strictly monotonic `req_id`s, so
-                    // `track_write` only errors if the device's flush group is
-                    // already failed (in which case upstream completion fails it).
-                    debug_assert!(
-                        slot.flush_group.track_write(req_id).is_ok()
-                            || matches!(slot.driver.state(), DeviceState::Failed(_))
-                    );
+                    // Later flushes wait for the tracked writes. Keep the call out of
+                    // the assertion, because release builds leave that out.
+                    let tracked = slot.flush_group.track_write(req_id);
+                    // It can't fail: `UpstreamBlkDriver` admits each `req_id` only once.
+                    debug_assert!(tracked.is_ok(), "{tracked:?}");
                     self.in_flight_ops
                         .insert((device_id, req_id), InFlightOp::Write { members });
                 }
