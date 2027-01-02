@@ -1,617 +1,682 @@
-//! Minimal `#![no_std]` single-vCPU bump + coalescing free-list [`GlobalAlloc`]
-//! over a bounded page-aligned static `.bss` heap (`ostd-hv`).
+//! The heap of the agent kernel: a [`GlobalAlloc`] over a static buffer.
 //!
-//! Designed for the single-vCPU `ASID 0` `agent-kernel` binary so `alloc`
-//! collections used by `linux-abi`, `snapfs-core`, and `virtio-guest` operate
-//! inside a bounded static memory budget without dynamic kernel paging.
+//! [`KernelHeap`] sorts free blocks by size into lists, and a bitmap shows which lists have
+//! blocks. So allocating and freeing take the same short time however many free blocks there are.
 //!
-//! # Soundness
-//!
-//! - All allocations lie strictly within the statically reserved `N`-byte
-//!   page-aligned buffer (`self.buf`), with checked arithmetic preventing
-//!   overflows past `N`.
-//! - An [`AtomicBool`] re-entrancy guard prevents aliasing mutable access to
-//!   `self.state` and `self.buf` even if an allocator call occurs re-entrantly
-//!   (e.g., from a panic path or concurrent core). Contended `alloc` fails
-//!   closed by returning `null_mut()`; contended `dealloc` leaks the block
-//!   rather than causing undefined behavior.
-//! - Freed blocks are inserted in ascending address order and coalesced with
-//!   adjacent free blocks to bound fragmentation across long-running workloads.
-//! - Every returned pointer is at least `align_of::<FreeBlock>()`-aligned and
-//!   aligned to `layout.align()`.
+//! - The heap consists of granules of 16 bytes. Sizes and alignments are rounded up to them, so
+//!   memory between two allocations always has room for a free block.
+//! - A free block stores its links and its size in itself. Two bitmaps at the start of the buffer
+//!   show where free blocks begin and end. With them, a block that is freed finds the free blocks
+//!   next to it and joins them. Allocated blocks need no header.
+//! - Memory that was never used, or whose blocks were all freed again, is above `top`. It is used
+//!   only when no free block fits.
+//! - Callers on other vCPUs wait for the lock.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
-use core::mem::{align_of, size_of};
+use core::ops::{Deref, DerefMut};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-/// Default static heap size for `agent-kernel` (4 MiB).
+/// Default size of the agent kernel's heap (4 MiB).
 ///
-/// With `agent-kernel.ld` linking at `0x20_0000` (2 MiB), a 4 MiB heap keeps
-/// the entire kernel image + `.bss` well inside a 16 MiB `[KERNEL_TYPED_MEM]`
-/// region with room for the kernel stack and `BootInfo` / `VcpuSharedState`.
+/// `agent-kernel.ld` links the kernel at 2 MiB. With this heap, its image and `.bss` fit well into
+/// 16 MiB of typed memory, with room for the stack, `BootInfo` and `VcpuSharedState`.
 pub const DEFAULT_AGENT_HEAP_SIZE: usize = 4 * 1024 * 1024;
 
-#[repr(C)]
-struct FreeBlock {
-    size: usize,
-    next: *mut FreeBlock,
-}
+/// The unit of sizes and addresses in the heap, in bytes.
+const GRANULE: usize = 16;
 
-const MIN_BLOCK_SIZE: usize = size_of::<FreeBlock>();
-const MIN_BLOCK_ALIGN: usize = align_of::<FreeBlock>();
+/// Ends a list. No block starts at granule 0, because the bitmaps are there.
+const NONE: u32 = 0;
 
-const _: () = {
-    assert!(MIN_BLOCK_SIZE >= 16 || size_of::<usize>() < 8);
-    assert!(MIN_BLOCK_ALIGN.is_power_of_two());
-};
+/// Lists for each power of two, so that blocks in the same list differ by less than 1/16.
+const CLASSES: usize = 16;
+const CLASS_BITS: u32 = CLASSES.trailing_zeros();
+/// Enough for blocks of up to `u32::MAX` granules.
+const LEVELS: usize = (u32::BITS - CLASS_BITS + 1) as usize;
 
-struct AllocatorState {
-    cursor: usize,
-    free_head: *mut FreeBlock,
-    allocated_bytes: usize,
-}
-
-impl AllocatorState {
-    const fn new() -> Self {
-        Self {
-            cursor: 0,
-            free_head: ptr::null_mut(),
-            allocated_bytes: 0,
-        }
+/// The list of blocks with `granules` granules: the smallest 16 sizes have one each.
+const fn class_of(granules: u32) -> (usize, usize) {
+    if granules < CLASSES as u32 {
+        return (0, granules as usize);
     }
+    let shift = granules.ilog2() - CLASS_BITS;
+    let class = (granules >> shift) as usize % CLASSES;
+    (shift as usize + 1, class)
 }
 
-/// Bounded page-aligned bump + address-ordered coalescing free-list allocator.
-///
-/// Intended as a `#[global_allocator]` static in bare-metal single-vCPU `ASID 0`
-/// guest kernels (such as `agent-kernel`).
+/// The first list in which every block has at least `granules` granules.
+const fn class_that_fits(granules: u32) -> (usize, usize) {
+    if granules < CLASSES as u32 {
+        return class_of(granules);
+    }
+    let round_up = (1 << (granules.ilog2() - CLASS_BITS)) - 1;
+    class_of(granules.saturating_add(round_up))
+}
+
+/// Free lists and counters, in granules from the start of the buffer.
+struct State {
+    /// Bit `l` is set if `classes[l]` is not 0.
+    levels: u32,
+    /// Bit `c` of `classes[l]` is set if `heads[l][c]` has a block.
+    classes: [u16; LEVELS],
+    heads: [[u32; CLASSES]; LEVELS],
+    /// Everything from here on is free and in no list. 0 before the first allocation.
+    top: u32,
+    /// The highest `top` so far.
+    peak: u32,
+    allocated: u32,
+}
+
+/// A heap of `N` bytes, for a `#[global_allocator]` static.
 #[repr(C, align(4096))]
-pub struct BumpFreeListAllocator<const N: usize> {
+pub struct KernelHeap<const N: usize> {
     buf: UnsafeCell<[u8; N]>,
-    state: UnsafeCell<AllocatorState>,
-    in_use: AtomicBool,
+    state: UnsafeCell<State>,
+    locked: AtomicBool,
 }
 
-// SAFETY: Access to both `self.buf` (allocator-owned unallocated/free bytes) and
-// `self.state` is serialized exclusively by `self.in_use` (`Acquire` on enter,
-// `Release` on exit). Returned live allocations are disjoint from each other
-// and from the free list / unallocated bump tail.
-unsafe impl<const N: usize> Sync for BumpFreeListAllocator<N> {}
+// SAFETY: only the holder of the lock uses `state` and the parts of `buf` that are not allocated,
+// and allocations don't overlap.
+unsafe impl<const N: usize> Sync for KernelHeap<N> {}
 
-impl<const N: usize> Default for BumpFreeListAllocator<N> {
+impl<const N: usize> Default for KernelHeap<N> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const N: usize> BumpFreeListAllocator<N> {
-    /// Creates an empty allocator backed by an `N`-byte zero-initialized buffer.
+impl<const N: usize> KernelHeap<N> {
+    const GRANULES: u32 = {
+        assert!(N.is_multiple_of(GRANULE) && N / GRANULE <= u32::MAX as usize);
+        (N / GRANULE) as u32
+    };
+
+    /// Length of each bitmap, in 64-bit words.
+    const BITMAP_WORDS: usize = (N / GRANULE).div_ceil(64);
+
+    /// The first granule after the two bitmaps.
+    const FIRST: u32 = {
+        let first = (2 * Self::BITMAP_WORDS * size_of::<u64>()).div_ceil(GRANULE);
+        assert!(first < N / GRANULE, "the heap is too small");
+        first as u32
+    };
+
+    #[must_use]
     pub const fn new() -> Self {
         Self {
-            buf: UnsafeCell::new([0u8; N]),
-            state: UnsafeCell::new(AllocatorState::new()),
-            in_use: AtomicBool::new(false),
+            buf: UnsafeCell::new([0; N]),
+            state: UnsafeCell::new(State {
+                levels: 0,
+                classes: [0; LEVELS],
+                heads: [[NONE; CLASSES]; LEVELS],
+                top: 0,
+                peak: 0,
+                allocated: 0,
+            }),
+            locked: AtomicBool::new(false),
         }
     }
 
-    /// Returns the total static heap capacity in bytes (`N`).
+    /// Size of the heap in bytes, with its bitmaps.
+    #[must_use]
     pub const fn capacity(&self) -> usize {
         N
     }
 
-    /// Returns the current number of live allocated bytes (rounded up to block granularity),
-    /// or `None` if the allocator is currently in use.
-    pub fn allocated_bytes(&self) -> Option<usize> {
-        let _guard = AllocGuard::try_acquire(&self.in_use)?;
-        // SAFETY: Exclusive access is guaranteed by `_guard`.
-        let state = unsafe { &*self.state.get() };
-        Some(state.allocated_bytes)
+    /// Bytes in allocations, each rounded up to 16 bytes.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        self.lock().allocated as usize * GRANULE
     }
 
-    /// Returns the high-water bump offset in bytes, or `None` if the allocator is in use.
-    pub fn bump_cursor(&self) -> Option<usize> {
-        let _guard = AllocGuard::try_acquire(&self.in_use)?;
-        // SAFETY: Exclusive access is guaranteed by `_guard`.
-        let state = unsafe { &*self.state.get() };
-        Some(state.cursor)
+    /// The most bytes that the heap has needed so far, with its bitmaps and with gaps between
+    /// allocations.
+    #[must_use]
+    pub fn peak_bytes(&self) -> usize {
+        self.lock().peak as usize * GRANULE
     }
 
-    /// Returns the number of coalesced free-list nodes, or `None` if the allocator is in use.
-    pub fn free_list_len(&self) -> Option<usize> {
-        let _guard = AllocGuard::try_acquire(&self.in_use)?;
-        // SAFETY: Exclusive access is guaranteed by `_guard`.
-        let state = unsafe { &*self.state.get() };
-        let mut count = 0usize;
-        let mut cur = state.free_head;
-        while !cur.is_null() {
-            count += 1;
-            // SAFETY: Every node on `free_head` is a valid, aligned `FreeBlock` inside `self.buf`.
-            cur = unsafe { (*cur).next };
+    fn lock(&self) -> Locked<'_, N> {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            while self.locked.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
         }
-        Some(count)
+        let mut heap = Locked(self);
+        heap.top = heap.top.max(Self::FIRST);
+        heap
+    }
+}
+
+/// The heap while its lock is held.
+struct Locked<'a, const N: usize>(&'a KernelHeap<N>);
+
+impl<const N: usize> Drop for Locked<'_, N> {
+    fn drop(&mut self) {
+        self.0.locked.store(false, Ordering::Release);
+    }
+}
+
+impl<const N: usize> Deref for Locked<'_, N> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        // SAFETY: only the holder of the lock uses `state`, and `self` is borrowed.
+        unsafe { &*self.0.state.get() }
+    }
+}
+
+impl<const N: usize> DerefMut for Locked<'_, N> {
+    fn deref_mut(&mut self) -> &mut State {
+        // SAFETY: only the holder of the lock uses `state`, and `self` is borrowed mutably.
+        unsafe { &mut *self.0.state.get() }
+    }
+}
+
+const WORDS_PER_GRANULE: usize = GRANULE / size_of::<u32>();
+
+// 32-bit words in the first granule of a free block.
+const NEXT: usize = 0;
+const PREV: usize = 1;
+const SIZE: usize = 2;
+/// The size again, in the last granule of a free block. That may be the same granule.
+const SIZE_AT_END: usize = 3;
+
+#[derive(Clone, Copy)]
+enum Edge {
+    Start = 0,
+    End = 1,
+}
+
+impl<const N: usize> Locked<'_, N> {
+    fn base(&self) -> *mut u8 {
+        self.0.buf.get().cast()
     }
 
-    /// Inserts `[ptr, ptr + size)` into the address-ordered free list and coalesces
-    /// with adjacent preceding/following free blocks.
+    /// Pointer to a word of granule `granule`.
+    fn word(&self, granule: u32, word: usize) -> *mut u32 {
+        assert!(granule < KernelHeap::<N>::GRANULES && word < WORDS_PER_GRANULE);
+        let offset = granule as usize * WORDS_PER_GRANULE + word;
+        self.base().cast::<u32>().wrapping_add(offset)
+    }
+
+    /// Reads a word of a free block.
     ///
     /// # Safety
     ///
-    /// - Caller must hold exclusive access to `state` (via `AllocGuard`).
-    /// - `ptr` must be `MIN_BLOCK_ALIGN`-aligned, lie within `[buf_base, buf_base + N)`,
-    ///   have `size >= MIN_BLOCK_SIZE`, `size % MIN_BLOCK_ALIGN == 0`, and
-    ///   `ptr + size <= buf_base + N`.
-    /// - `[ptr, ptr + size)` must not overlap any live allocation or existing free node.
-    unsafe fn insert_free_block(state: &mut AllocatorState, ptr: *mut u8, size: usize) {
-        let new_addr = ptr as usize;
-        let Some(new_end) = new_addr.checked_add(size) else {
-            return;
-        };
+    /// Granule `granule` must belong to a free block.
+    unsafe fn read(&self, granule: u32, word: usize) -> u32 {
+        // SAFETY: `word` returns an aligned pointer into the buffer, and only the holder of the
+        // lock uses free memory.
+        unsafe { self.word(granule, word).read() }
+    }
 
-        let mut prev: *mut FreeBlock = ptr::null_mut();
-        let mut cur = state.free_head;
-        while !cur.is_null() && (cur as usize) < new_addr {
-            prev = cur;
-            // SAFETY: `cur` is a valid node in `state.free_head`.
-            cur = unsafe { (*cur).next };
-        }
+    /// Writes a word of a free block.
+    ///
+    /// # Safety
+    ///
+    /// Granule `granule` must belong to a free block.
+    unsafe fn write(&mut self, granule: u32, word: usize, value: u32) {
+        // SAFETY: as in `read`.
+        unsafe { self.word(granule, word).write(value) }
+    }
 
-        // Write the new FreeBlock node into the freed memory.
-        let new_node = ptr.cast::<FreeBlock>();
-        // SAFETY: Caller guarantees alignment, bounds, and exclusivity.
+    fn bitmap_word(&self, edge: Edge, granule: u32) -> (*mut u64, u64) {
+        let index = granule as usize / 64;
+        assert!(index < KernelHeap::<N>::BITMAP_WORDS);
+        let offset = edge as usize * KernelHeap::<N>::BITMAP_WORDS + index;
+        let word = self.base().cast::<u64>().wrapping_add(offset);
+        (word, 1 << (granule % 64))
+    }
+
+    /// Whether a free block starts or ends with `granule`.
+    fn is_edge(&self, edge: Edge, granule: u32) -> bool {
+        let (word, bit) = self.bitmap_word(edge, granule);
+        // SAFETY: the bitmaps are at the start of the buffer, where no allocation is, and only the
+        // holder of the lock uses them.
+        unsafe { word.read() & bit != 0 }
+    }
+
+    fn set_edge(&mut self, edge: Edge, granule: u32, is_edge: bool) {
+        let (word, bit) = self.bitmap_word(edge, granule);
+        // SAFETY: as in `is_edge`.
         unsafe {
-            new_node.write(FreeBlock { size, next: cur });
+            let others = word.read() & !bit;
+            word.write(if is_edge { others | bit } else { others });
         }
+    }
 
-        // Coalesce with the following block if contiguous.
-        if !cur.is_null() && new_end == cur as usize {
-            // SAFETY: `cur` is a valid free node disjoint from `new_node`.
-            unsafe {
-                let next_size = (*cur).size;
-                let next_next = (*cur).next;
-                if let Some(merged) = (*new_node).size.checked_add(next_size) {
-                    (*new_node).size = merged;
-                    (*new_node).next = next_next;
+    /// Puts the granules from `start` on into the list for their size.
+    ///
+    /// # Safety
+    ///
+    /// The granules must be below `top`, free and in no list, and `size` must not be 0.
+    unsafe fn insert(&mut self, start: u32, size: u32) {
+        let (level, class) = class_of(size);
+        let next = self.heads[level][class];
+        // SAFETY: the caller guarantees that the block is free, and `next` is a block in a list.
+        unsafe {
+            self.write(start, NEXT, next);
+            self.write(start, PREV, NONE);
+            self.write(start, SIZE, size);
+            self.write(start + size - 1, SIZE_AT_END, size);
+            if next != NONE {
+                self.write(next, PREV, start);
+            }
+        }
+        self.set_edge(Edge::Start, start, true);
+        self.set_edge(Edge::End, start + size - 1, true);
+        self.heads[level][class] = start;
+        self.classes[level] |= 1 << class;
+        self.levels |= 1 << level;
+    }
+
+    /// Takes the free block at `start` out of its list and returns its size.
+    ///
+    /// # Safety
+    ///
+    /// A block in a list must start at `start`.
+    unsafe fn remove(&mut self, start: u32) -> u32 {
+        // SAFETY: the caller guarantees that this is a free block, and so are its neighbors in the
+        // list.
+        let (size, next, prev) = unsafe {
+            let next = self.read(start, NEXT);
+            let prev = self.read(start, PREV);
+            if next != NONE {
+                self.write(next, PREV, prev);
+            }
+            if prev != NONE {
+                self.write(prev, NEXT, next);
+            }
+            (self.read(start, SIZE), next, prev)
+        };
+        self.set_edge(Edge::Start, start, false);
+        self.set_edge(Edge::End, start + size - 1, false);
+        if prev == NONE {
+            let (level, class) = class_of(size);
+            self.heads[level][class] = next;
+            if next == NONE {
+                self.classes[level] &= !(1 << class);
+                if self.classes[level] == 0 {
+                    self.levels &= !(1 << level);
                 }
             }
         }
-
-        // Link from `prev` (or `free_head`), coalescing with `prev` if contiguous.
-        if prev.is_null() {
-            state.free_head = new_node;
-        } else {
-            // SAFETY: `prev` is a valid free node strictly before `new_node`.
-            unsafe {
-                let prev_end = (prev as usize).checked_add((*prev).size);
-                if prev_end == Some(new_addr) {
-                    if let Some(merged) = (*prev).size.checked_add((*new_node).size) {
-                        (*prev).size = merged;
-                        (*prev).next = (*new_node).next;
-                        return;
-                    }
-                }
-                (*prev).next = new_node;
-            }
-        }
-    }
-}
-
-struct AllocGuard<'a>(&'a AtomicBool);
-
-impl<'a> AllocGuard<'a> {
-    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
-        if flag.swap(true, Ordering::Acquire) {
-            None
-        } else {
-            Some(Self(flag))
-        }
-    }
-}
-
-impl Drop for AllocGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-#[inline]
-const fn normalized_block_size(size: usize) -> Option<usize> {
-    let clamped = if size < MIN_BLOCK_SIZE {
-        MIN_BLOCK_SIZE
-    } else {
         size
-    };
-    round_up(clamped, MIN_BLOCK_SIZE)
-}
-
-#[inline]
-const fn normalized_align(align: usize) -> usize {
-    if align < MIN_BLOCK_SIZE {
-        MIN_BLOCK_SIZE
-    } else {
-        align
     }
-}
 
-#[inline]
-const fn round_up(val: usize, align: usize) -> Option<usize> {
-    let mask = align.wrapping_sub(1);
-    match val.checked_add(mask) {
-        Some(v) => Some(v & !mask),
-        None => None,
-    }
-}
-
-// SAFETY: Implements `GlobalAlloc` over `self.buf` with `AllocGuard` serialization,
-// strict alignment/bounds checks, and non-overlapping free-list / bump regions.
-unsafe impl<const N: usize> GlobalAlloc for BumpFreeListAllocator<N> {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if layout.size() == 0 {
-            return ptr::null_mut();
-        }
-        let align = normalized_align(layout.align());
-        if !align.is_power_of_two() {
-            return ptr::null_mut();
-        }
-        let Some(alloc_size) = normalized_block_size(layout.size()) else {
-            return ptr::null_mut();
-        };
-
-        let Some(_guard) = AllocGuard::try_acquire(&self.in_use) else {
-            return ptr::null_mut();
-        };
-        // SAFETY: Exclusive access is guaranteed by `_guard`.
-        let state = unsafe { &mut *self.state.get() };
-        let base_ptr = self.buf.get().cast::<u8>();
-        let base_addr = base_ptr as usize;
-
-        // 1. First-fit search in the address-ordered coalesced free list.
-        let mut prev: *mut FreeBlock = ptr::null_mut();
-        let mut cur = state.free_head;
-        while !cur.is_null() {
-            // SAFETY: `cur` is a valid aligned `FreeBlock` inside `self.buf`.
-            let (blk_size, blk_next) = unsafe { ((*cur).size, (*cur).next) };
-            let blk_addr = cur as usize;
-            let Some(aligned_addr) = round_up(blk_addr, align) else {
-                prev = cur;
-                cur = blk_next;
-                continue;
-            };
-            let pad = aligned_addr - blk_addr;
-            // If there is front alignment padding, it must be large enough to hold a
-            // FreeBlock node so we never lose track of those bytes.
-            if pad != 0 && pad < MIN_BLOCK_SIZE {
-                let Some(next_aligned) = aligned_addr.checked_add(align) else {
-                    prev = cur;
-                    cur = blk_next;
-                    continue;
-                };
-                let alt_pad = next_aligned - blk_addr;
-                if let Some(needed) = alt_pad.checked_add(alloc_size) {
-                    if needed <= blk_size {
-                        let out_ptr = base_ptr.wrapping_add(next_aligned - base_addr);
-                        // Shrink `cur` to cover `[blk_addr, next_aligned)`.
-                        // SAFETY: `alt_pad >= MIN_BLOCK_SIZE` and `cur` is exclusively owned.
-                        unsafe {
-                            (*cur).size = alt_pad;
-                        }
-                        let tail_size = blk_size - needed;
-                        if tail_size >= MIN_BLOCK_SIZE {
-                            let tail_ptr = out_ptr.wrapping_add(alloc_size);
-                            // SAFETY: Tail lies inside `cur` and is disjoint from the allocation.
-                            unsafe {
-                                Self::insert_free_block(state, tail_ptr, tail_size);
-                            }
-                            state.allocated_bytes =
-                                state.allocated_bytes.saturating_add(alloc_size);
-                        } else {
-                            // Fold unusable trailing slack into the allocation bookkeeping.
-                            state.allocated_bytes =
-                                state.allocated_bytes.saturating_add(alloc_size + tail_size);
-                        }
-                        return out_ptr;
-                    }
-                }
-                prev = cur;
-                cur = blk_next;
-                continue;
-            }
-
-            if let Some(needed) = pad.checked_add(alloc_size) {
-                if needed <= blk_size {
-                    let out_ptr = base_ptr.wrapping_add(aligned_addr - base_addr);
-                    let tail_size = blk_size - needed;
-                    if pad == 0 {
-                        // Consume head of `cur`.
-                        if tail_size >= MIN_BLOCK_SIZE {
-                            let tail_node = out_ptr.wrapping_add(alloc_size).cast::<FreeBlock>();
-                            // SAFETY: Tail starts at aligned offset inside `cur`.
-                            unsafe {
-                                tail_node.write(FreeBlock {
-                                    size: tail_size,
-                                    next: blk_next,
-                                });
-                            }
-                            if prev.is_null() {
-                                state.free_head = tail_node;
-                            } else {
-                                // SAFETY: `prev` is a valid free node.
-                                unsafe {
-                                    (*prev).next = tail_node;
-                                }
-                            }
-                            state.allocated_bytes =
-                                state.allocated_bytes.saturating_add(alloc_size);
-                        } else {
-                            if prev.is_null() {
-                                state.free_head = blk_next;
-                            } else {
-                                // SAFETY: `prev` is a valid free node.
-                                unsafe {
-                                    (*prev).next = blk_next;
-                                }
-                            }
-                            state.allocated_bytes =
-                                state.allocated_bytes.saturating_add(alloc_size + tail_size);
-                        }
-                    } else {
-                        // Keep `[blk_addr, aligned_addr)` in `cur`.
-                        // SAFETY: `pad >= MIN_BLOCK_SIZE`.
-                        unsafe {
-                            (*cur).size = pad;
-                        }
-                        if tail_size >= MIN_BLOCK_SIZE {
-                            let tail_ptr = out_ptr.wrapping_add(alloc_size);
-                            // SAFETY: Tail lies inside `cur` and is disjoint from the allocation.
-                            unsafe {
-                                Self::insert_free_block(state, tail_ptr, tail_size);
-                            }
-                            state.allocated_bytes =
-                                state.allocated_bytes.saturating_add(alloc_size);
-                        } else {
-                            state.allocated_bytes =
-                                state.allocated_bytes.saturating_add(alloc_size + tail_size);
-                        }
-                    }
-                    return out_ptr;
-                }
-            }
-
-            prev = cur;
-            cur = blk_next;
-        }
-
-        // 2. Bump allocate from the unallocated tail `[state.cursor, N)`.
-        let cur_addr = match base_addr.checked_add(state.cursor) {
-            Some(a) => a,
-            None => return ptr::null_mut(),
-        };
-        let Some(mut aligned_addr) = round_up(cur_addr, align) else {
-            return ptr::null_mut();
-        };
-        let mut pad = aligned_addr - cur_addr;
-        if pad != 0 && pad < MIN_BLOCK_SIZE {
-            let Some(next_aligned) = aligned_addr.checked_add(align) else {
-                return ptr::null_mut();
-            };
-            aligned_addr = next_aligned;
-            pad = aligned_addr - cur_addr;
-        }
-        let rel_start = aligned_addr - base_addr;
-        let Some(rel_end) = rel_start.checked_add(alloc_size) else {
-            return ptr::null_mut();
-        };
-        if rel_end > N {
-            return ptr::null_mut();
-        }
-
-        if pad >= MIN_BLOCK_SIZE {
-            let pad_ptr = base_ptr.wrapping_add(state.cursor);
-            // SAFETY: `[state.cursor, state.cursor + pad)` is unallocated and aligned.
+    /// Frees granules, and joins them with the free memory on both sides.
+    ///
+    /// # Safety
+    ///
+    /// The granules must be below `top`, in use by nobody and in no list, and `size` must not be 0.
+    unsafe fn free(&mut self, mut start: u32, mut size: u32) {
+        if start > KernelHeap::<N>::FIRST && self.is_edge(Edge::End, start - 1) {
+            // SAFETY: a free block ends right before `start`, and its last word is its size.
             unsafe {
-                Self::insert_free_block(state, pad_ptr, pad);
+                start -= self.read(start - 1, SIZE_AT_END);
+                size += self.remove(start);
             }
         }
-        state.cursor = rel_end;
-        state.allocated_bytes = state.allocated_bytes.saturating_add(alloc_size);
-        base_ptr.wrapping_add(rel_start)
+        let end = start + size;
+        if end == self.top {
+            self.top = start;
+            return;
+        }
+        if self.is_edge(Edge::Start, end) {
+            // SAFETY: a free block starts at `end`.
+            size += unsafe { self.remove(end) };
+        }
+        // SAFETY: the caller guarantees that the granules are free, and the blocks joined to them
+        // were just removed from their lists. No free block ends at `top`, so this one doesn't.
+        unsafe { self.insert(start, size) };
+    }
+
+    /// The first granule from `start` on whose address is a multiple of `align`.
+    fn align_up(&self, start: u32, align: usize) -> Option<u32> {
+        let base = self.base() as usize;
+        let addr = base + start as usize * GRANULE;
+        let aligned = addr.checked_next_multiple_of(align)?;
+        u32::try_from((aligned - base) / GRANULE).ok()
+    }
+
+    /// The first block of a list that may have room for `size` granules at any alignment of up to
+    /// `align` granules.
+    fn find(&self, size: u32, align: u32) -> Option<u32> {
+        let (level, class) = class_that_fits(size.checked_add(align - 1)?);
+        let classes = self.classes.get(level)? & (u16::MAX << class);
+        if classes != 0 {
+            return Some(self.heads[level][classes.trailing_zeros() as usize]);
+        }
+        let levels = self.levels & u32::MAX.checked_shl(level as u32 + 1).unwrap_or(0);
+        let level = levels.trailing_zeros() as usize;
+        let classes = self.classes.get(level)?;
+        Some(self.heads[level][classes.trailing_zeros() as usize])
+    }
+
+    /// Like [`Self::find`], but looks at every block that could be large enough.
+    fn find_slowly(&self, size: u32, align: usize) -> Option<u32> {
+        let (level, class) = class_of(size);
+        let lists = self.heads.as_flattened()[level * CLASSES + class..].iter();
+        for &head in lists {
+            let mut block = head;
+            while block != NONE {
+                // SAFETY: `block` is in a list.
+                let (next, block_size) =
+                    unsafe { (self.read(block, NEXT), self.read(block, SIZE)) };
+                let end = self
+                    .align_up(block, align)
+                    .and_then(|start| start.checked_add(size));
+                if end.is_some_and(|end| end <= block + block_size) {
+                    return Some(block);
+                }
+                block = next;
+            }
+        }
+        None
+    }
+
+    fn allocate(&mut self, size: u32, align: usize) -> Option<u32> {
+        let align_granules = u32::try_from(align / GRANULE).ok()?;
+        let (block, end) = match self.find(size, align_granules) {
+            // SAFETY: `find` returns blocks that are in a list.
+            Some(block) => (block, block + unsafe { self.remove(block) }),
+            None => {
+                let start = self.align_up(self.top, align)?;
+                let end = start.checked_add(size);
+                match end.filter(|&end| end <= KernelHeap::<N>::GRANULES) {
+                    Some(end) => {
+                        self.peak = self.peak.max(end);
+                        (core::mem::replace(&mut self.top, end), end)
+                    }
+                    None => {
+                        let block = self.find_slowly(size, align)?;
+                        // SAFETY: as above.
+                        (block, block + unsafe { self.remove(block) })
+                    }
+                }
+            }
+        };
+        let start = self.align_up(block, align)?;
+        // SAFETY: nobody uses the rest of the block on either side, and it is in no list.
+        unsafe {
+            if start > block {
+                self.free(block, start - block);
+            }
+            if start + size < end {
+                self.free(start + size, end - (start + size));
+            }
+        }
+        self.allocated += size;
+        Some(start)
+    }
+}
+
+/// Size in granules of an allocation of `bytes` bytes.
+const fn granules(bytes: usize) -> Option<u32> {
+    let granules = bytes.div_ceil(GRANULE);
+    if bytes == 0 || granules > u32::MAX as usize {
+        return None;
+    }
+    Some(granules as u32)
+}
+
+// SAFETY: `allocate` returns memory that is in the buffer, aligned and not in use, and nobody gets
+// it again before `dealloc`.
+unsafe impl<const N: usize> GlobalAlloc for KernelHeap<N> {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let align = layout.align().max(GRANULE);
+        granules(layout.size())
+            .and_then(|size| self.lock().allocate(size, align))
+            .map_or(ptr::null_mut(), |start| {
+                let base = self.buf.get().cast::<u8>();
+                base.wrapping_add(start as usize * GRANULE)
+            })
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if ptr.is_null() || layout.size() == 0 {
-            return;
-        }
-        let Some(alloc_size) = normalized_block_size(layout.size()) else {
+        let Some(size) = granules(layout.size()) else {
             return;
         };
-        let Some(_guard) = AllocGuard::try_acquire(&self.in_use) else {
-            // Fail safe against re-entrancy by leaking rather than corrupting free list.
-            return;
-        };
-        let base_addr = self.buf.get().cast::<u8>() as usize;
-        let addr = ptr as usize;
-        if !addr.is_multiple_of(MIN_BLOCK_ALIGN) {
-            return;
-        }
-        let Some(rel) = addr.checked_sub(base_addr) else {
-            return;
-        };
-        let Some(rel_end) = rel.checked_add(alloc_size) else {
-            return;
-        };
-        // SAFETY: Exclusive access is guaranteed by `_guard`.
-        let state = unsafe { &mut *self.state.get() };
-        if rel_end > state.cursor || rel_end > N {
-            return;
-        }
-        // SAFETY: Caller guarantees `ptr` and `layout` came from a live allocation.
-        unsafe {
-            Self::insert_free_block(state, ptr, alloc_size);
-        }
-        state.allocated_bytes = state.allocated_bytes.saturating_sub(alloc_size);
+        let offset = ptr as usize - self.buf.get() as usize;
+        let mut heap = self.lock();
+        heap.allocated -= size;
+        // SAFETY: the caller guarantees that `alloc` returned `ptr` for this layout, and that
+        // nobody uses it any more.
+        unsafe { heap.free((offset / GRANULE) as u32, size) };
     }
 }
 
 #[cfg(test)]
 mod tests {
     extern crate std;
-
+    use std::collections::BTreeMap;
     use std::vec::Vec;
 
     use super::*;
 
+    impl<const N: usize> KernelHeap<N> {
+        /// Checks that lists, bitmaps and block sizes agree, and returns the free blocks.
+        fn free_blocks(&self) -> BTreeMap<u32, u32> {
+            let heap = self.lock();
+            let mut blocks = BTreeMap::new();
+            for (list, &head) in heap.heads.as_flattened().iter().enumerate() {
+                let (level, class) = (list / CLASSES, list % CLASSES);
+                assert_eq!(heap.classes[level] & (1 << class) != 0, head != NONE);
+                let (mut prev, mut block) = (NONE, head);
+                while block != NONE {
+                    let size = unsafe { heap.read(block, SIZE) };
+                    assert_eq!(class_of(size), (level, class));
+                    assert_eq!(unsafe { heap.read(block, PREV) }, prev);
+                    assert_eq!(unsafe { heap.read(block + size - 1, SIZE_AT_END) }, size);
+                    blocks.insert(block, size);
+                    (prev, block) = (block, unsafe { heap.read(block, NEXT) });
+                }
+            }
+            for level in 0..LEVELS {
+                assert_eq!(heap.levels & (1 << level) != 0, heap.classes[level] != 0);
+            }
+            let starts = (0..Self::GRANULES).filter(|&g| heap.is_edge(Edge::Start, g));
+            assert!(starts.eq(blocks.keys().copied()));
+            let ends = (0..Self::GRANULES).filter(|&g| heap.is_edge(Edge::End, g));
+            assert!(ends.eq(blocks.iter().map(|(start, size)| start + size - 1)));
+            // Free blocks touch neither each other nor the unused end of the heap.
+            let mut last = 0;
+            for (&start, &size) in &blocks {
+                assert!(start > last);
+                last = start + size;
+            }
+            assert!(blocks.is_empty() || last < heap.top);
+            blocks
+        }
+    }
+
+    fn layout(size: usize, align: usize) -> Layout {
+        Layout::from_size_align(size, align).unwrap()
+    }
+
     #[test]
-    fn alloc_dealloc_coalesces_and_reuses_memory() {
-        let heap = BumpFreeListAllocator::<16_384>::new();
-        assert_eq!(heap.capacity(), 16_384);
-        assert_eq!(heap.allocated_bytes(), Some(0));
-        assert_eq!(heap.free_list_len(), Some(0));
-
-        let l64 = Layout::from_size_align(64, 8).unwrap();
-        unsafe {
-            let a = heap.alloc(l64);
-            let b = heap.alloc(l64);
-            let c = heap.alloc(l64);
-            assert!(!a.is_null() && !b.is_null() && !c.is_null());
-            assert_eq!(heap.allocated_bytes(), Some(192));
-            assert_eq!(heap.bump_cursor(), Some(192));
-
-            // Free in middle-first order so final free coalesces all three into one block.
-            heap.dealloc(b, l64);
-            assert_eq!(heap.free_list_len(), Some(1));
-            heap.dealloc(a, l64);
-            assert_eq!(heap.free_list_len(), Some(1));
-            heap.dealloc(c, l64);
-            assert_eq!(heap.free_list_len(), Some(1));
-            assert_eq!(heap.allocated_bytes(), Some(0));
-
-            // Re-allocating the merged 192-byte region must reuse the free list without bumping.
-            let l192 = Layout::from_size_align(192, 8).unwrap();
-            let merged = heap.alloc(l192);
-            assert_eq!(merged, a);
-            assert_eq!(heap.bump_cursor(), Some(192));
-            assert_eq!(heap.free_list_len(), Some(0));
-            heap.dealloc(merged, l192);
+    fn classes_are_ordered_and_rounding_up_finds_large_enough_blocks() {
+        let mut sizes: Vec<u32> = (1..5000).chain([u32::MAX]).collect();
+        for bit in 12..32 {
+            let size = 1u32 << bit;
+            sizes.extend([size - 1, size, size + 1, size + size / 2]);
+        }
+        sizes.sort_unstable();
+        let mut last = (0, 0);
+        for size in sizes {
+            let class = class_of(size);
+            assert!(class >= last && class.0 < LEVELS);
+            last = class;
+            let fits = class_that_fits(size);
+            assert!(fits == class || class_of(size - 1) == class);
         }
     }
 
     #[test]
-    fn alignment_and_oom_are_handled_safely() {
-        let heap = BumpFreeListAllocator::<8192>::new();
-        unsafe {
-            // Unaligned tiny alloc followed by 4096-aligned alloc preserves alignment padding.
-            let small = Layout::from_size_align(1, 1).unwrap();
-            let p1 = heap.alloc(small);
-            assert!(!p1.is_null());
-            assert_eq!((p1 as usize) % MIN_BLOCK_ALIGN, 0);
-
-            let page = Layout::from_size_align(4096, 4096).unwrap();
-            let p_page = heap.alloc(page);
-            assert!(!p_page.is_null());
-            assert_eq!((p_page as usize) % 4096, 0);
-
-            // Alignment gap before `p_page` was recycled onto the free list.
-            assert!(heap.free_list_len().unwrap() >= 1);
-
-            // Request exceeding remaining capacity fails with null_mut().
-            let huge = Layout::from_size_align(8192, 8).unwrap();
-            assert!(heap.alloc(huge).is_null());
-
-            // Zero-sized allocation returns null_mut() cleanly.
-            let zero = Layout::from_size_align(0, 8).unwrap();
-            assert!(heap.alloc(zero).is_null());
-
-            // Freeing and reusing aligned chunks succeeds repeatedly.
-            heap.dealloc(p_page, page);
-            heap.dealloc(p1, small);
-
-            let mut ptrs = Vec::new();
-            let l128 = Layout::from_size_align(128, 16).unwrap();
-            for _ in 0..16 {
-                let p = heap.alloc(l128);
-                assert!(!p.is_null());
-                assert_eq!((p as usize) % 16, 0);
-                ptrs.push(p);
+    fn neighbors_join_in_any_order() {
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for order in orders {
+            let heap = KernelHeap::<16_384>::new();
+            let l = layout(64, 8);
+            unsafe {
+                let blocks = [heap.alloc(l), heap.alloc(l), heap.alloc(l)];
+                let end = heap.alloc(l);
+                assert_eq!(heap.allocated_bytes(), 256);
+                for i in order {
+                    heap.dealloc(blocks[i], l);
+                    heap.free_blocks();
+                }
+                assert_eq!(heap.free_blocks().values().collect::<Vec<_>>(), [&12]);
+                // All of it is usable for a larger allocation.
+                assert_eq!(heap.alloc(layout(192, 8)), blocks[0]);
+                heap.dealloc(blocks[0], layout(192, 8));
+                heap.dealloc(end, l);
             }
-            for p in ptrs {
-                heap.dealloc(p, l128);
-            }
-            assert_eq!(heap.free_list_len(), Some(1));
+            assert_eq!(heap.allocated_bytes(), 0);
+            assert!(heap.free_blocks().is_empty());
         }
     }
 
     #[test]
-    fn sub_block_alignment_rounds_cleanly_without_leaking_slack() {
-        // Rounding both size and align to MIN_BLOCK_SIZE (16) ensures (24, 8)
-        // allocations round to 32 bytes with zero permanent 8-byte slack.
-        let heap = BumpFreeListAllocator::<4096>::new();
-        let l32 = Layout::from_size_align(32, 8).unwrap();
-        let l24 = Layout::from_size_align(24, 8).unwrap();
+    fn the_whole_heap_is_usable() {
+        let heap = KernelHeap::<8192>::new();
+        // The bitmaps need 2 bits for each of the 512 granules.
+        let all = layout(8192 - 128, 16);
         unsafe {
-            let p = heap.alloc(l32);
+            assert!(heap.alloc(layout(8192 - 127, 1)).is_null());
+            let p = heap.alloc(all);
             assert!(!p.is_null());
-            assert_eq!((p as usize) % MIN_BLOCK_SIZE, 0);
-            heap.dealloc(p, l32);
-            assert_eq!(heap.free_list_len(), Some(1));
+            assert!(heap.alloc(layout(1, 1)).is_null());
+            heap.dealloc(p, all);
 
-            let q = heap.alloc(l24);
-            assert_eq!(q, p);
-            assert_eq!(heap.free_list_len(), Some(0));
-            assert_eq!(heap.allocated_bytes(), Some(32));
-            heap.dealloc(q, l24);
-            assert_eq!(heap.allocated_bytes(), Some(0));
-            assert_eq!(heap.free_list_len(), Some(1));
+            let small = layout(16, 16);
+            let blocks: Vec<_> = (0..504).map(|_| heap.alloc(small)).collect();
+            assert!(blocks.iter().all(|p| !p.is_null()));
+            assert!(heap.alloc(small).is_null());
+            for p in blocks {
+                heap.dealloc(p, small);
+            }
+            let p = heap.alloc(all);
+            assert!(!p.is_null());
+            assert!(heap.alloc(layout(0, 1)).is_null());
+        }
+    }
 
-            // Repeated (24, 8) pair allocates contiguously, frees, and coalesces completely.
-            let r1 = heap.alloc(l24);
-            let r2 = heap.alloc(l24);
-            assert_eq!(r1, p);
-            assert_eq!(r2, r1.add(32));
-            assert_eq!(heap.allocated_bytes(), Some(64));
-            assert_eq!(heap.bump_cursor(), Some(64));
-            heap.dealloc(r1, l24);
-            heap.dealloc(r2, l24);
-            assert_eq!(heap.allocated_bytes(), Some(0));
-            assert_eq!(heap.free_list_len(), Some(1));
+    /// The fast search skips the list of this size, because other blocks in it can be too small.
+    #[test]
+    fn a_block_of_just_the_right_size_is_found_when_memory_is_short() {
+        let heap = KernelHeap::<8192>::new();
+        unsafe {
+            let size = layout(33 * 16, 16);
+            let hole = heap.alloc(size);
+            let rest = heap.allocate_rest();
+            heap.dealloc(hole, size);
+            assert_ne!(class_that_fits(33), class_of(33));
+            assert_eq!(heap.alloc(size), hole);
+            heap.dealloc(hole, size);
+            // An aligned allocation that fits only because of where the block is.
+            let align = 1 << (hole as usize).trailing_zeros();
+            let aligned = layout(33 * 16, align);
+            assert_eq!(heap.alloc(aligned), hole);
+            assert!(!rest.is_null());
+        }
+    }
+
+    impl<const N: usize> KernelHeap<N> {
+        fn allocate_rest(&self) -> *mut u8 {
+            let size = (Self::GRANULES - self.lock().top) as usize * GRANULE;
+            unsafe { self.alloc(layout(size, GRANULE)) }
+        }
+    }
+
+    /// A small generator, so that failures repeat.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) as usize % n
+        }
+
+        fn layout(&mut self) -> Layout {
+            let bits = self.below(13);
+            let size = 1 + self.below(1 << bits);
+            let align = match self.below(20) {
+                0 => 4096,
+                1 => 1 << self.below(13),
+                _ => 8,
+            };
+            layout(size, align)
+        }
+    }
+
+    /// Allocates and frees at random, and checks that no allocation changes another one.
+    fn churn<const N: usize>(heap: &KernelHeap<N>, seed: u64, steps: usize, check: bool) {
+        let mut random = Random(seed);
+        let mut live: Vec<(*mut u8, Layout, u8)> = Vec::new();
+        for step in 0..steps {
+            if live.is_empty() || random.below(100) < 52 {
+                let l = random.layout();
+                let p = unsafe { heap.alloc(l) };
+                if !p.is_null() {
+                    assert_eq!(p as usize % l.align(), 0);
+                    let fill = (step as u8) ^ (seed as u8);
+                    unsafe { p.write_bytes(fill, l.size()) };
+                    live.push((p, l, fill));
+                    continue;
+                }
+            }
+            if !live.is_empty() {
+                let (p, l, fill) = live.swap_remove(random.below(live.len()));
+                let bytes = unsafe { core::slice::from_raw_parts(p, l.size()) };
+                assert!(bytes.iter().all(|&b| b == fill));
+                unsafe { heap.dealloc(p, l) };
+            }
+            if check && step % 16 == 0 {
+                heap.free_blocks();
+            }
+        }
+        for (p, l, _) in live {
+            unsafe { heap.dealloc(p, l) };
         }
     }
 
     #[test]
-    fn reentrant_guard_fails_closed() {
-        let heap = BumpFreeListAllocator::<4096>::new();
-        let l32 = Layout::from_size_align(32, 8).unwrap();
-        let _held = AllocGuard::try_acquire(&heap.in_use).unwrap();
-        unsafe {
-            assert!(heap.alloc(l32).is_null());
+    fn random_allocations_stay_apart() {
+        static HEAP: KernelHeap<{ 128 * 1024 }> = KernelHeap::new();
+        for seed in 1..=4 {
+            churn(&HEAP, seed, 4000, true);
+            assert_eq!(HEAP.allocated_bytes(), 0);
+            assert!(HEAP.free_blocks().is_empty());
         }
-        assert_eq!(heap.allocated_bytes(), None);
-        assert_eq!(heap.bump_cursor(), None);
-        assert_eq!(heap.free_list_len(), None);
     }
 
     #[test]
-    fn exact_oom_and_invalid_dealloc_boundaries() {
-        let heap = BumpFreeListAllocator::<128>::new();
-        let l64 = Layout::from_size_align(64, 16).unwrap();
-        let l16 = Layout::from_size_align(16, 16).unwrap();
-        unsafe {
-            let a = heap.alloc(l64);
-            let b = heap.alloc(l64);
-            assert!(!a.is_null() && !b.is_null());
-            assert_eq!(heap.allocated_bytes(), Some(128));
-            assert!(heap.alloc(l16).is_null());
-            heap.dealloc(core::ptr::null_mut(), l16);
-            heap.dealloc(a, Layout::from_size_align(0, 1).unwrap());
-            let mut outside = 0u64;
-            heap.dealloc((&mut outside as *mut u64).cast::<u8>(), l16);
-            assert_eq!(heap.allocated_bytes(), Some(128));
-            heap.dealloc(a, l64);
-            heap.dealloc(b, l64);
-            assert_eq!(heap.allocated_bytes(), Some(0));
-            assert_eq!(heap.free_list_len(), Some(1));
-            let c = heap.alloc(Layout::from_size_align(128, 16).unwrap());
-            assert_eq!(c, a);
-        }
+    fn threads_wait_for_each_other() {
+        static HEAP: KernelHeap<{ 1024 * 1024 }> = KernelHeap::new();
+        std::thread::scope(|s| {
+            for seed in 1..=4 {
+                s.spawn(move || churn(&HEAP, seed, 20_000, false));
+            }
+        });
+        assert_eq!(HEAP.allocated_bytes(), 0);
+        assert!(HEAP.free_blocks().is_empty());
+        assert!(HEAP.peak_bytes() <= HEAP.capacity());
     }
 }

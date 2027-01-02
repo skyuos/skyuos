@@ -8,7 +8,7 @@
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
-use ostd_hv::allocator::{BumpFreeListAllocator, DEFAULT_AGENT_HEAP_SIZE};
+use ostd_hv::allocator::{KernelHeap, DEFAULT_AGENT_HEAP_SIZE};
 use snapfs_core::{
     record_len_blocks, BlockId, BlockIo, BlockIoError, CreateAttrs, FsError, FsOps, ObjHandle,
     PoolLayout, SnapFs, BLOCK_SIZE, DEFAULT_LOG_BLOCKS, LOG_KEY_LEN, MAX_PATH_LEN,
@@ -16,7 +16,7 @@ use snapfs_core::{
 };
 
 #[global_allocator]
-static HEAP: BumpFreeListAllocator<DEFAULT_AGENT_HEAP_SIZE> = BumpFreeListAllocator::new();
+static HEAP: KernelHeap<DEFAULT_AGENT_HEAP_SIZE> = KernelHeap::new();
 
 const TOTAL_BLOCKS: u64 = 40 * 1024;
 const CACHE_BLOCKS: usize = 64;
@@ -222,6 +222,6 @@ fn main() {
     delete_on_a_full_volume();
     follow_long_links();
 
-    let used = HEAP.bump_cursor().unwrap();
+    let used = HEAP.peak_bytes();
     println!("ok, using at most {used} of {DEFAULT_AGENT_HEAP_SIZE} heap bytes");
 }
