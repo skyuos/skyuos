@@ -119,10 +119,7 @@ pub fn current_error_code(vmas: &VmMapSet, fault_addr: u64, error_code: u64) -> 
     let PageSlot::Present { cow, .. } = slot else {
         return Some(error_code & !PF_ERR_PRESENT);
     };
-    let prot = match vmas.rwx_mode(page_va) {
-        Some(RwxPageMode::Exec) if !cow => vma_prot.bits() & !ProtFlags::WRITE.bits(),
-        _ => effective_pte_prot(vma_prot, cow).bits(),
-    };
+    let prot = effective_pte_prot(vma_prot, cow).bits();
     let needed = if ec.is_instr_fetch() {
         ProtFlags::EXEC
     } else if ec.is_write() {
@@ -131,7 +128,11 @@ pub fn current_error_code(vmas: &VmMapSet, fault_addr: u64, error_code: u64) -> 
         // Every mapped page can be read.
         return (vma_prot == ProtFlags::NONE).then_some(error_code);
     };
-    (prot & needed.bits() == 0).then_some(error_code | PF_ERR_PRESENT)
+    // A page that is both writable and executable has only one of these rights at a time, and the
+    // recorded mode can be wrong after a fork. So it always gets the right that the access needs.
+    // If it already has that, nothing changes.
+    let may_have_other_right = !cow && vma_prot.contains(ProtFlags::WRITE.union(ProtFlags::EXEC));
+    (may_have_other_right || prot & needed.bits() == 0).then_some(error_code | PF_ERR_PRESENT)
 }
 
 /// Resolves a demand-zero or copy-on-write page fault in user `asid`.
@@ -1542,5 +1543,34 @@ mod tests {
         vmas.teardown(vm, &mut alloc, ASID_P).unwrap();
         assert_eq!(vmas.rwx_mode(jit_va), None);
         assert_eq!(vmas.last_rwx_fault(), None);
+    }
+
+    #[test]
+    fn a_writable_and_executable_page_gets_the_right_that_an_access_needs() {
+        const VA: u64 = 0x4300_0000;
+        let (mut frame, mut alloc, mut vmas) = setup();
+        let vm = frame.user_space_mut();
+        let rwx = RW.union(ProtFlags::EXEC);
+        vmas.mmap_demand_zero(vm, &mut alloc, ASID_P, VA, PAGE_SIZE, rwx, ANON_FIXED)
+            .unwrap();
+        // Returns whether the kernel sets the page's rights for this access.
+        let mut sets_rights = |vm: &mut MockUserSpace, vmas: &mut VmMapSet, error_code| {
+            let error_code = current_error_code(vmas, VA, error_code);
+            if let Some(error_code) = error_code {
+                resolve_page_fault(vm, &mut alloc, vmas, ASID_P, VA, error_code).unwrap();
+            }
+            error_code.is_some()
+        };
+        assert!(sets_rights(vm, &mut vmas, ERR_WRITE_NP));
+        assert!(sets_rights(vm, &mut vmas, ERR_EXEC_P));
+        // Another CPU may have been first.
+        assert!(sets_rights(vm, &mut vmas, ERR_EXEC_P));
+        assert!(!sets_rights(vm, &mut vmas, ERR_READ_NP));
+
+        // After a fork, the page can still be executed. The next write takes that away.
+        vmas.mark_cow_range(vm, ASID_P, VA, PAGE_SIZE).unwrap();
+        assert!(!sets_rights(vm, &mut vmas, ERR_EXEC_P));
+        assert!(sets_rights(vm, &mut vmas, ERR_WRITE_P));
+        assert!(sets_rights(vm, &mut vmas, ERR_EXEC_P));
     }
 }
