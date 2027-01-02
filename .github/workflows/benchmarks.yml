@@ -11,6 +11,10 @@ on:
         description: "Run live KVM QEMU LX32 build suite (gcc/pip/npm/cargo)"
         type: boolean
         default: true
+      profile_guest:
+        description: "Show which functions take the time in the LX32 build suite (slows it down a little)"
+        type: boolean
+        default: false
       run_gvisor:
         description: "Run Native Linux vs gVisor (systrap + kvm) benchmarks"
         type: boolean
@@ -106,9 +110,10 @@ jobs:
         continue-on-error: true
         env:
           LX32_PYTHON_BIN: ${{ steps.setup_python.outputs.python-path }}
+          PROFILE_ARG: ${{ inputs.profile_guest && '--profile-guest' || '' }}
         run: |
           set -euo pipefail
-          ./scripts/run-qemu-lx32.sh --release 2>&1 | tee bench-out/qemu-lx32-kvm.log
+          ./scripts/run-qemu-lx32.sh --release ${PROFILE_ARG} 2>&1 | tee bench-out/qemu-lx32-kvm.log
           grep -qF "Running QEMU with KVM acceleration" bench-out/qemu-lx32-kvm.log
           grep -qF "LX32_PIP_PASS" bench-out/qemu-lx32-kvm.log
           grep -qF "Verified HTTP 200 registry hits for pip" bench-out/qemu-lx32-kvm.log
