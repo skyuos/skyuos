@@ -199,13 +199,13 @@ The agent kernel now runs on all vCPUs of its guest. One is still the default. `
 - **User memory can change during a call.** The kernel reads each value once and then uses its copy. Words that user code also changes in atomic steps, like robust mutexes, get a compare-and-exchange.
 - **Ending threads:** `execve`, `exit_group`, fatal signals and the end of an address space first make the other CPUs leave the threads in question, and wait for that. Otherwise a thread could take a robust mutex after the kernel has released those of its process, or write to memory that already belongs to somebody else.
 - **Signals:** a signal for a thread that runs on another CPU interrupts that CPU. If the thread has made a blocking call meanwhile, the end of that call looks for signals again.
-- **Page faults:** two CPUs can fault on the same page. The second one finds it mapped and just goes on. With one CPU, a fault on a page that allows the access still ends the program, because then something is wrong.
+- **Page faults:** two CPUs can fault on the same page. The second one finds it mapped and just goes on. With one CPU, a fault on a page that allows the access still ends the program, because then something is wrong. A page that is both writable and executable, as JIT compilers use, has only one of these rights at a time. So a fault there always sets the right that the access needs.
 - **CPU time:** a thread is not charged for the time in which its CPU waits for the kernel lock.
 - **CPU numbers** are in `getcpu`, the `rseq` area, `/proc/cpuinfo` and `/proc/stat`.
 - **Limits:** a guest can have 256 threads instead of 64. `membarrier` is still missing, as before.
 - **Memory:** the stacks are at the end of the kernel's memory, 1.5 MiB for each vCPU. Debug builds use up to 0.9 MiB of that, and release builds 0.3 MiB. There are no guard pages between them. The kernel checks at boot that they all fit behind its image. With four vCPUs, a release build of the small guest still fits into the 16 MiB of the design, and a debug build needs 20 MiB. So all guests have 4 to 8 MiB more for their kernel now.
 
-[`run-qemu-smp.sh`](../scripts/run-qemu-smp.sh) boots guests with 1, 2 and 4 vCPUs and runs [`stress.c`](../tests/smp-stress/stress.c) in them: programs that map, unmap, fork, signal, lock and exit on all CPUs at once. In CI, the job `several-vcpus` of `qemu.yml` does this on KVM, because without it races are rare. It also runs the LTP subset and LX31 with 2 and 4 vCPUs.
+[`run-qemu-smp.sh`](../scripts/run-qemu-smp.sh) boots guests with 1, 2 and 4 vCPUs and runs [`stress.c`](../tests/smp-stress/stress.c) in them: programs that map, unmap, fork, signal, lock and exit on all CPUs at once. In CI, the job `several-vcpus` of `qemu.yml` does this on KVM, because without it races are rare. It also runs the LTP subset and LX31 with 2 and 4 vCPUs. If someone starts the workflow by hand, it also runs Python and Node (LX31b, LX31c) and a `gcc` build (LX32) with 1 and 4 vCPUs.
 
 ## A parallel build as the benchmark
 

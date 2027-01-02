@@ -119,6 +119,13 @@ jobs:
     # Pin Ubuntu 24.04 LTS (glibc 2.39, Python 3.12, GCC 13) because LX31b/LX32 stage host glibc binaries.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1 and 4 vCPUs, and a core for Partition 0.
+        cores: [2, 5]
+    env:
+      QEMU_CORES: ${{ matrix.cores }}
     steps:
       - uses: actions/checkout@v7
 
