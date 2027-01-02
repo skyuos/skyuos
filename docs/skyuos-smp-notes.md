@@ -83,3 +83,16 @@ Times on KVM, AMD EPYC 9V45, medians of three ([run 53233956600](https://github.
 | `npm install` | 3.5 s | 3.3 s | −7% |
 | `cargo build` | 11.1 s | 10.1 s | −9% |
 | `pip install` | 2.4 s | 2.3 s | −4% |
+
+## One request for the pages around a fault
+
+A fault on a file page maps up to 16 pages around it. Each page that was not in memory took its own request to Partition 0, and the agent waited for each before it sent the next one. Now SnapFS gets told the whole window first (`FsOps::will_read`). It joins blocks that are neighbors on the device and sends all requests at once. Large `read` calls do the same.
+
+Times on KVM, Intel Xeon 6975P-C, medians of three ([run 53233958613](https://github.com/skyuos/skyuos/actions/runs/53233958613)):
+
+| Command | Before | After | Change |
+| :--- | ---: | ---: | ---: |
+| `gcc` compile | 1.7 s | 1.0 s | −42% |
+| `npm install` | 4.2 s | 3.3 s | −23% |
+| `cargo build` | 11.8 s | 6.7 s | −43% |
+| `pip install` | 3.0 s | 2.7 s | −11% |
