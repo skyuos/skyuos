@@ -5,8 +5,8 @@
 //! tables (via [`EpollSource`]), and bounded acyclic nested `epoll` instances
 //! (`MAX_EPOLL_NESTING_DEPTH`).
 //!
-//! Sequential single-vCPU design (no `Rc`/`RefCell`/`unsafe`) matching `LX13`'s `WaitQueue`,
-//! `PipeTable`, and `EventFdTable`.
+//! Sequential design, because one vCPU at a time runs the kernel (no `Rc`/`RefCell`/`unsafe`),
+//! matching `LX13`'s `WaitQueue`, `PipeTable`, and `EventFdTable`.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;

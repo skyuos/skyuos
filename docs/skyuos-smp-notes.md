@@ -242,3 +242,24 @@ Times on KVM, AMD EPYC 9V74 with 4 CPUs, medians of three ([run 53271713452](htt
 | 4 | 17.6 s | 1.06x | 13.1 s | 1.15x |
 
 The user code does run in parallel: with one vCPU it takes 5.5 s of the first build, and with four, vCPU 0 spends 2.3 s on it. But most of the time goes to the disk. While the kernel waits for a read or write, it keeps its lock, so no other vCPU can enter it. With 4 vCPUs, Partition 0 also has to share the 4 CPUs of the machine with them.
+
+## Reads that let other threads run
+
+A page fault or a `read` whose blocks weren't in memory kept the kernel until the disk had delivered them. So no other thread could enter it. Now the kernel starts the read, blocks the thread and lets others run. Once the blocks are there, the thread repeats its page fault, or the kernel goes on with its call.
+
+- **Only for file contents:** these are the blocks of the file and the indirect blocks that point to them. Directories and inodes are still read in the kernel. Writes don't wait anyway, and a flush still does.
+- **Open files:** a waiting `read` keeps its file open. So other threads can close or replace the descriptor meanwhile, or delete the file. The file's locks also stay until the read is over, and `inotify` reports the end of the read before it reports that the file was closed. If a signal comes, the kernel finishes the read without waiting again, and then the handler runs.
+- **Many buffers:** a `readv` with more than 8 buffers reads in the kernel. The program could change its array of buffers during a wait, and the kernel doesn't keep a copy of a long one.
+- **Large reads:** the kernel lets others run for the first 256 KiB of a call. If more of it isn't in memory, it reads the rest in the kernel.
+- **Slots of the driver:** these reads take at most half of them, so other requests always find one.
+- **Errors:** SnapFS checks these blocks like all others. If one is corrupt or can't be read, the thread finds that out when it goes on, and gets the error.
+- **Limit:** after 8 waits in a row, a thread reads in the kernel. So it gets further even if others always push its blocks out of memory.
+
+Times of the parallel build on KVM, AMD EPYC 9V74 with 4 CPUs, medians of three ([run 53302548740](https://github.com/skyuos/skyuos/actions/runs/53302548740)). They include the writes that don't wait:
+
+| vCPUs | First build | Speed | Second build | Speed |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 12.7 s | 1.00x | 9.7 s | 1.00x |
+| 2 | 10.9 s | 1.17x | 7.7 s | 1.26x |
+| 3 | 10.9 s | 1.16x | 7.4 s | 1.30x |
+| 4 | 11.3 s | 1.13x | 7.3 s | 1.32x |

@@ -4,6 +4,7 @@
 //! Strictly `#![no_std]` (`extern crate alloc`) and `#![forbid(unsafe_code)]`.
 //! Bare-metal entry glue lives in `crates/ostd-hv/src/bin/agent-kernel.rs`.
 
+mod file_reads;
 mod message_batches;
 mod path_calls;
 mod proc_calls;
@@ -18,6 +19,7 @@ use core::cell::Cell;
 use core::fmt;
 use core::hint::black_box;
 use core::mem::offset_of;
+use file_reads::FileRead;
 use path_calls::Caller;
 use unix_calls::{IoBuffers, UnixIo, UserMemory};
 
@@ -38,9 +40,9 @@ use net_core::{AF_INET, SOCK_STREAM};
 use snapfs_core::{
     boot_hold_id_seed_with_nonce, encode_g2p_revoke_slot, read_p2g_slot, BlockId, BlockIo,
     BlockIoError, CheckpointAck, CheckpointError, CheckpointStep, CreateAttrs, DirEntry,
-    DirEntryKind, FilePlace, FsError, FsOps, NameChange, ObjHandle, PoolLayout, ReadRequest,
-    RingRead, SnapFs, SnapReleaseApplied, UberblockError, WriteRequest, DEFAULT_LOG_BLOCKS,
-    MAX_FILE_SIZE,
+    DirEntryKind, FilePlace, FsError, FsOps, NameChange, ObjHandle, PoolLayout, ReadDone,
+    ReadRequest, RingRead, SnapFs, SnapReleaseApplied, UberblockError, WriteRequest,
+    DEFAULT_LOG_BLOCKS, MAX_FILE_SIZE,
 };
 use virtio_guest::{BlkTransport, VirtioBlk, VirtioBlkError, VIRTIO_BLK_SECTORS_PER_BLOCK};
 
@@ -65,14 +67,13 @@ use crate::file_locks::{
     SetLockError,
 };
 use crate::file_mmap::{
-    mmap_file, resolve_file_page_fault, FileFaultOutcome, FilePageCache, MmapArgs,
-    DEFAULT_FILE_PAGE_CACHE_CAPACITY,
+    file_range_to_read, mmap_file, resolve_file_page_fault, FileFaultOutcome, FilePageCache,
+    MmapArgs, DEFAULT_FILE_PAGE_CACHE_CAPACITY,
 };
 use crate::file_syscalls::{
     renameat2_with_bases, resolve_base_dir, sys_fdatasync, sys_fsync, sys_ftruncate,
-    sys_getdents64, sys_linkat, sys_lseek, sys_mkdirat, sys_pread64, sys_pwrite64, sys_read_file,
-    sys_readv_file, sys_symlinkat, sys_unlinkat, sys_write_file, sys_writev_file, FsContext,
-    AT_FDCWD, AT_REMOVEDIR, MAX_IO_CHUNK,
+    sys_getdents64, sys_linkat, sys_lseek, sys_mkdirat, sys_pwrite64, sys_symlinkat, sys_unlinkat,
+    sys_write_file, sys_writev_file, FsContext, AT_FDCWD, AT_REMOVEDIR, MAX_IO_CHUNK,
 };
 use crate::frame_alloc::FrameAllocator;
 use crate::futex_rseq::{
@@ -565,6 +566,18 @@ impl<D: UntypedSliceOps, T: BlkTransport> BlockIo for VirtioBlkBlockIo<D, T> {
         }
         self.inner.write_batch(reqs)
     }
+
+    fn start_read(&mut self, start: BlockId, count: usize) -> usize {
+        self.inner.start_read(start, count)
+    }
+
+    fn finish_reads(&mut self, done: &mut ReadDone<'_>) {
+        self.inner.finish_reads(done);
+    }
+
+    fn watch_reads(&mut self) -> bool {
+        self.inner.watch_reads()
+    }
 }
 
 /// Configuration controlling [`AgentKernel::boot`] and [`AgentKernel::run`].
@@ -772,6 +785,35 @@ enum PendingSyscall {
     Retry,
     /// The call runs again from its start after other tasks, also if there is a signal.
     StartOver,
+    /// A page fault that waits until `blocks` have been read from storage. After that, or if a
+    /// signal comes first, the program tries again.
+    PageRead {
+        blocks: Vec<BlockId>,
+    },
+    /// A read from a file that waits for storage.
+    FileRead(Box<FileRead>),
+}
+
+/// After so many waits for storage in a row, a thread reads while it holds the kernel, so that it
+/// gets further even if others always take its blocks out of the cache. A file needs one wait for
+/// each level of its tree.
+const MAX_STORAGE_WAITS: u8 = 8;
+
+/// Returns the blocks of `start_read`, unless there are none or the thread has waited too often.
+fn blocks_to_wait_for(
+    runtime: Option<&mut TaskRuntimeState>,
+    start_read: impl FnOnce() -> Vec<BlockId>,
+) -> Option<Vec<BlockId>> {
+    let runtime = runtime?;
+    if runtime.storage_waits < MAX_STORAGE_WAITS {
+        let blocks = start_read();
+        if !blocks.is_empty() {
+            runtime.storage_waits += 1;
+            return Some(blocks);
+        }
+    }
+    runtime.storage_waits = 0;
+    None
 }
 
 /// A read from a terminal, or a write to it, that may have to wait.
@@ -1802,6 +1844,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             }
         }
 
+        self.finish_storage_reads();
+
         let now_ns = self.frame.monotonic_ns();
         let _ = self.futexes.expire_timeouts(now_ns, &mut self.sched);
         let _ = self.sched.wake_expired(now_ns);
@@ -1894,6 +1938,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         self.net_poll_deadline_ns = Some(dl);
                         self.sync_extra_timer_deadline();
                     }
+                    // Other calls for the disk take its events too.
+                    if self.finish_storage_reads() {
+                        return Ok(CpuWork::Again);
+                    }
                     return Ok(match self.sched.start_idle(&mut self.frame) {
                         None => CpuWork::Halt,
                         Some(result) => {
@@ -1911,7 +1959,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         };
         let Some(mut task) = self.procs.process(tid).map(|r| r.task.clone()) else {
             let _ = self.sched.remove_task(tid);
-            self.pending_syscall.remove(&tid);
+            self.forget_pending_call(tid);
             return Ok(CpuWork::Again);
         };
 
@@ -1958,6 +2006,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let mut pending = self.pending_syscall.remove(&tid);
         if let Some(PendingSyscall::Interrupted { wait, sigmask }) = pending {
             interrupted = Some((*wait, sigmask));
+            pending = None;
+        } else if matches!(pending, Some(PendingSyscall::PageRead { .. })) {
             pending = None;
         }
         if let Some(pending) = pending {
@@ -2168,6 +2218,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             self.terminate_task_by_signal(tid, SIGSEGV);
             return Ok(CpuWork::Again);
         }
+        // What came before may have taken the event of the disk that wakes another thread.
+        self.finish_storage_reads();
         let ctx_id = self.task_runtime.get(&tid).map_or(0, |rt| rt.xsave_ctx_id);
         let space = self.frame.user_space_mut();
         space.set_current_task_ctx(ctx_id);
@@ -2298,6 +2350,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             StepOutcome::PageFaultHandled { .. } => {
                 if let TaskState::Exited(code) = task.state {
                     self.handle_task_exit(tid, code, false);
+                } else if task.state == TaskState::Blocked {
+                    // Another thread runs now, like after the end of its quantum.
+                    if self.check_rseq_abort(tid).is_err() {
+                        self.terminate_task_by_signal(tid, SIGSEGV);
+                    } else {
+                        self.deselect(&task);
+                    }
                 } else if self.sched.current_id() == Some(tid)
                     && self.sched.runnable_count() > 1
                     && self
@@ -2383,6 +2442,54 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         if let Some(rt) = self.task_runtime.get_mut(&tid) {
             rt.user_cpu_ns = rt.user_cpu_ns.saturating_add(ns);
         }
+    }
+
+    /// Returns whether `task` has to wait until the page at `fault_addr` has been read from
+    /// storage. The fault comes again after that, and then finds it in memory.
+    fn wait_for_page(&mut self, task: &mut Task, fault_addr: u64) -> bool {
+        let (procs, alloc, fs) = (&self.procs, &mut self.frame_alloc, &mut self.fs);
+        let blocks = blocks_to_wait_for(self.task_runtime.get_mut(&task.tid), || {
+            let space = (procs.process(task.tid)).and_then(|rec| procs.addr_space(rec.addr_space));
+            let range = space.and_then(|(_, vmas, _)| file_range_to_read(vmas, alloc, fault_addr));
+            let read = range.map(|(handle, offset, len)| fs.start_read(handle, offset, len));
+            read.unwrap_or_default()
+        });
+        let Some(blocks) = blocks else {
+            return false;
+        };
+        self.pending_syscall
+            .insert(task.tid, PendingSyscall::PageRead { blocks });
+        task.state = TaskState::Blocked;
+        true
+    }
+
+    /// Lets the threads go on whose blocks have been read from storage, and returns whether there
+    /// are any.
+    fn finish_storage_reads(&mut self) -> bool {
+        let mut ready = Vec::new();
+        loop {
+            let read = self.fs.finish_reads();
+            let pending = self.pending_syscall.iter_mut();
+            for (&tid, pending) in pending.filter(|_| !read.is_empty()) {
+                let blocks = match pending {
+                    PendingSyscall::PageRead { blocks } => blocks,
+                    PendingSyscall::FileRead(read) => &mut read.blocks,
+                    _ => continue,
+                };
+                let waits = !blocks.is_empty();
+                blocks.retain(|block| !read.contains(block));
+                if waits && blocks.is_empty() {
+                    ready.push(tid);
+                }
+            }
+            // From here on, the next one sends an event.
+            if !self.fs.watch_reads() {
+                break;
+            }
+        }
+        let has_ready = !ready.is_empty();
+        wake_tasks(&mut self.procs, &mut self.sched, ready);
+        has_ready
     }
 
     /// Keeps the events that have ended a run of user code for later.
@@ -2532,6 +2639,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         }
         match pending {
             PendingSyscall::Interrupted { .. } => Err(Errno::EINTR),
+            // Not a call, so the registers stay as they are.
+            PendingSyscall::PageRead { .. } => Ok(Some(task.regs.rax)),
             PendingSyscall::Retry if has_signal => Err(Errno::EINTR),
             PendingSyscall::Retry | PendingSyscall::StartOver => {
                 let rt = self.task_runtime.get_mut(&tid).ok_or(Errno::ESRCH)?;
@@ -2556,6 +2665,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 kernel.run_io(&mut latch, task, io, has_signal)
             }
             PendingSyscall::UnixIo(io) => self.resume_unix_io(task, *io, has_signal),
+            PendingSyscall::FileRead(read) => self.resume_file_read(task, *read, has_signal),
             PendingSyscall::EpollWait(wait) => {
                 self.resume_pending_epoll(task, as_id, wait, has_signal)
             }
@@ -3926,7 +4036,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             self.handle_exit_outcome(outcome, parent_tgid, group_tgid, &ctid_keys);
         } else {
             let _ = self.sched.remove_task(tid);
-            self.pending_syscall.remove(&tid);
+            self.forget_pending_call(tid);
         }
     }
 
@@ -4048,7 +4158,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let mut exited_cpu_ns = 0u64;
         for exited_tid in &outcome.terminated_tids {
             let _ = self.sched.remove_task(*exited_tid);
-            self.pending_syscall.remove(exited_tid);
+            self.forget_pending_call(*exited_tid);
             self.file_locks.remove_waiter(*exited_tid);
             self.rseqs.remove_task(*exited_tid);
             if let Some(rt) = self.task_runtime.remove(exited_tid) {
@@ -4169,6 +4279,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         sent.follow_rename(from, to);
                     }
                 }
+                for read in self
+                    .waiting_file_reads()
+                    .filter(|read| read.handle == *file)
+                {
+                    read.file.follow_rename(from, to);
+                }
                 self.events.inotify.follow_rename(*file, from, to);
             }
         }
@@ -4275,7 +4391,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 OfdKind::File(handle) => Some(handle),
                 _ => None,
             });
-        let in_use = self.procs.files_in_use().chain(in_messages).collect();
+        let in_reads = self.waiting_file_reads().map(|read| read.handle);
+        let in_use = (self.procs.files_in_use())
+            .chain(in_messages)
+            .chain(in_reads);
+        let in_use = in_use.collect();
         // The call that led here has done its work, so there is no one to give an
         // error to. After an I/O error, SnapFS fails every later call.
         let _ = self.fs.reap_unlinked(self.frame.wall_clock_ns(), &in_use);
@@ -4328,7 +4448,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 self.publish_init_exit_once(128 + (sig as i32));
             }
             let _ = self.sched.remove_task(tid);
-            self.pending_syscall.remove(&tid);
+            self.forget_pending_call(tid);
         }
     }
 
@@ -4881,6 +5001,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
         let result = if pending_exit.is_some() {
             (raw_outcome, pending_exit)
+        } else if let Some((fault_addr, error_code)) =
+            (captured_fault.get()).filter(|&(fault_addr, _)| self.wait_for_page(task, fault_addr))
+        {
+            let outcome = StepOutcome::PageFaultHandled {
+                fault_addr,
+                error_code,
+            };
+            (outcome, None)
         } else if let Some((fault_addr, error_code)) = captured_fault.get() {
             let res = resolve_fault_with_state(
                 self.sched.cpu_count() > 1,
@@ -6775,53 +6903,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         Ok(done)
     }
 
-    /// Like [`Self::ensure_part_readable`], for memory that the call writes to. Fails only if
-    /// nothing can be loaded.
-    fn ensure_part_writable<F: VerifiedFrame>(
-        &mut self,
-        frame: &mut F,
-        as_id: AddrSpaceId,
-        asid: u16,
-        user_va: u64,
-        len: usize,
-    ) -> Result<usize, Errno> {
-        validate_user_range(user_va, len)?;
-        let mut done = 0;
-        while done < len {
-            let chunk = (len - done).min(MAX_IO_CHUNK);
-            match self.ensure_writable(frame, as_id, asid, user_va + done as u64, chunk) {
-                Ok(()) => done += chunk,
-                Err(_) if done > 0 => break,
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(done)
-    }
-
-    /// Loads the buffers `iovs` as far as a call can fill them with up to `len` bytes.
-    ///
-    /// Fails only if there is no memory for the first of them. The call finds other errors itself
-    /// when it gets there.
-    fn ensure_parts_writable<F: VerifiedFrame>(
-        &mut self,
-        frame: &mut F,
-        as_id: AddrSpaceId,
-        asid: u16,
-        iovs: &[IoVec],
-        len: u64,
-    ) -> Result<(), Errno> {
-        let mut left = len;
-        for iov in iovs {
-            let part = iov.iov_len.min(left);
-            match self.ensure_part_writable(frame, as_id, asid, iov.iov_base, part as usize) {
-                Ok(loaded) if loaded as u64 == part => left -= part,
-                Err(Errno::ENOMEM) if left == len => return Err(Errno::ENOMEM),
-                _ => break,
-            }
-        }
-        Ok(())
-    }
-
     /// Runs [`load_file_pages`].
     fn load_file_pages<F: VerifiedFrame>(&mut self, frame: &mut F, tid: TaskId, va: u64, len: u64) {
         load_file_pages(
@@ -7160,7 +7241,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     }
 
     /// Notes for `inotify` what a call that has returned `ret` did to the file behind its
-    /// descriptor. Calls that take a path do that themselves.
+    /// descriptor. Calls that take a path do that themselves, and so does [`FileReader`].
     fn log_descriptor_events(&mut self, tid: TaskId, args: &SyscallArgs, ret: u64) {
         if !self.events.inotify.has_watches() {
             return;
@@ -7168,7 +7249,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let mut fd = args.args[0] as i32;
         let mut truncated = false;
         let event = match args.nr {
-            SYS_READ | SYS_READV | SYS_PREAD64 if ret > 0 => IN_ACCESS,
             SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 if ret > 0 => IN_MODIFY,
             SYS_GETDENTS64 => IN_ACCESS,
             SYS_FALLOCATE | SYS_FTRUNCATE => IN_MODIFY,
@@ -7839,72 +7919,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         sys_read_stdin(fds, fd, buf_va, len)?
                     }
                     OfdKind::File(handle) => {
-                        let readable = self
-                            .procs
-                            .fd_table(fd_id)
-                            .ok_or(Errno::EBADF)?
-                            .0
-                            .get(fd)?
-                            .flags()
-                            .is_readable();
-                        if !readable {
-                            return Err(Errno::EBADF);
-                        }
-                        if len == 0 {
-                            0
-                        } else {
-                            self.save_shared_pages(frame, Some(handle))?;
-                            let file_size = self.fs.getattr(handle).map_err(Errno::from)?.size;
-                            let mut total = 0u64;
-                            let mut rem_len = len;
-                            let mut cur_va = buf_va;
-                            while rem_len > 0 {
-                                let off = self
-                                    .procs
-                                    .fd_table(fd_id)
-                                    .ok_or(Errno::EBADF)?
-                                    .0
-                                    .get(fd)?
-                                    .offset();
-                                let avail = usize::try_from(file_size.saturating_sub(off))
-                                    .unwrap_or(usize::MAX);
-                                if avail == 0 {
-                                    break;
-                                }
-                                let chunk = rem_len.min(avail).min(MAX_IO_CHUNK);
-                                if let Err(err) =
-                                    self.ensure_writable(frame, as_id, asid, cur_va, chunk)
-                                {
-                                    if total > 0 {
-                                        break;
-                                    }
-                                    return Err(err);
-                                }
-                                let (fds, _) =
-                                    self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                                let got = match sys_read_file(
-                                    frame, task, fds, self.fs, fd, cur_va, chunk,
-                                ) {
-                                    Ok(g) => g,
-                                    Err(err) => {
-                                        if total > 0 {
-                                            break;
-                                        }
-                                        return Err(err);
-                                    }
-                                };
-                                if got == 0 {
-                                    break;
-                                }
-                                total = total.saturating_add(got);
-                                cur_va = cur_va.saturating_add(got);
-                                rem_len = rem_len.saturating_sub(got as usize);
-                                if (got as usize) < chunk {
-                                    break;
-                                }
-                            }
-                            total
-                        }
+                        let buffers = IoBuffers::one(buf_va, len);
+                        return self.read_file(frame, task, (fd, handle), None, buffers);
                     }
                     OfdKind::Pipe(_) => {
                         let chunk = len.min(64 * 1024);
@@ -8314,17 +8330,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         0
                     }
                     OfdKind::File(handle) => {
-                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                        if !fds.get(fd)?.flags().is_readable() {
-                            return Err(Errno::EBADF);
-                        }
-                        self.save_shared_pages(frame, Some(handle))?;
-                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
-                        let size = self.fs.getattr(handle).map_err(Errno::from)?.size;
-                        let left = size.saturating_sub(self.file_offset(fd_id, fd));
-                        self.ensure_parts_writable(frame, as_id, asid, &iovs, left)?;
-                        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                        sys_readv_file(frame, task, fds, self.fs, fd, iov_va, iovcnt)?
+                        let buffers = self.vector_buffers(frame, task, iov_va, iovcnt)?;
+                        return self.read_file(frame, task, (fd, handle), None, buffers);
                     }
                     OfdKind::Pipe(_) => {
                         let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
@@ -8751,73 +8758,19 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     return Err(Errno::EINVAL);
                 }
                 let ofd = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
-                let (kind, readable) = (ofd.kind, ofd.flags().is_readable());
-                let handle = match kind {
-                    OfdKind::File(handle) => handle,
+                match ofd.kind {
+                    OfdKind::File(handle) => {
+                        let (offset, buffers) = (Some(offset as u64), IoBuffers::one(buf_va, len));
+                        self.read_file(frame, task, (fd, handle), offset, buffers)
+                    }
                     OfdKind::Custom(_) => {
                         let buf = (fd, buf_va, len);
                         let read = self.read_pseudo(frame, task, &caller, buf, Some(offset as u64));
                         let read = read?.map(SyscallOutcome::Return);
-                        return Ok(read.unwrap_or_else(|| self.start_over(task)));
+                        Ok(read.unwrap_or_else(|| self.start_over(task)))
                     }
-                    _ => return Err(Errno::ESPIPE),
-                };
-                if !readable {
-                    return Err(Errno::EBADF);
+                    _ => Err(Errno::ESPIPE),
                 }
-                if len == 0 {
-                    return Ok(SyscallOutcome::Return(0));
-                }
-                self.save_shared_pages(frame, Some(handle))?;
-                let file_size = self.fs.getattr(handle).map_err(Errno::from)?.size;
-                let mut total = 0u64;
-                let mut rem_len = len;
-                let mut cur_va = buf_va;
-                let mut cur_off = offset as u64;
-                while rem_len > 0 {
-                    let avail =
-                        usize::try_from(file_size.saturating_sub(cur_off)).unwrap_or(usize::MAX);
-                    if avail == 0 {
-                        break;
-                    }
-                    let chunk = rem_len.min(avail).min(MAX_IO_CHUNK);
-                    if let Err(err) = self.ensure_writable(frame, as_id, asid, cur_va, chunk) {
-                        if total > 0 {
-                            break;
-                        }
-                        return Err(err);
-                    }
-                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                    let got = match sys_pread64(
-                        frame,
-                        task,
-                        fds,
-                        self.fs,
-                        fd,
-                        cur_va,
-                        chunk,
-                        cur_off as i64,
-                    ) {
-                        Ok(g) => g,
-                        Err(err) => {
-                            if total > 0 {
-                                break;
-                            }
-                            return Err(err);
-                        }
-                    };
-                    if got == 0 {
-                        break;
-                    }
-                    total = total.saturating_add(got);
-                    cur_va = cur_va.saturating_add(got);
-                    cur_off = cur_off.saturating_add(got);
-                    rem_len = rem_len.saturating_sub(got as usize);
-                    if (got as usize) < chunk {
-                        break;
-                    }
-                }
-                Ok(SyscallOutcome::Return(total))
             }
             SYS_PWRITE64 => {
                 self.check_rw()?;
@@ -10695,7 +10648,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 };
                 for sib in de_thread.removed_tids {
                     let _ = self.sched.remove_task(sib);
-                    self.pending_syscall.remove(&sib);
+                    if let Some(PendingSyscall::FileRead(read)) = self.pending_syscall.remove(&sib)
+                    {
+                        self.release_ofd(&read.file);
+                    }
                     let _ = self.futexes.interrupt_waiter(sib, self.sched);
                     self.pipes.remove_waiter(sib);
                     self.events.remove_waiter(sib);
@@ -12439,7 +12395,7 @@ mod tests {
     use alloc::format;
     use alloc::rc::Rc;
     use alloc::string::String;
-    use core::cell::RefCell;
+    use core::cell::{Cell, RefCell};
     use core::mem::offset_of;
     use std::boxed::Box;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12453,7 +12409,8 @@ mod tests {
     use hv_abi::{
         BootInfo, UserExitInfo, UserExitReason, UserRegs, INIT_CMDLINE_MAX, PAGE_SIZE,
         VIRTIO_BLK_RING, VRING_AVAIL_IDX_OFFSET, VRING_AVAIL_RING_OFFSET, VRING_DESC_OFFSET,
-        VRING_DESC_SIZE, VRING_USED_ELEM_SIZE, VRING_USED_IDX_OFFSET, VRING_USED_RING_OFFSET,
+        VRING_DESC_SIZE, VRING_USED_AVAIL_EVENT_OFFSET, VRING_USED_ELEM_SIZE,
+        VRING_USED_IDX_OFFSET, VRING_USED_RING_OFFSET,
     };
     use net_core::SOCK_DGRAM;
     use snapfs_core::{CreateAttrs, FsOps, PoolLayout, SnapFs, BLOCK_SIZE};
@@ -12552,6 +12509,15 @@ mod tests {
         }
     }
 
+    /// What a test decides about the disk, and sees of it.
+    #[derive(Default)]
+    struct DiskState {
+        /// The disk works on requests only when the kernel waits for one.
+        is_slow: Cell<bool>,
+        /// How often the kernel has waited.
+        waits: Cell<usize>,
+    }
+
     struct TestBlkTransport {
         dma: MockDmaRegion,
         disk: Rc<RefCell<Vec<u8>>>,
@@ -12560,7 +12526,7 @@ mod tests {
         ring_base: usize,
         inject_io_err: bool,
         notify_count: Rc<RefCell<usize>>,
-        halt_count: Rc<RefCell<usize>>,
+        state: Rc<DiskState>,
     }
 
     impl TestBlkTransport {
@@ -12633,6 +12599,9 @@ mod tests {
                 dma.store_u16_release(self.ring_base + VRING_USED_IDX_OFFSET, self.used_idx)
                     .unwrap();
             }
+            // The driver tells the disk about the next request then.
+            let avail_event = self.ring_base + VRING_USED_AVAIL_EVENT_OFFSET;
+            dma.store_u16_release(avail_event, self.avail_idx).unwrap();
         }
 
         fn read_desc(&self, idx: u16) -> Desc {
@@ -12646,13 +12615,13 @@ mod tests {
     impl BlkTransport for TestBlkTransport {
         fn notify(&mut self, dev_queue_mask: u32) {
             *self.notify_count.borrow_mut() += 1;
-            if (dev_queue_mask & VIRTIO_BLK_NOTIFY_MASK) != 0 {
+            if (dev_queue_mask & VIRTIO_BLK_NOTIFY_MASK) != 0 && !self.state.is_slow.get() {
                 self.process_virtio_blk();
             }
         }
 
         fn wait(&mut self) {
-            *self.halt_count.borrow_mut() += 1;
+            self.state.waits.update(|waits| waits + 1);
             self.process_virtio_blk();
         }
     }
@@ -12801,6 +12770,20 @@ mod tests {
         VirtioBlkBlockIo<MockDmaRegion, TestBlkTransport>,
         Rc<RefCell<usize>>,
     ) {
+        let state = Rc::default();
+        make_blk_with(disk, offered_features, read_only, inject_io_err, state)
+    }
+
+    fn make_blk_with(
+        disk: Rc<RefCell<Vec<u8>>>,
+        offered_features: u64,
+        read_only: bool,
+        inject_io_err: bool,
+        state: Rc<DiskState>,
+    ) -> (
+        VirtioBlkBlockIo<MockDmaRegion, TestBlkTransport>,
+        Rc<RefCell<usize>>,
+    ) {
         let total_blocks = (disk.borrow().len() / BLOCK_SIZE) as u64;
         let dma = MockDmaRegion::new(hv_abi::STATIC_DMA_ARENA_SIZE);
         let notify_count = Rc::new(RefCell::new(0usize));
@@ -12812,7 +12795,7 @@ mod tests {
             ring_base: VIRTIO_BLK_RING.offset,
             inject_io_err,
             notify_count: Rc::clone(&notify_count),
-            halt_count: Rc::new(RefCell::new(0usize)),
+            state,
         };
         let blk = VirtioBlkBlockIo::new(
             dma,
@@ -16712,7 +16695,7 @@ mod tests {
             ring_base: VIRTIO_BLK_RING.offset,
             inject_io_err: false,
             notify_count: Rc::new(RefCell::new(0usize)),
-            halt_count: Rc::new(RefCell::new(0usize)),
+            state: Rc::default(),
         };
         assert!(VirtioBlkBlockIo::new(
             dma,
@@ -23939,13 +23922,24 @@ mod tests {
     struct Crowd {
         kernel: TestKernel,
         programs: Programs,
+        disk: Rc<DiskState>,
     }
+
+    /// Not a call, but an access to the address in the first argument, which ends in a page fault.
+    const TOUCH: u64 = u64::MAX;
 
     impl Crowd {
         fn boot() -> Self {
+            Self::boot_with(&[])
+        }
+
+        fn boot_with(files: &[(&str, &[u8])]) -> Self {
             let elf = make_static_elf64(&[0x90; 16], &[], 0);
-            let (disk, _) = build_root_snapfs_image(&[("/bin/init", &elf)]);
-            let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+            let init: (&str, &[u8]) = ("/bin/init", &elf);
+            let (image, _) = build_root_snapfs_image(&[&[init], files].concat());
+            let disk = Rc::<DiskState>::default();
+            let state = Rc::clone(&disk);
+            let (blk, _) = make_blk_with(image, REQUIRED_BLK_FEATURES, false, false, state);
             let mut frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
             let programs = Programs::default();
             let all = Arc::clone(&programs);
@@ -23974,12 +23968,24 @@ mod tests {
                         }
                     }
                     let (nr, [a0, a1, a2, a3]) = call;
+                    if nr == TOUCH {
+                        return UserExitInfo {
+                            reason: UserExitReason::PageFault as u32,
+                            vector: 14,
+                            fault_addr: a0,
+                            error_code: 4,
+                        };
+                    }
                     syscall_exit(nr, a0, a1, a2, a3, program.fifth_arg, regs)
                 })));
             let config = test_config(TEST_LOG_BLOCKS, false);
             let rng = DeterministicEntropySource::from_u64(5);
             let kernel = AgentKernel::boot(frame, blk, config, rng).unwrap();
-            let mut this = Self { kernel, programs };
+            let mut this = Self {
+                kernel,
+                programs,
+                disk,
+            };
             this.map_scratch(1);
             this
         }
@@ -24400,6 +24406,416 @@ mod tests {
             assert_eq!(self.call(job, SYS_SETPGID, [0; 4]), Ok(0));
             job
         }
+    }
+
+    /// A process that reads from a slow disk, and a parent that it must not stop.
+    struct SlowRead {
+        crowd: Crowd,
+        pid: u32,
+        /// What the process reads from.
+        fd: u64,
+    }
+
+    impl SlowRead {
+        const LEN: u64 = 5 * PAGE_SIZE + 9;
+
+        fn new() -> Self {
+            let data: Vec<u8> = (0..Self::LEN).map(Self::byte).collect();
+            let mut crowd = Crowd::boot_with(&[("/data", &data), ("/other", &[9; 99])]);
+            let pid = crowd.fork(1);
+            let fd = crowd.open(pid, "/data", 0).unwrap();
+            crowd.disk.is_slow.set(true);
+            Self { crowd, pid, fd }
+        }
+
+        const fn byte(offset: u64) -> u8 {
+            (offset / 256) as u8 + 1
+        }
+
+        /// Checks that the process waits, but neither its parent nor the kernel.
+        fn waits(&mut self) -> bool {
+            let waits = self.crowd.disk.waits.get();
+            if self.crowd.finish(self.pid).is_some() {
+                return false;
+            }
+            assert_eq!(self.crowd.call(1, SYS_GETPID, [0; 4]), Ok(1));
+            assert_eq!(self.crowd.disk.waits.get(), waits);
+            true
+        }
+
+        /// The disk does all that it has been told to.
+        fn end_reads(&mut self) {
+            self.crowd.kernel.fs.io_mut().flush().unwrap();
+        }
+
+        /// Returns a process that uses the same descriptors, like another thread.
+        fn sibling(&mut self) -> u32 {
+            let clone = [CLONE_FILES | 17, 0, 0, 0];
+            let sibling = self.crowd.call(self.pid, SYS_CLONE, clone).unwrap() as u32;
+            self.crowd.map_scratch(sibling);
+            sibling
+        }
+
+        /// Lets the process finish its call, and returns how often that waited, and the result.
+        fn finish(&mut self) -> (usize, Result<u64, i64>) {
+            for waits in 0..20 {
+                if let Some(result) = self.crowd.finish(self.pid) {
+                    return (waits, result);
+                }
+                self.end_reads();
+            }
+            panic!("the read never ends");
+        }
+    }
+
+    #[test]
+    fn others_run_while_a_thread_reads_from_the_disk() {
+        let mut slow = SlowRead::new();
+        let buffer = TEST_SCRATCH_VA + 1024;
+        let iov = [buffer, 9, buffer + 9, 7].map(u64::to_le_bytes).concat();
+        let iov = slow.crowd.store(slow.pid, &iov);
+        let second = PAGE_SIZE - 8;
+        for (i, (nr, args)) in [
+            (SYS_READ, [slow.fd, buffer, 16, 0]),
+            (SYS_PREAD64, [slow.fd, buffer, 16, second]),
+            (SYS_READV, [slow.fd, iov, 2, 0]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // The last one reads what the others have left.
+            let offset = [0, second, 3 * PAGE_SIZE - 8][i];
+            let args_of_seek = [slow.fd, offset, 0, 0];
+            assert_eq!(
+                slow.crowd.call(slow.pid, SYS_LSEEK, args_of_seek),
+                Ok(offset)
+            );
+            slow.crowd.start(slow.pid, nr, args);
+            assert!(slow.waits());
+            let (waits, result) = slow.finish();
+            assert_eq!(result, Ok(16));
+            // The first one also has to find out where the file's blocks are.
+            assert_eq!(waits, if i == 0 { 2 } else { 1 });
+            let page = slow.crowd.load::<1040>(slow.pid);
+            let want: Vec<u8> = (offset..offset + 16).map(SlowRead::byte).collect();
+            assert_eq!(page[1024..], want);
+        }
+
+        // Now they are all in memory.
+        for nr in [SYS_READ, SYS_PREAD64] {
+            slow.crowd.start(slow.pid, nr, [slow.fd, buffer, 16, 0]);
+            assert_eq!(slow.finish(), (0, Ok(16)));
+        }
+    }
+
+    #[test]
+    fn a_waiting_read_keeps_its_file() {
+        let mut slow = SlowRead::new();
+        let (pid, fd) = (slow.pid, slow.fd);
+        let sibling = slow.sibling();
+        let other = slow.crowd.open(pid, "/other", 0).unwrap();
+        let spare = slow.crowd.call(pid, SYS_DUP, [fd, 0, 0, 0]).unwrap();
+        let position = |slow: &mut SlowRead, fd| slow.crowd.call(sibling, SYS_LSEEK, [fd, 0, 1, 0]);
+        let buffer = TEST_SCRATCH_VA + 1024;
+        let iov = [buffer, 9, buffer + 9, 7].map(u64::to_le_bytes).concat();
+        for (i, nr) in [SYS_READ, SYS_PREAD64, SYS_READV].into_iter().enumerate() {
+            let offset = [0, PAGE_SIZE + 250, 3 * PAGE_SIZE - 8][i];
+            assert_eq!(
+                slow.crowd.call(pid, SYS_LSEEK, [fd, offset, 0, 0]),
+                Ok(offset)
+            );
+            let args = match nr {
+                SYS_READV => [fd, slow.crowd.store(pid, &iov), 2, 0],
+                _ => [fd, buffer, 16, offset],
+            };
+            slow.crowd.start(pid, nr, args);
+            assert!(slow.waits());
+            assert_eq!(
+                slow.crowd.call(sibling, SYS_DUP2, [other, fd, 0, 0]),
+                Ok(fd)
+            );
+            assert_eq!(slow.finish().1, Ok(16));
+            let page = slow.crowd.load::<1040>(pid);
+            let want: Vec<u8> = (offset..offset + 16).map(SlowRead::byte).collect();
+            assert_eq!(page[1024..], want);
+            assert_eq!(position(&mut slow, other), Ok(0));
+            let moved = if nr == SYS_PREAD64 { 0 } else { 16 };
+            assert_eq!(position(&mut slow, spare), Ok(offset + moved));
+            assert_eq!(slow.crowd.call(pid, SYS_DUP2, [spare, fd, 0, 0]), Ok(fd));
+        }
+    }
+
+    #[test]
+    fn a_waiting_read_keeps_the_locks_of_its_file() {
+        const F_OFD_SETLK: u64 = 37;
+        const WRITE_LOCK: u64 = 1;
+        // Locks the whole file in both ways, and returns which of them worked.
+        let lock = |c: &mut Crowd, pid, fd| {
+            let flock = [WRITE_LOCK, 0, 0, 0].map(u64::to_le_bytes).concat();
+            let flock = c.store(pid, &flock);
+            [
+                (SYS_FLOCK, [fd, 2 | 4, 0, 0]),
+                (SYS_FCNTL, [fd, F_OFD_SETLK, flock, 0]),
+            ]
+            .map(|(nr, args)| c.call(pid, nr, args))
+        };
+        for end in [SYS_READ, SYS_KILL, SYS_EXIT_GROUP, SYS_EXECVE] {
+            let has_thread = matches!(end, SYS_EXIT_GROUP | SYS_EXECVE);
+            let mut slow = SlowRead::new();
+            let (pid, fd) = (slow.pid, slow.fd);
+            let sibling = slow.sibling();
+            let other = slow.crowd.open(1, "/data", 0).unwrap();
+            assert_eq!(lock(&mut slow.crowd, pid, fd), [Ok(0); 2]);
+            if has_thread {
+                let flags = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | CLONE_FILES;
+                let thread = slow.crowd.call(pid, SYS_CLONE, [flags, 0, 0, 0]);
+                assert!(thread.is_ok());
+            }
+            let path = slow.crowd.store(pid, b"/bin/init\0");
+            slow.crowd
+                .start(pid, SYS_READ, [fd, TEST_SCRATCH_VA + 1024, 16, 0]);
+            // The other thread goes on, which looks as if the call was over.
+            assert_eq!(slow.waits(), !has_thread);
+
+            // This was the last descriptor.
+            slow.crowd.close(sibling, fd);
+            assert_eq!(slow.crowd.kernel.waiting_file_reads().count(), 1);
+            let is_locked = [err(Errno::EAGAIN); 2];
+            assert_eq!(lock(&mut slow.crowd, 1, other), is_locked);
+            match end {
+                SYS_READ => assert_eq!(slow.finish().1, Ok(16)),
+                SYS_KILL => {
+                    let kill = [pid.into(), 9, 0, 0];
+                    assert_eq!(slow.crowd.call(1, SYS_KILL, kill), Ok(0));
+                    assert_eq!(slow.crowd.wait(1), Some((pid, 9)));
+                }
+                _ => {
+                    slow.crowd.start(pid, end, [path, 0, 0, 0]);
+                    assert_eq!(slow.crowd.finish(pid), None);
+                }
+            }
+            assert_eq!(slow.crowd.kernel.waiting_file_reads().count(), 0);
+            assert_eq!(lock(&mut slow.crowd, 1, other), [Ok(0); 2]);
+        }
+    }
+
+    #[test]
+    fn a_file_closes_after_a_waiting_read() {
+        let mut slow = SlowRead::new();
+        let sibling = slow.sibling();
+        let init = [IN_NONBLOCK as u64, 0, 0, 0];
+        let inotify = slow.crowd.call(1, SYS_INOTIFY_INIT1, init).unwrap();
+        let root = slow.crowd.store(1, b"/\0");
+        let watch = [inotify, root, IN_ALL_EVENTS.into(), 0];
+        assert_eq!(slow.crowd.call(1, SYS_INOTIFY_ADD_WATCH, watch), Ok(1));
+        // Returns each event and the first letter of the file's name.
+        let events = |c: &mut Crowd| {
+            c.start_read(1, inotify, 256);
+            let read = c.finish_read(1).unwrap().unwrap_or_default();
+            let mut events = Vec::new();
+            let mut rest = &read[..];
+            while !rest.is_empty() {
+                let word = |i: usize| u32::from_le_bytes(rest[4 * i..][..4].try_into().unwrap());
+                events.push((word(1), rest[INOTIFY_EVENT_SIZE]));
+                rest = &rest[INOTIFY_EVENT_SIZE + word(3) as usize..];
+            }
+            events
+        };
+
+        slow.crowd.start_read(slow.pid, slow.fd, 16);
+        assert!(slow.waits());
+        slow.crowd.close(sibling, slow.fd);
+        let names = slow.crowd.store(sibling, b"/data\0/moved\0");
+        let rename = [names, names + 6, 0, 0];
+        assert_eq!(slow.crowd.call(sibling, SYS_RENAME, rename), Ok(0));
+        let moved = [(IN_MOVED_FROM, b'd'), (IN_MOVED_TO, b'm')];
+        assert_eq!(events(&mut slow.crowd), moved);
+
+        assert_eq!(slow.finish().1, Ok(16));
+        let ended = [(IN_ACCESS, b'm'), (IN_CLOSE_WRITE, b'm')];
+        assert_eq!(events(&mut slow.crowd), ended);
+    }
+
+    #[test]
+    fn a_program_cannot_change_the_buffers_of_a_waiting_read() {
+        for count in [8, 16] {
+            let mut slow = SlowRead::new();
+            let pid = slow.pid;
+            // The buffers have a byte each.
+            let array = |first: u64| -> Vec<u8> {
+                let parts = (first..first + count).map(|va| [va, 1].map(u64::to_le_bytes));
+                parts.flatten().flatten().collect()
+            };
+            let (buffers, others) = (TEST_SCRATCH_VA + 1024, TEST_SCRATCH_VA + 1040);
+            let iov = slow.crowd.store(pid, &array(buffers));
+            slow.crowd.start(pid, SYS_READV, [slow.fd, iov, count, 0]);
+            if count == 8 {
+                assert!(slow.waits());
+                slow.crowd.store(pid, &array(others));
+                assert_eq!(slow.finish().1, Ok(8));
+            } else {
+                // The kernel can't keep so many, and so the others have to wait.
+                assert_eq!(slow.finish(), (0, Ok(16)));
+            }
+            let page = slow.crowd.load::<1056>(pid);
+            let want: Vec<u8> = (0..32).map(|i| u8::from(i < count)).collect();
+            assert_eq!(page[1024..], want);
+        }
+    }
+
+    #[test]
+    fn a_deleted_file_stays_until_a_waiting_read_is_done() {
+        let mut slow = SlowRead::new();
+        let sibling = slow.sibling();
+        slow.crowd.start_read(slow.pid, slow.fd, 16);
+        assert!(slow.waits());
+        slow.crowd.close(sibling, slow.fd);
+        let path = slow.crowd.store(sibling, b"/data\0");
+        assert_eq!(slow.crowd.call(sibling, SYS_UNLINK, [path, 0, 0, 0]), Ok(0));
+        assert!(slow.crowd.kernel.fs.has_unlinked());
+        assert_eq!(slow.finish(), (2, Ok(16)));
+        assert_eq!(slow.crowd.load::<16>(slow.pid), [1; 16]);
+        assert!(!slow.crowd.kernel.fs.has_unlinked());
+    }
+
+    #[test]
+    fn a_signal_comes_after_a_waiting_read() {
+        let mut slow = SlowRead::new();
+        slow.crowd.handle(slow.pid, &[12]);
+        slow.crowd.start_read(slow.pid, slow.fd, 16);
+        assert!(slow.waits());
+        let waits = slow.crowd.disk.waits.get();
+        let kill = [slow.pid.into(), 12, 0, 0];
+        assert_eq!(slow.crowd.call(1, SYS_KILL, kill), Ok(0));
+        assert_eq!(slow.crowd.finish_read(slow.pid), Some(Ok(vec![1; 16])));
+        assert_eq!(slow.crowd.handled(slow.pid), [12]);
+        // The kernel has waited for the disk, so that the handler doesn't have to.
+        assert!(slow.crowd.disk.waits.get() > waits);
+    }
+
+    #[test]
+    fn a_process_can_stop_while_it_reads_from_the_disk() {
+        for has_thread in [false, true] {
+            let mut slow = SlowRead::new();
+            let pid = slow.pid;
+            if has_thread {
+                let flags = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | CLONE_FILES;
+                let thread = slow.crowd.call(pid, SYS_CLONE, [flags, 0, 0, 0]);
+                assert!(thread.is_ok());
+            }
+            slow.crowd.start_read(pid, slow.fd, 16);
+            // The other thread goes on, which looks as if the call was over.
+            assert_eq!(slow.waits(), !has_thread);
+            let signal = |slow: &mut SlowRead, sig: u32| {
+                let kill = [pid.into(), sig.into(), 0, 0];
+                assert_eq!(slow.crowd.call(1, SYS_KILL, kill), Ok(0));
+            };
+
+            // If the other thread takes the signal, the read still waits after that.
+            signal(&mut slow, SIGSTOP);
+            let stopped = Some((pid, SIGSTOP << 8 | 0x7f));
+            assert_eq!(slow.crowd.wait(1), stopped);
+            let reads = slow.crowd.kernel.waiting_file_reads().count();
+            assert_eq!(reads, usize::from(has_thread));
+
+            // No thread runs again before the process goes on, also when the disk is done.
+            for _ in 0..3 {
+                slow.end_reads();
+                assert_eq!(slow.crowd.finish(pid), None);
+            }
+            signal(&mut slow, SIGCONT);
+            let result = slow.crowd.finish(pid);
+            assert_eq!(result, (!has_thread).then_some(Ok(16)));
+            assert_eq!(slow.crowd.kernel.waiting_file_reads().count(), 0);
+            assert_eq!(slow.crowd.load::<16>(pid), [1; 16]);
+        }
+    }
+
+    #[test]
+    fn others_run_while_a_page_comes_from_the_disk() {
+        const MAP: u64 = 0x6000_0000;
+        let mut slow = SlowRead::new();
+        slow.crowd.set_fifth_arg(slow.pid, slow.fd);
+        let map = [MAP, SlowRead::LEN, 1, 0x12];
+        assert_eq!(slow.crowd.call(slow.pid, SYS_MMAP, map), Ok(MAP));
+        let asid = slow.crowd.asid(slow.pid);
+        let va = MAP + 2 * PAGE_SIZE + 7;
+        let load = |slow: &SlowRead, va| {
+            let (mut byte, space) = ([0], slow.crowd.kernel.frame().user_space());
+            let loaded = space.copy_from_user(asid, va, &mut byte);
+            loaded.ok().map(|()| byte[0])
+        };
+        // The program tries again until the page is there.
+        let mut waits = 0;
+        while load(&slow, va).is_none() {
+            slow.crowd.start(slow.pid, TOUCH, [va, 0, 0, 0]);
+            if waits < 2 {
+                assert!(slow.waits());
+                assert_eq!(load(&slow, va), None);
+            }
+            waits += slow.finish().0;
+        }
+        assert_eq!(waits, 2);
+        // The pages around it have come too.
+        for page in 0..6 {
+            let want = SlowRead::byte(page * PAGE_SIZE + 7);
+            assert_eq!(load(&slow, MAP + page * PAGE_SIZE + 7), Some(want));
+        }
+    }
+
+    #[test]
+    fn a_read_from_the_disk_wakes_only_who_still_waits_for_it() {
+        const MAP: u64 = 0x6000_0000;
+        let mut slow = SlowRead::new();
+        slow.crowd.set_fifth_arg(slow.pid, slow.fd);
+        let map = [MAP, SlowRead::LEN, 1, 0x12];
+        assert_eq!(slow.crowd.call(slow.pid, SYS_MMAP, map), Ok(MAP));
+        slow.crowd.handle(slow.pid, &[12]);
+        slow.crowd.start(slow.pid, TOUCH, [MAP, 0, 0, 0]);
+        assert!(slow.waits());
+
+        // A signal handler runs at once, and the program goes on with something else.
+        let kill = [slow.pid.into(), 12, 0, 0];
+        assert_eq!(slow.crowd.call(1, SYS_KILL, kill), Ok(0));
+        assert!(slow.crowd.finish(slow.pid).is_some());
+        assert_eq!(slow.crowd.handled(slow.pid), [12]);
+        slow.crowd
+            .start(slow.pid, SYS_POLL, [0, 0, u64::from(u32::MAX), 0]);
+        assert!(slow.waits());
+        slow.end_reads();
+        assert!(slow.waits());
+        assert_eq!(slow.crowd.kernel.fs.finish_reads(), []);
+
+        // A process can also end while it waits.
+        assert_eq!(slow.crowd.call(1, SYS_KILL, kill), Ok(0));
+        assert_eq!(slow.crowd.finish(slow.pid), Some(err(Errno::EINTR)));
+        slow.crowd
+            .start(slow.pid, SYS_READ, [slow.fd, TEST_SCRATCH_VA, 1, 0]);
+        assert!(slow.waits());
+        let kill = [slow.pid.into(), 9, 0, 0];
+        assert_eq!(slow.crowd.call(1, SYS_KILL, kill), Ok(0));
+        assert_eq!(slow.crowd.wait(1), Some((slow.pid, 9)));
+        slow.end_reads();
+        assert_eq!(slow.crowd.call(1, SYS_GETPID, [0; 4]), Ok(1));
+    }
+
+    #[test]
+    fn a_read_does_not_wait_for_ever_for_a_corrupt_block() {
+        let mut slow = SlowRead::new();
+        let read = [slow.fd, TEST_SCRATCH_VA, 1, 0];
+        let io = slow.crowd.kernel.fs.io_mut();
+        for block in 0..TEST_TOTAL_BLOCKS {
+            let mut data = [0; BLOCK_SIZE];
+            io.read_blocks(BlockId::new(block), &mut data).unwrap();
+            if data[..256] == [1; 256] && data[256] == 2 {
+                data[9] = 0;
+                io.write_blocks(BlockId::new(block), &data).unwrap();
+            }
+        }
+        slow.crowd.start(slow.pid, SYS_READ, read);
+        let (waits, result) = slow.finish();
+        assert_eq!(result, err(Errno::EIO));
+        assert_eq!(waits, usize::from(MAX_STORAGE_WAITS));
     }
 
     #[test]

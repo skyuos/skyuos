@@ -677,6 +677,31 @@ pub const fn compute_fault_around_window(page_va: u64, vma_start: u64, vma_end: 
     (win_start, win_end)
 }
 
+/// Returns the part of a file, as offset and length, that [`resolve_file_page_fault`] reads for a
+/// fault at `fault_addr`. `None` if it finds the page in memory, or if the file is mapped shared.
+pub(crate) fn file_range_to_read(
+    vmas: &VmMapSet,
+    alloc: &mut FrameAllocator,
+    fault_addr: u64,
+) -> Option<(ObjHandle, u64, u64)> {
+    let page_va = fault_addr & !(PAGE_SIZE - 1);
+    let vma = vmas.find(page_va)?;
+    let backing = vma.file_backing?;
+    if vma.is_shared_file() || vma.page_slot(page_va)?.is_present() {
+        return None;
+    }
+    let offset_of = |va: u64| backing.offset.checked_add(va - vma.start);
+    let key = FileCacheKey {
+        handle: backing.handle,
+        page_index: offset_of(page_va)? / PAGE_SIZE,
+    };
+    if alloc.file_pages.get(key).is_some() {
+        return None;
+    }
+    let (start, end) = compute_fault_around_window(page_va, vma.start, vma.end);
+    Some((backing.handle, offset_of(start)?, end - start))
+}
+
 /// Creates a lazy file mapping in user `asid` backed by a SnapFS regular file.
 ///
 /// Validates:

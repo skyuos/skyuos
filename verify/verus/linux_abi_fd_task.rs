@@ -91,8 +91,8 @@
 //!   `MAX_FUTEX_WAITERS` constant; wait queues are naturally bounded by the number of live
 //!   tasks (`tid_to_key.dom().len() <= live_tasks.len()`). The model parameterizes this
 //!   bound by `FutexState::max_tasks`.
-//! - **Single-vCPU sequential semantics:** Matches `crates/linux-abi` design §4.2 (no
-//!   `Rc`/`RefCell`/`unsafe`, events masked during syscall execution).
+//! - **Sequential semantics:** Matches `crates/linux-abi` design §4.2 (one vCPU at a time runs the
+//!   kernel, no `Rc`/`RefCell`/`unsafe`, events masked during syscall execution).
 //! - **FD `fcntl` / `F_DUPFD*` / `F_SETFL` / `close_all` / `fork`:** `open`, `dup`, `dup2`,
 //!   `dup3`, `close`, and `close_on_exec` are modeled; `F_SETFL` and multi-process shared
 //!   OFD retention across `fork` are not modeled here.
