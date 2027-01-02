@@ -30,15 +30,18 @@ fi
 echo "Using Kani:"
 printf '%s\n' "${version_output}"
 
+# One harness per CPU at a time. Kani supports this only with the terse output.
+JOBS="${VERIFY_JOBS:-$(nproc)}"
+
 for pkg in "${KANI_PACKAGES[@]}"; do
-    echo "Running Kani proofs for package '${pkg}'..."
+    echo "Running Kani proofs for package '${pkg}', up to ${JOBS} harnesses at a time..."
     log_file="$(mktemp)"
     trap 'rm -f "${log_file}"' EXIT
+    kani_args=(-p "${pkg}" --jobs "${JOBS}" --output-format terse)
     if [[ "${pkg}" == "ostd-hv" ]]; then
-        (cd "${REPO_ROOT}" && cargo kani -p "${pkg}" --lib) 2>&1 | tee "${log_file}"
-    else
-        (cd "${REPO_ROOT}" && cargo kani -p "${pkg}") 2>&1 | tee "${log_file}"
+        kani_args+=(--lib)
     fi
+    (cd "${REPO_ROOT}" && cargo kani "${kani_args[@]}") 2>&1 | tee "${log_file}"
     python3 - "${pkg}" "${log_file}" <<'PY'
 import re, sys
 pkg, path = sys.argv[1], sys.argv[2]

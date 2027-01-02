@@ -37,6 +37,11 @@ Environment variable overrides:
 
 Both runners verify that the resolved tool matches the pinned version in `scripts/verify-versions.env` and exit with an explicit expected-vs-actual error on mismatch.
 
+Both work on several proofs at a time, by default as many as there are CPUs. Set `VERIFY_JOBS` to change that, for example if memory is short.
+
+- `run-verus.sh` verifies several files at once, and prints the output of each file when that one is done. If a file fails, it still verifies the others, and then it fails.
+- `run-kani.sh` goes through the packages one after another, and verifies several harnesses of a package at once. Kani allows that only with its terse output, which has the results but not every single check. For those, run one harness alone: `cargo kani -p <package> --harness <name>`.
+
 Currently included checks and proofs:
 
 - **Verus:**
@@ -69,7 +74,7 @@ Currently included checks and proofs:
 
 ## Adding New Proofs and Harnesses
 
-- **Verus:** Add the proof file path to the `VERUS_FILES` array in [`scripts/run-verus.sh`](../scripts/run-verus.sh).
+- **Verus:** Add the proof file path to the `VERUS_FILES` array in [`scripts/run-verus.sh`](../scripts/run-verus.sh). The slowest files come first there, so that no long one is left to run alone at the end.
 - **Kani:** Add the crate name to the `KANI_PACKAGES` array in [`scripts/run-kani.sh`](../scripts/run-kani.sh). In that crate's `Cargo.toml`, add:
   ```toml
   [lints.rust]
@@ -81,7 +86,8 @@ Currently included checks and proofs:
 
 [`.github/workflows/verify.yml`](../.github/workflows/verify.yml) runs on every `pull_request` and push to `main`:
 
-1. Checks out the repository and installs the pinned Rust toolchain from `rust-toolchain.toml` via `rustup toolchain install --no-self-update`.
-2. Loads `VERUS_VERSION`, `VERUS_SHA256`, and `KANI_VERSION` from `scripts/verify-versions.env`.
-3. Restores caches for `~/.local/verus-${VERUS_VERSION}`, `~/.kani/kani-${KANI_VERSION}`, and Kani's cargo binaries (`~/.cargo/bin/cargo-kani`, `~/.cargo/bin/kani`).
-4. Runs `scripts/install-verus.sh`, `scripts/install-kani.sh`, `scripts/run-verus.sh`, and `scripts/run-kani.sh`.
+- **`verus`** runs `scripts/install-verus.sh` and `scripts/run-verus.sh`. It caches `~/.local/verus-${VERUS_VERSION}`.
+- **`kani`** runs `scripts/install-kani.sh` and `scripts/run-kani.sh`. It caches `~/.kani/kani-${KANI_VERSION}` and Kani's cargo binaries (`~/.cargo/bin/cargo-kani`, `~/.cargo/bin/kani`).
+- **`verify`** waits for both, and passes only if both have passed. This is the check that `main` requires.
+
+`verus` and `kani` run at the same time. Each one first installs the pinned Rust toolchain from `rust-toolchain.toml` via `rustup toolchain install --no-self-update`, and takes the versions from `scripts/verify-versions.env`.
