@@ -2308,6 +2308,20 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 TaskState::Runnable => {}
             },
         }
+
+        let is_blocked = |task: &Task| task.state == TaskState::Blocked;
+        if self.sched.task(tid).is_some_and(is_blocked) {
+            // Another CPU may have sent it a signal before it made the call. The sender has not
+            // seen that it waits.
+            wake_task_for_deliverable_signal(
+                &mut self.procs,
+                &self.signals,
+                &mut self.futexes,
+                &mut self.sched,
+                &self.pending_syscall,
+                tid,
+            );
+        }
         Ok(())
     }
 

@@ -159,7 +159,7 @@ mod kernel_entry {
     static USER_ASIDS: UserAsids = UserAsids::new();
 
     /// The stacks of all vCPUs but the first one, which has that from `cvm-hv`.
-    static STACKS: [VcpuStack<{ 512 * 1024 }>; MAX_AGENT_VCPUS - 1] =
+    static STACKS: [VcpuStack<{ 1536 * 1024 }>; MAX_AGENT_VCPUS - 1] =
         [const { VcpuStack::new() }; MAX_AGENT_VCPUS - 1];
 
     struct FullShadowUserSpace {
