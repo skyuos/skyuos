@@ -23,8 +23,8 @@ use core::fmt;
 use frame_api::{FrameError, UntypedSliceOps};
 use hv_abi::{ArenaRegion, EV_VIRTIO_BLK, VIRTIO_BLK_DATA, VIRTIO_BLK_RING};
 use snapfs_core::{
-    validate_block_range, BlockId, BlockIo, BlockIoError, ReadRequest, WriteRequest, BLOCK_SIZE,
-    SECTORS_PER_BLOCK,
+    validate_block_range, BlockId, BlockIo, BlockIoError, ReadDone, ReadRequest, WriteRequest,
+    BLOCK_SIZE, SECTORS_PER_BLOCK,
 };
 
 use crate::event_idx::HaltCheck;
@@ -99,6 +99,9 @@ pub const DEFAULT_BLK_SLOT_DATA_LEN: usize = 64 * 1024;
 
 /// Sentinel stored in `head_to_slot` when a descriptor index has no active slot.
 const NO_SLOT: u8 = u8::MAX;
+
+/// Reads in the background take at most this share of the slots, so that others find one.
+const BACKGROUND_SHARE: usize = 2;
 
 const _: () = {
     assert!(VIRTIO_BLK_SECTOR_SIZE == snapfs_core::SECTOR_SIZE);
@@ -290,6 +293,8 @@ pub fn map_blk_status(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReqKind {
     Read,
+    /// A read of [`BlockIo::start_read`]. Keeps its slot until [`BlockIo::finish_reads`].
+    BackgroundRead,
     Write,
     Flush,
 }
@@ -301,6 +306,9 @@ struct SlotMeta {
     req_idx: usize,
     buf_off: usize,
     data_len: usize,
+    sector: u64,
+    /// How a [`ReqKind::BackgroundRead`] has ended.
+    result: Option<Result<(), BlockIoError>>,
 }
 
 /// Guest `virtio-blk` driver over a 256-slot [`SplitRing`] implementing
@@ -322,7 +330,10 @@ pub struct VirtioBlk<D, T> {
     negotiated_features: u64,
     slots: [Option<SlotMeta>; VIRTIO_BLK_MAX_SLOTS],
     head_to_slot: [u8; QUEUE_SIZE],
+    /// Requests that some call waits for.
     in_flight_slots: usize,
+    /// Slots of background reads, also of those that have ended.
+    background_slots: usize,
 }
 
 impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlk<D, T> {
@@ -427,6 +438,7 @@ impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlk<D, T> {
             slots: [None; VIRTIO_BLK_MAX_SLOTS],
             head_to_slot: [NO_SLOT; QUEUE_SIZE],
             in_flight_slots: 0,
+            background_slots: 0,
         })
     }
 
@@ -507,6 +519,20 @@ impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlk<D, T> {
             .position(Option::is_none)
     }
 
+    /// Whether there is a background read that the device has ended.
+    fn has_ended_read(&self) -> bool {
+        let mut slots = self.slots.iter().flatten();
+        slots.any(|meta| meta.result.is_some())
+    }
+
+    /// How many slots requests of this kind have.
+    const fn slots_of(&mut self, kind: ReqKind) -> &mut usize {
+        match kind {
+            ReqKind::BackgroundRead => &mut self.background_slots,
+            ReqKind::Read | ReqKind::Write | ReqKind::Flush => &mut self.in_flight_slots,
+        }
+    }
+
     fn submit_rw(
         &mut self,
         kind: ReqKind,
@@ -516,12 +542,11 @@ impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlk<D, T> {
         data_len: usize,
         write_src: Option<&[u8]>,
     ) -> Result<(), BlockIoError> {
-        debug_assert!(matches!(kind, ReqKind::Read | ReqKind::Write));
         debug_assert!(data_len > 0 && data_len <= self.slot_data_len);
 
         let slot_idx = self.alloc_slot().ok_or(BlockIoError::IoError)?;
         let req_type = match kind {
-            ReqKind::Read => VIRTIO_BLK_T_IN,
+            ReqKind::Read | ReqKind::BackgroundRead => VIRTIO_BLK_T_IN,
             ReqKind::Write => VIRTIO_BLK_T_OUT,
             ReqKind::Flush => return Err(BlockIoError::IoError),
         };
@@ -545,7 +570,7 @@ impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlk<D, T> {
             self.dma.write_bytes(status_off, &[VIRTIO_BLK_S_SENTINEL])?;
 
             let data_flags = match kind {
-                ReqKind::Read => VRING_DESC_F_NEXT | VRING_DESC_F_WRITE,
+                ReqKind::Read | ReqKind::BackgroundRead => VRING_DESC_F_NEXT | VRING_DESC_F_WRITE,
                 ReqKind::Write => VRING_DESC_F_NEXT,
                 ReqKind::Flush => unreachable!(),
             };
@@ -595,9 +620,11 @@ impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlk<D, T> {
             req_idx,
             buf_off,
             data_len,
+            sector,
+            result: None,
         });
         self.head_to_slot[head as usize] = slot_idx as u8;
-        self.in_flight_slots += 1;
+        *self.slots_of(kind) += 1;
         Ok(())
     }
 
@@ -652,6 +679,8 @@ impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlk<D, T> {
             req_idx: 0,
             buf_off: 0,
             data_len: 0,
+            sector: 0,
+            result: None,
         });
         self.head_to_slot[head as usize] = slot_idx as u8;
         self.in_flight_slots += 1;
@@ -705,20 +734,27 @@ impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlk<D, T> {
             None => return Err(BlockIoError::IoError),
         };
         self.head_to_slot[elem.id as usize] = NO_SLOT;
-        self.in_flight_slots -= 1;
 
         let status_off = self.status_offset(slot_idx);
         let mut status = [VIRTIO_BLK_S_SENTINEL];
         let read_status_res = self.dma.read_bytes(status_off, &mut status);
 
         let expected_data_len = match meta.kind {
-            ReqKind::Read => meta.data_len,
+            ReqKind::Read | ReqKind::BackgroundRead => meta.data_len,
             ReqKind::Write | ReqKind::Flush => 0,
         };
         let status_res = match read_status_res {
             Ok(()) => map_blk_status(status[0], elem.len, expected_data_len),
             Err(_) => Err(BlockIoError::IoError),
         };
+        if meta.kind == ReqKind::BackgroundRead {
+            // Nobody waits for it here, so its error is no error of the current call.
+            let result = Some(status_res);
+            self.slots[slot_idx] = Some(SlotMeta { result, ..meta });
+            let freed = self.ring.free_chain(elem.id);
+            return freed.map(|_| ()).map_err(|_| BlockIoError::IoError);
+        }
+        self.in_flight_slots -= 1;
 
         let copy_res = if status_res.is_ok() && meta.kind == ReqKind::Read {
             if let Some(reqs) = read_reqs {
@@ -832,7 +868,7 @@ impl<D: UntypedSliceOps, T: BlkTransport> BlockIo for VirtioBlk<D, T> {
             let mut off = 0usize;
 
             while off < total_len {
-                if self.in_flight_slots == self.slot_count {
+                while self.alloc_slot().is_none() {
                     if let Err(err) = self.publish_and_notify() {
                         first_err = Some(err);
                         break 'outer;
@@ -888,7 +924,7 @@ impl<D: UntypedSliceOps, T: BlkTransport> BlockIo for VirtioBlk<D, T> {
         'outer: for (req_idx, req) in reqs.iter().enumerate() {
             let mut off = 0usize;
             while off < req.buf.len() {
-                if self.in_flight_slots == self.slot_count {
+                while self.alloc_slot().is_none() {
                     if let Err(err) = self.publish_and_notify() {
                         first_err = Some(err);
                         break 'outer;
@@ -931,6 +967,88 @@ impl<D: UntypedSliceOps, T: BlkTransport> BlockIo for VirtioBlk<D, T> {
         }
 
         self.drain_all(None, first_err)
+    }
+
+    fn start_read(&mut self, start: BlockId, count: usize) -> usize {
+        let count = count.min(self.slot_data_len / BLOCK_SIZE);
+        let len = count * BLOCK_SIZE;
+        let has_slot = self.background_slots < self.slot_count / BACKGROUND_SHARE;
+        if !has_slot || validate_block_range(self.num_blocks, start, len).is_err() {
+            return 0;
+        }
+        let submitted = Self::block_to_sector(start, 0)
+            .and_then(|sector| self.submit_rw(ReqKind::BackgroundRead, sector, 0, 0, len, None));
+        if submitted.is_err() {
+            return 0;
+        }
+        // The device has it now. If it can't be told, the next call finds out why.
+        let _ = self.publish_and_notify();
+        count
+    }
+
+    fn finish_reads(&mut self, done: &mut ReadDone<'_>) {
+        if self.background_slots == 0 {
+            return;
+        }
+        let ring_result = loop {
+            match self.ring.pop_used(&self.dma) {
+                Ok(Some(elem)) => {
+                    if let Err(err) = self.retire_used(elem, None) {
+                        break Err(err);
+                    }
+                }
+                Ok(None) => break Ok(()),
+                Err(_) => break Err(BlockIoError::IoError),
+            }
+        };
+        if ring_result.is_ok() && !self.has_ended_read() {
+            return;
+        }
+        let mut block = [0; BLOCK_SIZE];
+        for slot_idx in 0..self.slot_count {
+            let Some(meta) = self.slots[slot_idx] else {
+                continue;
+            };
+            if meta.kind != ReqKind::BackgroundRead {
+                continue;
+            }
+            let result = match (meta.result, ring_result) {
+                (Some(result), _) => result,
+                (None, Ok(())) => continue,
+                // It never ends then.
+                (None, Err(err)) => Err(err),
+            };
+            let first = meta.sector / VIRTIO_BLK_SECTORS_PER_BLOCK;
+            for i in 0..meta.data_len / BLOCK_SIZE {
+                let offset = self.data_offset(slot_idx) + i * BLOCK_SIZE;
+                let result = result.and_then(|()| {
+                    let read = self.dma.read_bytes(offset, &mut block);
+                    read.map_err(|_| BlockIoError::IoError)
+                });
+                done(BlockId::new(first + i as u64), result.map(|()| &block));
+            }
+            self.background_slots -= 1;
+            self.slots[slot_idx] = None;
+            if meta.result.is_none() {
+                // The device may still write to the slot, so that stays taken, and like after any
+                // lost request, all later calls fail.
+                let kind = ReqKind::Read;
+                self.slots[slot_idx] = Some(SlotMeta { kind, ..meta });
+                self.in_flight_slots += 1;
+            }
+        }
+    }
+
+    fn watch_reads(&mut self) -> bool {
+        if self.background_slots == 0 {
+            return false;
+        }
+        // A call that waited for something else may have noticed the end of a read too.
+        self.has_ended_read()
+            || !matches!(
+                self.recheck_used_event_before_halt(),
+                Ok(HaltCheck::SafeToHalt)
+            )
     }
 }
 
@@ -1375,6 +1493,132 @@ mod tests {
         )
         .unwrap();
         (blk, dev)
+    }
+
+    /// A device where each byte of a block is the last one of its number, and that works on requests only
+    /// when it is told to, or when the driver waits.
+    fn make_slow_blk(
+        num_blocks: usize,
+    ) -> (
+        VirtioBlk<MockDmaRegion, MockTransport>,
+        Rc<RefCell<MockBlkDevice>>,
+    ) {
+        let (blk, dev) = make_blk(num_blocks);
+        {
+            let mut dev = dev.borrow_mut();
+            dev.defer_until_wait = true;
+            dev.pending_disk = (0..num_blocks)
+                .flat_map(|i| [i as u8; BLOCK_SIZE])
+                .collect();
+        }
+        (blk, dev)
+    }
+
+    /// Returns the blocks of [`BlockIo::finish_reads`] in the order of their numbers, and checks
+    /// what has been read.
+    fn finished(blk: &mut impl BlockIo) -> Vec<(u64, Result<(), BlockIoError>)> {
+        let mut finished = Vec::new();
+        blk.finish_reads(&mut |block, stored| {
+            let result = stored.map(|data| assert_eq!(data, &[block.get() as u8; BLOCK_SIZE]));
+            finished.push((block.get(), result));
+        });
+        finished.sort_unstable_by_key(|&(block, _)| block);
+        finished
+    }
+
+    fn ok(blocks: core::ops::Range<u64>) -> impl Iterator<Item = (u64, Result<(), BlockIoError>)> {
+        blocks.map(|block| (block, Ok(())))
+    }
+
+    #[test]
+    fn background_reads_end_on_their_own_and_in_any_order() {
+        let (mut blk, dev) = make_slow_blk(64);
+        assert_eq!(finished(&mut blk), []);
+        assert!(!blk.watch_reads());
+
+        // One request reads at most what a slot holds, and nothing behind the end of the disk.
+        assert_eq!(blk.start_read(BlockId::new(3), 40), 16);
+        assert_eq!(blk.start_read(BlockId::new(40), 2), 2);
+        assert_eq!(blk.start_read(BlockId::new(63), 2), 0);
+        assert_eq!(finished(&mut blk), []);
+        assert!(!blk.watch_reads());
+
+        dev.borrow_mut().reverse_completions = true;
+        dev.borrow_mut().process_available();
+        assert!(blk.watch_reads());
+        assert!(finished(&mut blk)
+            .into_iter()
+            .eq(ok(3..19).chain(ok(40..42))));
+        assert_eq!(finished(&mut blk), []);
+        assert!(!blk.watch_reads());
+        assert_eq!(dev.borrow().wait_count, 0);
+        assert_eq!(blk.slots, [None; VIRTIO_BLK_MAX_SLOTS]);
+    }
+
+    #[test]
+    fn other_requests_pass_background_reads() {
+        let (mut blk, dev) = make_slow_blk(1024);
+        let share = blk.slot_count / BACKGROUND_SHARE;
+        let mut started = 0;
+        while blk.start_read(BlockId::new(started), 1) == 1 {
+            started += 1;
+        }
+        assert_eq!(started, share as u64);
+
+        // These calls need more slots than there are, and take the ends of the others.
+        let blocks = blk.slot_count * 16 + 1;
+        let start = 30;
+        let mut buf = vec![0; blocks * BLOCK_SIZE];
+        blk.read_blocks(BlockId::new(start), &mut buf).unwrap();
+        let want = (start..).flat_map(|i| [i as u8; BLOCK_SIZE]);
+        let want = want.take(buf.len());
+        assert!(buf.iter().copied().eq(want));
+        blk.write_blocks(BlockId::new(start), &buf).unwrap();
+        blk.flush().unwrap();
+
+        // They have taken the events too.
+        dev.borrow_mut().has_event = false;
+        assert!(blk.watch_reads());
+        assert!(finished(&mut blk).into_iter().eq(ok(0..started)));
+        assert!(!blk.watch_reads());
+        assert_eq!(blk.start_read(BlockId::new(0), 1), 1);
+    }
+
+    #[test]
+    fn only_a_background_read_itself_notices_its_error() {
+        let (mut blk, dev) = make_slow_blk(64);
+        assert_eq!(blk.start_read(BlockId::new(8), 2), 2);
+        dev.borrow_mut().next_fault = FaultMode::IoErrStatusOnly;
+        dev.borrow_mut().process_available();
+        assert_eq!(blk.start_read(BlockId::new(20), 1), 1);
+        let mut buf = vec![0; BLOCK_SIZE];
+        blk.read_blocks(BlockId::new(5), &mut buf).unwrap();
+        assert_eq!(buf, [5; BLOCK_SIZE]);
+        let failed = (8..10).map(|block| (block, Err(BlockIoError::IoError)));
+        assert!(finished(&mut blk).into_iter().eq(failed.chain(ok(20..21))));
+    }
+
+    #[test]
+    fn background_reads_end_when_the_ring_breaks() {
+        let (mut blk, dev) = make_slow_blk(64);
+        assert_eq!(blk.start_read(BlockId::new(8), 1), 1);
+        dev.borrow_mut().process_available();
+        assert_eq!(blk.start_read(BlockId::new(30), 1), 1);
+        dev.borrow_mut().next_fault = FaultMode::HostileUsedIdxJump;
+        dev.borrow_mut().process_available();
+        // Nobody can wait for an event then.
+        assert!(blk.watch_reads());
+        let failed = [
+            (8, Err(BlockIoError::IoError)),
+            (30, Err(BlockIoError::IoError)),
+        ];
+        assert_eq!(finished(&mut blk), failed);
+        assert!(!blk.watch_reads());
+        // The device may still write to the slots.
+        assert_eq!(blk.in_flight_slots, 2);
+        let mut buf = vec![0; BLOCK_SIZE];
+        assert!(blk.read_blocks(BlockId::new(5), &mut buf).is_err());
+        assert_eq!(finished(&mut blk), []);
     }
 
     #[test]

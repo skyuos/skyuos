@@ -38,9 +38,9 @@ use net_core::{AF_INET, SOCK_STREAM};
 use snapfs_core::{
     boot_hold_id_seed_with_nonce, encode_g2p_revoke_slot, read_p2g_slot, BlockId, BlockIo,
     BlockIoError, CheckpointAck, CheckpointError, CheckpointStep, CreateAttrs, DirEntry,
-    DirEntryKind, FilePlace, FsError, FsOps, NameChange, ObjHandle, PoolLayout, ReadRequest,
-    RingRead, SnapFs, SnapReleaseApplied, UberblockError, WriteRequest, DEFAULT_LOG_BLOCKS,
-    MAX_FILE_SIZE,
+    DirEntryKind, FilePlace, FsError, FsOps, NameChange, ObjHandle, PoolLayout, ReadDone,
+    ReadRequest, RingRead, SnapFs, SnapReleaseApplied, UberblockError, WriteRequest,
+    DEFAULT_LOG_BLOCKS, MAX_FILE_SIZE,
 };
 use virtio_guest::{BlkTransport, VirtioBlk, VirtioBlkError, VIRTIO_BLK_SECTORS_PER_BLOCK};
 
@@ -65,8 +65,8 @@ use crate::file_locks::{
     SetLockError,
 };
 use crate::file_mmap::{
-    mmap_file, resolve_file_page_fault, FileFaultOutcome, FilePageCache, MmapArgs,
-    DEFAULT_FILE_PAGE_CACHE_CAPACITY,
+    file_range_to_read, mmap_file, resolve_file_page_fault, FileFaultOutcome, FilePageCache,
+    MmapArgs, DEFAULT_FILE_PAGE_CACHE_CAPACITY,
 };
 use crate::file_syscalls::{
     renameat2_with_bases, resolve_base_dir, sys_fdatasync, sys_fsync, sys_ftruncate,
@@ -565,6 +565,18 @@ impl<D: UntypedSliceOps, T: BlkTransport> BlockIo for VirtioBlkBlockIo<D, T> {
         }
         self.inner.write_batch(reqs)
     }
+
+    fn start_read(&mut self, start: BlockId, count: usize) -> usize {
+        self.inner.start_read(start, count)
+    }
+
+    fn finish_reads(&mut self, done: &mut ReadDone<'_>) {
+        self.inner.finish_reads(done);
+    }
+
+    fn watch_reads(&mut self) -> bool {
+        self.inner.watch_reads()
+    }
 }
 
 /// Configuration controlling [`AgentKernel::boot`] and [`AgentKernel::run`].
@@ -772,6 +784,34 @@ enum PendingSyscall {
     Retry,
     /// The call runs again from its start after other tasks, also if there is a signal.
     StartOver,
+    /// A call or a page fault that waits without the kernel until `blocks` have been read from
+    /// storage. Then it starts over, also if a signal comes first.
+    Storage {
+        blocks: Vec<BlockId>,
+        is_call: bool,
+    },
+}
+
+/// After so many waits for storage in a row, a thread reads while it holds the kernel, so that it
+/// gets further even if others always take its blocks out of the cache. A file needs one wait for
+/// each level of its tree.
+const MAX_STORAGE_WAITS: u8 = 8;
+
+/// Returns the blocks of `start_read`, unless there are none or the thread has waited too often.
+fn blocks_to_wait_for(
+    runtime: Option<&mut TaskRuntimeState>,
+    start_read: impl FnOnce() -> Vec<BlockId>,
+) -> Option<Vec<BlockId>> {
+    let runtime = runtime?;
+    if runtime.storage_waits < MAX_STORAGE_WAITS {
+        let blocks = start_read();
+        if !blocks.is_empty() {
+            runtime.storage_waits += 1;
+            return Some(blocks);
+        }
+    }
+    runtime.storage_waits = 0;
+    None
 }
 
 /// A read from a terminal, or a write to it, that may have to wait.
@@ -1798,6 +1838,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             }
         }
 
+        self.finish_storage_reads();
+
         let now_ns = self.frame.monotonic_ns();
         let _ = self.futexes.expire_timeouts(now_ns, &mut self.sched);
         let _ = self.sched.wake_expired(now_ns);
@@ -1889,6 +1931,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         self.net_poll_deadline_ns = Some(dl);
                         self.sync_extra_timer_deadline();
                     }
+                    // Other calls for the disk take its events too.
+                    if self.finish_storage_reads() {
+                        return Ok(CpuWork::Again);
+                    }
                     return Ok(match self.sched.start_idle(&mut self.frame) {
                         None => CpuWork::Halt,
                         Some(result) => {
@@ -1953,6 +1999,11 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let mut pending = self.pending_syscall.remove(&tid);
         if let Some(PendingSyscall::Interrupted { wait, sigmask }) = pending {
             interrupted = Some((*wait, sigmask));
+            pending = None;
+        } else if matches!(
+            pending,
+            Some(PendingSyscall::Storage { is_call: false, .. })
+        ) {
             pending = None;
         }
         if let Some(pending) = pending {
@@ -2160,6 +2211,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             self.terminate_task_by_signal(tid, SIGSEGV);
             return Ok(CpuWork::Again);
         }
+        // What came before may have taken the event of the disk that wakes another thread.
+        self.finish_storage_reads();
         let ctx_id = self.task_runtime.get(&tid).map_or(0, |rt| rt.xsave_ctx_id);
         let space = self.frame.user_space_mut();
         space.set_current_task_ctx(ctx_id);
@@ -2279,6 +2332,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             StepOutcome::PageFaultHandled { .. } => {
                 if let TaskState::Exited(code) = task.state {
                     self.handle_task_exit(tid, code, false);
+                } else if task.state == TaskState::Blocked {
+                    // Another thread runs now, like after the end of its quantum.
+                    if self.check_rseq_abort(tid).is_err() {
+                        self.terminate_task_by_signal(tid, SIGSEGV);
+                    } else {
+                        self.deselect(&task);
+                    }
                 } else if self.sched.current_id() == Some(tid)
                     && self.sched.runnable_count() > 1
                     && self
@@ -2354,6 +2414,52 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             );
         }
         Ok(())
+    }
+
+    /// Returns whether `task` has to wait until the page at `fault_addr` has been read from
+    /// storage. The fault comes again after that, and then finds it in memory.
+    fn wait_for_page(&mut self, task: &mut Task, fault_addr: u64) -> bool {
+        let (procs, alloc, fs) = (&self.procs, &mut self.frame_alloc, &mut self.fs);
+        let blocks = blocks_to_wait_for(self.task_runtime.get_mut(&task.tid), || {
+            let space = (procs.process(task.tid)).and_then(|rec| procs.addr_space(rec.addr_space));
+            let range = space.and_then(|(_, vmas, _)| file_range_to_read(vmas, alloc, fault_addr));
+            let read = range.map(|(handle, offset, len)| fs.start_read(handle, offset, len));
+            read.unwrap_or_default()
+        });
+        let Some(blocks) = blocks else {
+            return false;
+        };
+        let is_call = false;
+        self.pending_syscall
+            .insert(task.tid, PendingSyscall::Storage { blocks, is_call });
+        task.state = TaskState::Blocked;
+        true
+    }
+
+    /// Lets the threads go on whose blocks have been read from storage, and returns whether there
+    /// are any.
+    fn finish_storage_reads(&mut self) -> bool {
+        let mut ready = Vec::new();
+        loop {
+            let read = self.fs.finish_reads();
+            let pending = self.pending_syscall.iter_mut();
+            for (&tid, pending) in pending.filter(|_| !read.is_empty()) {
+                if let PendingSyscall::Storage { blocks, .. } = pending {
+                    let waits = !blocks.is_empty();
+                    blocks.retain(|block| !read.contains(block));
+                    if waits && blocks.is_empty() {
+                        ready.push(tid);
+                    }
+                }
+            }
+            // From here on, the next one sends an event.
+            if !self.fs.watch_reads() {
+                break;
+            }
+        }
+        let has_ready = !ready.is_empty();
+        wake_tasks(&mut self.procs, &mut self.sched, ready);
+        has_ready
     }
 
     /// Keeps the events that have ended a run of user code for later.
@@ -2504,7 +2610,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         match pending {
             PendingSyscall::Interrupted { .. } => Err(Errno::EINTR),
             PendingSyscall::Retry if has_signal => Err(Errno::EINTR),
-            PendingSyscall::Retry | PendingSyscall::StartOver => {
+            PendingSyscall::Retry | PendingSyscall::StartOver | PendingSyscall::Storage { .. } => {
                 let rt = self.task_runtime.get_mut(&tid).ok_or(Errno::ESRCH)?;
                 let nr = rt.blocked_syscall.take().ok_or(Errno::EINTR)?;
                 rewind_to_syscall(&mut task.regs, nr);
@@ -4858,6 +4964,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
         let result = if pending_exit.is_some() {
             (raw_outcome, pending_exit)
+        } else if let Some((fault_addr, error_code)) =
+            (captured_fault.get()).filter(|&(fault_addr, _)| self.wait_for_page(task, fault_addr))
+        {
+            let outcome = StepOutcome::PageFaultHandled {
+                fault_addr,
+                error_code,
+            };
+            (outcome, None)
         } else if let Some((fault_addr, error_code)) = captured_fault.get() {
             let res = resolve_fault_with_state(
                 self.sched.cpu_count() > 1,
@@ -7264,6 +7378,26 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         })
     }
 
+    /// Lets other tasks run if this part of a file has to be read from storage first, and returns
+    /// what the current call returns then. It starts over after that.
+    fn wait_for_file(
+        &mut self,
+        task: &mut Task,
+        handle: ObjHandle,
+        offset: u64,
+        len: usize,
+    ) -> Option<SyscallOutcome> {
+        let blocks = blocks_to_wait_for(self.task_runtime.get_mut(&task.tid), || {
+            self.fs.start_read(handle, offset, len as u64)
+        })?;
+        let outcome = self.start_over(task);
+        let is_call = true;
+        self.pending_syscall
+            .insert(task.tid, PendingSyscall::Storage { blocks, is_call });
+        task.state = TaskState::Blocked;
+        Some(outcome)
+    }
+
     /// Lets other tasks run. Then the current call starts over.
     fn start_over(&mut self, task: &mut Task) -> SyscallOutcome {
         if let Some(runtime) = self.task_runtime.get_mut(&task.tid) {
@@ -7833,6 +7967,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             0
                         } else {
                             self.save_shared_pages(frame, Some(handle))?;
+                            let offset = self.file_offset(fd_id, fd);
+                            if let Some(outcome) = self.wait_for_file(task, handle, offset, len) {
+                                return Ok(outcome);
+                            }
                             let file_size = self.fs.getattr(handle).map_err(Errno::from)?.size;
                             let mut total = 0u64;
                             let mut rem_len = len;
@@ -8300,7 +8438,14 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         self.save_shared_pages(frame, Some(handle))?;
                         let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
                         let size = self.fs.getattr(handle).map_err(Errno::from)?.size;
-                        let left = size.saturating_sub(self.file_offset(fd_id, fd));
+                        let offset = self.file_offset(fd_id, fd);
+                        let len =
+                            (iovs.iter()).fold(0u64, |len, iov| len.saturating_add(iov.iov_len));
+                        let len = usize::try_from(len).unwrap_or(usize::MAX);
+                        if let Some(outcome) = self.wait_for_file(task, handle, offset, len) {
+                            return Ok(outcome);
+                        }
+                        let left = size.saturating_sub(offset);
                         self.ensure_parts_writable(frame, as_id, asid, &iovs, left)?;
                         let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
                         sys_readv_file(frame, task, fds, self.fs, fd, iov_va, iovcnt)?
@@ -8748,6 +8893,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     return Ok(SyscallOutcome::Return(0));
                 }
                 self.save_shared_pages(frame, Some(handle))?;
+                if let Some(outcome) = self.wait_for_file(task, handle, offset as u64, len) {
+                    return Ok(outcome);
+                }
                 let file_size = self.fs.getattr(handle).map_err(Errno::from)?.size;
                 let mut total = 0u64;
                 let mut rem_len = len;
@@ -12418,7 +12566,7 @@ mod tests {
     use alloc::format;
     use alloc::rc::Rc;
     use alloc::string::String;
-    use core::cell::RefCell;
+    use core::cell::{Cell, RefCell};
     use core::mem::offset_of;
     use std::boxed::Box;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12432,7 +12580,8 @@ mod tests {
     use hv_abi::{
         BootInfo, UserExitInfo, UserExitReason, UserRegs, INIT_CMDLINE_MAX, PAGE_SIZE,
         VIRTIO_BLK_RING, VRING_AVAIL_IDX_OFFSET, VRING_AVAIL_RING_OFFSET, VRING_DESC_OFFSET,
-        VRING_DESC_SIZE, VRING_USED_ELEM_SIZE, VRING_USED_IDX_OFFSET, VRING_USED_RING_OFFSET,
+        VRING_DESC_SIZE, VRING_USED_AVAIL_EVENT_OFFSET, VRING_USED_ELEM_SIZE,
+        VRING_USED_IDX_OFFSET, VRING_USED_RING_OFFSET,
     };
     use net_core::SOCK_DGRAM;
     use snapfs_core::{CreateAttrs, FsOps, PoolLayout, SnapFs, BLOCK_SIZE};
@@ -12531,6 +12680,15 @@ mod tests {
         }
     }
 
+    /// What a test decides about the disk, and sees of it.
+    #[derive(Default)]
+    struct DiskState {
+        /// The disk works on requests only when the kernel waits for one.
+        is_slow: Cell<bool>,
+        /// How often the kernel has waited.
+        waits: Cell<usize>,
+    }
+
     struct TestBlkTransport {
         dma: MockDmaRegion,
         disk: Rc<RefCell<Vec<u8>>>,
@@ -12539,7 +12697,7 @@ mod tests {
         ring_base: usize,
         inject_io_err: bool,
         notify_count: Rc<RefCell<usize>>,
-        halt_count: Rc<RefCell<usize>>,
+        state: Rc<DiskState>,
     }
 
     impl TestBlkTransport {
@@ -12612,6 +12770,9 @@ mod tests {
                 dma.store_u16_release(self.ring_base + VRING_USED_IDX_OFFSET, self.used_idx)
                     .unwrap();
             }
+            // The driver tells the disk about the next request then.
+            let avail_event = self.ring_base + VRING_USED_AVAIL_EVENT_OFFSET;
+            dma.store_u16_release(avail_event, self.avail_idx).unwrap();
         }
 
         fn read_desc(&self, idx: u16) -> Desc {
@@ -12625,13 +12786,13 @@ mod tests {
     impl BlkTransport for TestBlkTransport {
         fn notify(&mut self, dev_queue_mask: u32) {
             *self.notify_count.borrow_mut() += 1;
-            if (dev_queue_mask & VIRTIO_BLK_NOTIFY_MASK) != 0 {
+            if (dev_queue_mask & VIRTIO_BLK_NOTIFY_MASK) != 0 && !self.state.is_slow.get() {
                 self.process_virtio_blk();
             }
         }
 
         fn wait(&mut self) {
-            *self.halt_count.borrow_mut() += 1;
+            self.state.waits.update(|waits| waits + 1);
             self.process_virtio_blk();
         }
     }
@@ -12780,6 +12941,20 @@ mod tests {
         VirtioBlkBlockIo<MockDmaRegion, TestBlkTransport>,
         Rc<RefCell<usize>>,
     ) {
+        let state = Rc::default();
+        make_blk_with(disk, offered_features, read_only, inject_io_err, state)
+    }
+
+    fn make_blk_with(
+        disk: Rc<RefCell<Vec<u8>>>,
+        offered_features: u64,
+        read_only: bool,
+        inject_io_err: bool,
+        state: Rc<DiskState>,
+    ) -> (
+        VirtioBlkBlockIo<MockDmaRegion, TestBlkTransport>,
+        Rc<RefCell<usize>>,
+    ) {
         let total_blocks = (disk.borrow().len() / BLOCK_SIZE) as u64;
         let dma = MockDmaRegion::new(hv_abi::STATIC_DMA_ARENA_SIZE);
         let notify_count = Rc::new(RefCell::new(0usize));
@@ -12791,7 +12966,7 @@ mod tests {
             ring_base: VIRTIO_BLK_RING.offset,
             inject_io_err,
             notify_count: Rc::clone(&notify_count),
-            halt_count: Rc::new(RefCell::new(0usize)),
+            state,
         };
         let blk = VirtioBlkBlockIo::new(
             dma,
@@ -16552,7 +16727,7 @@ mod tests {
             ring_base: VIRTIO_BLK_RING.offset,
             inject_io_err: false,
             notify_count: Rc::new(RefCell::new(0usize)),
-            halt_count: Rc::new(RefCell::new(0usize)),
+            state: Rc::default(),
         };
         assert!(VirtioBlkBlockIo::new(
             dma,
@@ -23779,13 +23954,24 @@ mod tests {
     struct Crowd {
         kernel: TestKernel,
         programs: Programs,
+        disk: Rc<DiskState>,
     }
+
+    /// Not a call, but an access to the address in the first argument, which ends in a page fault.
+    const TOUCH: u64 = u64::MAX;
 
     impl Crowd {
         fn boot() -> Self {
+            Self::boot_with(&[])
+        }
+
+        fn boot_with(files: &[(&str, &[u8])]) -> Self {
             let elf = make_static_elf64(&[0x90; 16], &[], 0);
-            let (disk, _) = build_root_snapfs_image(&[("/bin/init", &elf)]);
-            let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+            let init: (&str, &[u8]) = ("/bin/init", &elf);
+            let (image, _) = build_root_snapfs_image(&[&[init], files].concat());
+            let disk = Rc::<DiskState>::default();
+            let state = Rc::clone(&disk);
+            let (blk, _) = make_blk_with(image, REQUIRED_BLK_FEATURES, false, false, state);
             let mut frame = TestFrame::new(b"/bin/init", TEST_TOTAL_BLOCKS);
             let programs = Programs::default();
             let all = Arc::clone(&programs);
@@ -23814,12 +24000,24 @@ mod tests {
                         }
                     }
                     let (nr, [a0, a1, a2, a3]) = call;
+                    if nr == TOUCH {
+                        return UserExitInfo {
+                            reason: UserExitReason::PageFault as u32,
+                            vector: 14,
+                            fault_addr: a0,
+                            error_code: 4,
+                        };
+                    }
                     syscall_exit(nr, a0, a1, a2, a3, program.fifth_arg, regs)
                 })));
             let config = test_config(TEST_LOG_BLOCKS, false);
             let rng = DeterministicEntropySource::from_u64(5);
             let kernel = AgentKernel::boot(frame, blk, config, rng).unwrap();
-            let mut this = Self { kernel, programs };
+            let mut this = Self {
+                kernel,
+                programs,
+                disk,
+            };
             this.map_scratch(1);
             this
         }
@@ -24240,6 +24438,185 @@ mod tests {
             assert_eq!(self.call(job, SYS_SETPGID, [0; 4]), Ok(0));
             job
         }
+    }
+
+    /// A process that reads from a slow disk, and a parent that it must not stop.
+    struct SlowRead {
+        crowd: Crowd,
+        pid: u32,
+        /// What the process reads from.
+        fd: u64,
+    }
+
+    impl SlowRead {
+        const LEN: u64 = 5 * PAGE_SIZE + 9;
+
+        fn new() -> Self {
+            let data: Vec<u8> = (0..Self::LEN).map(Self::byte).collect();
+            let mut crowd = Crowd::boot_with(&[("/data", &data)]);
+            let pid = crowd.fork(1);
+            let fd = crowd.open(pid, "/data", 0).unwrap();
+            crowd.disk.is_slow.set(true);
+            Self { crowd, pid, fd }
+        }
+
+        const fn byte(offset: u64) -> u8 {
+            (offset / 256) as u8 + 1
+        }
+
+        /// Checks that the process waits, but neither its parent nor the kernel.
+        fn waits(&mut self) -> bool {
+            let waits = self.crowd.disk.waits.get();
+            if self.crowd.finish(self.pid).is_some() {
+                return false;
+            }
+            assert_eq!(self.crowd.call(1, SYS_GETPID, [0; 4]), Ok(1));
+            assert_eq!(self.crowd.disk.waits.get(), waits);
+            true
+        }
+
+        /// The disk does all that it has been told to.
+        fn end_reads(&mut self) {
+            self.crowd.kernel.fs.io_mut().flush().unwrap();
+        }
+
+        /// Lets the process finish its call, and returns how often that waited, and the result.
+        fn finish(&mut self) -> (usize, Result<u64, i64>) {
+            for waits in 0..20 {
+                if let Some(result) = self.crowd.finish(self.pid) {
+                    return (waits, result);
+                }
+                self.end_reads();
+            }
+            panic!("the read never ends");
+        }
+    }
+
+    #[test]
+    fn others_run_while_a_thread_reads_from_the_disk() {
+        let mut slow = SlowRead::new();
+        let buffer = TEST_SCRATCH_VA + 1024;
+        let iov = [buffer, 9, buffer + 9, 7].map(u64::to_le_bytes).concat();
+        let iov = slow.crowd.store(slow.pid, &iov);
+        let second = PAGE_SIZE - 8;
+        for (i, (nr, args)) in [
+            (SYS_READ, [slow.fd, buffer, 16, 0]),
+            (SYS_PREAD64, [slow.fd, buffer, 16, second]),
+            (SYS_READV, [slow.fd, iov, 2, 0]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // The last one reads what the others have left.
+            let offset = [0, second, 3 * PAGE_SIZE - 8][i];
+            let args_of_seek = [slow.fd, offset, 0, 0];
+            assert_eq!(
+                slow.crowd.call(slow.pid, SYS_LSEEK, args_of_seek),
+                Ok(offset)
+            );
+            slow.crowd.start(slow.pid, nr, args);
+            assert!(slow.waits());
+            let (waits, result) = slow.finish();
+            assert_eq!(result, Ok(16));
+            // The first one also has to find out where the file's blocks are.
+            assert_eq!(waits, if i == 0 { 2 } else { 1 });
+            let page = slow.crowd.load::<1040>(slow.pid);
+            let want: Vec<u8> = (offset..offset + 16).map(SlowRead::byte).collect();
+            assert_eq!(page[1024..], want);
+        }
+
+        // Now they are all in memory.
+        for nr in [SYS_READ, SYS_PREAD64] {
+            slow.crowd.start(slow.pid, nr, [slow.fd, buffer, 16, 0]);
+            assert_eq!(slow.finish(), (0, Ok(16)));
+        }
+    }
+
+    #[test]
+    fn others_run_while_a_page_comes_from_the_disk() {
+        const MAP: u64 = 0x6000_0000;
+        let mut slow = SlowRead::new();
+        slow.crowd.set_fifth_arg(slow.pid, slow.fd);
+        let map = [MAP, SlowRead::LEN, 1, 0x12];
+        assert_eq!(slow.crowd.call(slow.pid, SYS_MMAP, map), Ok(MAP));
+        let asid = slow.crowd.asid(slow.pid);
+        let va = MAP + 2 * PAGE_SIZE + 7;
+        let load = |slow: &SlowRead, va| {
+            let (mut byte, space) = ([0], slow.crowd.kernel.frame().user_space());
+            let loaded = space.copy_from_user(asid, va, &mut byte);
+            loaded.ok().map(|()| byte[0])
+        };
+        // The program tries again until the page is there.
+        let mut waits = 0;
+        while load(&slow, va).is_none() {
+            slow.crowd.start(slow.pid, TOUCH, [va, 0, 0, 0]);
+            if waits < 2 {
+                assert!(slow.waits());
+                assert_eq!(load(&slow, va), None);
+            }
+            waits += slow.finish().0;
+        }
+        assert_eq!(waits, 2);
+        // The pages around it have come too.
+        for page in 0..6 {
+            let want = SlowRead::byte(page * PAGE_SIZE + 7);
+            assert_eq!(load(&slow, MAP + page * PAGE_SIZE + 7), Some(want));
+        }
+    }
+
+    #[test]
+    fn a_read_from_the_disk_wakes_only_who_still_waits_for_it() {
+        const MAP: u64 = 0x6000_0000;
+        let mut slow = SlowRead::new();
+        slow.crowd.set_fifth_arg(slow.pid, slow.fd);
+        let map = [MAP, SlowRead::LEN, 1, 0x12];
+        assert_eq!(slow.crowd.call(slow.pid, SYS_MMAP, map), Ok(MAP));
+        slow.crowd.handle(slow.pid, &[12]);
+        slow.crowd.start(slow.pid, TOUCH, [MAP, 0, 0, 0]);
+        assert!(slow.waits());
+
+        // A signal handler runs at once, and the program goes on with something else.
+        let kill = [slow.pid.into(), 12, 0, 0];
+        assert_eq!(slow.crowd.call(1, SYS_KILL, kill), Ok(0));
+        assert!(slow.crowd.finish(slow.pid).is_some());
+        assert_eq!(slow.crowd.handled(slow.pid), [12]);
+        slow.crowd
+            .start(slow.pid, SYS_POLL, [0, 0, u64::from(u32::MAX), 0]);
+        assert!(slow.waits());
+        slow.end_reads();
+        assert!(slow.waits());
+        assert_eq!(slow.crowd.kernel.fs.finish_reads(), []);
+
+        // A process can also end while it waits.
+        assert_eq!(slow.crowd.call(1, SYS_KILL, kill), Ok(0));
+        assert_eq!(slow.crowd.finish(slow.pid), Some(err(Errno::EINTR)));
+        slow.crowd
+            .start(slow.pid, SYS_READ, [slow.fd, TEST_SCRATCH_VA, 1, 0]);
+        assert!(slow.waits());
+        let kill = [slow.pid.into(), 9, 0, 0];
+        assert_eq!(slow.crowd.call(1, SYS_KILL, kill), Ok(0));
+        assert_eq!(slow.crowd.wait(1), Some((slow.pid, 9)));
+        slow.end_reads();
+        assert_eq!(slow.crowd.call(1, SYS_GETPID, [0; 4]), Ok(1));
+    }
+
+    #[test]
+    fn a_read_does_not_wait_for_ever_for_a_corrupt_block() {
+        let mut slow = SlowRead::new();
+        let read = [slow.fd, TEST_SCRATCH_VA, 1, 0];
+        let io = slow.crowd.kernel.fs.io_mut();
+        for block in 0..TEST_TOTAL_BLOCKS {
+            let mut data = [0; BLOCK_SIZE];
+            io.read_blocks(BlockId::new(block), &mut data).unwrap();
+            if data[..256] == [1; 256] && data[256] == 2 {
+                data[9] = 0;
+                io.write_blocks(BlockId::new(block), &data).unwrap();
+            }
+        }
+        slow.crowd.start(slow.pid, SYS_READ, read);
+        let (waits, result) = slow.finish();
+        assert_eq!(result, err(Errno::EIO));
+        assert_eq!(waits, usize::from(MAX_STORAGE_WAITS));
     }
 
     #[test]

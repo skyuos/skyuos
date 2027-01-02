@@ -46,6 +46,7 @@ use core::ops::Range;
 use core::{fmt, mem};
 
 use crate::alloc_tree::AllocError;
+use crate::background::BackgroundReads;
 use crate::blkptr::BlkPtr;
 use crate::block_io::BlockIo;
 use crate::checkpoint::{CheckpointAck, CheckpointError, CheckpointStep, DoorbellResult};
@@ -66,9 +67,11 @@ use crate::intent_log::{
 };
 use crate::intent_log_replay::{replay_intent_log, ReplayStopReason};
 use crate::objset::{ObjHandle, ObjSetError, MAX_OBJECT_COUNT};
-use crate::tree::{find_tail, prefetch_object_blocks, read_object_block, TreeError};
+use crate::tree::{
+    find_tail, missing_blocks, prefetch_object_blocks, read_object_block, TreeError,
+};
 use crate::txg::{Pool, TxgCommitResult, TxgError, VolumeState};
-use crate::types::{BlockIoError, ObjectId, Txg, BLOCK_SIZE};
+use crate::types::{BlockId, BlockIoError, ObjectId, Txg, BLOCK_SIZE};
 use crate::uberblock::{ObjectType, PoolLayout, Uberblock, UberblockError};
 
 /// Maximum accepted pathname length in bytes (Linux `PATH_MAX`).
@@ -90,6 +93,9 @@ pub const MAX_PENDING_LOG_BYTES: usize = 1024 * 1024;
 /// object a [`Dnode`], and only a commit releases them. This bounds both for
 /// programs that never call `fsync` or `sync`.
 pub const MAX_UNCOMMITTED_TXG_BYTES: usize = 512 * 1024;
+
+/// Most blocks (256 KiB) that [`SnapFs::start_read`] reads for one call.
+pub const MAX_BACKGROUND_BLOCKS: usize = 64;
 
 /// Most allocated blocks (8 MiB) that one step of a large delete or truncate frees.
 ///
@@ -1338,6 +1344,8 @@ pub struct SnapFs<D: BlockIo> {
     dir_parents: DirParents,
     /// See [`FsOps::take_name_changes`]. `None` while no one wants them.
     name_changes: Option<Vec<NameChange>>,
+    /// See [`Self::start_read`].
+    background: BackgroundReads,
     #[cfg(test)]
     inject_post_dir_fault: Option<(PostDirStep, FsError)>,
 }
@@ -1411,6 +1419,7 @@ impl<D: BlockIo> SnapFs<D> {
             held_blocks: 0,
             dir_parents: DirParents::default(),
             name_changes: None,
+            background: BackgroundReads::default(),
             #[cfg(test)]
             inject_post_dir_fault: None,
         })
@@ -1482,6 +1491,7 @@ impl<D: BlockIo> SnapFs<D> {
             held_blocks: 0,
             dir_parents: DirParents::default(),
             name_changes: None,
+            background: BackgroundReads::default(),
             #[cfg(test)]
             inject_post_dir_fault: None,
         };
@@ -2085,6 +2095,58 @@ impl<D: BlockIo> SnapFs<D> {
     ) -> Result<(), FsError> {
         let (_objset, cache, layout) = self.pool.split_dir_read();
         read_object_block(&mut self.io, cache, layout, dnode, block_idx, out).map_err(FsError::from)
+    }
+
+    /// Starts to read the blocks that [`FsOps::read`] of this part of a file needs, in the
+    /// background. Takes just the first [`MAX_BACKGROUND_BLOCKS`] of them.
+    ///
+    /// Returns the blocks that are being read now. Once [`Self::finish_reads`] has returned all of
+    /// them, this call may find the next ones, because only an indirect block says where others
+    /// are. If it returns none, the read has nothing to wait for, or the device can't do that in
+    /// the background.
+    pub fn start_read(&mut self, handle: ObjHandle, offset: u64, len: u64) -> Vec<BlockId> {
+        let Ok(dnode) = self.read_checked(handle) else {
+            return Vec::new();
+        };
+        if dnode.obj_type != ObjectType::FileData {
+            return Vec::new();
+        }
+        let (_objset, cache, layout) = self.pool.split_dir_read();
+        let first = offset / BLOCK_SIZE as u64;
+        let end = (offset.saturating_add(len).min(dnode.size)).div_ceil(BLOCK_SIZE as u64);
+        let limit = MAX_BACKGROUND_BLOCKS.min(cache.capacity().div_ceil(4)) as u64;
+        let blocks = first..end.min(first.saturating_add(limit));
+        // If the device is that fast, go on with the next level of the tree at once.
+        for _ in 0..dnode.nlevels {
+            self.background.finish(&mut self.io, cache);
+            let Ok(missing) = missing_blocks(cache, layout, &dnode, blocks.clone()) else {
+                break;
+            };
+            let mut reading = self.background.start(&mut self.io, &missing);
+            if reading.is_empty() {
+                break;
+            }
+            self.background.finish(&mut self.io, cache);
+            reading.retain(|&block| self.background.is_reading(block));
+            if !reading.is_empty() {
+                return reading;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Takes what the device has read because of [`Self::start_read`], and returns which blocks
+    /// that were, also those that it could not read.
+    pub fn finish_reads(&mut self) -> Vec<BlockId> {
+        let (_objset, cache, _layout) = self.pool.split_dir_read();
+        self.background.finish(&mut self.io, cache);
+        self.background.take_finished()
+    }
+
+    /// Asks the device for an event when it has read more blocks for [`Self::start_read`]. Returns
+    /// `true` if it has already, so that there may be no event.
+    pub fn watch_reads(&mut self) -> bool {
+        self.background.watch(&mut self.io)
     }
 
     /// Like [`prefetch_object_blocks`].
@@ -3362,7 +3424,7 @@ impl<D: BlockIo> FsOps for SnapFs<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block_io::validate_block_range;
+    use crate::block_io::{validate_block_range, ReadDone};
     use alloc::format;
     use alloc::vec;
 
@@ -3380,6 +3442,11 @@ mod tests {
         fail_read_block: Option<crate::types::BlockId>,
         /// Number of blocks of every read request.
         reads: Vec<usize>,
+        /// Number of blocks of every read in the background, if the device has such reads.
+        background: Option<Vec<usize>>,
+        /// Those that have not ended yet. They end when `ends_reads` is set.
+        reading: Vec<(BlockId, usize)>,
+        ends_reads: bool,
     }
 
     impl FaultMemIo {
@@ -3394,6 +3461,9 @@ mod tests {
                 fail_write_at: None,
                 fail_read_block: None,
                 reads: Vec::new(),
+                background: None,
+                reading: Vec::new(),
+                ends_reads: false,
             }
         }
 
@@ -3473,6 +3543,37 @@ mod tests {
             }
             Ok(())
         }
+
+        fn start_read(&mut self, start: BlockId, count: usize) -> usize {
+            let count = count.min(16);
+            let has_slot = self.reading.len() < 4;
+            let Some(background) = self.background.as_mut().filter(|_| has_slot) else {
+                return 0;
+            };
+            background.push(count);
+            self.reading.push((start, count));
+            count
+        }
+
+        fn finish_reads(&mut self, done: &mut ReadDone<'_>) {
+            while let Some((start, count)) = self.reading.pop_if(|_| self.ends_reads) {
+                for i in 0..count as u64 {
+                    let block = BlockId::new(start.get() + i);
+                    let failed = self.fail_read_block == Some(block);
+                    let data = self.read_visible(block);
+                    let result = if failed {
+                        Err(BlockIoError::IoError)
+                    } else {
+                        Ok(&data)
+                    };
+                    done(block, result);
+                }
+            }
+        }
+
+        fn watch_reads(&mut self) -> bool {
+            self.ends_reads && !self.reading.is_empty()
+        }
     }
 
     fn test_layout() -> PoolLayout {
@@ -3517,6 +3618,142 @@ mod tests {
         assert!(SnapFs::open(empty, test_layout(), None, 8, false)
             .unwrap()
             .is_none());
+    }
+
+    /// A volume with a file of `blocks` blocks, with no zeros in any of them, and
+    /// with nothing in the cache. The device can read in the background.
+    fn cold_file(blocks: usize) -> (SnapFs<FaultMemIo>, ObjHandle) {
+        let mut fs = mount_fresh(false);
+        let file = fs.create_path(b"/f", file_meta(1)).unwrap();
+        let data: Vec<u8> = (1..=blocks).flat_map(|i| [i as u8; BLOCK_SIZE]).collect();
+        for (i, part) in data.chunks(16 * BLOCK_SIZE).enumerate() {
+            fs.write(file, (i * 16 * BLOCK_SIZE) as u64, part, 2)
+                .unwrap();
+        }
+        fs.sync(3).unwrap();
+        let (_, mut io) = fs.into_parts();
+        io.background = Some(Vec::new());
+        let fs = SnapFs::open(io, test_layout(), None, 256, false);
+        let mut fs = fs.unwrap().unwrap();
+        assert_eq!(fs.lookup_path(b"/f").unwrap().handle, file);
+        fs.io.reads.clear();
+        (fs, file)
+    }
+
+    fn end_reads(fs: &mut SnapFs<FaultMemIo>) -> Vec<BlockId> {
+        assert_eq!(fs.finish_reads(), []);
+        assert!(!fs.watch_reads());
+        fs.io.ends_reads = true;
+        assert!(fs.watch_reads());
+        let mut blocks = fs.finish_reads();
+        fs.io.ends_reads = false;
+        assert!(!fs.watch_reads());
+        blocks.sort_unstable();
+        blocks
+    }
+
+    #[test]
+    fn a_read_finds_what_was_read_in_the_background() {
+        let (mut fs, file) = cold_file(100);
+        let len = 100 * BLOCK_SIZE as u64;
+        // The root of the tree comes first, then what is below it, then the file's blocks.
+        let mut found = Vec::new();
+        loop {
+            let blocks = fs.start_read(file, 5, len);
+            if blocks.is_empty() {
+                break;
+            }
+            // Another thread that needs them waits for the same reads.
+            assert_eq!(fs.start_read(file, 0, 1).len(), 1);
+            found.push(blocks.len());
+            assert_eq!(end_reads(&mut fs), blocks);
+        }
+        assert_eq!(found, [1, 1, MAX_BACKGROUND_BLOCKS]);
+        assert_eq!(fs.io.background, Some(vec![1, 1, 16, 16, 16, 16]));
+
+        let mut data = vec![0; MAX_BACKGROUND_BLOCKS * BLOCK_SIZE];
+        assert_eq!(fs.read(file, 0, &mut data), Ok(data.len()));
+        assert!((data.chunks(BLOCK_SIZE).enumerate())
+            .all(|(i, block)| block == [i as u8 + 1; BLOCK_SIZE]));
+        assert_eq!(fs.io.reads, []);
+    }
+
+    #[test]
+    fn the_background_reads_of_a_fast_device_need_no_wait() {
+        let (mut fs, file) = cold_file(20);
+        fs.io.ends_reads = true;
+        assert_eq!(fs.start_read(file, 0, u64::MAX), []);
+        let mut data = vec![0; 20 * BLOCK_SIZE];
+        assert_eq!(fs.read(file, 0, &mut data), Ok(data.len()));
+        assert_eq!(fs.io.reads, []);
+        // Whoever waited for one of them hears about it.
+        assert!(fs.watch_reads());
+        assert_eq!(fs.finish_reads().len(), 21);
+        assert!(!fs.watch_reads());
+    }
+
+    #[test]
+    fn some_reads_have_no_background_part() {
+        let (mut fs, file) = cold_file(3);
+        let root = fs.root();
+        let end = 3 * BLOCK_SIZE as u64;
+        assert_eq!(fs.start_read(root, 0, 1), []);
+        assert_eq!(fs.start_read(file, 0, 0), []);
+        assert_eq!(fs.start_read(file, end, 1), []);
+        assert_eq!(fs.start_read(file, u64::MAX, u64::MAX), []);
+        let sparse = fs.create_path(b"/sparse", file_meta(1)).unwrap();
+        fs.truncate(sparse, end, 2).unwrap();
+        assert_eq!(fs.start_read(sparse, 0, end), []);
+        assert_eq!(fs.io.background, Some(Vec::new()));
+        // Without such a device, all reads are like that.
+        fs.io.background = None;
+        assert_eq!(fs.start_read(file, 0, end), []);
+    }
+
+    #[test]
+    fn the_read_itself_reports_what_the_background_could_not_read() {
+        let (mut fs, file) = cold_file(3);
+        let root = fs.start_read(file, 0, 1);
+        assert_eq!(end_reads(&mut fs), root);
+        let blocks = fs.start_read(file, 0, 3 * BLOCK_SIZE as u64);
+        assert_eq!(blocks.len(), 3);
+        // The blocks can be in any order on the device.
+        let holds = |i| (blocks.iter()).find(|b| fs.io.durable[b.get() as usize][0] == i);
+        let (failed, corrupt) = (*holds(1).unwrap(), *holds(3).unwrap());
+        fs.io.fail_read_block = Some(failed);
+        fs.io.durable[corrupt.get() as usize][7] ^= 1;
+        assert_eq!(end_reads(&mut fs), blocks);
+
+        let mut data = [0; BLOCK_SIZE];
+        let mut read = |fs: &mut SnapFs<_>, i| fs.read(file, i * BLOCK_SIZE as u64, &mut data);
+        assert!(read(&mut fs, 0).is_err());
+        assert_eq!(read(&mut fs, 1), Ok(BLOCK_SIZE));
+        assert!(read(&mut fs, 2).is_err());
+        fs.io.clear_faults();
+        assert_eq!(read(&mut fs, 0), Ok(BLOCK_SIZE));
+    }
+
+    #[test]
+    fn a_background_read_may_come_after_its_blocks_got_other_contents() {
+        let (mut fs, file) = cold_file(8);
+        let root = fs.start_read(file, 0, 1);
+        assert_eq!(end_reads(&mut fs), root);
+        let old = fs.start_read(file, 0, 8 * BLOCK_SIZE as u64);
+        // New versions of the file take all the blocks in turn.
+        let mut last = [0; BLOCK_SIZE];
+        for round in 1..=60 {
+            last = [round; BLOCK_SIZE];
+            for i in 0..8 {
+                fs.write(file, i * BLOCK_SIZE as u64, &last, 9).unwrap();
+            }
+            fs.sync(10).unwrap();
+        }
+        assert_eq!(end_reads(&mut fs), old);
+        for i in 0..8 {
+            let mut data = [0; BLOCK_SIZE];
+            fs.read(file, i * BLOCK_SIZE as u64, &mut data).unwrap();
+            assert_eq!(data, last);
+        }
     }
 
     #[test]
