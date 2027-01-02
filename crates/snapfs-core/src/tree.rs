@@ -315,6 +315,49 @@ pub fn prefetch_object_blocks<D: BlockIo>(
     end
 }
 
+/// Returns the pointers to the blocks that [`read_object_block`] would have to read from the
+/// device for `blocks`. Each of them is there once, in the order of the device.
+///
+/// What is below an indirect block that is missing too can't be known yet.
+pub(crate) fn missing_blocks(
+    cache: &mut BlockCache,
+    layout: &PoolLayout,
+    dnode: &Dnode,
+    blocks: Range<u64>,
+) -> Result<Vec<BlkPtr>, TreeError> {
+    let mut missing = Vec::new();
+    if dnode.is_free() {
+        return Ok(missing);
+    }
+    dnode.validate()?;
+    let expected_type = dnode.obj_type.as_u8();
+    let end = (blocks.end).min(max_blocks_for_nlevels(dnode.nlevels)?);
+    for block_idx in blocks.start..end {
+        let mut bp = dnode.root_bp;
+        for level in (0..dnode.nlevels).rev() {
+            if bp.is_hole() {
+                break;
+            }
+            check_position(&bp, level, expected_type)?;
+            if !layout.is_data_block(bp.offset_blocks) {
+                return Err(TreeError::OutOfDataRegion(bp.offset_blocks));
+            }
+            let provenance = BlockProvenance::from_blkptr(&bp);
+            let Some(cached) = cache.get_verified(bp.offset_blocks, provenance) else {
+                missing.push(bp);
+                break;
+            };
+            if level > 0 {
+                let slot_idx = ((block_idx >> (6 * u32::from(level - 1))) & 0x3F) as usize;
+                bp = child_pointer(cached, slot_idx, bp.birth_txg)?;
+            }
+        }
+    }
+    missing.sort_unstable_by_key(|bp| bp.offset_blocks);
+    missing.dedup_by_key(|bp| bp.offset_blocks);
+    Ok(missing)
+}
+
 /// Returns the pointers to the data blocks among `blocks`, without holes.
 fn leaf_pointers<D: BlockIo>(
     io: &mut D,

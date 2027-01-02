@@ -242,3 +242,21 @@ Times on KVM with one vCPU, AMD EPYC 9V74, medians of three ([run 53274389982](h
 | `npm install` | 3061 ms | 2866 ms | −6% |
 | `cargo build` | 4825 ms | 4632 ms | −4% |
 | `pip install` | 2775 ms | 2868 ms | +3% |
+
+## Reads that let other threads run
+
+A page fault or a `read` whose blocks weren't in memory kept the kernel until the disk had delivered them. So no other thread could enter it. Now the kernel starts the read, blocks the thread and lets others run. Once the blocks are there, the thread repeats its fault or call and finds them in memory.
+
+- **Only for file contents:** these are the blocks of the file and the indirect blocks that point to them. Directories and inodes are still read in the kernel. Writes don't wait anyway, and a flush still does.
+- **Slots of the driver:** these reads take at most half of them, so other requests always find one.
+- **Errors:** SnapFS checks these blocks like all others. If one is corrupt or can't be read, the thread finds that out when it repeats its call, and gets the error.
+- **Limit:** after 8 waits in a row, a thread reads in the kernel. So it gets further even if others always push its blocks out of memory.
+
+Times of the parallel build on KVM, AMD EPYC 9V74 with 4 CPUs, medians of three ([run 53272348600](https://github.com/skyuos/skyuos/actions/runs/53272348600)). They include the writes that don't wait:
+
+| vCPUs | First build | Speed | Second build | Speed |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 13.5 s | 1.00x | 10.8 s | 1.00x |
+| 2 | 11.4 s | 1.18x | 8.3 s | 1.29x |
+| 3 | 11.4 s | 1.19x | 8.2 s | 1.33x |
+| 4 | 11.6 s | 1.17x | 7.7 s | 1.41x |

@@ -6,6 +6,7 @@
 extern crate alloc;
 
 pub mod alloc_tree;
+mod background;
 pub mod base_record;
 pub mod blkptr;
 pub mod block_io;
@@ -50,7 +51,7 @@ pub use blkptr::{
     FLAG_LEVEL_MASK, FLAG_LEVEL_SHIFT, FLAG_OBJ_TYPE_SHIFT, FLAG_RESERVED_MASK, MAX_LEVEL,
     MAX_PHYS_LEN_SECTORS,
 };
-pub use block_io::{validate_block_range, BlockIo, ReadRequest, WriteRequest};
+pub use block_io::{validate_block_range, BlockIo, ReadDone, ReadRequest, WriteRequest};
 pub use cache::{BlockCache, BlockProvenance, CacheError, CacheStats, DirtyKeys, EvictedEntry};
 pub use checkpoint::{
     boot_hold_id_seed, boot_hold_id_seed_with_nonce, decode_g2p_slot, encode_g2p_ack_slot,
@@ -81,8 +82,8 @@ pub use dnode::{
 };
 pub use fs::{
     CreateAttrs, FileAttr, FilePlace, FsError, FsOps, NameChange, SetAttr, SnapFs,
-    DEFAULT_ROOT_MODE, EXIT_NAMES, MAX_FILE_SIZE, MAX_PATH_LEN, MAX_PENDING_LOG_BYTES,
-    MAX_SYMLINK_DEPTH, MAX_UNCOMMITTED_TXG_BYTES, RECLAIM_STEP_BLOCKS,
+    DEFAULT_ROOT_MODE, EXIT_NAMES, MAX_BACKGROUND_BLOCKS, MAX_FILE_SIZE, MAX_PATH_LEN,
+    MAX_PENDING_LOG_BYTES, MAX_SYMLINK_DEPTH, MAX_UNCOMMITTED_TXG_BYTES, RECLAIM_STEP_BLOCKS,
 };
 pub use fsync::{
     coalesce_intent_ops, decode_intent_op, effective_coalesce_max_bytes, encode_intent_op,

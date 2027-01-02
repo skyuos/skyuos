@@ -370,6 +370,8 @@ pub struct TaskRuntimeState {
     pub pending_sigmask_restore: Option<u64>,
     /// Number of the system call that the thread is blocked in.
     pub blocked_syscall: Option<u64>,
+    /// How often in a row the thread has waited for storage without getting further.
+    pub(crate) storage_waits: u8,
     /// Accumulated user-mode execution time in nanoseconds (`getrusage`).
     pub user_cpu_ns: u64,
     /// When the thread started, in nanoseconds since the kernel did.
@@ -399,6 +401,7 @@ impl TaskRuntimeState {
             fs_info,
             pending_sigmask_restore: None,
             blocked_syscall: None,
+            storage_waits: 0,
             user_cpu_ns: 0,
             start_ns: 0,
             xsave_ctx_id: 0,
