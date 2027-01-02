@@ -639,6 +639,41 @@ static void robust_mutexes(void)
 	}
 }
 
+/* ---- Code in memory that stays writable ---- */
+
+static unsigned char *code;
+
+/* Programs with a JIT compiler do this. The functions of all threads are on one page, which the
+ * kernel makes either writable or executable. After a fork, the next write copies it. */
+static void run_new_code(int index)
+{
+	unsigned char *function = code + 64 * index;
+	for (int round = 0; !atomic_load(&stop); round++) {
+		int value = MAX_THREADS * round + index;
+		function[0] = 0xb8; /* mov $value, %eax */
+		memcpy(function + 1, &value, sizeof(value));
+		function[5] = 0xc3; /* ret */
+		int result = ((int (*)(void))function)();
+		if (result != value)
+			fail("thread %d: %d instead of %d", index, result, value);
+		if (index == 0 && round % 16 == 0) {
+			pid_t pid = fork();
+			if (pid == 0)
+				_exit(((int (*)(void))function)() == value ? 0 : 1);
+			int status = -1;
+			CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0);
+		}
+	}
+}
+
+static void code_in_writable_memory(void)
+{
+	code = map_pages(1);
+	CHECK(mprotect(code, PAGE, PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+	run_for_a_while(2 * cpus, run_new_code);
+	CHECK(munmap(code, PAGE) == 0);
+}
+
 /* ---- Vector registers ---- */
 
 static void keep_registers(int index)
@@ -880,6 +915,7 @@ int main(int argc, char **argv)
 		{"address_space", address_space},
 		{"faults_on_one_page", faults_on_one_page},
 		{"fork_while_others_write", fork_while_others_write},
+		{"code_in_writable_memory", code_in_writable_memory},
 		{"stopped_processes", stopped_processes},
 		{"signals_to_running_threads", signals_to_running_threads},
 		{"end_while_threads_run", end_while_threads_run},

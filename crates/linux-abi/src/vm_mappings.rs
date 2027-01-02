@@ -908,6 +908,9 @@ impl VmMapSet {
     }
 
     /// Returns the tracked hardware W^X mode for logical `RWX` page `page_va`, if any.
+    ///
+    /// This is the mode that the last W^X fault has set. A write after a fork also changes the
+    /// page's rights, but not this mode.
     pub fn rwx_mode(&self, page_va: u64) -> Option<RwxPageMode> {
         self.rwx_modes.get(&page_va).copied()
     }
