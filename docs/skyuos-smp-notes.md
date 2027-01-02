@@ -128,3 +128,28 @@ Times on KVM, AMD EPYC 7763, medians of three ([run 53236204924](https://github.
 | `npm install` | 3.7 s | 3.4 s | −10% |
 | `cargo build` | 5.3 s | 4.5 s | −15% |
 | `pip install` | 3.2 s | 3.1 s | −2% |
+
+## Partition 0 on its own core
+
+With two cores, core 0 runs Partition 0 and core 1 runs the agent at the same time. Before, both took turns on core 0. With one core they still do. The guests see no difference, and the boot log says how many cores are in use.
+
+- **Waiting:** `PollOrHalt` halts the core until an event arrives. It first looks for one in a loop for up to 100 µs, because a halt costs an exit to a hypervisor below.
+- **Events:** a doorbell or a device event interrupts the other core if that one halts or runs user code.
+- **Timer:** the LAPIC timer ends user code and halts at the time that the guest has set. So a thread in a busy loop without system calls can't keep the others from running any more, with one core too.
+- **Locks:** the calls of the two partitions don't wait for each other. Only the console and the memory state have a lock.
+- **Console:** Partition 0 sends an event when it makes room in a full ring, because the agent halts until then.
+- **Lost interrupts:** the LAPIC can fail to take an interrupt for another core. So a halted core looks for events at least every 100 ms.
+- **Flags:** user code can set `AC`, `NT` and `TF` in `RFLAGS`, which `RunUserAsid` rejects. So every exit clears them. Before, such a program was ended at its next exit, and now the timer can cause one anywhere.
+
+With two cores, `p0` in the `TIME_SPLIT` lines is the whole time of the agent's `PollOrHalt` calls, also the part in which they look for an event in a loop. With one core it is the time in which Partition 0 runs.
+
+It makes these builds no faster, because one process at a time waits for one read at a time. But it is needed for guests with several vCPUs, which otherwise would all stop while Partition 0 works.
+
+Times on KVM, Intel Xeon 6975P-C, medians of three ([run 53240976550](https://github.com/skyuos/skyuos/actions/runs/53240976550)):
+
+| Command | Before | After | Change |
+| :--- | ---: | ---: | ---: |
+| `gcc` compile | 0.7 s | 0.7 s | −1% |
+| `npm install` | 2.8 s | 2.8 s | 1% |
+| `cargo build` | 3.5 s | 3.5 s | 0% |
+| `pip install` | 2.6 s | 2.5 s | −4% |

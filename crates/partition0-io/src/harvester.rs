@@ -6520,6 +6520,10 @@ mod tests {
         ) -> Result<u64, FrameError> {
             self.inner.partition_control(target_partition, op, arg)
         }
+        #[cfg(feature = "test-console")]
+        fn console_write(&mut self, agent_id: u16, bytes: &[u8]) -> Result<(), FrameError> {
+            self.inner.console_write(agent_id, bytes)
+        }
         fn arm_timer(&mut self, deadline_ns: u64) {
             self.inner.arm_timer(deadline_ns);
         }

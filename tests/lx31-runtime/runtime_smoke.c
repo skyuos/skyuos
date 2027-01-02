@@ -868,6 +868,67 @@ void _start(void) {
         "ud2\n\t");
 }
 
+/* ---- Case 8: flags that user code can set with popf ---- */
+/* Sets a bit of RFLAGS, runs for a while without a system call, and touches new memory. */
+static void run_with_flag(u64 flag, volatile u8 *page) {
+    u64 n = 100000000;
+    __asm__ volatile(
+        "lea -128(%%rsp), %%rsp\n\t"
+        "pushfq\n\t"
+        "or %[flag], (%%rsp)\n\t"
+        "popfq\n\t"
+        "1:\n\t"
+        "dec %[n]\n\t"
+        "jnz 1b\n\t"
+        "movb $1, (%[page])\n\t"
+        "lea 128(%%rsp), %%rsp\n\t"
+        : [n] "+r"(n)
+        : [flag] "r"(flag), [page] "r"(page)
+        : "cc", "memory");
+    (void)sys0(SYS_GETTID);
+    __asm__ volatile(
+        "lea -128(%%rsp), %%rsp\n\t"
+        "pushfq\n\t"
+        "and %[mask], (%%rsp)\n\t"
+        "popfq\n\t"
+        "lea 128(%%rsp), %%rsp\n\t"
+        :
+        : [mask] "r"(~flag)
+        : "cc", "memory");
+}
+
+static void case_user_flags(void) {
+    const u64 nt = 1UL << 14, ac = 1UL << 18;
+    u8 *pages = (u8 *)sys6(SYS_MMAP, 0, 2 * 4096, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, (u64)-1, 0);
+    if ((i64)pages < 0) {
+        report_case("user_flags", 0, "mmap");
+        return;
+    }
+    /* The kernel ends this program if it can't go on. */
+    run_with_flag(ac, pages);
+    run_with_flag(nt, pages + 4096);
+    report_case("user_flags", pages[0] == 1 && pages[4096] == 1, "pages");
+}
+
+/* ---- Case 9: more output than the console ring holds ---- */
+static void case_console_output_larger_than_its_ring(void) {
+    static char lines[131072];
+    for (size_t i = 0; i < sizeof(lines); i++) {
+        lines[i] = (i % 128 == 127) ? '\n' : '.';
+    }
+    size_t done = 0;
+    while (done < sizeof(lines)) {
+        i64 n = sys3(SYS_WRITE, 1, (u64)(lines + done), sizeof(lines) - done);
+        if (n <= 0) {
+            report_case("console_output_larger_than_its_ring", 0, "write");
+            return;
+        }
+        done += (size_t)n;
+    }
+    report_case("console_output_larger_than_its_ring", 1, 0);
+}
+
 int lx31_main(void) {
     case_vm_prot_none_512m_and_madvise();
     case_fs_cwd_chdir_newfstatat_access();
@@ -876,6 +937,8 @@ int lx31_main(void) {
     case_proc_threads_futex_rseq();
     case_sig_altstack_and_timers();
     case_ipc_poll_and_ppoll();
+    case_user_flags();
+    case_console_output_larger_than_its_ring();
 
     write_all("LX31_RUNTIME_SUMMARY: ");
     write_u64((u64)g_passed);
