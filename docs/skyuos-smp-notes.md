@@ -128,3 +128,13 @@ Times on KVM, AMD EPYC 7763, medians of three ([run 53236204924](https://github.
 | `npm install` | 3.7 s | 3.4 s | −10% |
 | `cargo build` | 5.3 s | 4.5 s | −15% |
 | `pip install` | 3.2 s | 3.1 s | −2% |
+
+## Writes that don't wait for the disk
+
+Each `write` of a file waited until Partition 0 had encrypted the blocks and written them, one block after the other. With several vCPUs, this also kept all others out of the kernel.
+
+Now the block driver returns as soon as the device has the requests. They hold copies of the data, so the caller can reuse its buffer. There are 61 slots for requests, and the driver waits only if all are taken.
+
+- **Order:** the device may run requests in any order. So reads and writes of the same blocks wait for earlier writes, and a flush first waits for all writes.
+- **Crashes:** nothing changes for SnapFS. A write was never safe before the next flush, and the crash tests of `snapfs-sim` already keep only some of these writes, in any order.
+- **Errors:** a write that fails is reported by the next write or flush. After that, all writes and flushes fail, so the volume stops at its last complete transaction. Before, only the one write failed.

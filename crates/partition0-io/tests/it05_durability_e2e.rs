@@ -1394,9 +1394,10 @@ fn it05_exhaustive_eio_every_write_and_flush_index() {
         run_forced_txg_workload(None, None);
     assert!(clean_res.expect("clean forced TXG commit").wrote_uberblock);
     assert_eq!(clean_state, VolumeState::Clean);
+    // Two of the writes are those of `fs.write`, which are still in flight when `fsync` starts.
     assert_eq!(
         (total_w, total_f),
-        (6, 3),
+        (8, 3),
         "expected full 4-phase TXG commit + ring zero (3 barriers), got W={total_w} F={total_f}"
     );
     let mut clean_rec = remount_from_platter(
