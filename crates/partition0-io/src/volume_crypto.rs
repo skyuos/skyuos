@@ -35,7 +35,7 @@ use alloc::collections::BTreeMap;
 use core::fmt;
 
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
-use aes::{Aes256, Aes256Enc};
+use aes::{Aes256, Aes256Enc, Block};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -80,7 +80,12 @@ const SHA256_BLOCK_LEN: usize = 64;
 const SHA256_DIGEST_LEN: usize = 32;
 
 /// IEEE P1619 GF(2^128) irreducible polynomial feedback byte (`x^7 + x^2 + x + 1`).
-const GF128_REDUCTION: u8 = 0x87;
+const GF128_REDUCTION: u128 = 0x87;
+
+/// Number of AES blocks that go to the cipher in one call.
+///
+/// The constant-time software cipher of Partition 0 takes about as long for one block as for four.
+const XTS_BATCH_BLOCKS: usize = 32;
 
 const _: () = {
     assert!(XTS_KEY_LEN == XTS_AES_KEY_LEN * 2);
@@ -581,7 +586,7 @@ impl XtsAes256 {
             .encrypt_block((&mut *tweak_bytes).into());
 
         #[cfg(feature = "dual-check-crypto")]
-        let mut verify_tweak = {
+        let mut verify_tweaks = {
             if let Some(hook) = tweak_fault_hook {
                 hook(&mut tweak_bytes);
             }
@@ -589,40 +594,48 @@ impl XtsAes256 {
             schedule
                 .verify_tweak_cipher
                 .encrypt_block((&mut *vt).into());
-            vt
+            TweakBatch::new(&vt)
         };
+        let mut tweaks = TweakBatch::new(&tweak_bytes);
 
         #[cfg(feature = "dual-check-crypto")]
         let mut diff = 0u8;
 
         let (blocks, _remainder) = data.as_chunks_mut::<XTS_BLOCK_LEN>();
-        for (block_idx, block) in blocks.iter_mut().enumerate() {
+        for (batch_idx, batch) in blocks.chunks_mut(XTS_BATCH_BLOCKS).enumerate() {
             #[cfg(feature = "dual-check-crypto")]
-            let orig = Zeroizing::new(*block);
+            let mut orig = Zeroizing::new([[0u8; XTS_BLOCK_LEN]; XTS_BATCH_BLOCKS]);
+            #[cfg(feature = "dual-check-crypto")]
+            orig[..batch.len()].copy_from_slice(batch);
 
-            xor_block(block, &tweak_bytes);
-            schedule.data_cipher.encrypt_block((&mut *block).into());
-            xor_block(block, &tweak_bytes);
+            tweaks.fill(batch.len());
+            tweaks.apply(batch);
+            schedule
+                .data_cipher
+                .encrypt_blocks(Block::cast_slice_from_core_mut(batch));
+            tweaks.apply(batch);
 
             #[cfg(feature = "dual-check-crypto")]
             {
                 if let Some(hook) = fault_hook.as_deref_mut() {
-                    hook(block_idx, block);
+                    for (idx, block) in batch.iter_mut().enumerate() {
+                        hook(batch_idx * XTS_BATCH_BLOCKS + idx, block);
+                    }
                 }
-                diff |= ct_diff(&*tweak_bytes, &*verify_tweak);
-                let mut recovered = Zeroizing::new(*block);
-                xor_block(&mut recovered, &verify_tweak);
+                let mut recovered = Zeroizing::new([[0u8; XTS_BLOCK_LEN]; XTS_BATCH_BLOCKS]);
+                let recovered = &mut recovered[..batch.len()];
+                recovered.copy_from_slice(batch);
+                verify_tweaks.fill(batch.len());
+                diff |= tweaks.diff(&verify_tweaks);
+                verify_tweaks.apply(recovered);
                 schedule
                     .verify_data_cipher
-                    .decrypt_block((&mut *recovered).into());
-                xor_block(&mut recovered, &verify_tweak);
-                diff |= ct_diff(&*orig, &*recovered);
-                gf128_mul_alpha(&mut verify_tweak);
+                    .decrypt_blocks(Block::cast_slice_from_core_mut(recovered));
+                verify_tweaks.apply(recovered);
+                diff |= ct_diff(orig[..batch.len()].as_flattened(), recovered.as_flattened());
             }
             #[cfg(not(feature = "dual-check-crypto"))]
-            let _ = block_idx;
-
-            gf128_mul_alpha(&mut tweak_bytes);
+            let _ = batch_idx;
         }
 
         #[cfg(feature = "dual-check-crypto")]
@@ -654,12 +667,15 @@ impl XtsAes256 {
             .tweak_cipher
             .encrypt_block((&mut *tweak_bytes).into());
 
+        let mut tweaks = TweakBatch::new(&tweak_bytes);
         let (blocks, _remainder) = data.as_chunks_mut::<XTS_BLOCK_LEN>();
-        for block in blocks {
-            xor_block(block, &tweak_bytes);
-            schedule.data_cipher.decrypt_block(block.into());
-            xor_block(block, &tweak_bytes);
-            gf128_mul_alpha(&mut tweak_bytes);
+        for batch in blocks.chunks_mut(XTS_BATCH_BLOCKS) {
+            tweaks.fill(batch.len());
+            tweaks.apply(batch);
+            schedule
+                .data_cipher
+                .decrypt_blocks(Block::cast_slice_from_core_mut(batch));
+            tweaks.apply(batch);
         }
 
         Ok(())
@@ -1215,25 +1231,52 @@ fn validate_block_buffer(start_block_lba: u64, len: usize) -> Result<usize, Volu
     Ok(unit_count)
 }
 
-#[inline]
-fn xor_block(dst: &mut [u8; XTS_BLOCK_LEN], mask: &[u8; XTS_BLOCK_LEN]) {
-    for (d, m) in dst.iter_mut().zip(mask.iter()) {
-        *d ^= *m;
+/// Tweaks of consecutive AES blocks in a data unit.
+struct TweakBatch {
+    /// Little-endian tweaks of the current batch.
+    tweaks: Zeroizing<[u128; XTS_BATCH_BLOCKS]>,
+    /// Tweak of the first block after the batch.
+    next: Zeroizing<u128>,
+}
+
+impl TweakBatch {
+    /// Starts at the first block of a data unit, whose encrypted tweak is `first`.
+    fn new(first: &[u8; XTS_BLOCK_LEN]) -> Self {
+        Self {
+            tweaks: Zeroizing::new([0; XTS_BATCH_BLOCKS]),
+            next: Zeroizing::new(u128::from_le_bytes(*first)),
+        }
+    }
+
+    /// Sets the tweaks for the next `blocks` blocks.
+    fn fill(&mut self, blocks: usize) {
+        for tweak in &mut self.tweaks[..blocks] {
+            *tweak = *self.next;
+            *self.next = gf128_mul_alpha(*self.next);
+        }
+    }
+
+    /// XORs each block with its tweak.
+    fn apply(&self, blocks: &mut [[u8; XTS_BLOCK_LEN]]) {
+        for (block, tweak) in blocks.iter_mut().zip(self.tweaks.iter()) {
+            *block = (u128::from_le_bytes(*block) ^ tweak).to_le_bytes();
+        }
+    }
+
+    /// Returns 0 if `other` has the same tweaks, in constant time.
+    #[cfg(feature = "dual-check-crypto")]
+    fn diff(&self, other: &Self) -> u8 {
+        let differing = (self.tweaks.iter().zip(other.tweaks.iter()))
+            .fold(0, |differing, (a, b)| differing | (a ^ b));
+        ct_diff(&differing.to_le_bytes(), &[0; XTS_BLOCK_LEN])
     }
 }
 
 /// Multiplies a 128-bit little-endian GF(2^128) element by the primitive
 /// element `α` modulo `x^128 + x^7 + x^2 + x + 1` in constant time.
 #[inline]
-fn gf128_mul_alpha(tweak: &mut [u8; XTS_BLOCK_LEN]) {
-    let mut carry = 0u8;
-    for byte in tweak.iter_mut() {
-        let next_carry = *byte >> 7;
-        *byte = (*byte << 1) | carry;
-        carry = next_carry;
-    }
-    let mask = 0u8.wrapping_sub(carry);
-    tweak[0] ^= GF128_REDUCTION & mask;
+const fn gf128_mul_alpha(tweak: u128) -> u128 {
+    (tweak << 1) ^ (GF128_REDUCTION & 0u128.wrapping_sub(tweak >> 127))
 }
 
 /// RFC 2104 HMAC-SHA256 returning a zeroizing 32-byte digest.
@@ -1525,6 +1568,49 @@ mod tests {
             .decrypt_data_unit(0x9a_7856_3412, &mut buf)
             .expect("decrypt");
         assert_eq!(buf, orig);
+    }
+
+    /// Encrypts one block at a time, as IEEE P1619 describes it.
+    fn encrypt_simply(key: &[u8; XTS_KEY_LEN], tweak: u128, data: &mut [u8]) {
+        let data_cipher = Aes256::new_from_slice(&key[..XTS_AES_KEY_LEN]).unwrap();
+        let tweak_cipher = Aes256::new_from_slice(&key[XTS_AES_KEY_LEN..]).unwrap();
+        let mut tweak = Block::from(tweak.to_le_bytes());
+        tweak_cipher.encrypt_block(&mut tweak);
+        for block in data.chunks_exact_mut(XTS_BLOCK_LEN) {
+            let mut state = Block::default();
+            for i in 0..XTS_BLOCK_LEN {
+                state[i] = block[i] ^ tweak[i];
+            }
+            data_cipher.encrypt_block(&mut state);
+            for i in 0..XTS_BLOCK_LEN {
+                block[i] = state[i] ^ tweak[i];
+            }
+            let mut carry = 0;
+            for byte in tweak.iter_mut() {
+                (*byte, carry) = (*byte << 1 | carry, *byte >> 7);
+            }
+            tweak[0] ^= carry * 0x87;
+        }
+    }
+
+    #[test]
+    fn batches_of_all_lengths_match_single_blocks() {
+        let key = core::array::from_fn(|i| (i * 7 + 3) as u8);
+        let mut cipher = XtsAes256::new(&key);
+        for blocks in 1..=2 * XTS_BATCH_BLOCKS + 1 {
+            let plain: Vec<u8> = (0..blocks * XTS_BLOCK_LEN)
+                .map(|i| (i * 31 + blocks) as u8)
+                .collect();
+            let tweak = u128::from(u64::MAX) + blocks as u128;
+            let mut expected = plain.clone();
+            encrypt_simply(&key, tweak, &mut expected);
+
+            let mut data = plain.clone();
+            cipher.encrypt_data_unit(tweak, &mut data).unwrap();
+            assert_eq!(data, expected, "{blocks} blocks");
+            cipher.decrypt_data_unit(tweak, &mut data).unwrap();
+            assert_eq!(data, plain, "{blocks} blocks");
+        }
     }
 
     #[test]
