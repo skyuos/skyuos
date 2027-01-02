@@ -6822,11 +6822,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
 
     /// Returns the thread that a call means with `id`, which is `caller` for 0.
     fn thread_with_id(&self, caller: TaskId, id: u64) -> Result<TaskId, Errno> {
-        let id = u32::try_from(id as i32).map_err(|_| Errno::EINVAL)?;
-        let tid = if id == 0 {
-            Some(caller)
-        } else {
-            TaskId::new(id)
+        let tid = match id as i32 {
+            0 => Some(caller),
+            id => u32::try_from(id).ok().and_then(TaskId::new),
         };
         let tid = tid.ok_or(Errno::ESRCH)?;
         self.procs.process(tid).map(|_| tid).ok_or(Errno::ESRCH)
@@ -16408,6 +16406,11 @@ mod tests {
         p.write(0, mask, &8u64.to_le_bytes());
         let einval = Err(Errno::EINVAL as i64);
         assert_eq!(p.call(0, SYS_SCHED_SETAFFINITY, &set_affinity), einval);
+        let esrch = Err(Errno::ESRCH as i64);
+        for id in [99, u64::MAX] {
+            assert_eq!(p.call(0, SYS_SCHED_SETAFFINITY, &[id, 8, mask]), esrch);
+            assert_eq!(p.call(0, SYS_SCHED_GETAFFINITY, &[id, 8, mask]), esrch);
+        }
         p.write(0, mask, &0b1110u64.to_le_bytes());
         p.start_call(0, SYS_SCHED_SETAFFINITY, &set_affinity);
         assert_eq!(p.thread(0), None);
