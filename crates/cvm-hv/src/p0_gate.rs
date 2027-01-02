@@ -711,6 +711,23 @@ where
     (in_user_asid, halted, ipi_sent)
 }
 
+/// Sends interrupts, however long the local APIC is busy.
+struct UntilSent<'a, I: ?Sized>(&'a mut I);
+
+impl<I: EventIpiSender + ?Sized> EventIpiSender for UntilSent<'_, I> {
+    fn send_event_ipi(&mut self, target_core_id: u16) -> Result<(), P0GateError> {
+        loop {
+            match self.0.send_event_ipi(target_core_id) {
+                Err(
+                    P0GateError::Lapic(LapicError::IcrDeliveryTimeout)
+                    | P0GateError::DmaNotify(DmaNotifyError::Lapic(LapicError::IcrDeliveryTimeout)),
+                ) => {}
+                result => return result,
+            }
+        }
+    }
+}
+
 /// Handles `HvCall::InterruptVcpu`: sends [`EV_VCPU`] to `vcpu` of the calling agent, whose vCPUs
 /// have the states `shared`.
 ///
@@ -737,6 +754,7 @@ where
     }
     let shared = *shared.get(usize::from(vcpu)).ok_or(HvStatus::Einval)?;
     shared.raise_events(EV_VCPU);
+    // The caller may wait until the vCPU leaves user mode, and nothing else may interrupt that.
     interrupt_for_event(
         caller_partition_id,
         vcpu,
@@ -744,7 +762,7 @@ where
         caller_core_id,
         shared,
         active_users,
-        ipi_sender,
+        &mut UntilSent(ipi_sender),
     );
     Ok(())
 }
@@ -2237,7 +2255,7 @@ mod tests {
     extern crate std;
 
     use std::cell::{Cell, RefCell};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
     use std::rc::Rc;
     use std::vec;
     use std::vec::Vec;
@@ -2580,6 +2598,19 @@ mod tests {
         assert_eq!([pending(0), pending(1)], [0, EV_VCPU]);
         assert_eq!(interrupt(2, 2), Err(HvStatus::Einval));
         assert_eq!(ipi.0, [3]);
+
+        // A vCPU that runs user code must get the interrupt, even if the local APIC is busy.
+        states[0].swap_pending_events(0, Ordering::AcqRel);
+        for busy in [
+            P0GateError::Lapic(LapicError::IcrDeliveryTimeout),
+            DmaNotifyError::Lapic(LapicError::IcrDeliveryTimeout).into(),
+        ] {
+            let mut results = VecDeque::from([Err(busy), Err(busy), Ok(())]);
+            let mut ipi = ScriptedEventIpi(&mut results);
+            let status = handle_interrupt_vcpu(&map, 1, 3, 0, &shared, &active, &mut ipi);
+            assert_eq!((status, results.len()), (Ok(()), 0));
+            assert_eq!(pending(0), EV_VCPU);
+        }
 
         // Partition 0 has just one vCPU, and agent 2 can't reach those of agent 1.
         let status = handle_interrupt_vcpu(&map, 0, 0, 0, &shared, &active, &mut ipi);
@@ -3082,6 +3113,14 @@ mod tests {
         assert_eq!(u16::from_le_bytes([b[0], b[1]]), 1);
         assert_eq!(u32::from_le_bytes([b[4], b[5], b[6], b[7]]), slot1 as u32);
         assert!(q0.is_empty());
+    }
+
+    /// Returns these results in turn.
+    struct ScriptedEventIpi<'a>(&'a mut VecDeque<Result<(), P0GateError>>);
+    impl EventIpiSender for ScriptedEventIpi<'_> {
+        fn send_event_ipi(&mut self, _target_core_id: u16) -> Result<(), P0GateError> {
+            self.0.pop_front().expect("no more interrupts")
+        }
     }
 
     struct FailingEventIpi;

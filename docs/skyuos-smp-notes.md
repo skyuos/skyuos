@@ -156,7 +156,7 @@ Times on KVM, Intel Xeon 6975P-C, medians of three ([run 53240976550](https://gi
 
 ## Several vCPUs in the hypervisor
 
-An agent can now have up to four vCPUs, each on a core of its own (design §3.4). With `QEMU_CORES=n`, the scripts give it `n - 1`. The agent kernel doesn't start the additional ones yet, so guests behave as before.
+An agent can now have up to four vCPUs, each on a core of its own (design §3.4). With `QEMU_CORES=n`, the scripts give it `n - 1`, but never more than four. The agent kernel doesn't start the additional ones yet, so guests behave as before.
 
 - **Calls:** `StartVcpu` starts a vCPU, once. `InterruptVcpu` sends the event `EV_VCPU`, which stays pending until the vCPU takes it. It costs an interrupt only if the vCPU halts or runs user code.
 - **Events of devices:** they go to one vCPU, which the guest chooses in `device_event_vcpu`. If it chooses one that doesn't exist, vCPU 0 gets them.
