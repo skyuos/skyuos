@@ -342,6 +342,9 @@ pub trait VmSpaceOps {
     ///
     /// The saved SIMD state of all tasks is up to date when this returns. So another vCPU may run
     /// one of them at the same time.
+    ///
+    /// The vCPU must run it, because [`Self::stop_user_code`] waits for the end of that from now
+    /// on.
     fn prepare_user_run(&mut self, asid: u16) -> Result<UserRun, FrameError> {
         let xsave = RunUserXsaveTag::default();
         Ok(UserRun { asid, xsave })
@@ -354,6 +357,8 @@ pub trait VmSpaceOps {
 
     /// Stores `new` in the aligned `u32` at `user_vaddr` if it is `current`, in one atomic step
     /// for user code on other vCPUs. Returns what was there before.
+    ///
+    /// The default is for frames with one vCPU, where no user code runs at the same time.
     fn compare_exchange_user(
         &mut self,
         asid: u16,
@@ -449,6 +454,7 @@ pub trait VmSpaceOps {
 /// What a vCPU runs after it has given back the kernel lock. [`VmSpaceOps::prepare_user_run`]
 /// makes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
 pub struct UserRun {
     /// The user address space.
     pub asid: u16,

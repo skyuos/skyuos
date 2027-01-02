@@ -202,6 +202,33 @@ mod kernel_entry {
             }
         }
 
+        /// Frees and copies saved SIMD states in `cvm-hv`, as the kernel has asked for since the
+        /// last run of user code. After an error, the next run tries the rest again.
+        fn update_saved_xsave(&mut self) -> Result<(), FrameError> {
+            loop {
+                let clones = &self.pending_eager_clones;
+                let is_parent = |id| clones.iter().any(|&(parent, _)| parent == id);
+                // The copies need free slots, so free all that aren't to be copied first.
+                let free = self.pending_frees.iter().position(|&id| !is_parent(id));
+                if let Some(pos) = free {
+                    ostd_hv::hv_update_task_xsave(RunUserXsaveTag {
+                        free_ctx_id: self.pending_frees[pos],
+                        ..RunUserXsaveTag::default()
+                    })?;
+                    self.pending_frees.remove(pos);
+                } else if let Some(&(clone_parent_id, clone_child_id)) = clones.front() {
+                    ostd_hv::hv_update_task_xsave(RunUserXsaveTag {
+                        clone_parent_id,
+                        clone_child_id,
+                        ..RunUserXsaveTag::default()
+                    })?;
+                    self.pending_eager_clones.pop_front();
+                } else {
+                    return Ok(());
+                }
+            }
+        }
+
         fn validate_range(
             &self,
             asid: u16,
@@ -285,49 +312,19 @@ mod kernel_entry {
         }
 
         fn prepare_user_run(&mut self, asid: u16) -> Result<UserRun, FrameError> {
+            self.update_saved_xsave()?;
             let ctx_id = self.current_ctx_id & RUN_USER_XSAVE_CTX_ID_MASK;
-            let reset = if let Some(pos) = self.pending_resets.iter().position(|&id| id == ctx_id) {
+            let reset = self.pending_resets.iter().position(|&id| id == ctx_id);
+            if let Some(pos) = reset {
                 self.pending_resets.swap_remove(pos);
-                self.pending_eager_clones.retain(|&(_, c)| c != ctx_id);
-                true
-            } else {
-                false
-            };
-            if self.vcpus.count() > 1 {
-                // Another vCPU may run one of these threads before this one comes to `cvm-hv`.
-                while let Some((clone_parent_id, clone_child_id)) =
-                    self.pending_eager_clones.pop_front()
-                {
-                    ostd_hv::hv_update_task_xsave(RunUserXsaveTag {
-                        clone_parent_id,
-                        clone_child_id,
-                        ..RunUserXsaveTag::default()
-                    })?;
-                }
-            }
-            // Always flush eager clone snapshot FIRST (even if parent resumed or exited before child).
-            let (clone_parent_id, clone_child_id) =
-                self.pending_eager_clones.pop_front().unwrap_or((0, 0));
-            // Never release a parent slot while ANY remaining eager clone still references it.
-            let mut free_ctx_id = 0u64;
-            if let Some(pos) = self
-                .pending_frees
-                .iter()
-                .position(|&id| !self.pending_eager_clones.iter().any(|&(p, _)| p == id))
-            {
-                if let Some(id) = self.pending_frees.remove(pos) {
-                    free_ctx_id = id;
-                }
             }
             USER_ASIDS.enter(self.vcpus.current_index(), asid);
             Ok(UserRun {
                 asid,
                 xsave: RunUserXsaveTag {
                     ctx_id,
-                    reset,
-                    free_ctx_id,
-                    clone_parent_id,
-                    clone_child_id,
+                    reset: reset.is_some(),
+                    ..RunUserXsaveTag::default()
                 },
             })
         }
