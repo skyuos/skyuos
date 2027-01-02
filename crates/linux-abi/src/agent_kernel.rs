@@ -19,7 +19,7 @@ use core::cell::Cell;
 use core::fmt;
 use core::hint::black_box;
 use core::mem::offset_of;
-use file_reads::{FileRead, FileReader};
+use file_reads::FileRead;
 use path_calls::Caller;
 use unix_calls::{IoBuffers, UnixIo, UserMemory};
 
@@ -1959,7 +1959,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         };
         let Some(mut task) = self.procs.process(tid).map(|r| r.task.clone()) else {
             let _ = self.sched.remove_task(tid);
-            self.pending_syscall.remove(&tid);
+            self.forget_pending_call(tid);
             return Ok(CpuWork::Again);
         };
 
@@ -2665,28 +2665,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 kernel.run_io(&mut latch, task, io, has_signal)
             }
             PendingSyscall::UnixIo(io) => self.resume_unix_io(task, *io, has_signal),
-            PendingSyscall::FileRead(read) => {
-                let mut latch = EventLatchingFrame {
-                    inner: &mut self.frame,
-                    deferred_events: &mut self.deferred_events,
-                };
-                let reader = FileReader {
-                    procs: &mut self.procs,
-                    frame_alloc: &mut self.frame_alloc,
-                    file_cache: &mut self.file_cache,
-                    fs: &mut self.fs,
-                    inotify: &mut self.events.inotify,
-                    task_runtime: &mut self.task_runtime,
-                    pending_syscall: &mut self.pending_syscall,
-                };
-                // As in Linux, signals come after the read.
-                let result = reader.run(&mut latch, task, *read, !has_signal);
-                if !matches!(result, Ok(None)) {
-                    // The file may have been closed and deleted meanwhile.
-                    self.release_unused_files();
-                }
-                result
-            }
+            PendingSyscall::FileRead(read) => self.resume_file_read(task, *read, has_signal),
             PendingSyscall::EpollWait(wait) => {
                 self.resume_pending_epoll(task, as_id, wait, has_signal)
             }
@@ -4057,7 +4036,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             self.handle_exit_outcome(outcome, parent_tgid, group_tgid, &ctid_keys);
         } else {
             let _ = self.sched.remove_task(tid);
-            self.pending_syscall.remove(&tid);
+            self.forget_pending_call(tid);
         }
     }
 
@@ -4179,7 +4158,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let mut exited_cpu_ns = 0u64;
         for exited_tid in &outcome.terminated_tids {
             let _ = self.sched.remove_task(*exited_tid);
-            self.pending_syscall.remove(exited_tid);
+            self.forget_pending_call(*exited_tid);
             self.file_locks.remove_waiter(*exited_tid);
             self.rseqs.remove_task(*exited_tid);
             if let Some(rt) = self.task_runtime.remove(exited_tid) {
@@ -4300,6 +4279,12 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                         sent.follow_rename(from, to);
                     }
                 }
+                for read in self
+                    .waiting_file_reads()
+                    .filter(|read| read.handle == *file)
+                {
+                    read.file.follow_rename(from, to);
+                }
                 self.events.inotify.follow_rename(*file, from, to);
             }
         }
@@ -4406,11 +4391,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 OfdKind::File(handle) => Some(handle),
                 _ => None,
             });
-        let pending = self.pending_syscall.values();
-        let in_reads = pending.filter_map(|pending| match pending {
-            PendingSyscall::FileRead(read) => Some(read.handle),
-            _ => None,
-        });
+        let in_reads = self.waiting_file_reads().map(|read| read.handle);
         let in_use = (self.procs.files_in_use())
             .chain(in_messages)
             .chain(in_reads);
@@ -4467,7 +4448,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 self.publish_init_exit_once(128 + (sig as i32));
             }
             let _ = self.sched.remove_task(tid);
-            self.pending_syscall.remove(&tid);
+            self.forget_pending_call(tid);
         }
     }
 
@@ -10667,7 +10648,10 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 };
                 for sib in de_thread.removed_tids {
                     let _ = self.sched.remove_task(sib);
-                    self.pending_syscall.remove(&sib);
+                    if let Some(PendingSyscall::FileRead(read)) = self.pending_syscall.remove(&sib)
+                    {
+                        self.release_ofd(&read.file);
+                    }
                     let _ = self.futexes.interrupt_waiter(sib, self.sched);
                     self.pipes.remove_waiter(sib);
                     self.events.remove_waiter(sib);
@@ -24533,11 +24517,7 @@ mod tests {
         let spare = slow.crowd.call(pid, SYS_DUP, [fd, 0, 0, 0]).unwrap();
         let position = |slow: &mut SlowRead, fd| slow.crowd.call(sibling, SYS_LSEEK, [fd, 0, 1, 0]);
         let buffer = TEST_SCRATCH_VA + 1024;
-        // More buffers than a waiting call keeps.
-        let iov: Vec<u8> = (0..16)
-            .flat_map(|i| [buffer + i, 1].map(u64::to_le_bytes))
-            .flatten()
-            .collect();
+        let iov = [buffer, 9, buffer + 9, 7].map(u64::to_le_bytes).concat();
         for (i, nr) in [SYS_READ, SYS_PREAD64, SYS_READV].into_iter().enumerate() {
             let offset = [0, PAGE_SIZE + 250, 3 * PAGE_SIZE - 8][i];
             assert_eq!(
@@ -24545,7 +24525,7 @@ mod tests {
                 Ok(offset)
             );
             let args = match nr {
-                SYS_READV => [fd, slow.crowd.store(pid, &iov), 16, 0],
+                SYS_READV => [fd, slow.crowd.store(pid, &iov), 2, 0],
                 _ => [fd, buffer, 16, offset],
             };
             slow.crowd.start(pid, nr, args);
@@ -24562,6 +24542,124 @@ mod tests {
             let moved = if nr == SYS_PREAD64 { 0 } else { 16 };
             assert_eq!(position(&mut slow, spare), Ok(offset + moved));
             assert_eq!(slow.crowd.call(pid, SYS_DUP2, [spare, fd, 0, 0]), Ok(fd));
+        }
+    }
+
+    #[test]
+    fn a_waiting_read_keeps_the_locks_of_its_file() {
+        const F_OFD_SETLK: u64 = 37;
+        const WRITE_LOCK: u64 = 1;
+        // Locks the whole file in both ways, and returns which of them worked.
+        let lock = |c: &mut Crowd, pid, fd| {
+            let flock = [WRITE_LOCK, 0, 0, 0].map(u64::to_le_bytes).concat();
+            let flock = c.store(pid, &flock);
+            [
+                (SYS_FLOCK, [fd, 2 | 4, 0, 0]),
+                (SYS_FCNTL, [fd, F_OFD_SETLK, flock, 0]),
+            ]
+            .map(|(nr, args)| c.call(pid, nr, args))
+        };
+        for end in [SYS_READ, SYS_KILL, SYS_EXIT_GROUP, SYS_EXECVE] {
+            let has_thread = matches!(end, SYS_EXIT_GROUP | SYS_EXECVE);
+            let mut slow = SlowRead::new();
+            let (pid, fd) = (slow.pid, slow.fd);
+            let sibling = slow.sibling();
+            let other = slow.crowd.open(1, "/data", 0).unwrap();
+            assert_eq!(lock(&mut slow.crowd, pid, fd), [Ok(0); 2]);
+            if has_thread {
+                let flags = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | CLONE_FILES;
+                let thread = slow.crowd.call(pid, SYS_CLONE, [flags, 0, 0, 0]);
+                assert!(thread.is_ok());
+            }
+            let path = slow.crowd.store(pid, b"/bin/init\0");
+            slow.crowd
+                .start(pid, SYS_READ, [fd, TEST_SCRATCH_VA + 1024, 16, 0]);
+            // The other thread goes on, which looks as if the call was over.
+            assert_eq!(slow.waits(), !has_thread);
+
+            // This was the last descriptor.
+            slow.crowd.close(sibling, fd);
+            assert_eq!(slow.crowd.kernel.waiting_file_reads().count(), 1);
+            let is_locked = [err(Errno::EAGAIN); 2];
+            assert_eq!(lock(&mut slow.crowd, 1, other), is_locked);
+            match end {
+                SYS_READ => assert_eq!(slow.finish().1, Ok(16)),
+                SYS_KILL => {
+                    let kill = [pid.into(), 9, 0, 0];
+                    assert_eq!(slow.crowd.call(1, SYS_KILL, kill), Ok(0));
+                    assert_eq!(slow.crowd.wait(1), Some((pid, 9)));
+                }
+                _ => {
+                    slow.crowd.start(pid, end, [path, 0, 0, 0]);
+                    assert_eq!(slow.crowd.finish(pid), None);
+                }
+            }
+            assert_eq!(slow.crowd.kernel.waiting_file_reads().count(), 0);
+            assert_eq!(lock(&mut slow.crowd, 1, other), [Ok(0); 2]);
+        }
+    }
+
+    #[test]
+    fn a_file_closes_after_a_waiting_read() {
+        let mut slow = SlowRead::new();
+        let sibling = slow.sibling();
+        let init = [IN_NONBLOCK as u64, 0, 0, 0];
+        let inotify = slow.crowd.call(1, SYS_INOTIFY_INIT1, init).unwrap();
+        let root = slow.crowd.store(1, b"/\0");
+        let watch = [inotify, root, IN_ALL_EVENTS.into(), 0];
+        assert_eq!(slow.crowd.call(1, SYS_INOTIFY_ADD_WATCH, watch), Ok(1));
+        // Returns each event and the first letter of the file's name.
+        let events = |c: &mut Crowd| {
+            c.start_read(1, inotify, 256);
+            let read = c.finish_read(1).unwrap().unwrap_or_default();
+            let mut events = Vec::new();
+            let mut rest = &read[..];
+            while !rest.is_empty() {
+                let word = |i: usize| u32::from_le_bytes(rest[4 * i..][..4].try_into().unwrap());
+                events.push((word(1), rest[INOTIFY_EVENT_SIZE]));
+                rest = &rest[INOTIFY_EVENT_SIZE + word(3) as usize..];
+            }
+            events
+        };
+
+        slow.crowd.start_read(slow.pid, slow.fd, 16);
+        assert!(slow.waits());
+        slow.crowd.close(sibling, slow.fd);
+        let names = slow.crowd.store(sibling, b"/data\0/moved\0");
+        let rename = [names, names + 6, 0, 0];
+        assert_eq!(slow.crowd.call(sibling, SYS_RENAME, rename), Ok(0));
+        let moved = [(IN_MOVED_FROM, b'd'), (IN_MOVED_TO, b'm')];
+        assert_eq!(events(&mut slow.crowd), moved);
+
+        assert_eq!(slow.finish().1, Ok(16));
+        let ended = [(IN_ACCESS, b'm'), (IN_CLOSE_WRITE, b'm')];
+        assert_eq!(events(&mut slow.crowd), ended);
+    }
+
+    #[test]
+    fn a_program_cannot_change_the_buffers_of_a_waiting_read() {
+        for count in [8, 16] {
+            let mut slow = SlowRead::new();
+            let pid = slow.pid;
+            // The buffers have a byte each.
+            let array = |first: u64| -> Vec<u8> {
+                let parts = (first..first + count).map(|va| [va, 1].map(u64::to_le_bytes));
+                parts.flatten().flatten().collect()
+            };
+            let (buffers, others) = (TEST_SCRATCH_VA + 1024, TEST_SCRATCH_VA + 1040);
+            let iov = slow.crowd.store(pid, &array(buffers));
+            slow.crowd.start(pid, SYS_READV, [slow.fd, iov, count, 0]);
+            if count == 8 {
+                assert!(slow.waits());
+                slow.crowd.store(pid, &array(others));
+                assert_eq!(slow.finish().1, Ok(8));
+            } else {
+                // The kernel can't keep so many, and so the others have to wait.
+                assert_eq!(slow.finish(), (0, Ok(16)));
+            }
+            let page = slow.crowd.load::<1056>(pid);
+            let want: Vec<u8> = (0..32).map(|i| u8::from(i < count)).collect();
+            assert_eq!(page[1024..], want);
         }
     }
 

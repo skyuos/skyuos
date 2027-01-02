@@ -81,9 +81,14 @@ impl IoBuffers {
     /// Prepares for a wait. Many calls can wait at once, so together their buffers could fill the
     /// kernel's memory. If there are more than a few, [`UserMemory::reload`] reads them again.
     pub(super) fn keep_few(&mut self) {
-        if self.array.is_some() && self.parts.len() > Self::MOST_KEPT {
+        if !self.are_few() {
             self.parts = Vec::new();
         }
+    }
+
+    /// Returns `true` if [`Self::keep_few`] keeps them all.
+    pub(super) fn are_few(&self) -> bool {
+        self.array.is_none() || self.parts.len() <= Self::MOST_KEPT
     }
 }
 

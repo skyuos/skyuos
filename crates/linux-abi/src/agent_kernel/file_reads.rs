@@ -7,10 +7,11 @@ use crate::inotify::InotifyTable;
 /// A read from a file that may have to wait for the disk.
 ///
 /// It keeps the file open. So it doesn't matter if another thread closes the descriptor meanwhile,
-/// or opens something else in its place.
+/// or opens something else in its place. While it waits, it counts as one more use of the open file,
+/// so that this keeps its locks. Whatever ends the wait has to give that use back.
 #[derive(Clone, Debug)]
 pub(super) struct FileRead {
-    file: OpenFileDesc,
+    pub file: OpenFileDesc,
     pub handle: ObjHandle,
     /// `None` stands for the offset of the open file, which the read then moves.
     offset: Option<u64>,
@@ -71,6 +72,9 @@ impl<B: BlockIo> FileReader<'_, B> {
         shared.save(self.procs, space, self.fs, now_ns, changed)?;
 
         let start = read.offset.unwrap_or_else(|| read.file.offset());
+        // The program could change its array of buffers during the wait, so a read keeps them all.
+        // If there are too many for that, it doesn't wait.
+        let may_wait = may_wait && read.buffers.are_few();
         let blocks = blocks_to_wait_for(self.task_runtime.get_mut(&task.tid), || {
             if may_wait {
                 self.fs.start_read(read.handle, start, size as u64)
@@ -80,7 +84,6 @@ impl<B: BlockIo> FileReader<'_, B> {
         });
         if let Some(blocks) = blocks {
             read.blocks = blocks;
-            read.buffers.keep_few();
             let pending = PendingSyscall::FileRead(Box::new(read));
             self.pending_syscall.insert(task.tid, pending);
             task.state = TaskState::Blocked;
@@ -99,7 +102,6 @@ impl<B: BlockIo> FileReader<'_, B> {
             as_id,
             asid: task.asid(),
         };
-        memory.reload(&mut read.buffers)?;
         let mut done = 0;
         while done < size.min(left) {
             let chunk = (size.min(left) - done).min(MAX_IO_CHUNK);
@@ -145,7 +147,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     ) -> Result<SyscallOutcome, Errno> {
         let fd_id = self.procs.process(task.tid).ok_or(Errno::ESRCH)?.fd_table;
         let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-        let read = FileRead::new(fds.get(fd)?, handle, offset, buffers)?;
+        let file = fds.get(fd)?.clone();
+        let read = FileRead::new(&file, handle, offset, buffers)?;
         let reader = FileReader {
             procs: self.procs,
             frame_alloc: self.frame_alloc,
@@ -156,6 +159,72 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             pending_syscall: self.pending_syscall,
         };
         let count = reader.run(frame, task, read, true)?;
+        if count.is_none() {
+            self.file_locks.retain_ofd(file.lock_id);
+        }
         Ok(count.map_or(SyscallOutcome::Yield(0), SyscallOutcome::Return))
+    }
+}
+
+impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
+    /// Goes on with a read that has waited. It waits again only if there is no signal.
+    pub(super) fn resume_file_read(
+        &mut self,
+        task: &mut Task,
+        read: FileRead,
+        has_signal: bool,
+    ) -> Result<Option<u64>, Errno> {
+        let file = read.file.clone();
+        let mut latch = EventLatchingFrame {
+            inner: &mut self.frame,
+            deferred_events: &mut self.deferred_events,
+        };
+        let reader = FileReader {
+            procs: &mut self.procs,
+            frame_alloc: &mut self.frame_alloc,
+            file_cache: &mut self.file_cache,
+            fs: &mut self.fs,
+            inotify: &mut self.events.inotify,
+            task_runtime: &mut self.task_runtime,
+            pending_syscall: &mut self.pending_syscall,
+        };
+        // As in Linux, signals come after the read.
+        let result = reader.run(&mut latch, task, read, !has_signal);
+        if !matches!(result, Ok(None)) {
+            // The file may have been closed and deleted meanwhile.
+            self.end_file_read(&file);
+            self.release_unused_files();
+        }
+        result
+    }
+
+    /// Forgets the call that `tid` waits in, because the thread is gone.
+    pub(super) fn forget_pending_call(&mut self, tid: TaskId) {
+        if let Some(PendingSyscall::FileRead(read)) = self.pending_syscall.remove(&tid) {
+            self.end_file_read(&read.file);
+        }
+    }
+
+    /// Gives back the use of `file` by a read that has waited.
+    fn end_file_read(&mut self, file: &OpenFileDesc) {
+        let mut hook = KernelOfdHook {
+            pseudo_fs: &mut self.pseudo_fs,
+            pipes: &mut self.pipes,
+            events: &mut self.events,
+            epolls: &mut self.epolls,
+            sockets: self.sockets.as_mut(),
+            sched: &mut self.sched,
+            file_locks: &mut self.file_locks,
+        };
+        hook.release_ofd(file);
+    }
+
+    /// Returns the reads that wait for the disk. They still use their files.
+    pub(super) fn waiting_file_reads(&self) -> impl Iterator<Item = &FileRead> {
+        let pending = self.pending_syscall.values();
+        pending.filter_map(|pending| match pending {
+            PendingSyscall::FileRead(read) => Some(&**read),
+            _ => None,
+        })
     }
 }
