@@ -106,13 +106,13 @@ jobs:
 
       - name: LX30 with 2 and 4 vCPUs
         run: |
-          QEMU_CORES=3 ./scripts/run-qemu-lx30.sh --release
-          QEMU_CORES=5 ./scripts/run-qemu-lx30.sh --release
+          QEMU_CORES=3 ./scripts/run-qemu-lx30.sh --release --large-guest
+          QEMU_CORES=5 ./scripts/run-qemu-lx30.sh --release --large-guest
 
       - name: LX31 with 2 and 4 vCPUs
         run: |
-          QEMU_CORES=3 ./scripts/run-qemu-lx31.sh --release
-          QEMU_CORES=5 ./scripts/run-qemu-lx31.sh --release
+          QEMU_CORES=3 ./scripts/run-qemu-lx31.sh --release --large-guest
+          QEMU_CORES=5 ./scripts/run-qemu-lx31.sh --release --large-guest
 
   lx31-lx32-runtimes:
     if: github.event_name == 'workflow_dispatch'

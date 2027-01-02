@@ -25,6 +25,9 @@ IT02_DEK_HEX="495430325f464958545552455f44454b9173553719fbddbf20426486a8caec0e"
 
 PROFILE="debug"
 CARGO_PROFILE_ARGS=()
+AGENT_FEATURES=agent-kernel
+HV_FEATURES=it02-first-boot
+MEMORY=256M
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --release)
@@ -32,9 +35,17 @@ while [[ $# -gt 0 ]]; do
       CARGO_PROFILE_ARGS=(--release)
       shift
       ;;
+    --large-guest)
+      # Takes no checkpoints. With KVM, the test console gets so many that the copies that it keeps
+      # fill Partition 0's heap.
+      AGENT_FEATURES=agent-kernel,large-heap
+      HV_FEATURES=lx31b-large-guest
+      MEMORY=512M
+      shift
+      ;;
     *)
       echo "error: unknown argument: $1" >&2
-      echo "usage: $0 [--release]" >&2
+      echo "usage: $0 [--release] [--large-guest]" >&2
       exit 2
       ;;
   esac
@@ -145,7 +156,7 @@ cargo rustc --locked \
   --manifest-path "${MANIFEST_PATH}" \
   -p ostd-hv \
   --target x86_64-unknown-none \
-  --features agent-kernel \
+  --features "${AGENT_FEATURES}" \
   --bin agent-kernel \
   "${CARGO_PROFILE_ARGS[@]}" \
   -- \
@@ -159,12 +170,12 @@ export IT02_AGENT_ELF="${TARGET_DIR}/x86_64-unknown-none/${PROFILE}/agent-kernel
 export IT02_DEK_HEX
 
 # 5. Build `cvm-hv` with `it02-first-boot`.
-echo "==> Building cvm-hv with it02-first-boot (${PROFILE}, x86_64-unknown-none)"
+echo "==> Building cvm-hv with ${HV_FEATURES} (${PROFILE}, x86_64-unknown-none)"
 cargo rustc --locked \
   --manifest-path "${MANIFEST_PATH}" \
   -p cvm-hv \
   --target x86_64-unknown-none \
-  --features it02-first-boot \
+  --features "${HV_FEATURES}" \
   --bin cvm-hv \
   "${CARGO_PROFILE_ARGS[@]}" \
   -- \
@@ -192,7 +203,7 @@ timeout 240 qemu-system-x86_64 \
   "${CPU_ARG[@]}" \
   "${ACCEL_ARGS[@]}" \
   -smp "${QEMU_CORES:-2},sockets=1,cores=${QEMU_CORES:-2},threads=1" \
-  -m 256M \
+  -m "${MEMORY}" \
   -nographic \
   -no-reboot \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
