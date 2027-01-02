@@ -251,9 +251,18 @@ impl OstdBlkTransport {
         let _ = hv_dma_notify(dev_queue_mask);
     }
 
-    /// Waits for a completion event while clearing and restoring `evt_masked`.
+    /// Forgets that a request has been completed.
+    pub fn clear_event(&mut self) {
+        self.vcpus.current().drop_events(EventMask::VIRTIO_BLK);
+    }
+
+    /// Waits until a request is completed, or has been since [`Self::clear_event`]. Can end
+    /// earlier.
     pub fn wait_for_event(&mut self) {
-        let _ = halt_until_event(&self.vcpus.current());
+        let state = self.vcpus.current();
+        state.wait_only_for(EventMask::VIRTIO_BLK, || {
+            let _ = halt_until_event(&state);
+        });
     }
 }
 
@@ -261,6 +270,10 @@ impl OstdBlkTransport {
 impl virtio_guest::BlkTransport for OstdBlkTransport {
     fn notify(&mut self, dev_queue_mask: u32) {
         self.notify_queue(dev_queue_mask);
+    }
+
+    fn clear_event(&mut self) {
+        OstdBlkTransport::clear_event(self);
     }
 
     fn wait(&mut self) {

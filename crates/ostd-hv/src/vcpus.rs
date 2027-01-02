@@ -6,9 +6,9 @@
 
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
-use frame_api::{FrameError, KernelLock, UserRun, Vcpu};
+use frame_api::{EventMask, FrameError, KernelLock, UserRun, Vcpu};
 use hv_abi::{BootInfo, HvStatus, UserExitInfo, UserRegs, VcpuSharedState, MAX_AGENT_VCPUS};
 
 use crate::events_time::{halt_until_event, VcpuStateView};
@@ -179,6 +179,17 @@ impl Vcpu for OstdVcpu {
         // The kernel looks at the events after this, so it doesn't matter why it ends.
         let _ = halt_until_event(&self.state);
     }
+
+    fn wait_for_interrupt(&mut self) {
+        self.state.wait_only_for(EventMask::VCPU, || {
+            let _ = halt_until_event(&self.state);
+        });
+        self.state.drop_events(EventMask::VCPU);
+    }
+
+    fn interrupt(&mut self, vcpu: usize) {
+        interrupt_vcpu(vcpu);
+    }
 }
 
 /// Sends [`hv_abi::EV_VCPU`] to `vcpu`. It enters the kernel then, or stays there.
@@ -230,12 +241,21 @@ pub unsafe fn start_vcpu<const SIZE: usize>(
     unsafe { hv_start_vcpu(vcpu, entry as usize as u64, stack.top(), arg) }
 }
 
-/// A lock around the kernel. A vCPU that waits for it doesn't halt.
+/// A lock around the kernel.
+///
+/// A vCPU that waits for it halts if that takes long, for example while the one that has the lock
+/// waits for storage. A host that runs several vCPUs on a core can use the time then.
 #[derive(Debug)]
 pub struct KernelMutex<K> {
     is_locked: AtomicBool,
+    /// The vCPUs that halt until they get an interrupt, as a mask. They may have to.
+    halted: AtomicU32,
     kernel: UnsafeCell<K>,
 }
+
+/// How often a vCPU looks at the lock before it halts. This takes a few microseconds, like the
+/// halt itself.
+const SPINS_BEFORE_HALT: u32 = 200;
 
 // SAFETY: the lock gives the kernel to one vCPU at a time. It may hold an `Rc`, because all clones
 // are behind the same lock: `new` asks for that, and only `Send` types go through
@@ -252,29 +272,60 @@ impl<K> KernelMutex<K> {
     pub const unsafe fn new(kernel: K) -> Self {
         Self {
             is_locked: AtomicBool::new(false),
+            halted: AtomicU32::new(0),
             kernel: UnsafeCell::new(kernel),
+        }
+    }
+
+    fn lock(&self, vcpu: &mut impl Vcpu) {
+        let this_vcpu = 1 << vcpu.index();
+        while self.is_locked.swap(true, Ordering::Acquire) {
+            // Waiting vCPUs only read, so that they don't take the cache line from each other.
+            let mut spins = 0;
+            while self.is_locked.load(Ordering::Relaxed) && spins < SPINS_BEFORE_HALT {
+                core::hint::spin_loop();
+                spins += 1;
+            }
+            if spins == SPINS_BEFORE_HALT {
+                // Either this sees that the lock is free, or `unlock` sees who waits for it. So
+                // both sides need `SeqCst`.
+                self.halted.fetch_or(this_vcpu, Ordering::SeqCst);
+                if self.is_locked.load(Ordering::SeqCst) {
+                    vcpu.wait_for_interrupt();
+                }
+                self.halted.fetch_and(!this_vcpu, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn unlock(&self, vcpu: &mut impl Vcpu) {
+        self.is_locked.store(false, Ordering::SeqCst);
+        let halted = self.halted.load(Ordering::SeqCst);
+        if halted != 0 {
+            // One is enough, because it wakes the next one. Start after this vCPU, so that all get
+            // their turn.
+            let after = halted & (!0 << vcpu.index());
+            let next = if after == 0 { halted } else { after }.trailing_zeros();
+            // Nobody else has to wake it.
+            self.halted.fetch_and(!(1 << next), Ordering::Relaxed);
+            vcpu.interrupt(next as usize);
         }
     }
 }
 
 /// Gives a [`KernelMutex`] back, also if the kernel panics in a test.
-struct Unlock<'a>(&'a AtomicBool);
+struct Unlock<'a, K, V: Vcpu>(&'a KernelMutex<K>, &'a mut V);
 
-impl Drop for Unlock<'_> {
+impl<K, V: Vcpu> Drop for Unlock<'_, K, V> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.unlock(self.1);
     }
 }
 
 impl<K> KernelLock<K> for KernelMutex<K> {
-    fn with<R: Send>(&self, call: impl FnOnce(&mut K) -> R + Send) -> R {
-        while self.is_locked.swap(true, Ordering::Acquire) {
-            // Waiting vCPUs only read, so that they don't take the cache line from each other.
-            while self.is_locked.load(Ordering::Relaxed) {
-                core::hint::spin_loop();
-            }
-        }
-        let _unlock = Unlock(&self.is_locked);
+    fn with<R: Send>(&self, vcpu: &mut impl Vcpu, call: impl FnOnce(&mut K) -> R + Send) -> R {
+        self.lock(vcpu);
+        let _unlock = Unlock(self, vcpu);
         // SAFETY: this vCPU has the lock, so there is no other reference.
         call(unsafe { &mut *self.kernel.get() })
     }
@@ -286,7 +337,7 @@ mod tests {
     use std::thread;
     use std::vec::Vec;
 
-    use hv_abi::{UserExitReason, EV_TIMER};
+    use hv_abi::{UserExitReason, EV_TIMER, EV_VCPU, EV_VIRTIO_BLK};
 
     use super::*;
     use crate::events_time::VcpuStateBacking;
@@ -400,16 +451,56 @@ mod tests {
         ASIDS.stop(5, |vcpu| panic!("vCPU {vcpu} has left"));
     }
 
+    /// Waits for real interrupts, without a hypervisor.
+    struct ThreadVcpu {
+        index: usize,
+        interrupts: &'static [AtomicBool; 4],
+        waits: &'static AtomicU32,
+    }
+
+    impl Vcpu for ThreadVcpu {
+        fn index(&self) -> usize {
+            self.index
+        }
+
+        fn run_user(&mut self, _: &UserRun, _: &mut UserRegs) -> Result<UserExitInfo, FrameError> {
+            unreachable!()
+        }
+
+        fn halt_until_event(&mut self) {
+            unreachable!()
+        }
+
+        fn wait_for_interrupt(&mut self) {
+            self.waits.fetch_add(1, Ordering::Relaxed);
+            while !self.interrupts[self.index].swap(false, Ordering::AcqRel) {
+                thread::yield_now();
+            }
+        }
+
+        fn interrupt(&mut self, vcpu: usize) {
+            self.interrupts[vcpu].store(true, Ordering::Release);
+        }
+    }
+
     #[test]
     fn one_vcpu_at_a_time_is_in_the_kernel() {
         const ROUNDS: u64 = 2_000;
+        static INTERRUPTS: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+        static WAITS: AtomicU32 = AtomicU32::new(0);
         // SAFETY: numbers are `Send`.
         static KERNEL: KernelMutex<(u64, u64)> = unsafe { KernelMutex::new((0, 0)) };
+        let vcpu = |index| ThreadVcpu {
+            index,
+            interrupts: &INTERRUPTS,
+            waits: &WAITS,
+        };
         thread::scope(|threads| {
-            for _ in 0..4 {
-                threads.spawn(|| {
+            for index in 0..4 {
+                threads.spawn(move || {
+                    let mut vcpu = vcpu(index);
                     for _ in 0..ROUNDS {
-                        KERNEL.with(|(first, second)| {
+                        KERNEL.with(&mut vcpu, |(first, second)| {
                             assert_eq!(first, second);
                             *first += 1;
                             core::hint::spin_loop();
@@ -419,7 +510,60 @@ mod tests {
                 });
             }
         });
-        assert_eq!(KERNEL.with(|&mut counts| counts), (4 * ROUNDS, 4 * ROUNDS));
+        let counts = KERNEL.with(&mut vcpu(0), |&mut counts| counts);
+        assert_eq!(counts, (4 * ROUNDS, 4 * ROUNDS));
+    }
+
+    #[test]
+    fn all_vcpus_that_halt_for_the_lock_get_it() {
+        static INTERRUPTS: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+        static WAITS: AtomicU32 = AtomicU32::new(0);
+        // SAFETY: lists of numbers are `Send`.
+        static KERNEL: KernelMutex<Vec<usize>> = unsafe { KernelMutex::new(Vec::new()) };
+        let vcpu = |index| ThreadVcpu {
+            index,
+            interrupts: &INTERRUPTS,
+            waits: &WAITS,
+        };
+        thread::scope(|threads| {
+            KERNEL.with(&mut vcpu(2), |visitors| {
+                visitors.push(2);
+                for index in [0, 1, 3] {
+                    threads.spawn(move || {
+                        KERNEL.with(&mut vcpu(index), |visitors| visitors.push(index));
+                    });
+                }
+                while WAITS.load(Ordering::Relaxed) < 3 {
+                    thread::yield_now();
+                }
+            });
+        });
+        let order = KERNEL.with(&mut vcpu(0), |visitors| visitors.clone());
+        assert_eq!(order, [2, 3, 0, 1], "the next one after each gets the lock");
+        assert_eq!(WAITS.load(Ordering::Relaxed), 3, "nobody wakes up in vain");
+    }
+
+    #[test]
+    fn waiting_for_an_interrupt_keeps_other_events() {
+        static ASIDS: UserAsids = UserAsids::new();
+        let states = four_states();
+        let mut vcpu = OstdVcpu::new(1, &states, &ASIDS);
+        let state = states.get(1);
+        let all = EventMask::VCPU | EventMask::TIMER | EventMask::VIRTIO_NET;
+        state.wait_only_for(EventMask::EMPTY, || ());
+        assert!(state.take_pending_events().is_empty());
+
+        state.pending_events().store(all.bits(), Ordering::Relaxed);
+        state.wait_only_for(EventMask::VCPU, || {
+            assert_eq!(state.pending_events().load(Ordering::Relaxed), EV_VCPU);
+            // Another one comes meanwhile.
+            state
+                .pending_events()
+                .fetch_or(EV_VIRTIO_BLK, Ordering::Relaxed);
+        });
+        vcpu.wait_for_interrupt();
+        let events = EventMask::TIMER | EventMask::VIRTIO_NET | EventMask::VIRTIO_BLK;
+        assert_eq!(state.take_pending_events(), events);
     }
 
     #[test]
@@ -427,11 +571,11 @@ mod tests {
         let states = four_states();
         let state = states.get(1);
         let backing = VcpuStateBacking::new();
-        backing.raise_events(frame_api::EventMask::VCPU | frame_api::EventMask::TIMER);
+        backing.raise_events(EventMask::VCPU | EventMask::TIMER);
         let view = backing.view();
-        view.drop_events(frame_api::EventMask::VCPU);
+        view.drop_events(EventMask::VCPU);
         assert_eq!(view.take_pending_events().bits(), EV_TIMER);
-        state.drop_events(frame_api::EventMask::VCPU);
+        state.drop_events(EventMask::VCPU);
         assert!(state.take_pending_events().is_empty());
     }
 }

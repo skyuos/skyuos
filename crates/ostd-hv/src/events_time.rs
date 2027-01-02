@@ -283,15 +283,30 @@ impl<'a> VcpuStateView<'a> {
         EventMask::from_bits_truncate(raw)
     }
 
-    /// Atomically clears `events` in `VcpuSharedState::pending_events`, if any of them is there.
-    pub fn drop_events(&self, events: EventMask) {
+    pub(crate) fn pending_events(&self) -> &AtomicU32 {
         // SAFETY: `pending_events` is a valid, 4-byte-aligned `u32` field.
-        let pending = unsafe {
+        unsafe {
             let ptr = self.field_ptr::<u32>(offset_of!(VcpuSharedState, pending_events));
             AtomicU32::from_ptr(ptr)
-        };
+        }
+    }
+
+    /// Atomically clears `events` in `VcpuSharedState::pending_events`, if any of them is there.
+    pub fn drop_events(&self, events: EventMask) {
+        let pending = self.pending_events();
         if pending.load(Ordering::Relaxed) & events.bits() != 0 {
             pending.fetch_and(!events.bits(), Ordering::AcqRel);
+        }
+    }
+
+    /// Calls `wait` while of all events only `wanted` can be pending, so that no other one ends the
+    /// wait before it begins. The others are pending again after it.
+    pub(crate) fn wait_only_for(&self, wanted: EventMask, wait: impl FnOnce()) {
+        let pending = self.pending_events();
+        let others = pending.fetch_and(wanted.bits(), Ordering::AcqRel) & !wanted.bits();
+        wait();
+        if others != 0 {
+            pending.fetch_or(others, Ordering::AcqRel);
         }
     }
 

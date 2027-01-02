@@ -469,13 +469,20 @@ pub trait Vcpu {
     /// Waits for an event of this vCPU, or the time that it has set with
     /// [`VerifiedFrame::arm_timer`].
     fn halt_until_event(&mut self);
+
+    /// Waits until another vCPU calls [`Self::interrupt`] for this one, or has done so since the
+    /// last wait. Can end earlier. All other events stay pending.
+    fn wait_for_interrupt(&mut self);
+
+    /// Ends [`Self::wait_for_interrupt`] of `vcpu`.
+    fn interrupt(&mut self, vcpu: usize);
 }
 
 /// A kernel that only one vCPU at a time can use.
 pub trait KernelLock<K> {
     /// Waits until no other vCPU is in the kernel, and calls `call` with it. Only data that any vCPU
-    /// can use gets in or out.
-    fn with<R: Send>(&self, call: impl FnOnce(&mut K) -> R + Send) -> R;
+    /// can use gets in or out. `vcpu` is the one that calls this.
+    fn with<R: Send>(&self, vcpu: &mut impl Vcpu, call: impl FnOnce(&mut K) -> R + Send) -> R;
 }
 
 /// Core contract implemented by the trusted guest frame (`ostd-hv` or `frame-mock`).

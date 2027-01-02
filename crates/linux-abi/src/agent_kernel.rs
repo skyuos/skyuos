@@ -898,16 +898,18 @@ pub fn run_cpu<F: VerifiedFrame, B: BlockIo, E: EntropySource>(
     vcpu: &mut impl Vcpu,
 ) -> Result<i32, AgentKernelError> {
     let cpu = vcpu.index();
-    let mut work = kernel.with(|kernel| kernel.visit(cpu, |_| Ok(())))?;
+    let mut work = kernel.with(vcpu, |kernel| kernel.visit(cpu, |_| Ok(())))?;
     loop {
         work = match work {
             CpuWork::Run(mut thread) => {
                 let exit = vcpu.run_user(&thread.run, &mut thread.regs);
-                kernel.with(|kernel| kernel.visit(cpu, |kernel| kernel.finish_run(thread, exit)))
+                kernel.with(vcpu, |kernel| {
+                    kernel.visit(cpu, |kernel| kernel.finish_run(thread, exit))
+                })
             }
             CpuWork::Halt => {
                 vcpu.halt_until_event();
-                kernel.with(|kernel| {
+                kernel.with(vcpu, |kernel| {
                     kernel.visit(cpu, |kernel| {
                         let events = kernel.frame.take_pending_events();
                         kernel.finish_halt(events);
@@ -915,7 +917,7 @@ pub fn run_cpu<F: VerifiedFrame, B: BlockIo, E: EntropySource>(
                     })
                 })
             }
-            CpuWork::Again => kernel.with(|kernel| kernel.visit(cpu, |_| Ok(()))),
+            CpuWork::Again => kernel.with(vcpu, |kernel| kernel.visit(cpu, |_| Ok(()))),
             CpuWork::Exit(code) => return Ok(code),
         }?;
     }
