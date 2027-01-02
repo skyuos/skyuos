@@ -15294,6 +15294,37 @@ mod tests {
         }
     }
 
+    /// glibc does this with a part of the stack when a thread ends.
+    #[test]
+    fn madvise_clears_only_its_part_of_the_mappings() {
+        const DONTNEED: u64 = 4;
+        let mut p = Stepped::boot(&[]);
+        let map = 0x6000_0000;
+        let page = |i: u64| map + i * PAGE_SIZE;
+        let args = [map, 8 * PAGE_SIZE, 3, MAP_PRIVATE_ANON_FIXED, u64::MAX];
+        assert_eq!(p.call(SYS_MMAP, &args), Ok(map));
+        // Page 4 becomes a mapping of its own, so there are three.
+        let read_only = [page(4), PAGE_SIZE, 1];
+        for (first, count) in [(1, 2), (0, 2), (6, 2), (2, 4), (3, 1), (0, 8), (5, 0)] {
+            assert_eq!(p.call(SYS_MPROTECT, &[map, 8 * PAGE_SIZE, 3]), Ok(0));
+            for i in 0..8 {
+                p.store(page(i), &[i as u8 + 1; 8]).unwrap();
+            }
+            assert_eq!(p.call(SYS_MPROTECT, &read_only), Ok(0));
+            let args = [page(first), count * PAGE_SIZE, DONTNEED];
+            assert_eq!(p.call(SYS_MADVISE, &args), Ok(0));
+            for i in 0..8 {
+                let is_cleared = (first..first + count).contains(&i);
+                let value = if is_cleared { 0 } else { i as u8 + 1 };
+                assert_eq!(
+                    p.load(page(i), 8).unwrap(),
+                    [value; 8],
+                    "{first} {count} {i}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn waiting_calls_can_use_pages_that_were_unloaded() {
         for nr in [SYS_READ, SYS_WRITE, SYS_POLL, SYS_NANOSLEEP] {

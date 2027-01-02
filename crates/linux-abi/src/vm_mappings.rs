@@ -2738,10 +2738,11 @@ impl VmMapSet {
         self.overlapping(start, end).next()
     }
 
-    /// Returns the mappings that have pages in `start..end`, in order.
+    /// Returns the mappings that have pages in `start..end`, in order. An empty range has none,
+    /// also in the middle of a mapping.
     fn overlapping(&self, start: u64, end: u64) -> impl Iterator<Item = &VmMapping> {
         let before = self.mappings.range(..start).next_back();
-        let before = before.filter(|(_, vma)| vma.overlaps(start, end));
+        let before = before.filter(|(_, vma)| start < end && vma.overlaps(start, end));
         let first = before.map_or(start, |(&key, _)| key);
         let mappings = self.mappings.range(first..end.max(first));
         mappings.map(|(_, vma)| vma)
