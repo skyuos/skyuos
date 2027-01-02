@@ -617,8 +617,12 @@ fn load_page<S: VmSpaceOps, F: FsOps>(
         return Err(Errno::ENOMEM);
     }
     loaded.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
-    read_file_page_zero_filled(fs, key.handle, key.page_index * PAGE_SIZE, scratch)?;
-    let frame = cache.alloc_frame_with_reclaim(space, alloc)?;
+    let start = key.page_index * PAGE_SIZE;
+    // A clean page would be out of date after the first change here, and the times of the file
+    // don't always show that. While the shared page is there, no new clean one gets in.
+    cache.invalidate_range(key.handle, start, PAGE_SIZE, space, alloc)?;
+    read_file_page_zero_filled(fs, key.handle, start, scratch)?;
+    let frame = alloc.alloc().map_err(Errno::from)?;
     if let Err(err) = space.write_untyped(frame.gpa(), scratch) {
         let _ = alloc.dec_ref_and_scrub(frame.gpa(), space);
         return Err(Errno::from(err));

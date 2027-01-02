@@ -330,7 +330,7 @@ pub fn resolve_page_fault_with_rip<S: VmSpaceOps>(
             // old reference (guaranteed > 1 so it stays alive for the other owner(s)).
             let new_frame = alloc.alloc().map_err(Errno::from)?;
             if let Err(err) = space.copy_untyped_page(old_frame.gpa(), new_frame.gpa()) {
-                let _ = alloc.dec_ref(new_frame.gpa());
+                let _ = alloc.dec_ref_and_scrub(new_frame.gpa(), space);
                 return Err(Errno::from(err));
             }
             if let Err(err) = check_single_mmu_progress(space.map_untyped(
@@ -464,8 +464,10 @@ mod tests {
 
     use frame_mock::{MockConfig, MockFrame, MockUserSpace};
     use hv_abi::{MmuOp, UserExitInfo, UserExitReason, UserRegs, MAX_USER_ASIDS, PAGE_SIZE};
+    use snapfs_core::{ObjHandle, ObjectId};
 
     use super::*;
+    use crate::file_mmap::{FileCacheKey, FileStamp};
     use crate::run_loop::{KernelLoop, NoopEventHandler, StepOutcome};
     use crate::syscall::DefaultSyscallHandler;
     use crate::task::TaskId;
@@ -1207,6 +1209,34 @@ mod tests {
         assert_eq!(alloc.used_pages(), 1);
         assert_eq!(alloc.ref_count(shared.gpa()), Ok(2));
         assert!(parent.page_slot(va).unwrap().2.is_cow());
+
+        // The same if the only page left is one of a file, which still has its data.
+        let mut others = Vec::new();
+        while alloc.free_pages() > 0 {
+            others.push(alloc.alloc().unwrap());
+        }
+        let file_page = others.pop().unwrap();
+        vm.write_untyped(file_page.gpa(), &[0xEE; PAGE_SIZE as usize])
+            .unwrap();
+        let key = FileCacheKey {
+            handle: ObjHandle::new(ObjectId::new(7), 1),
+            page_index: 0,
+        };
+        assert!(alloc
+            .file_pages
+            .insert(key, file_page, FileStamp::default()));
+        vm.fail_copy = Some(FrameError::Fault);
+        assert_eq!(
+            resolve_page_fault(&mut vm, &mut alloc, &mut parent, ASID_P, va, ERR_WRITE_P),
+            Err(Errno::EFAULT)
+        );
+        assert_eq!(alloc.ref_count(file_page.gpa()), Ok(0));
+        let mut check = vec![0xFFu8; PAGE_SIZE as usize];
+        vm.read_untyped(file_page.gpa(), &mut check).unwrap();
+        assert!(check.iter().all(|&b| b == 0));
+        for page in others.into_iter().rev() {
+            alloc.dec_ref(page.gpa()).unwrap();
+        }
 
         // map_untyped returning HvStatus::Enomem after copy scrubs copied bytes and frees frame.
         vm.fail_map_progress = Some(HvStatus::Enomem);
