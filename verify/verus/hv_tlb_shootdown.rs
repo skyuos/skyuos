@@ -3,8 +3,10 @@
 //!
 //! # What is proved
 //!
-//! - When a call that changes page tables returns, no core can use an entry that the call removed
-//!   or replaced ([`theorem_no_stale_entries_between_changes`]).
+//! - No core can ever use an entry that isn't in the tables any more, not even during a call that
+//!   changes them ([`theorem_no_stale_entries`]). So all cores that use the same place in a table
+//!   see the same there, and so do the data and the instruction TLB of one core
+//!   ([`theorem_everyone_sees_the_same`]).
 //! - A page-table frame is used again only when no core can still read it as a table
 //!   ([`theorem_free_frames_are_in_no_tlb`]).
 //! - The call waits only for cores that run the same ASID, and for each of them only until it
@@ -19,10 +21,12 @@
 //! | `Enter` | `run_user_asid`: `copy_guest_half` and `UserCores::enter`, with the lock held |
 //! | `Load` | The processor reads an entry and puts it in the TLB |
 //! | `Leave` | An exit from user mode, and `UserCores::leave` |
-//! | `Replace` | `IT02PtMem::write_entry` |
+//! | `Replace` | `TablesInUse::write_entry` |
 //! | `AllocFrame`, `FreeFrame` | `FramePool::{alloc, free}` |
+//! | `BeginLooking` | `TablesInUse::write_entry` calls `stop_others` |
 //! | `LookAt`, `WaitFor` | The two loops of `UserCores::stop_others` |
-//! | `Finish` | `FramePool::reuse_freed` in `flush_other_cores` |
+//! | `EndWaiting` | `stop_others` returns |
+//! | `Finish` | The call has ended, and gives back the lock |
 //!
 //! # Scope
 //!
@@ -67,14 +71,16 @@ impl Entry {
     pub open spec fn relies_on(self, frame: nat) -> bool {
         self.table == frame || self.next == Some(frame)
     }
+
+    pub open spec fn same_place(self, other: Entry) -> bool {
+        self.table == other.table && self.index == other.index
+    }
 }
 
 pub enum FrameState {
     Free,
     /// A table of this address space.
     Used(User),
-    /// Freed by the change that is going on.
-    Freed,
 }
 
 pub struct Core {
@@ -91,13 +97,13 @@ pub struct Core {
 pub enum Phase {
     Open,
     Locked { core: int },
-    /// Changes the tables of `user`, and has removed or replaced the entries `removed`.
-    Changing { core: int, user: User, removed: Set<Entry> },
+    /// Changes the tables of `user`. If `stopped`, it has made the other cores leave it.
+    Changing { core: int, user: User, stopped: bool },
     /// Has looked at the first `seen.len()` cores, and interrupted those that run `user`. For
     /// these, `seen` has the round.
-    Looking { core: int, user: User, removed: Set<Entry>, seen: Seq<Option<u32>> },
+    Looking { core: int, user: User, seen: Seq<Option<u32>> },
     /// The first `gone` cores have left.
-    Waiting { core: int, user: User, removed: Set<Entry>, seen: Seq<Option<u32>>, gone: int },
+    Waiting { core: int, user: User, seen: Seq<Option<u32>>, gone: int },
 }
 
 pub struct State {
@@ -127,15 +133,6 @@ impl Phase {
             Phase::Waiting { user, .. } => Some(user),
         }
     }
-
-    pub open spec fn removed(self) -> Set<Entry> {
-        match self {
-            Phase::Open | Phase::Locked { .. } => Set::empty(),
-            Phase::Changing { removed, .. } => removed,
-            Phase::Looking { removed, .. } => removed,
-            Phase::Waiting { removed, .. } => removed,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -157,12 +154,11 @@ pub enum Step {
     Replace { old: Option<Entry>, new: Option<Entry> },
     AllocFrame { frame: nat },
     FreeFrame { frame: nat },
-    /// Nothing was removed, so no core needs to be interrupted.
-    Skip,
     BeginLooking,
     LookAt,
     BeginWaiting,
     WaitFor,
+    EndWaiting,
     Finish,
 }
 
@@ -208,16 +204,9 @@ impl State {
         State { frames: |f: nat| if f == frame { state } else { (self.frames)(f) }, ..self }
     }
 
-    /// The change is done.
-    pub open spec fn finished(self) -> State {
-        State {
-            frames: |f: nat| match (self.frames)(f) {
-                FrameState::Freed => FrameState::Free,
-                state => state,
-            },
-            phase: Phase::Open,
-            ..self
-        }
+    /// Whether a present entry of `user` is where `entry` belongs.
+    pub open spec fn has_entry_at(self, user: User, entry: Entry) -> bool {
+        exists|e: Entry| #[trigger] (self.entries)(user).contains(e) && e.same_place(entry)
     }
 }
 
@@ -234,9 +223,13 @@ pub open spec fn enabled(s: State, step: Step) -> bool {
         Step::Leave { core } => 0 <= core < s.cores.len() && s.cores[core].user is Some,
         Step::Begin { .. } => s.phase is Locked,
         Step::Replace { old, new } => match s.phase {
-            Phase::Changing { user, .. } =>
-                (old matches Some(old) ==> (s.entries)(user).contains(old))
-                    && (new matches Some(new) ==> s.can_hold(user, new)),
+            Phase::Changing { user, stopped, .. } => (match old {
+                Some(old) => (s.entries)(user).contains(old)
+                    && (new matches Some(new) ==> new.same_place(old))
+                    // The same entry again changes nothing. Everything else has to wait.
+                    && (new == Some(old) || stopped),
+                None => new matches Some(new) ==> !s.has_entry_at(user, new),
+            }) && (new matches Some(new) ==> s.can_hold(user, new)),
             _ => false,
         },
         Step::AllocFrame { frame } =>
@@ -247,9 +240,7 @@ pub open spec fn enabled(s: State, step: Step) -> bool {
                     ==> !e.relies_on(frame),
             _ => false,
         },
-        Step::Skip => s.phase is Changing
-            && forall|e: Entry| !#[trigger] s.phase.removed().contains(e),
-        Step::BeginLooking => s.phase is Changing,
+        Step::BeginLooking => s.phase is Changing && !s.phase->stopped,
         Step::LookAt => match s.phase {
             Phase::Looking { seen, .. } => seen.len() < s.cores.len(),
             _ => false,
@@ -263,10 +254,11 @@ pub open spec fn enabled(s: State, step: Step) -> bool {
                 gone < s.cores.len() && s.has_left(gone, seen[gone], user),
             _ => false,
         },
-        Step::Finish => match s.phase {
+        Step::EndWaiting => match s.phase {
             Phase::Waiting { gone, .. } => gone == s.cores.len(),
             _ => false,
         },
+        Step::Finish => s.phase is Changing,
     }
 }
 
@@ -293,10 +285,10 @@ pub open spec fn apply(s: State, step: Step) -> State {
         ),
         Step::Begin { user } => {
             let core = s.phase->Locked_core;
-            State { phase: Phase::Changing { core, user, removed: Set::empty() }, ..s }
+            State { phase: Phase::Changing { core, user, stopped: false }, ..s }
         },
         Step::Replace { old, new } => match s.phase {
-            Phase::Changing { core, user, removed } => {
+            Phase::Changing { user, .. } => {
                 let without = match old {
                     Some(old) => (s.entries)(user).remove(old),
                     None => (s.entries)(user),
@@ -305,48 +297,41 @@ pub open spec fn apply(s: State, step: Step) -> State {
                     Some(new) => without.insert(new),
                     None => without,
                 };
-                // `write_entry` does nothing for the others if it stores what was there.
-                let removed = match old {
-                    Some(entry) if old != new => removed.insert(entry),
-                    _ => removed,
-                };
-                State {
-                    entries: |u: User| if u == user { entries } else { (s.entries)(u) },
-                    phase: Phase::Changing { core, user, removed },
-                    ..s
-                }
+                State { entries: |u: User| if u == user { entries } else { (s.entries)(u) }, ..s }
             },
             _ => s,
         },
         Step::AllocFrame { frame } =>
             s.with_frame(frame, FrameState::Used(s.phase->Changing_user)),
-        Step::FreeFrame { frame } => s.with_frame(frame, FrameState::Freed),
-        Step::Skip => s.finished(),
+        Step::FreeFrame { frame } => s.with_frame(frame, FrameState::Free),
         Step::BeginLooking => match s.phase {
-            Phase::Changing { core, user, removed } =>
-                State { phase: Phase::Looking { core, user, removed, seen: Seq::empty() }, ..s },
+            Phase::Changing { core, user, .. } =>
+                State { phase: Phase::Looking { core, user, seen: Seq::empty() }, ..s },
             _ => s,
         },
         Step::LookAt => match s.phase {
-            Phase::Looking { core, user, removed, seen } => {
+            Phase::Looking { core, user, seen } => {
                 let seen = seen.push(s.look(seen.len() as int, core, user));
-                State { phase: Phase::Looking { core, user, removed, seen }, ..s }
+                State { phase: Phase::Looking { core, user, seen }, ..s }
             },
             _ => s,
         },
         Step::BeginWaiting => match s.phase {
-            Phase::Looking { core, user, removed, seen } =>
-                State { phase: Phase::Waiting { core, user, removed, seen, gone: 0 }, ..s },
+            Phase::Looking { core, user, seen } =>
+                State { phase: Phase::Waiting { core, user, seen, gone: 0 }, ..s },
             _ => s,
         },
         Step::WaitFor => match s.phase {
-            Phase::Waiting { core, user, removed, seen, gone } => State {
-                phase: Phase::Waiting { core, user, removed, seen, gone: gone + 1 },
-                ..s
-            },
+            Phase::Waiting { core, user, seen, gone } =>
+                State { phase: Phase::Waiting { core, user, seen, gone: gone + 1 }, ..s },
             _ => s,
         },
-        Step::Finish => s.finished(),
+        Step::EndWaiting => match s.phase {
+            Phase::Waiting { core, user, .. } =>
+                State { phase: Phase::Changing { core, user, stopped: true }, ..s },
+            _ => s,
+        },
+        Step::Finish => State { phase: Phase::Open, ..s },
     }
 }
 
@@ -361,33 +346,28 @@ impl State {
             ==> self.can_hold(user, e)
     }
 
-    /// Whether `frame` is a table of `user`, or was one before the change that is going on.
-    pub open spec fn had_table(self, user: User, frame: nat) -> bool {
-        self.has_table(user, frame) || (self.frames)(frame) == FrameState::Freed
+    /// An address space has at most one entry in each place.
+    pub open spec fn places_ok(self) -> bool {
+        forall|user: User, a: Entry, b: Entry|
+            #[trigger] (self.entries)(user).contains(a) && #[trigger] (self.entries)(user).contains(
+                b,
+            ) && a.same_place(b) ==> a == b
     }
 
-    /// Whether the tables that `entry` needs belong to `user`, or did before this change.
-    pub open spec fn could_hold(self, user: User, entry: Entry) -> bool {
-        self.had_table(user, entry.table)
-            && (entry.next matches Some(next) ==> self.had_table(user, next))
-    }
-
-    /// The same for the removed entries, except that their tables may be freed by now.
-    pub open spec fn removed_ok(self) -> bool {
-        self.phase.changes() matches Some(user) ==> forall|e: Entry|
-            #[trigger] self.phase.removed().contains(e) ==> self.could_hold(user, e)
-    }
-
-    /// A core uses only entries of what it runs. They are in the tables, or were there before the
-    /// change that is going on.
+    /// A core uses only entries that are in the tables of what it runs.
     pub open spec fn cached_ok(self) -> bool {
         forall|c: int, e: Entry| #![trigger self.cores[c].cached.contains(e)]
             0 <= c < self.cores.len() && self.cores[c].cached.contains(e)
                 ==> match self.cores[c].user {
                 None => false,
-                Some(user) => (self.entries)(user).contains(e)
-                    || (self.phase.changes() == Some(user) && self.phase.removed().contains(e)),
+                Some(user) => (self.entries)(user).contains(e),
             }
+    }
+
+    /// After the others have been stopped, no core runs the address space.
+    pub open spec fn stopped_ok(self) -> bool {
+        self.phase matches Phase::Changing { user, stopped: true, .. } ==> forall|c: int|
+            0 <= c < self.cores.len() ==> #[trigger] self.cores[c].user != Some(user)
     }
 
     /// A core that has been looked at and still runs the address space hasn't left since. Those
@@ -408,12 +388,11 @@ impl State {
     }
 
     pub open spec fn inv(self) -> bool {
-        self.tables_ok() && self.removed_ok() && self.cached_ok() && self.seen_ok()
+        self.tables_ok() && self.places_ok() && self.cached_ok() && self.stopped_ok()
+            && self.seen_ok()
             // The core with the lock is not in user mode.
             && (self.phase.holder() matches Some(core) ==>
                 0 <= core < self.cores.len() && self.cores[core].user is None)
-            && (self.phase.changes() is None ==>
-                forall|f: nat| #[trigger] (self.frames)(f) != FrameState::Freed)
     }
 }
 
@@ -449,24 +428,13 @@ proof fn lemma_step_keeps_tables_ok(s: State, step: Step)
     }
 }
 
-proof fn lemma_step_keeps_removed_ok(s: State, step: Step)
+proof fn lemma_step_keeps_places_ok(s: State, step: Step)
     requires
         s.inv(),
         enabled(s, step),
     ensures
-        apply(s, step).removed_ok(),
+        apply(s, step).places_ok(),
 {
-    let t = apply(s, step);
-    if let Some(user) = t.phase.changes() {
-        assert forall|e: Entry| #[trigger] t.phase.removed().contains(e)
-            implies t.could_hold(user, e) by {
-            if s.phase.removed().contains(e) {
-                assert(s.could_hold(user, e));
-            } else {
-                assert(s.can_hold(user, e));
-            }
-        }
-    }
 }
 
 proof fn lemma_step_keeps_cached_ok(s: State, step: Step)
@@ -477,29 +445,23 @@ proof fn lemma_step_keeps_cached_ok(s: State, step: Step)
         apply(s, step).cached_ok(),
 {
     let t = apply(s, step);
-    match step {
-        Step::Replace { .. } => {
-            assert forall|c: int, e: Entry| #![trigger t.cores[c].cached.contains(e)]
-                0 <= c < t.cores.len() && t.cores[c].cached.contains(e)
-                implies match t.cores[c].user {
-                    None => false,
-                    Some(u) => (t.entries)(u).contains(e)
-                        || (t.phase.changes() == Some(u) && t.phase.removed().contains(e)),
-                } by {
-                assert(s.cores[c].cached.contains(e));
-            }
-        },
-        Step::Finish => {
-            // No core runs what has changed, so no core has a removed entry any more.
-            assert forall|c: int, e: Entry| #![trigger t.cores[c].cached.contains(e)]
-                0 <= c < t.cores.len() && t.cores[c].cached.contains(e)
-                implies t.cores[c].user matches Some(u) && (t.entries)(u).contains(e) by {
-                assert(s.cores[c].cached.contains(e));
-                assert(s.cores[c].user != Some(s.phase->Waiting_user));
-            }
-        },
-        _ => {},
+    if step is Replace {
+        // Either nothing was removed, or no core runs what has changed.
+        assert forall|c: int, e: Entry| #![trigger t.cores[c].cached.contains(e)]
+            0 <= c < t.cores.len() && t.cores[c].cached.contains(e)
+            implies t.cores[c].user matches Some(u) && (t.entries)(u).contains(e) by {
+            assert(s.cores[c].cached.contains(e));
+        }
     }
+}
+
+proof fn lemma_step_keeps_stopped_ok(s: State, step: Step)
+    requires
+        s.inv(),
+        enabled(s, step),
+    ensures
+        apply(s, step).stopped_ok(),
+{
 }
 
 proof fn lemma_step_keeps_seen_ok(s: State, step: Step)
@@ -519,8 +481,9 @@ pub proof fn lemma_step_keeps_inv(s: State, step: Step)
         apply(s, step).inv(),
 {
     lemma_step_keeps_tables_ok(s, step);
-    lemma_step_keeps_removed_ok(s, step);
+    lemma_step_keeps_places_ok(s, step);
     lemma_step_keeps_cached_ok(s, step);
+    lemma_step_keeps_stopped_ok(s, step);
     lemma_step_keeps_seen_ok(s, step);
 }
 
@@ -554,12 +517,10 @@ pub proof fn theorem_every_reachable_state_is_ok(s: State, steps: Seq<Step>)
     }
 }
 
-/// While no change is going on, and so also when a call returns, each core uses only entries that
-/// are in the tables of what it runs.
-pub proof fn theorem_no_stale_entries_between_changes(s: State, core: int, entry: Entry)
+/// Each core uses only entries that are in the tables of what it runs, at any time.
+pub proof fn theorem_no_stale_entries(s: State, core: int, entry: Entry)
     requires
         s.inv(),
-        s.phase.changes() is None,
         0 <= core < s.cores.len(),
         s.cores[core].cached.contains(entry),
     ensures
@@ -567,16 +528,19 @@ pub proof fn theorem_no_stale_entries_between_changes(s: State, core: int, entry
 {
 }
 
-/// A change doesn't disturb cores that run something else.
-pub proof fn theorem_others_have_no_stale_entries(s: State, core: int, user: User, entry: Entry)
+/// If two cores that run the same have an entry for the same place, it is the same entry. This is
+/// also true for two entries of one core, for example in its data and its instruction TLB.
+pub proof fn theorem_everyone_sees_the_same(s: State, c1: int, e1: Entry, c2: int, e2: Entry)
     requires
         s.inv(),
-        0 <= core < s.cores.len(),
-        s.runs(core, user),
-        s.phase.changes() != Some(user),
-        s.cores[core].cached.contains(entry),
+        0 <= c1 < s.cores.len(),
+        0 <= c2 < s.cores.len(),
+        s.cores[c1].user == s.cores[c2].user,
+        s.cores[c1].cached.contains(e1),
+        s.cores[c2].cached.contains(e2),
+        e1.same_place(e2),
     ensures
-        (s.entries)(user).contains(entry),
+        e1 == e2,
 {
 }
 
@@ -591,12 +555,7 @@ pub proof fn theorem_free_frames_are_in_no_tlb(s: State, core: int, entry: Entry
     ensures
         !entry.relies_on(frame),
 {
-    let user = s.cores[core].user->Some_0;
-    if (s.entries)(user).contains(entry) {
-        assert(s.can_hold(user, entry));
-    } else {
-        assert(s.phase.removed().contains(entry));
-    }
+    assert(s.can_hold(s.cores[core].user->Some_0, entry));
 }
 
 /// A core that runs something else, or nothing, is neither interrupted nor waited for.
@@ -649,27 +608,32 @@ pub open spec fn some_entry() -> Entry {
     Entry { table: 0, index: 3, next: Some(1), value: 7 }
 }
 
-/// Core 1 maps something and runs it. Then core 0 removes the entry and frees the table, while
-/// core 1 has the entry in its TLB.
+/// An entry of table 1, which maps a page.
+pub open spec fn page_entry(page: u64) -> Entry {
+    Entry { table: 1, index: 5, next: None, value: page }
+}
+
+/// Core 1 maps a page and runs it. Then core 0 begins to change the tables, while core 1 has the
+/// entry of the page in its TLB.
 pub open spec fn steps_before_looking() -> Seq<Step> {
     seq![
         Step::Lock { core: 1 },
         Step::Begin { user: some_user() },
         Step::AllocFrame { frame: 0 },
         Step::AllocFrame { frame: 1 },
+        Step::Replace { old: None, new: Some(page_entry(8)) },
         Step::Replace { old: None, new: Some(some_entry()) },
-        Step::Skip,
+        Step::Finish,
         Step::Lock { core: 1 },
         Step::Enter { user: some_user(), copied: Set::empty() },
-        Step::Load { core: 1, entry: some_entry() },
+        Step::Load { core: 1, entry: page_entry(8) },
         Step::Lock { core: 0 },
         Step::Begin { user: some_user() },
-        Step::Replace { old: Some(some_entry()), new: None },
-        Step::FreeFrame { frame: 1 },
     ]
 }
 
-pub open spec fn steps_of_stop_others() -> Seq<Step> {
+/// Core 0 stops core 1 and puts another page there. Then it removes everything.
+pub open spec fn steps_of_the_change() -> Seq<Step> {
     seq![
         Step::BeginLooking,
         Step::LookAt,
@@ -678,40 +642,48 @@ pub open spec fn steps_of_stop_others() -> Seq<Step> {
         Step::WaitFor,
         Step::Leave { core: 1 },
         Step::WaitFor,
+        Step::EndWaiting,
+        Step::Replace { old: Some(page_entry(8)), new: Some(page_entry(9)) },
+        Step::Replace { old: Some(page_entry(9)), new: None },
+        Step::Replace { old: Some(some_entry()), new: None },
+        Step::FreeFrame { frame: 1 },
         Step::Finish,
     ]
 }
 
-/// Without the wait, core 1 would use an entry that is gone, and a table that is freed.
-pub proof fn witness_a_removed_entry_stays_in_use() -> (s: State)
+/// If core 0 replaced the page without the wait, core 1 could have both entries: the old one in its
+/// instruction TLB, and the new one in its data TLB. It would write to the new page and run code
+/// from the old one.
+pub proof fn witness_the_wait_is_needed() -> (s: State)
     ensures
         run(init(2), steps_before_looking()) == Some(s),
-        s.cores[1].cached.contains(some_entry()),
-        !(s.entries)(some_user()).contains(some_entry()),
-        (s.frames)(1) == FrameState::Freed,
-        s.phase is Changing && s.phase->Changing_core == 0,
-        s.phase.changes() == Some(some_user()),
+        s.phase == (Phase::Changing { core: 0, user: some_user(), stopped: false }),
         s.cores.len() == 2 && s.runs(1, some_user()),
+        ({
+            let replace = Step::Replace { old: Some(page_entry(8)), new: Some(page_entry(9)) };
+            let load = Step::Load { core: 1, entry: page_entry(9) };
+            let t = apply(s, replace);
+            let both = apply(t, load).cores[1].cached;
+            !enabled(s, replace) && enabled(t, load) && both.contains(page_entry(8))
+                && both.contains(page_entry(9))
+        }),
 {
-    reveal_with_fuel(run, 14);
+    reveal_with_fuel(run, 13);
     let s = run(init(2), steps_before_looking())->Some_0;
     s
 }
 
-/// With it, the change ends and the table can be used again. This continues from the state above.
-pub proof fn witness_a_change_ends(s: State) -> (end: State)
-    requires
-        (s.frames)(1) == FrameState::Freed,
-        s.phase is Changing && s.phase->Changing_core == 0,
-        s.phase.changes() == Some(some_user()),
-        s.cores.len() == 2 && s.runs(1, some_user()),
+/// With the wait, the change ends, and the table can be used again.
+pub proof fn witness_a_change_ends() -> (end: State)
     ensures
-        run(s, steps_of_stop_others()) == Some(end),
+        run(init(2), steps_before_looking()) matches Some(s)
+            && run(s, steps_of_the_change()) == Some(end),
         end.phase == Phase::Open,
         (end.frames)(1) == FrameState::Free,
 {
-    reveal_with_fuel(run, 9);
-    let end = run(s, steps_of_stop_others())->Some_0;
+    reveal_with_fuel(run, 14);
+    let s = run(init(2), steps_before_looking())->Some_0;
+    let end = run(s, steps_of_the_change())->Some_0;
     end
 }
 

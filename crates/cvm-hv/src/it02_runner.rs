@@ -60,7 +60,7 @@ use cvm_hv::run_user::{
 use cvm_hv::scheduler::{CoreScheduler, QuantumTimerBackend};
 use cvm_hv::serial::SerialPort;
 use cvm_hv::shared_copy::{read_shared, write_shared};
-use cvm_hv::shootdown::{FramePool, UserCores};
+use cvm_hv::shootdown::{FramePool, TablesInUse, UserCores};
 use cvm_hv::smp::PerCoreState;
 use cvm_hv::spin_lock::SpinLock;
 use cvm_hv::syscall::{
@@ -261,7 +261,6 @@ static IT02_MEMORY: SpinLock<Memory> = SpinLock::new(Memory {
         pool_base: 0,
         frames: FramePool::new(),
         live: [0; IT02_PT_POOL_FRAMES],
-        lost_mapping: false,
     },
     user_xsave: UserXsaveSlotTable::new(),
 });
@@ -467,9 +466,6 @@ struct It02PtMem {
     pool_base: FrameId,
     frames: FramePool<IT02_PT_POOL_FRAMES>,
     live: [u16; IT02_PT_POOL_FRAMES],
-    /// Whether an entry that was present has changed, so that another core can have the old one
-    /// in its TLB.
-    lost_mapping: bool,
 }
 
 impl It02PtMem {
@@ -490,15 +486,6 @@ impl It02PtMem {
         // SAFETY: an aligned frame inside the identity map of the first 1 GiB. Everything that
         // changes a table, the processor included, does so atomically.
         unsafe { &*(table_hpa as *const TableEntries) }
-    }
-
-    /// Makes the last changes visible to the other cores that run `asid` of `partition`. After
-    /// that, no TLB has anything that they removed.
-    fn flush_other_cores(&mut self, machine: &Machine, core: usize, partition: u16, asid: u16) {
-        if core::mem::take(&mut self.lost_mapping) {
-            IT02_USER_CORES.stop_others(core, partition, asid, |core| machine.interrupt(core));
-        }
-        self.frames.reuse_freed();
     }
 }
 
@@ -526,8 +513,7 @@ impl PageTableMemory for It02PtMem {
 
     fn write_entry(&mut self, table_hpa: FrameId, index: usize, entry: u64) {
         let _ = self.idx(table_hpa);
-        let old = self.table(table_hpa)[index].swap(entry, Ordering::Release);
-        self.lost_mapping |= old & PTE_PRESENT != 0 && old != entry;
+        self.table(table_hpa)[index].store(entry, Ordering::Release);
     }
 
     fn live_count(&self, table_hpa: FrameId) -> u16 {
@@ -2077,18 +2063,22 @@ fn hypercall(
             let Memory {
                 space_set, pt_mem, ..
             } = &mut *IT02_MEMORY.lock();
-            let result = dispatch_mmu_call(
+            let mut tables = TablesInUse::new(pt_mem, || {
+                IT02_USER_CORES.stop_others(core.id, vcpu.partition, asid, |core| {
+                    machine.interrupt(core);
+                });
+            });
+            dispatch_mmu_call(
                 space_set,
-                pt_mem,
+                &mut tables,
                 &mut machine.agent_dma(),
                 &mut It02Tlb {
                     hv_cr3: core.hv_cr3,
                 },
                 vcpu.partition,
                 &call,
-            );
-            pt_mem.flush_other_cores(machine, core.id, vcpu.partition, asid);
-            result.unwrap_or(HypercallResult::status(HvStatus::Enosys))
+            )
+            .unwrap_or(HypercallResult::status(HvStatus::Enosys))
         }
         _ => HypercallResult::status(HvStatus::Enosys),
     }
