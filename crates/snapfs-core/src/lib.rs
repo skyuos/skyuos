@@ -142,7 +142,9 @@ pub use stream::{
     RECORD_TAG_FREE_OBJECTS, RECORD_TAG_OBJECT, RECORD_TAG_WRITE, STREAM_FULL_HEADER_LEN,
     STREAM_INC_HEADER_LEN, STREAM_MAGIC, STREAM_MAX_NLEVELS, STREAM_VERSION,
 };
-pub use tree::{read_object_block, read_verified_block, TreeError};
+pub use tree::{
+    prefetch_object_blocks, read_object_block, read_verified_block, TreeError, MAX_PREFETCH_BLOCKS,
+};
 pub use txg::{Pool, TxgCommitResult, TxgError, VolumeState};
 pub use types::{BlockId, BlockIoError, ObjectId, Txg, BLOCK_SIZE, SECTORS_PER_BLOCK, SECTOR_SIZE};
 pub use uberblock::{

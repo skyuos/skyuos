@@ -1014,6 +1014,11 @@ pub fn resolve_file_page_fault<S: VmSpaceOps, F: FsOps>(
         handle: backing.handle,
         page_index: fault_file_offset / PAGE_SIZE,
     };
+    if !cache.contains(fault_key) {
+        // Most neighbors are missing too then, so read the whole window at once.
+        let from = (backing.offset).saturating_add(window_start - vma_start);
+        fs.will_read(backing.handle, from, window_end - window_start);
+    }
     let fault_loaded =
         match cache.load_or_get_page(space, alloc, fs, fault_key, stamp, &mut scratch)? {
             Some(loaded) => loaded,
@@ -1360,12 +1365,15 @@ mod tests {
 
     struct MemBlockIo {
         blocks: Vec<[u8; BLOCK_SIZE]>,
+        /// Number of blocks of every read request.
+        reads: Vec<usize>,
     }
 
     impl MemBlockIo {
         fn new(total_blocks: u64) -> Self {
             Self {
                 blocks: vec![[0u8; BLOCK_SIZE]; total_blocks as usize],
+                reads: Vec::new(),
             }
         }
     }
@@ -1377,6 +1385,7 @@ mod tests {
 
         fn read_blocks(&mut self, start: BlockId, buf: &mut [u8]) -> Result<(), BlockIoError> {
             let count = buf.len() / BLOCK_SIZE;
+            self.reads.push(count);
             for i in 0..count {
                 let idx = start.get() as usize + i;
                 let blk = self.blocks.get(idx).ok_or(BlockIoError::IoError)?;
@@ -1735,6 +1744,69 @@ mod tests {
             .unwrap();
         assert_eq!(env.alloc.used_pages(), 0);
         assert_eq!(env.vm.pt_frames_used(), 0);
+    }
+
+    #[test]
+    fn a_fault_reads_its_whole_window_with_one_request() {
+        let mut env = Env::new(128, 64, 64);
+        let data = patterned_bytes(40 * PAGE_SIZE as usize);
+        env.create_file(b"lib.so", &data);
+        env.fs.sync(2_000_000).unwrap();
+        // Open the file system again, so that nothing is cached.
+        let layout = PoolLayout::new(TEST_TOTAL_BLOCKS, TEST_LOG_BLOCKS).unwrap();
+        let empty = MemBlockIo::new(TEST_TOTAL_BLOCKS);
+        let empty = SnapFs::format(empty, layout, TEST_LOG_KEY, 64, 1, false).unwrap();
+        let (_, io) = core::mem::replace(&mut env.fs, empty).into_parts();
+        env.fs = SnapFs::open(io, layout, None, 64, false).unwrap().unwrap();
+
+        let fd = env.open_path(b"lib.so", O_RDONLY);
+        let mut vmas = VmMapSet::new();
+        let base = 0x4000_0000u64;
+        let args = MmapArgs {
+            addr: base,
+            len: 36 * PAGE_SIZE,
+            prot: ProtFlags::READ,
+            flags: MmapFlags::PRIVATE | MmapFlags::FIXED,
+            fd,
+            // The window starts at page 20 of the file, and not at a page of its own number.
+            offset: 4 * PAGE_SIZE,
+        };
+        mmap_file(
+            &mut env.vm,
+            &mut env.alloc,
+            &mut vmas,
+            &env.fds,
+            ASID_A,
+            &args,
+        )
+        .unwrap();
+
+        env.fs.io_mut().reads.clear();
+        resolve_file_page_fault(
+            &mut env.vm,
+            &mut env.alloc,
+            &mut vmas,
+            &mut env.cache,
+            &mut env.fs,
+            ASID_A,
+            base + 21 * PAGE_SIZE,
+            ERR_READ_NP,
+        )
+        .unwrap();
+
+        // All other requests are for single blocks of metadata.
+        let large = env.fs.io().reads.iter().filter(|&&blocks| blocks > 1);
+        assert!(large.eq(&[FAULT_AROUND_PAGES]), "{:?}", env.fs.io().reads);
+        let small = env.fs.io().reads.len() - 1;
+        assert!(small <= 3, "{:?}", env.fs.io().reads);
+        let mut buf = vec![0u8; PAGE_SIZE as usize];
+        for page in 16..32 {
+            env.vm
+                .copy_from_user(ASID_A, base + page * PAGE_SIZE, &mut buf)
+                .unwrap();
+            let start = ((page + 4) * PAGE_SIZE) as usize;
+            assert_eq!(buf, data[start..start + PAGE_SIZE as usize]);
+        }
     }
 
     #[test]
