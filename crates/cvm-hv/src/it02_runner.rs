@@ -1929,9 +1929,8 @@ fn run_vcpu(
     let is_syscall = exit.reason == UserExitReason::Syscall;
     if vcpu.is_agent() {
         // With ASID 0, the call only copies SIMD state for the kernel.
-        let runs_user = is_syscall
-            && exit.gprs.rax == HvCallNumber::RunUserAsid.as_u64()
-            && exit.gprs.rdi != 0;
+        let runs_user =
+            is_syscall && exit.gprs.rax == HvCallNumber::RunUserAsid.as_u64() && exit.gprs.rdi != 0;
         let bucket = if runs_user {
             timing::Bucket::HvRunUser
         } else {

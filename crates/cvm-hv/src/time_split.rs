@@ -72,6 +72,8 @@ struct CauseTotal {
     /// All kernel time, also the waiting part.
     cycles: u64,
     waiting: u64,
+    /// Time of Partition 0 while the kernel was at this.
+    p0: u64,
     count: u64,
 }
 
@@ -85,6 +87,7 @@ impl CauseTotal {
 const NO_CAUSE: CauseTotal = CauseTotal {
     cycles: 0,
     waiting: 0,
+    p0: 0,
     count: 0,
 };
 
@@ -153,9 +156,14 @@ impl TimeSplit {
         let elapsed = tsc.saturating_sub(self.last_tsc);
         self.last_tsc = self.last_tsc.max(tsc);
         self.totals[self.bucket as usize] += elapsed;
-        if matches!(self.bucket, Bucket::Kernel | Bucket::HvAgent) {
-            self.since_halt += elapsed;
-            self.causes[self.cause].cycles += elapsed;
+        let cause = &mut self.causes[self.cause];
+        match self.bucket {
+            Bucket::Kernel | Bucket::HvAgent => {
+                self.since_halt += elapsed;
+                cause.cycles += elapsed;
+            }
+            Bucket::P0 => cause.p0 += elapsed,
+            Bucket::User | Bucket::HvRunUser => {}
         }
         self.bucket = bucket;
     }
@@ -230,7 +238,8 @@ impl TimeSplit {
 }
 
 /// Prints a [`TimeSplit`], one line for the buckets and one for each of the
-/// causes that gave the kernel the most work. Their times leave out waiting.
+/// causes that gave the kernel the most work. The time in which the kernel
+/// waited is separate, as is that of Partition 0 meanwhile.
 pub struct Report<'a> {
     split: &'a TimeSplit,
     tsc_khz: u64,
@@ -278,9 +287,10 @@ impl fmt::Display for Report<'_> {
             }
             writeln!(
                 f,
-                " us={} waiting={} count={}",
+                " us={} waiting={} p0={} count={}",
                 self.us(cause.work()),
                 self.us(cause.waiting),
+                self.us(cause.p0),
                 cause.count
             )?;
         }
@@ -347,6 +357,7 @@ mod tests {
         assert_eq!(s.waiting(), 10);
         assert_eq!(s.serial(), 50 + 20);
         assert_eq!(s.causes[0].waiting, 10);
+        assert_eq!(s.causes[0].p0, 90 - 57);
         assert_eq!(s.causes[0].work(), 50 + 20);
         assert_eq!(s.causes[PAGE_FAULT_SLOT].waiting, 0);
     }
@@ -373,13 +384,14 @@ mod tests {
         s.switch_to(Bucket::Kernel, s.last_tsc);
         s.switch_to(Bucket::P0, s.last_tsc + 10_000);
         s.agent_halts();
+        s.switch_to(Bucket::Kernel, s.last_tsc + 30_000);
         assert_eq!(
             s.report(1_000).to_string(),
-            "TIME_SPLIT gcc user=20000 run_user=0 kernel=25000 mmu=0 waiting=10000 p0=0 us exits=5 serial=42.8%\n\
-             TIME_SPLIT gcc page_fault us=9000 waiting=0 count=1\n\
-             TIME_SPLIT gcc syscall_9 us=5000 waiting=0 count=2\n\
-             TIME_SPLIT gcc other us=1000 waiting=0 count=1\n\
-             TIME_SPLIT gcc syscall_0 us=0 waiting=10000 count=1\n"
+            "TIME_SPLIT gcc user=20000 run_user=0 kernel=25000 mmu=0 waiting=10000 p0=30000 us exits=5 serial=42.8%\n\
+             TIME_SPLIT gcc page_fault us=9000 waiting=0 p0=0 count=1\n\
+             TIME_SPLIT gcc syscall_9 us=5000 waiting=0 p0=0 count=2\n\
+             TIME_SPLIT gcc other us=1000 waiting=0 p0=0 count=1\n\
+             TIME_SPLIT gcc syscall_0 us=0 waiting=10000 p0=30000 count=1\n"
         );
     }
 
