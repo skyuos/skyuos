@@ -73,7 +73,7 @@ Times on KVM, AMD EPYC 9V45, medians of three ([run 53233952027](https://github.
 
 The kernels copied and cleared memory that others can change at the same time byte by byte, with one volatile access each. `shared_copy.rs` in `ostd-hv` now does this for all of them, with the string instructions of the processor (`rep movs` and `rep stos`) from 32 bytes on.
 
-Aligned values of 2, 4 and 8 bytes are one atomic access. This matters for several vCPUs: a futex check must not see half of a value that another thread is writing.
+Aligned values of 2, 4 and 8 bytes are one load and one store. This matters for several vCPUs: a futex check must not see half of a value that another thread is writing. These accesses are `mov` instructions in `asm!` and not atomic types, because Rust doesn't allow overlapping atomic accesses of different widths, and one side can write a byte of a word that the other reads.
 
 Times on KVM, AMD EPYC 9V45, medians of three ([run 53233956600](https://github.com/skyuos/skyuos/actions/runs/53233956600)):
 
@@ -127,4 +127,26 @@ Times on KVM, AMD EPYC 7763, medians of three ([run 53236204924](https://github.
 
 ## The TSC frequency without CPUID
 
-`cvm-hv` reads the frequency of the TSC from CPUID leaves `0x15` and `0x16`. AMD processors don't have them, so there it assumed 2 GHz, and the clock of every guest ran up to 1.3 times too fast. Now it measures the TSC for about 10 ms with channel 2 of the PIT. It assumes 2 GHz only if that fails too, for example in a machine without a PIT. The boot log of the IT02 guests shows the frequency.
+`cvm-hv` reads the frequency of the TSC from CPUID leaves `0x15` and `0x16`. AMD processors don't have them, so there it assumed 2 GHz, and the clock of every guest ran up to 1.3 times too fast. Now it measures the TSC for about 10 ms with channel 2 of the PIT, and repeats that if the host stopped it for longer than the PIT counts. It assumes 2 GHz only if that fails too, for example in a machine without a PIT. The boot log of the IT02 guests shows the frequency.
+
+## Partition 0 on its own core
+
+With two cores, core 0 runs Partition 0 and core 1 runs the agent at the same time. Before, both took turns on core 0. With one core they still do. The guests see no difference, and the boot log says how many cores are in use.
+
+- **Waiting:** `PollOrHalt` halts the core until an event arrives. It first looks for one in a loop for up to 100 µs, because a halt costs an exit to a hypervisor below.
+- **Events:** a doorbell or a device event interrupts the other core if that one halts or runs user code.
+- **Timer:** the LAPIC timer ends user code and halts at the time that the guest has set. So a thread in a busy loop without system calls can't keep the others from running any more, with one core too.
+- **Locks:** the calls of the two partitions don't wait for each other. Only the console and the memory state have a lock.
+
+In the `TIME_SPLIT` lines, `p0` is now the time in which the agent halts, and `waiting` includes the loop before a halt.
+
+It makes these builds no faster, because one process at a time waits for one read at a time. But it is needed for guests with several vCPUs, which otherwise would all stop while Partition 0 works.
+
+Times on KVM, Intel Xeon 6975P-C, medians of three ([run 53240976550](https://github.com/skyuos/skyuos/actions/runs/53240976550)):
+
+| Command | Before | After | Change |
+| :--- | ---: | ---: | ---: |
+| `gcc` compile | 0.7 s | 0.7 s | −1% |
+| `npm install` | 2.8 s | 2.8 s | 1% |
+| `cargo build` | 3.5 s | 3.5 s | 0% |
+| `pip install` | 2.6 s | 2.5 s | −4% |

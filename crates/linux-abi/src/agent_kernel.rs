@@ -13963,6 +13963,31 @@ mod tests {
     }
 
     #[test]
+    fn a_new_private_file_map_sees_what_a_shared_one_wrote() {
+        let mut p = Stepped::boot(&[("/data", &[7; BLOCK_SIZE])]);
+        let fd = p.open("/data", 0);
+        // All writes get the same time here, so the times of the file don't show that it changed.
+        p.store(TEST_SCRATCH_VA, b"A").unwrap();
+        assert_eq!(p.call(SYS_PWRITE64, &[fd, TEST_SCRATCH_VA, 1, 0]), Ok(1));
+        let private = [0, PAGE_SIZE, 1, 2, fd];
+        let map = p.call(SYS_MMAP, &private).unwrap();
+        assert_eq!(p.load(map, 2).unwrap(), b"A\x07");
+        assert_eq!(p.call(SYS_MUNMAP, &[map, PAGE_SIZE]), Ok(0));
+
+        let map = p.call(SYS_MMAP, &map_shared(1, fd)).unwrap();
+        p.store(map, b"B").unwrap();
+        let during = p.call(SYS_MMAP, &private).unwrap();
+        assert_eq!(p.load(during, 2).unwrap(), b"B\x07");
+        p.store(map, b"C").unwrap();
+        for map in [map, during] {
+            assert_eq!(p.call(SYS_MUNMAP, &[map, PAGE_SIZE]), Ok(0));
+        }
+
+        let map = p.call(SYS_MMAP, &private).unwrap();
+        assert_eq!(p.load(map, 2).unwrap(), b"C\x07");
+    }
+
+    #[test]
     fn a_child_changes_a_file_map_after_its_parent_saved_it() {
         let mut p = Stepped::boot(&[("/data", &[7; 2 * BLOCK_SIZE])]);
         let fd = p.open("/data", 0);

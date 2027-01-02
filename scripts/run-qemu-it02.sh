@@ -171,7 +171,11 @@ if ! tr -d '\r' < "${OUT_FILE}" | grep -qE 'exited with status 42$'; then
   echo "error: COM1 output missing anchored exit status line: ${EXPECTED_EXIT_LINE}" >&2
   exit 1
 fi
-for needle in "${EXPECTED_MARKER}" "${EXPECTED_BANNER}" "p0-kernel: checkpoint pinned"; do
+CORES_BANNER="cvm-hv: IT02 Partition 0 on core 0, agent on core 1"
+if [[ "${QEMU_CORES:-2}" -eq 1 ]]; then
+  CORES_BANNER="cvm-hv: IT02 Partition 0 and agent on core 0"
+fi
+for needle in "${EXPECTED_MARKER}" "${EXPECTED_BANNER}" "${CORES_BANNER}" "p0-kernel: checkpoint pinned"; do
   if ! grep -qF "${needle}" "${OUT_FILE}"; then
     echo "error: COM1 output missing expected text: ${needle}" >&2
     exit 1

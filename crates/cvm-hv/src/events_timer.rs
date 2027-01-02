@@ -585,13 +585,16 @@ pub const fn tsc_khz_from_cpuid(
     None
 }
 
-/// A reading of a PIT counter, which counts down.
+/// A reading of a PIT counter that counts down from `0xFFFF` once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PitSample {
     /// TSC right before and right after the PIT latched its counter.
     pub tsc_before: u64,
     pub tsc_after: u64,
     pub count: u16,
+    /// Whether the counter had passed zero soon after that. Then it has started over, and `count`
+    /// doesn't show how often.
+    pub expired: bool,
 }
 
 impl PitSample {
@@ -611,14 +614,16 @@ impl PitSample {
     }
 }
 
-/// Derives the TSC frequency in kHz from two readings of a PIT counter that are less than one round
-/// of it (55 ms) apart.
+/// Derives the TSC frequency in kHz from two readings of a PIT counter.
 ///
-/// Returns `None` if the result could be off by more than 1%, for example because there is no PIT,
-/// or if it is not a plausible frequency (500 MHz to 10 GHz).
+/// Returns `None` if the counter had passed zero, if the result could be off by more than 1%, for
+/// example because there is no PIT, or if it is not a plausible frequency (500 MHz to 10 GHz).
 #[must_use]
 pub fn tsc_khz_from_pit(start: PitSample, end: PitSample) -> Option<u64> {
-    let ticks = u64::from(start.count.wrapping_sub(end.count));
+    if end.expired {
+        return None;
+    }
+    let ticks = u64::from(start.count.checked_sub(end.count)?);
     let middle = |s: &PitSample| s.tsc_before + s.uncertainty() / 2;
     let cycles = middle(&end).checked_sub(middle(&start))?;
     let error = (start.uncertainty() + end.uncertainty()) / 2;
@@ -1592,8 +1597,9 @@ pub mod arch {
     fn measure_tsc_khz() -> Option<u64> {
         const PIT_CHANNEL_2: u16 = 0x42;
         const PIT_COMMAND: u16 = 0x43;
-        /// Bit 0 lets channel 2 count, and bit 1 connects it to the speaker.
+        /// Bit 0 lets channel 2 count, bit 1 connects it to the speaker, and bit 5 is its output.
         const PIT_GATE: u16 = 0x61;
+        const PIT_OUTPUT: u8 = 1 << 5;
         /// 50 ms at 500 MHz, and 2.5 ms at 10 GHz.
         const CYCLES: u64 = 25_000_000;
 
@@ -1608,24 +1614,29 @@ pub mod arch {
                 tsc_before,
                 tsc_after,
                 count,
+                expired: inb(PIT_GATE) & PIT_OUTPUT != 0,
             }
         };
         // The host can take the processor away between two instructions, so use the best of a few.
         let best_sample = || (0..4).fold(sample(), |best, _| best.better(sample()));
 
-        // Safety: as above.
-        unsafe {
-            outb(PIT_GATE, (inb(PIT_GATE) & !0b10) | 0b01);
-            // Channel 2, low and then high byte, mode 0: count down from 0xFFFF once.
-            outb(PIT_COMMAND, 0b1011_0000);
-            outb(PIT_CHANNEL_2, 0xFF);
-            outb(PIT_CHANNEL_2, 0xFF);
-        }
-        let start = best_sample();
-        while rdtsc().wrapping_sub(start.tsc_after) < CYCLES {
-            core::hint::spin_loop();
-        }
-        tsc_khz_from_pit(start, best_sample())
+        // The host can also take it away for longer than the counter runs (55 ms).
+        (0..3).find_map(|_| {
+            // Safety: as above.
+            unsafe {
+                outb(PIT_GATE, (inb(PIT_GATE) & !0b10) | 0b01);
+                // Channel 2, low and then high byte, mode 0: count down from 0xFFFF. The output is
+                // low until the counter passes zero, and then stays high.
+                outb(PIT_COMMAND, 0b1011_0000);
+                outb(PIT_CHANNEL_2, 0xFF);
+                outb(PIT_CHANNEL_2, 0xFF);
+            }
+            let start = best_sample();
+            while rdtsc().wrapping_sub(start.tsc_after) < CYCLES {
+                core::hint::spin_loop();
+            }
+            tsc_khz_from_pit(start, best_sample())
+        })
     }
 }
 
@@ -2558,6 +2569,7 @@ mod tests {
             tsc_before,
             tsc_after: tsc_before + took,
             count,
+            expired: false,
         };
         // 10 ms at 2.445 GHz are 11932 ticks of the PIT.
         let start = sample(1_000_000, 20_000, 0xFF00);
@@ -2565,10 +2577,19 @@ mod tests {
         let khz = tsc_khz_from_pit(start, end).unwrap();
         assert!(khz.abs_diff(2_445_000) < 500, "{khz}");
 
-        // The counter can go through zero.
-        let wrapped = sample(end.tsc_before, 20_000, 500u16.wrapping_sub(11_932));
-        let from_500 = sample(start.tsc_before, 20_000, 500);
-        assert_eq!(tsc_khz_from_pit(from_500, wrapped), Some(khz));
+        // The host stopped this processor for 80 ms, which is longer than the counter runs. The
+        // readings look like 25 ms, and a TSC of 6.4 GHz instead of 2.
+        let start_2ghz = sample(1_000_000, 100, 65_000);
+        let late = sample(161_000_000, 100, 35_081);
+        assert_eq!(tsc_khz_from_pit(start_2ghz, late), Some(6_380_865));
+        let late = PitSample {
+            expired: true,
+            ..late
+        };
+        assert_eq!(tsc_khz_from_pit(start_2ghz, late), None);
+        // The same if the count is higher than at the start.
+        let higher = sample(end.tsc_before, 20_000, 0xFF01);
+        assert_eq!(tsc_khz_from_pit(start, higher), None);
 
         // A reading that took long says little, so the other one counts.
         let slow = sample(start.tsc_before, 900_000, 0xFF00);
