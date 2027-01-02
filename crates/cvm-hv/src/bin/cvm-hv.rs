@@ -2152,7 +2152,7 @@ mod boot {
     mod hv30 {
         use core::cell::UnsafeCell;
         use core::mem::offset_of;
-        use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+        use core::sync::atomic::{fence, AtomicU32, Ordering};
 
         use cvm_hv::address_space::AddressSpaceSet;
         use cvm_hv::context_switch::{
@@ -2478,13 +2478,10 @@ mod boot {
                 if end > AGENT_DMA_ARENA_SIZE as usize {
                     return Err(HvStatus::Einval);
                 }
-                for (i, byte) in dst.iter_mut().enumerate() {
-                    // Safety: `arena_offset + i` is strictly inside `STATIC_DMA_ARENA`.
-                    *byte = unsafe {
-                        AtomicU8::from_ptr(self.dma_base.add(arena_offset + i) as *mut u8)
-                            .load(Ordering::Acquire)
-                    };
-                }
+                // Safety: `[arena_offset, arena_offset + dst.len())` lies inside
+                // `STATIC_DMA_ARENA`.
+                unsafe { cvm_hv::shared_copy::read_shared(self.dma_base.add(arena_offset), dst) };
+                fence(Ordering::Acquire);
                 Ok(())
             }
         }

@@ -2,14 +2,16 @@
 //!
 //! Each agent partition's `[STATIC_DMA_ARENA]` is mapped read-write into
 //! Partition 0 while the agent executes concurrently on another core. All
-//! accesses use atomic primitives (`AtomicU8` / `AtomicU16` / `AtomicU32`)
+//! accesses use atomic primitives (`AtomicU16` / `AtomicU32`) or `shared_copy`
 //! rather than constructing `&[u8]` or `&mut [u8]` references to shared memory,
 //! avoiding data-race undefined behavior.
 
-use core::sync::atomic::{fence, AtomicU16, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicU16, AtomicU32, Ordering};
 
 use frame_api::{FrameError, UntypedSliceOps};
 use hv_abi::STATIC_DMA_ARENA_SIZE;
+
+use crate::shared_copy::{read_shared, write_shared};
 
 /// Raw pointer-backed view of an untyped shared memory region.
 ///
@@ -50,30 +52,17 @@ impl UntypedSliceOps for RawSharedRegion {
 
     fn read_bytes(&self, off: usize, dst: &mut [u8]) -> Result<(), FrameError> {
         self.check_bounds(off, dst.len())?;
-        for (i, slot) in dst.iter_mut().enumerate() {
-            // SAFETY: `check_bounds` verified `off + i < self.len <= isize::MAX`,
-            // so `base.add(off + i)` stays within the mapped region. `AtomicU8`
-            // avoids UB under concurrent writes.
-            let byte = unsafe {
-                let ptr = self.base.add(off + i);
-                AtomicU8::from_ptr(ptr).load(Ordering::Relaxed)
-            };
-            *slot = byte;
-        }
+        // SAFETY: `check_bounds` verified `off + dst.len() <= self.len <= isize::MAX`, and `new`
+        // requires that the region is mapped and that no Rust reference overlaps it.
+        unsafe { read_shared(self.base.add(off), dst) };
         Ok(())
     }
 
     fn write_bytes(&self, off: usize, src: &[u8]) -> Result<(), FrameError> {
         self.check_bounds(off, src.len())?;
-        for (i, &byte) in src.iter().enumerate() {
-            // SAFETY: `check_bounds` verified `off + i < self.len <= isize::MAX`,
-            // so `base.add(off + i)` stays within the mapped region. `AtomicU8`
-            // avoids UB under concurrent reads/writes.
-            unsafe {
-                let ptr = self.base.add(off + i);
-                AtomicU8::from_ptr(ptr).store(byte, Ordering::Relaxed);
-            }
-        }
+        // SAFETY: `check_bounds` verified `off + src.len() <= self.len <= isize::MAX`, and `new`
+        // requires that the region is mapped and that no Rust reference overlaps it.
+        unsafe { write_shared(self.base.add(off), src) };
         Ok(())
     }
 

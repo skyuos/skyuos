@@ -48,7 +48,7 @@ compile_error!("ostd-hv requires a little-endian target");
 
 use core::cell::UnsafeCell;
 use core::mem::{align_of, offset_of, size_of};
-use core::sync::atomic::{fence, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicU32, Ordering};
 
 use frame_api::{FrameError, VmSpaceOps};
 use hv_abi::{
@@ -60,6 +60,7 @@ use hv_abi::{
 use crate::events_time::VcpuStateView;
 use crate::hypercalls::{hv_mmu_batch, hv_mmu_map, hv_mmu_unmap, hv_run_user_asid};
 use crate::layout::GpaSplit;
+use crate::shared_copy::{copy_shared, read_shared, write_shared, zero_shared};
 
 const MMU_OP_SIZE: usize = size_of::<MmuOp>();
 
@@ -939,34 +940,28 @@ impl VmSpaceOps for OstdUserSpace<'_> {
 
     fn read_untyped(&self, gpa: u64, dst: &mut [u8]) -> Result<(), FrameError> {
         let start = self.untyped_offset(gpa, dst.len())?;
-        for (i, slot) in dst.iter_mut().enumerate() {
-            // SAFETY: `untyped_offset` guarantees `start + i < self.untyped_len`,
-            // and `from_raw_parts` guarantees backing memory is valid for atomic byte reads.
-            let ptr = unsafe { self.untyped_base_va.add(start + i) };
-            *slot = unsafe { AtomicU8::from_ptr(ptr) }.load(Ordering::Relaxed);
-        }
+        // SAFETY: `untyped_offset` guarantees `[start, start + dst.len())` lies inside
+        // `self.untyped_len`, and `from_raw_parts` that the memory is readable and that no Rust
+        // reference overlaps it.
+        unsafe { read_shared(self.untyped_base_va.add(start), dst) };
         Ok(())
     }
 
     fn write_untyped(&mut self, gpa: u64, src: &[u8]) -> Result<(), FrameError> {
         let start = self.untyped_offset(gpa, src.len())?;
-        for (i, &byte) in src.iter().enumerate() {
-            // SAFETY: `untyped_offset` guarantees `start + i < self.untyped_len`,
-            // and `from_raw_parts` guarantees backing memory is valid for atomic byte writes.
-            let ptr = unsafe { self.untyped_base_va.add(start + i) };
-            unsafe { AtomicU8::from_ptr(ptr) }.store(byte, Ordering::Relaxed);
-        }
+        // SAFETY: `untyped_offset` guarantees `[start, start + src.len())` lies inside
+        // `self.untyped_len`, and `from_raw_parts` that the memory is writable and that no Rust
+        // reference overlaps it.
+        unsafe { write_shared(self.untyped_base_va.add(start), src) };
         Ok(())
     }
 
     fn zero_untyped_page(&mut self, gpa: u64) -> Result<(), FrameError> {
         let start = self.check_untyped_page(gpa)?;
-        for i in 0..(PAGE_SIZE as usize) {
-            // SAFETY: `check_untyped_page` guarantees `[start, start + PAGE_SIZE)` lies
-            // strictly inside `self.untyped_len`.
-            let ptr = unsafe { self.untyped_base_va.add(start + i) };
-            unsafe { AtomicU8::from_ptr(ptr) }.store(0, Ordering::Relaxed);
-        }
+        // SAFETY: `check_untyped_page` guarantees `[start, start + PAGE_SIZE)` lies inside
+        // `self.untyped_len`, and `from_raw_parts` that the memory is writable and that no Rust
+        // reference overlaps it.
+        unsafe { zero_shared(self.untyped_base_va.add(start), PAGE_SIZE as usize) };
         Ok(())
     }
 
@@ -976,14 +971,15 @@ impl VmSpaceOps for OstdUserSpace<'_> {
         if src == dst {
             return Ok(());
         }
-        for i in 0..(PAGE_SIZE as usize) {
-            // SAFETY: `check_untyped_page` guarantees both 4 KiB pages lie strictly
-            // inside `self.untyped_len`, and `src != dst` with page alignment ensures
-            // they are disjoint.
-            let src_ptr = unsafe { self.untyped_base_va.add(src + i) };
-            let dst_ptr = unsafe { self.untyped_base_va.add(dst + i) };
-            let byte = unsafe { AtomicU8::from_ptr(src_ptr) }.load(Ordering::Relaxed);
-            unsafe { AtomicU8::from_ptr(dst_ptr) }.store(byte, Ordering::Relaxed);
+        // SAFETY: `check_untyped_page` guarantees both 4 KiB pages lie strictly
+        // inside `self.untyped_len`, and `src != dst` with page alignment ensures
+        // they are disjoint.
+        unsafe {
+            copy_shared(
+                self.untyped_base_va.add(src),
+                self.untyped_base_va.add(dst),
+                PAGE_SIZE as usize,
+            );
         }
         Ok(())
     }

@@ -39,6 +39,64 @@ What follows from this:
 
 Every cycle is counted, but two things limit what the numbers say. `user` includes the switches, so user code itself takes less than that, and `serial` would be higher without them. And the times in the report can be off. Where the processor doesn't report its TSC frequency, as on this runner, `cvm-hv` assumed 2 GHz when this was measured. Here the real one is about 2.4 GHz, so the report shows 37 s for a `cargo` guest that ran for 31 s.
 
+GitHub gives the runs different processors, so compare only runs with the same one. The log of each run names it. With the input `compare_ref`, the *Benchmarks (KVM)* workflow runs the builds of two versions on the same machine, in turns, three times each.
+
+## No VM exit per partition switch
+
+While a guest waits for a block, `cvm-hv` switches between Partition 0 and the agent all the time, and each system call and page fault of user code switches too. Profiles on KVM showed 33–49% of all samples at one instruction of the switch: reading `CR4`, to find out whether PCIDs are on. KVM intercepts every read of `CR4`, so each switch cost a VM exit. Now a core reads `CR4` at its first switch and remembers the answer.
+
+Both runs are on a GitHub runner with an AMD EPYC 9V74 ([before](https://github.com/skyuos/skyuos/actions/runs/53229883735), [after](https://github.com/skyuos/skyuos/actions/runs/53232942331)). Times are as reported, about 1.3 times too long:
+
+| Command | Before | After | `user` per exit, before | After |
+| :--- | ---: | ---: | ---: | ---: |
+| `gcc` compile | 4.3 s | 3.3 s | 23 µs | 12 µs |
+| `npm install` | 8.6 s | 6.4 s | 29 µs | 17 µs |
+| `cargo build` | 31.0 s | 24.0 s | 17 µs | 7 µs |
+| `pip install` | 5.2 s | 4.0 s | 103 µs | 82 µs |
+
+## Storage decryption in batches
+
+Partition 0 decrypts every block that a guest reads from its disk, and it took most of the time of each build. Its software AES works on 4 blocks at once, but XTS gave it one 16-byte block at a time. Now `volume_crypto.rs` prepares the tweaks of 32 blocks and encrypts or decrypts them together. The fault checks still look at every block.
+
+`scripts/profile-guest.py` found this. It samples a running guest through QEMU and shows which functions take the time. `run-qemu-lx32.sh --profile-guest` and the workflow input `profile_guest` use it.
+
+Times on KVM, AMD EPYC 9V45, medians of three ([run 53233952027](https://github.com/skyuos/skyuos/actions/runs/53233952027)):
+
+| Command | Before | After | Change |
+| :--- | ---: | ---: | ---: |
+| `gcc` compile | 2.8 s | 1.6 s | −44% |
+| `npm install` | 5.3 s | 3.5 s | −34% |
+| `cargo build` | 20.4 s | 11.1 s | −46% |
+| `pip install` | 3.4 s | 2.6 s | −23% |
+
+## Copies of shared memory in words
+
+The kernels copied and cleared memory that others can change at the same time byte by byte, with one volatile access each. `shared_copy.rs` in `ostd-hv` now does this for all of them, with the string instructions of the processor (`rep movs` and `rep stos`) from 32 bytes on.
+
+Aligned values of 2, 4 and 8 bytes are one load and one store. This matters for several vCPUs: a futex check must not see half of a value that another thread is writing. These accesses are `mov` instructions in `asm!` and not atomic types, because Rust doesn't allow overlapping atomic accesses of different widths, and one side can write a byte of a word that the other reads.
+
+Times on KVM, AMD EPYC 9V45, medians of three ([run 53233956600](https://github.com/skyuos/skyuos/actions/runs/53233956600)):
+
+| Command | Before | After | Change |
+| :--- | ---: | ---: | ---: |
+| `gcc` compile | 1.6 s | 1.4 s | −8% |
+| `npm install` | 3.5 s | 3.3 s | −7% |
+| `cargo build` | 11.1 s | 10.1 s | −9% |
+| `pip install` | 2.4 s | 2.3 s | −4% |
+
+## One request for the pages around a fault
+
+A fault on a file page maps up to 16 pages around it. Each page that was not in memory took its own request to Partition 0, and the agent waited for each before it sent the next one. Now SnapFS gets told the whole window first (`FsOps::will_read`). It joins blocks that are neighbors on the device and sends all requests at once. Large `read` calls do the same.
+
+Times on KVM, Intel Xeon 6975P-C, medians of three ([run 53233958613](https://github.com/skyuos/skyuos/actions/runs/53233958613)):
+
+| Command | Before | After | Change |
+| :--- | ---: | ---: | ---: |
+| `gcc` compile | 1.7 s | 1.0 s | −42% |
+| `npm install` | 4.2 s | 3.3 s | −23% |
+| `cargo build` | 11.8 s | 6.7 s | −43% |
+| `pip install` | 3.0 s | 2.7 s | −11% |
+
 ## The TSC frequency without CPUID
 
 `cvm-hv` reads the frequency of the TSC from CPUID leaves `0x15` and `0x16`. AMD processors don't have them, so there it assumed 2 GHz, and the clock of every guest ran up to 1.3 times too fast. Now it measures the TSC for about 10 ms with channel 2 of the PIT, and repeats that if the host stopped it for longer than the PIT counts. It assumes 2 GHz only if that fails too, for example in a machine without a PIT. The boot log of the IT02 guests shows the frequency.

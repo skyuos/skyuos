@@ -14,6 +14,7 @@ RUN_GCC=1
 RUN_PIP=1
 RUN_NPM=1
 RUN_CARGO=1
+PROFILE_GUEST=0
 TIMEOUT_SECS="${LX32_QEMU_TIMEOUT:-600}"
 
 while [[ $# -gt 0 ]]; do
@@ -21,6 +22,10 @@ while [[ $# -gt 0 ]]; do
     --release)
       PROFILE="release"
       CARGO_PROFILE_ARGS=(--release)
+      shift
+      ;;
+    --profile-guest)
+      PROFILE_GUEST=1
       shift
       ;;
     --only)
@@ -43,7 +48,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "error: unknown argument: $1" >&2
-      echo "usage: $0 [--release] [--only gcc|pip|npm|cargo]" >&2
+      echo "usage: $0 [--release] [--profile-guest] [--only gcc|pip|npm|cargo]" >&2
       exit 2
       ;;
   esac
@@ -313,6 +318,16 @@ run_qemu_case() {
 
   echo "==> Booting ${label} in QEMU (-m 1536M, timeout=${TIMEOUT_SECS}s)"
   local case_start="${SECONDS}"
+  local qmp_args=()
+  local profiler_pid=""
+  if [[ "${PROFILE_GUEST}" -eq 1 ]]; then
+    local qmp_sock="${WORK_DIR}/qmp-${label}.sock"
+    qmp_args=(-qmp "unix:${qmp_sock},server=on,wait=off")
+    python3 "${REPO_ROOT}/scripts/profile-guest.py" --qmp "${qmp_sock}" \
+      --hv "${KERNEL_ELF}" --p0 "${IT02_P0_ELF}" --agent "${IT02_AGENT_ELF}" \
+      > "${WORK_DIR}/profile-${label}.txt" 2>&1 &
+    profiler_pid=$!
+  fi
   set +e
   echo "--- QEMU COM1 output (${label}) ---"
   timeout "${TIMEOUT_SECS}" qemu-system-x86_64 \
@@ -328,6 +343,7 @@ run_qemu_case() {
     -netdev "user,id=n0,net=192.168.76.0/24,host=192.168.76.2,dhcpstart=192.168.76.15" \
     -device "virtio-net-pci,netdev=n0,disable-legacy=on" \
     -kernel "${KERNEL_ELF}" \
+    "${qmp_args[@]}" \
     < /dev/null > "${out_file}" 2>&1 &
   local qemu_pid=$!
   (
@@ -347,6 +363,11 @@ run_qemu_case() {
   wait "${qemu_pid}"
   local qemu_exit=$?
   local case_elapsed=$((SECONDS - case_start))
+  if [[ -n "${profiler_pid}" ]]; then
+    wait "${profiler_pid}"
+    echo "--- where the guest spent its time (${label}) ---"
+    cat "${WORK_DIR}/profile-${label}.txt"
+  fi
   set -e
   echo
   echo "--- end QEMU COM1 output (${label}, exit=${qemu_exit}, elapsed=${case_elapsed}s) ---"
