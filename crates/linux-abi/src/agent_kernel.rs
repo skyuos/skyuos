@@ -1731,6 +1731,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     let space = self.frame.user_space_mut();
                     let exit = space.run_user(thread.run.asid, &mut thread.regs);
                     self.frame.set_events_masked(true);
+                    thread.end_ns = self.frame.monotonic_ns();
                     self.finish_run(thread, exit)?;
                 }
                 CpuWork::Halt => {
