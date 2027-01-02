@@ -6,7 +6,8 @@
  *   - pip   (unmodified python3 -m pip install skyu-pkg==0.1.0 -> import & run)
  *   - npm   (unmodified npm install skyu-greet -> node require & run)
  *   - cargo (unmodified cargo build -j 1 fetching skyu_dep 0.1.0 -> execute)
- *   - parallel (unmodified cargo build of several crates, one job per CPU -> execute)
+ *   - parallel (unmodified cargo build of several crates, one job per CPU -> execute -> build
+ *     again elsewhere, with the compiler in memory)
  */
 
 typedef long i64;
@@ -397,9 +398,13 @@ void _start(void) {
             "CARGO_TERM_COLOR=never",
             (char *)0,
         };
+        char *warm_argv[] = {
+            "/usr/bin/cargo", "build", "--offline", "--target-dir", "/work/warm", (char *)0,
+        };
         char *bin_argv[] = { "/work/parallel_app/target/debug/app", (char *)0 };
         if (run_child("parallel-build", "/work/parallel_app", "/usr/bin/cargo", cargo_argv, cargo_envp) != 0 ||
-            run_child("parallel-run", "/work/parallel_app", bin_argv[0], bin_argv, cargo_envp) != 0) {
+            run_child("parallel-run", "/work/parallel_app", bin_argv[0], bin_argv, cargo_envp) != 0 ||
+            run_child("parallel-build-warm", "/work/parallel_app", "/usr/bin/cargo", warm_argv, cargo_envp) != 0) {
             failed++;
         } else {
             puts_stdout("LX32_PARALLEL_PASS\n");
