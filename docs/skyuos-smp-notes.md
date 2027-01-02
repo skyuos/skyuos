@@ -172,8 +172,8 @@ An agent can now have up to four vCPUs, each on a core of its own (design §3.4)
 - **Calls:** `StartVcpu` starts a vCPU, once. `InterruptVcpu` sends the event `EV_VCPU`, which stays pending until the vCPU takes it. It costs an interrupt only if the vCPU halts or runs user code.
 - **Events of devices:** they go to one vCPU, which the guest chooses in `device_event_vcpu`. If it chooses one that doesn't exist, vCPU 0 gets them.
 - **Top-level page tables:** the entry area is at the same address on each core, but with other memory behind it. So each core has its own copy of the top level, and takes it again at each entry to user code.
-- **TLB:** a call that removes or changes an entry makes the other cores that run the same address space leave user mode, and waits for that. `CR4.PCIDE` is off, so their next entry drops the TLB. A new entry interrupts nobody, so a guest can get a page fault for a page that another vCPU has just mapped, and has to accept that.
-- **Freed page-table frames** are used again only after that wait, because a TLB can hold pointers to them.
+- **TLB:** before a call removes or changes an entry, it makes the other cores that run the same address space leave user mode, and waits for that. `CR4.PCIDE` is off, so their next entry drops the TLB, and they can't enter before the call has ended. The wait has to come first. Otherwise, a core could write to the new copy of a page and still run code from the old one. A new entry interrupts nobody, so a guest can get a page fault for a page that another vCPU has just mapped, and has to accept that.
+- **Freed page-table frames** can be used again at once, because no TLB holds a pointer to them after that wait.
 - **Locks:** one lock protects the page tables and the list of `XSAVE` states. A core that has shown which address space it runs never waits for that lock before it has left user mode, so the one that holds the lock doesn't wait for ever.
 - **`XSAVE` states:** there are 256 instead of 64, one for each thread. A call for the state of a thread that runs on another vCPU returns `EBUSY`. A clone for which there is no state left now returns `ENOMEM`. Before, the new thread silently began with clean registers.
 - **Stop, scrub and restart** of an agent with several vCPUs return `ENOSYS`.
@@ -208,3 +208,20 @@ Times on KVM with one vCPU, AMD EPYC 9V74, medians of three ([run 53274389982](h
 | `npm install` | 3061 ms | 2866 ms | −6% |
 | `cargo build` | 4825 ms | 4632 ms | −4% |
 | `pip install` | 2775 ms | 2868 ms | +3% |
+
+## Several CPUs in the agent kernel
+
+The agent kernel now runs on all vCPUs of its guest. One is still the default. `QEMU_CORES=3` gives the guests of the QEMU scripts 2 vCPUs, and `QEMU_CORES=5` gives them 4.
+
+- **One entry, one hold of the lock:** a vCPU that leaves user code takes the lock, finishes what the thread asked for, chooses its next thread, and gives the lock back (`AgentKernel::visit`). So no call ever sees another one half done, and no code inside the kernel had to change for that.
+- **Scheduler:** all CPUs take their threads from one queue. A thread that becomes runnable wakes an idle CPU that may run it. One idle CPU keeps the timer, and one gets the events of devices. `sched_setaffinity` works now.
+- **User memory can change during a call.** The kernel reads each value once and then uses its copy. Words that user code also changes in atomic steps, like robust mutexes, get a compare-and-exchange.
+- **Ending threads:** `execve`, `exit_group`, fatal signals and the end of an address space first make the other CPUs leave the threads in question, and wait for that. Otherwise a thread could take a robust mutex after the kernel has released those of its process, or write to memory that already belongs to somebody else.
+- **Signals:** a signal for a thread that runs on another CPU interrupts that CPU. If the thread has made a blocking call meanwhile, the end of that call looks for signals again.
+- **Page faults:** two CPUs can fault on the same page. The second one finds it mapped and just goes on. With one CPU, a fault on a page that allows the access still ends the program, because then something is wrong. A page that is both writable and executable, as JIT compilers use, has only one of these rights at a time. So a fault there always sets the right that the access needs. For pages of files, the kernel knows exactly which right they have.
+- **CPU time:** a thread is not charged for the time in which its CPU waits for the kernel lock.
+- **CPU numbers** are in `getcpu`, the `rseq` area, `/proc/cpuinfo` and `/proc/stat`.
+- **Limits:** a guest can have 256 threads instead of 64. `membarrier` is still missing, as before.
+- **Memory:** the stacks are at the end of the kernel's memory, 1.5 MiB for each vCPU. Debug builds use up to 0.9 MiB of that, and release builds 0.3 MiB. There are no guard pages between them. The kernel checks at boot that they all fit behind its image. With four vCPUs, a release build of the small guest still fits into the 16 MiB of the design, and a debug build needs 20 MiB. So all guests have 4 to 8 MiB more for their kernel now.
+
+[`run-qemu-smp.sh`](../scripts/run-qemu-smp.sh) boots guests with 1, 2 and 4 vCPUs and runs [`stress.c`](../tests/smp-stress/stress.c) in them: programs that map, unmap, fork, signal, lock and exit on all CPUs at once. In CI, the job `several-vcpus` of `qemu.yml` does this on KVM, because without it races are rare. It also runs the LTP subset and LX31 with 2 and 4 vCPUs. If someone starts the workflow by hand, it also runs Python and Node (LX31b, LX31c) and a `gcc` build (LX32) with 1 and 4 vCPUs.

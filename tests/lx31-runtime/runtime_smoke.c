@@ -22,6 +22,11 @@ typedef i64 ssize_t;
 
 #define NULL ((void *)0)
 
+/* How many vCPUs the guest has. */
+#ifndef CPUS
+#define CPUS 1
+#endif
+
 /* ---- Linux x86-64 syscall numbers ---- */
 #define SYS_READ              0
 #define SYS_WRITE             1
@@ -580,7 +585,7 @@ static void case_startup_ioctl_capget_prctl_aff(void) {
     }
 
     u64 mask = 0;
-    if (sys3(SYS_SCHED_GETAFFINITY, 0, sizeof(mask), (u64)&mask) != 8 || mask != 1UL) {
+    if (sys3(SYS_SCHED_GETAFFINITY, 0, sizeof(mask), (u64)&mask) != 8 || mask != (1UL << CPUS) - 1) {
         report_case("startup_ioctl_capget_prctl_aff", 0, "sched_getaffinity");
         return;
     }
@@ -629,7 +634,7 @@ static void case_proc_threads_futex_rseq(void) {
     rs.cpu_id = 99;
 
     if (sys4(SYS_RSEQ, (u64)&rs, sizeof(rs), 0, RSEQ_SIG) != 0 ||
-        rs.cpu_id != 0 || rs.cpu_id_start != 0) {
+        rs.cpu_id >= CPUS || rs.cpu_id_start >= CPUS) {
         report_case("proc_threads_futex_rseq", 0, "rseq register failed");
         return;
     }

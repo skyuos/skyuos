@@ -1417,6 +1417,7 @@ impl ProcessTable {
                 surviving_tid: tgid,
             });
         }
+        self.stop_threads(space, &siblings);
         if let Some(tg) = self.thread_groups.get_mut(&tgid) {
             tg.threads.clear();
             tg.threads.insert(tgid);
@@ -2564,6 +2565,24 @@ impl ProcessTable {
         Ok(outcome)
     }
 
+    /// Waits until no thread of the group of `tid` runs user code. The caller must not let them go
+    /// on before the group is gone.
+    pub(crate) fn stop_thread_group<S: VmSpaceOps>(&self, space: &mut S, tid: TaskId) {
+        let tgid = self.tasks.get(&tid).map_or(tid, |rec| rec.task.tgid);
+        if let Some(group) = self.thread_groups.get(&tgid) {
+            let tids: Vec<TaskId> = group.threads.iter().copied().collect();
+            self.stop_threads(space, &tids);
+        }
+    }
+
+    /// Waits until none of `tids` runs user code. Until they are gone, the caller must not let
+    /// them go on.
+    fn stop_threads<S: VmSpaceOps>(&self, space: &mut S, tids: &[TaskId]) {
+        for rec in tids.iter().filter_map(|tid| self.tasks.get(tid)) {
+            space.stop_user_code(rec.task.asid());
+        }
+    }
+
     fn terminate_group<S: VmSpaceOps>(
         &mut self,
         space: &mut S,
@@ -2582,6 +2601,8 @@ impl ProcessTable {
             tg.exit_status = Some(status);
             tg.threads.iter().copied().collect()
         };
+
+        self.stop_threads(space, &tids);
 
         // Pass 1: Clear all threads' `clear_child_tid` while address spaces are still mapped.
         let mut cleared_child_tids = Vec::new();
@@ -2832,6 +2853,7 @@ impl ProcessTable {
         let Some(mut entry) = self.addr_spaces[id.0].take() else {
             return (false, None);
         };
+        space.stop_user_code(entry.asid);
         self.free_addr_spaces.push(id.0);
         self.changed_file_pages
             .append(&mut entry.vmas.take_changed_file_pages());

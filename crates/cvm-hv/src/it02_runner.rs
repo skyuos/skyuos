@@ -60,7 +60,7 @@ use cvm_hv::run_user::{
 use cvm_hv::scheduler::{CoreScheduler, QuantumTimerBackend};
 use cvm_hv::serial::SerialPort;
 use cvm_hv::shared_copy::{read_shared, write_shared};
-use cvm_hv::shootdown::{FramePool, UserCores};
+use cvm_hv::shootdown::{FramePool, TablesInUse, UserCores};
 use cvm_hv::smp::PerCoreState;
 use cvm_hv::spin_lock::SpinLock;
 use cvm_hv::syscall::{
@@ -132,11 +132,11 @@ const IT02_P0_SHARED_GPA: u64 = 0x0128_1000;
 const IT02_P0_DMA_WINDOW_VA: u64 = IT02_P0_RAM_LEN as u64; // 0x0200_0000
 
 #[cfg(not(feature = "lx31b-large-guest"))]
-const IT02_AGENT_KERNEL_LEN: u64 = 16 * 1024 * 1024; // 16 MiB
+const IT02_AGENT_KERNEL_LEN: u64 = 24 * 1024 * 1024; // 24 MiB
 #[cfg(all(feature = "lx31b-large-guest", not(feature = "lx32-build-guest")))]
-const IT02_AGENT_KERNEL_LEN: u64 = 24 * 1024 * 1024; // 24 MiB (8 MiB large-heap + code + stack)
+const IT02_AGENT_KERNEL_LEN: u64 = 28 * 1024 * 1024; // 28 MiB (8 MiB large-heap + code + stacks)
 #[cfg(feature = "lx32-build-guest")]
-const IT02_AGENT_KERNEL_LEN: u64 = 48 * 1024 * 1024; // 48 MiB (32 MiB xl-heap + code + stack)
+const IT02_AGENT_KERNEL_LEN: u64 = 52 * 1024 * 1024; // 52 MiB (32 MiB xl-heap + code + stacks)
 #[cfg(not(feature = "lx31b-large-guest"))]
 const IT02_AGENT_USER_UNTYPED_LEN: u64 = 16 * 1024 * 1024; // 16 MiB
 #[cfg(all(feature = "lx31b-large-guest", not(feature = "lx32-build-guest")))]
@@ -144,7 +144,7 @@ const IT02_AGENT_USER_UNTYPED_LEN: u64 = 216 * 1024 * 1024; // 216 MiB for Pytho
 #[cfg(feature = "lx32-build-guest")]
 const IT02_AGENT_USER_UNTYPED_LEN: u64 = 768 * 1024 * 1024; // 768 MiB for gcc / rustc / cargo / pip / npm
 const IT02_AGENT_RAM_LEN: usize =
-    (IT02_AGENT_KERNEL_LEN + AGENT_DMA_ARENA_SIZE + IT02_AGENT_USER_UNTYPED_LEN) as usize; // 48 MiB default, 256 MiB large, 832 MiB build
+    (IT02_AGENT_KERNEL_LEN + AGENT_DMA_ARENA_SIZE + IT02_AGENT_USER_UNTYPED_LEN) as usize; // 56 MiB default, 260 MiB large, 836 MiB build
 const IT02_AGENT_BOOT_INFO_GPA: u64 = 0x0000_2000;
 const IT02_AGENT_SHARED_GPA: u64 = 0x0000_1000;
 const IT02_AGENT_INITIAL_RSP: u64 = IT02_AGENT_KERNEL_LEN; // top of [KERNEL_TYPED_MEM]
@@ -261,7 +261,6 @@ static IT02_MEMORY: SpinLock<Memory> = SpinLock::new(Memory {
         pool_base: 0,
         frames: FramePool::new(),
         live: [0; IT02_PT_POOL_FRAMES],
-        lost_mapping: false,
     },
     user_xsave: UserXsaveSlotTable::new(),
 });
@@ -467,9 +466,6 @@ struct It02PtMem {
     pool_base: FrameId,
     frames: FramePool<IT02_PT_POOL_FRAMES>,
     live: [u16; IT02_PT_POOL_FRAMES],
-    /// Whether an entry that was present has changed, so that another core can have the old one
-    /// in its TLB.
-    lost_mapping: bool,
 }
 
 impl It02PtMem {
@@ -490,15 +486,6 @@ impl It02PtMem {
         // SAFETY: an aligned frame inside the identity map of the first 1 GiB. Everything that
         // changes a table, the processor included, does so atomically.
         unsafe { &*(table_hpa as *const TableEntries) }
-    }
-
-    /// Makes the last changes visible to the other cores that run `asid` of `partition`. After
-    /// that, no TLB has anything that they removed.
-    fn flush_other_cores(&mut self, machine: &Machine, core: usize, partition: u16, asid: u16) {
-        if core::mem::take(&mut self.lost_mapping) {
-            IT02_USER_CORES.stop_others(core, partition, asid, |core| machine.interrupt(core));
-        }
-        self.frames.reuse_freed();
     }
 }
 
@@ -526,8 +513,7 @@ impl PageTableMemory for It02PtMem {
 
     fn write_entry(&mut self, table_hpa: FrameId, index: usize, entry: u64) {
         let _ = self.idx(table_hpa);
-        let old = self.table(table_hpa)[index].swap(entry, Ordering::Release);
-        self.lost_mapping |= old & PTE_PRESENT != 0 && old != entry;
+        self.table(table_hpa)[index].store(entry, Ordering::Release);
     }
 
     fn live_count(&self, table_hpa: FrameId) -> u16 {
@@ -2077,18 +2063,22 @@ fn hypercall(
             let Memory {
                 space_set, pt_mem, ..
             } = &mut *IT02_MEMORY.lock();
-            let result = dispatch_mmu_call(
+            let mut tables = TablesInUse::new(pt_mem, || {
+                IT02_USER_CORES.stop_others(core.id, vcpu.partition, asid, |core| {
+                    machine.interrupt(core);
+                });
+            });
+            dispatch_mmu_call(
                 space_set,
-                pt_mem,
+                &mut tables,
                 &mut machine.agent_dma(),
                 &mut It02Tlb {
                     hv_cr3: core.hv_cr3,
                 },
                 vcpu.partition,
                 &call,
-            );
-            pt_mem.flush_other_cores(machine, core.id, vcpu.partition, asid);
-            result.unwrap_or(HypercallResult::status(HvStatus::Enosys))
+            )
+            .unwrap_or(HypercallResult::status(HvStatus::Enosys))
         }
         _ => HypercallResult::status(HvStatus::Enosys),
     }

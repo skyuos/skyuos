@@ -14,7 +14,9 @@ use hv_abi::USER_VA_LIMIT;
 
 use crate::errno::Errno;
 use crate::frame_alloc::FrameAllocator;
-use crate::process::{write_user_bytes_with_cow, write_user_u32_with_cow, ProcessTable};
+use crate::process::{
+    ensure_user_writable_with_cow, write_user_bytes_with_cow, write_user_u32_with_cow, ProcessTable,
+};
 use crate::scheduler::{Scheduler, SleepOutcome, TimeSpec, CLOCK_MONOTONIC, CLOCK_REALTIME};
 use crate::syscall::SyscallOutcome;
 use crate::task::{Task, TaskId, TaskState};
@@ -129,6 +131,26 @@ impl<S: VmSpaceOps> UserWriter<'_, S> {
         }
     }
 
+    /// Stores `new` at `uaddr` if it is `current`, in one step for user code on other CPUs.
+    /// Returns what was there before.
+    fn compare_exchange_u32(
+        &mut self,
+        asid: u16,
+        uaddr: u64,
+        current: u32,
+        new: u32,
+    ) -> Result<u32, Errno> {
+        let vm = match self {
+            Self::Raw(vm) => &mut **vm,
+            Self::Cow { space, alloc, vmas } => {
+                ensure_user_writable_with_cow(*space, alloc, vmas, asid, uaddr, size_of::<u32>())?;
+                &mut **space
+            }
+        };
+        vm.compare_exchange_user(asid, uaddr, current, new)
+            .map_err(Errno::from)
+    }
+
     fn write_u64(&mut self, asid: u16, uaddr: u64, val: u64) -> Result<(), Errno> {
         match self {
             Self::Raw(vm) => write_user_u64(*vm, asid, uaddr, val),
@@ -195,17 +217,17 @@ impl RobustListHead {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RseqAbi {
-    /// CPU ID updated on entry for fast-path sequence starts (`0` on single-vCPU agent).
+    /// CPU ID updated on entry for fast-path sequence starts.
     pub cpu_id_start: u32,
-    /// Current CPU ID (`0` on single-vCPU agent).
+    /// Current CPU ID.
     pub cpu_id: u32,
     /// User pointer to the active `struct rseq_cs`, or `0` if outside a critical section.
     pub rseq_cs: u64,
     /// Flags controlling restart behavior.
     pub flags: u32,
-    /// Current NUMA node ID (`0` on single-vCPU agent).
+    /// Current NUMA node ID (always `0`, programs are told that it is not there).
     pub node_id: u32,
-    /// Current mm concurrency ID (`0` on single-vCPU agent).
+    /// Current mm concurrency ID (always `0`, programs are told that it is not there).
     pub mm_cid: u32,
     /// Trailing padding field to reach 32 bytes.
     pub end: u32,
@@ -564,7 +586,8 @@ impl FutexTable {
             ts.validate()?;
         }
 
-        // Atomic compare on single-vCPU agent (events masked during syscall execution).
+        // A thread on another CPU that changes the word after this has to enter the kernel to wake
+        // somebody. This CPU is there until the caller waits.
         let current = read_user_u32(frame.user_space(), asid, uaddr)?;
         if current != expected_val {
             return Err(Errno::EAGAIN);
@@ -1252,23 +1275,27 @@ where
     if validate_futex_addr(futex_addr).is_err() {
         return false;
     }
-    let Ok(cur) = writer.read_u32(asid, futex_addr) else {
+    let Ok(mut cur) = writer.read_u32(asid, futex_addr) else {
         return false;
     };
+    while (cur & FUTEX_TID_MASK) == owner_tid {
+        // Clear the dead owner TID, preserve FUTEX_WAITERS, and mark FUTEX_OWNER_DIED.
+        let new_val = (cur & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
+        match writer.compare_exchange_u32(asid, futex_addr, cur, new_val) {
+            Ok(old) if old == cur => break,
+            // Another thread has just set FUTEX_WAITERS.
+            Ok(old) => cur = old,
+            Err(_) => return false,
+        }
+    }
     let vmas_ref = match writer {
         UserWriter::Cow { vmas, .. } => Some(&**vmas),
         UserWriter::Raw(_) => None,
     };
     let key = resolve_shared(vmas_ref, asid, futex_addr);
     if (cur & FUTEX_TID_MASK) == owner_tid {
-        // Atomically clear the dead owner TID, preserve FUTEX_WAITERS, and mark FUTEX_OWNER_DIED.
-        let had_waiters = (cur & FUTEX_WAITERS) != 0;
-        let new_val = (cur & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
-        if writer.write_u32(asid, futex_addr, new_val).is_err() {
-            return false;
-        }
         report.marked_owner_died += 1;
-        if had_waiters {
+        if (cur & FUTEX_WAITERS) != 0 {
             let woken = futexes
                 .wake(key, 1, FUTEX_BITSET_MATCH_ANY, sched)
                 .unwrap_or(0);
@@ -1484,6 +1511,8 @@ pub struct RseqRegistration {
     pub rseq_len: u32,
     /// Expected `u32` signature stored at `abort_ip - 4`.
     pub sig: u32,
+    /// The CPU that the area names.
+    pub cpu: u32,
 }
 
 /// Per-task `rseq` registration table (`#![no_std]`, sequential `&mut self`).
@@ -1575,9 +1604,8 @@ fn sys_rseq_inner<S: VmSpaceOps>(
     }
     validate_user_range(rseq_addr, RSEQ_ABI_SIZE as usize)?;
 
-    // Single-vCPU agent always reports CPU 0 in both `cpu_id_start` and `cpu_id`.
-    writer.write_u32(task.asid(), rseq_addr, 0)?;
-    writer.write_u32(task.asid(), rseq_addr + 4, 0)?;
+    // `set_rseq_cpu_with_cow` corrects this before the thread goes on.
+    write_rseq_cpu(writer, task.asid(), rseq_addr, 0)?;
 
     rseqs.entries.insert(
         task.tid,
@@ -1585,9 +1613,42 @@ fn sys_rseq_inner<S: VmSpaceOps>(
             rseq_addr,
             rseq_len,
             sig,
+            cpu: 0,
         },
     );
     Ok(0)
+}
+
+fn write_rseq_cpu<S: VmSpaceOps>(
+    writer: &mut UserWriter<'_, S>,
+    asid: u16,
+    rseq_addr: u64,
+    cpu: u32,
+) -> Result<(), Errno> {
+    writer.write_u32(
+        asid,
+        rseq_addr + offset_of!(RseqAbi, cpu_id_start) as u64,
+        cpu,
+    )?;
+    writer.write_u32(asid, rseq_addr + offset_of!(RseqAbi, cpu_id) as u64, cpu)
+}
+
+/// Tells `task`, which doesn't run now, that it will run on `cpu`.
+pub fn set_rseq_cpu_with_cow<S: VmSpaceOps>(
+    rseqs: &mut RseqTable,
+    space: &mut S,
+    alloc: &mut FrameAllocator,
+    vmas: &mut VmMapSet,
+    task: &Task,
+    cpu: u32,
+) -> Result<(), Errno> {
+    let Some(registration) = rseqs.entries.get_mut(&task.tid) else {
+        return Ok(());
+    };
+    let mut writer = UserWriter::Cow { space, alloc, vmas };
+    write_rseq_cpu(&mut writer, task.asid(), registration.rseq_addr, cpu)?;
+    registration.cpu = cpu;
+    Ok(())
 }
 
 /// Implements Linux `SYS_RSEQ` (334): register or unregister (`RSEQ_FLAG_UNREGISTER`) a task's
@@ -1595,7 +1656,7 @@ fn sys_rseq_inner<S: VmSpaceOps>(
 ///
 /// Validates `rseq_len == 32`, 32-byte alignment (`EINVAL`), user bounds (`EFAULT`), matches Linux
 /// re-register/unregister error codes (`EBUSY` / `EPERM` / `EINVAL`), and writes
-/// `cpu_id_start = 0` / `cpu_id = 0` for the single-vCPU agent.
+/// `cpu_id_start = 0` / `cpu_id = 0`. [`set_rseq_cpu_with_cow`] is for other CPUs.
 pub fn sys_rseq<V: VmSpaceOps>(
     rseqs: &mut RseqTable,
     vm: &mut V,
