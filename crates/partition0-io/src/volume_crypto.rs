@@ -1576,7 +1576,7 @@ mod tests {
         let tweak_cipher = Aes256::new_from_slice(&key[XTS_AES_KEY_LEN..]).unwrap();
         let mut tweak = Block::from(tweak.to_le_bytes());
         tweak_cipher.encrypt_block(&mut tweak);
-        for block in data.chunks_exact_mut(XTS_BLOCK_LEN) {
+        for block in data.as_chunks_mut::<XTS_BLOCK_LEN>().0 {
             let mut state = Block::default();
             for i in 0..XTS_BLOCK_LEN {
                 state[i] = block[i] ^ tweak[i];
