@@ -42,7 +42,7 @@ mod kernel_entry {
     static AGENT_HEAP: KernelHeap<{ 8 * 1024 * 1024 }> = KernelHeap::new();
     #[cfg(feature = "xl-heap")]
     #[global_allocator]
-    static AGENT_HEAP: KernelHeap<{ 32 * 1024 * 1024 }> = KernelHeap::new();
+    static AGENT_HEAP: KernelHeap<{ 64 * 1024 * 1024 }> = KernelHeap::new();
 
     /// Recorded `[STATIC_DMA_ARENA]` base address for best-effort panic diagnostics.
     static DMA_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -655,7 +655,7 @@ mod kernel_entry {
                 #[cfg(all(feature = "large-heap", not(feature = "xl-heap")))]
                 let heap_bytes = 8 * 1024 * 1024;
                 #[cfg(feature = "xl-heap")]
-                let heap_bytes = 32 * 1024 * 1024;
+                let heap_bytes = 64 * 1024 * 1024;
                 let cfg = AgentKernelConfig {
                     lineage_id: boot_info.lineage_id,
                     max_total_pipe_bytes: heap_bytes / 4,

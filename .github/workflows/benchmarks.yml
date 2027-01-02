@@ -19,6 +19,10 @@ on:
         description: "Also compare the LX32 build suite with this branch or full commit SHA, on the same machine"
         type: string
         default: ""
+      run_parallel_build:
+        description: "Compare a parallel cargo build in guests with 1, 2 and 4 vCPUs"
+        type: boolean
+        default: false
       run_gvisor:
         description: "Run Native Linux vs gVisor (systrap + kvm) benchmarks"
         type: boolean
@@ -144,6 +148,23 @@ jobs:
             ./scripts/run-qemu-lx32.sh --release > "bench-out/compare/head-${round}.log" 2>&1
           done
 
+      # The runner has 4 CPUs. With 4 vCPUs, Partition 0 shares them with the agent.
+      - name: Compare a parallel cargo build with 1, 2 and 4 vCPUs
+        id: parallel
+        if: inputs.run_parallel_build
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p bench-out/parallel
+          failed=0
+          for round in 1 2 3; do
+            for vcpus in 1 2 4; do
+              QEMU_CORES=$((vcpus + 1)) ./scripts/run-qemu-lx32.sh --release --only parallel \
+                > "bench-out/parallel/vcpus-${vcpus}-${round}.log" 2>&1 || failed=1
+            done
+          done
+          exit "${failed}"
+
       - name: Run Native Linux vs gVisor (systrap) benchmarks
         id: gvisor_systrap
         if: inputs.run_gvisor
@@ -204,6 +225,7 @@ jobs:
           OUTCOME_IT09A: ${{ steps.it09a.outcome }}
           OUTCOME_LX32: ${{ steps.lx32.outcome }}
           OUTCOME_COMPARE: ${{ steps.compare.outcome }}
+          OUTCOME_PARALLEL: ${{ steps.parallel.outcome }}
           OUTCOME_GVISOR_SYSTRAP: ${{ steps.gvisor_systrap.outcome }}
           OUTCOME_GVISOR_KVM: ${{ steps.gvisor_kvm.outcome }}
         run: |
@@ -213,6 +235,7 @@ jobs:
             "it09a=${OUTCOME_IT09A}" \
             "lx32=${OUTCOME_LX32}" \
             "compare=${OUTCOME_COMPARE}" \
+            "parallel=${OUTCOME_PARALLEL}" \
             "gvisor_systrap=${OUTCOME_GVISOR_SYSTRAP}" \
             "gvisor_kvm=${OUTCOME_GVISOR_KVM}"; do
             val="${pair#*=}"

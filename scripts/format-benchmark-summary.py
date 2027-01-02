@@ -366,6 +366,37 @@ def format_comparison(compare_dir: str) -> Optional[str]:
     return "\n".join(out)
 
 
+def format_parallel_build(logs_dir: str) -> Optional[str]:
+    """Shows how long the parallel `cargo` build takes with 1, 2 and 4 vCPUs on one machine."""
+    times: Dict[int, List[float]] = {}
+    runs: Dict[int, int] = {}
+    for path in sorted(glob.glob(os.path.join(logs_dir, "vcpus-*.log"))):
+        vcpus = int(os.path.basename(path).split("-")[1])
+        text = read_text(path) or ""
+        runs[vcpus] = runs.get(vcpus, 0) + 1
+        # How long `cargo` says that the build took.
+        m = re.search(r"Finished `dev` profile .* in (?:(\d+)m )?([\d.]+)s", text)
+        if m and "==> LX32 case passed (parallel," in text:
+            times.setdefault(vcpus, []).append(60 * int(m.group(1) or 0) + float(m.group(2)))
+    if not runs:
+        return None
+    out = [
+        "### Parallel `cargo` build with several vCPUs",
+        "",
+        "Medians on the same machine, of the builds that passed.",
+        "",
+        "| vCPUs | Time (s) | Speed | Passed |",
+        "| ---: | ---: | ---: | ---: |",
+    ]
+    medians = {vcpus: statistics.median(t) for vcpus, t in times.items()}
+    for vcpus, count in sorted(runs.items()):
+        time, one = medians.get(vcpus), medians.get(1)
+        speed = f"{one / time:.2f}x" if time and one else "–"
+        cells = [str(vcpus), "–" if time is None else f"{time:.1f}", speed]
+        out.append(f"| {' | '.join(cells)} | {len(times.get(vcpus, []))} of {count} |")
+    return "\n".join(out)
+
+
 def format_lx32(text: str, status_override: Optional[str] = None) -> str:
     accel, rows = parse_lx32_cases(text)
     passed = lx32_log_passed(text)
@@ -512,6 +543,10 @@ def build_summary(
     comparison = format_comparison(os.path.join(bench_dir, "compare"))
     if comparison is not None:
         parts.append(comparison)
+
+    parallel_build = format_parallel_build(os.path.join(bench_dir, "parallel"))
+    if parallel_build is not None:
+        parts.append(parallel_build)
 
     for key, platform in (("gvisor_systrap", "systrap"), ("gvisor_kvm", "kvm")):
         if texts[key] is not None:

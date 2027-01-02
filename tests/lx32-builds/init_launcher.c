@@ -6,6 +6,7 @@
  *   - pip   (unmodified python3 -m pip install skyu-pkg==0.1.0 -> import & run)
  *   - npm   (unmodified npm install skyu-greet -> node require & run)
  *   - cargo (unmodified cargo build -j 1 fetching skyu_dep 0.1.0 -> execute)
+ *   - parallel (unmodified cargo build of several crates, one job per CPU -> execute)
  */
 
 typedef long i64;
@@ -379,6 +380,29 @@ void _start(void) {
             failed++;
         } else {
             puts_stdout("LX32_CARGO_PASS\n");
+        }
+    }
+
+    /* 5. cargo build of several crates, with as many jobs as the guest has CPUs */
+    if (sys2(SYS_ACCESS, (i64)"/work/parallel_app/Cargo.toml", F_OK) == 0) {
+        ran++;
+        char *cargo_argv[] = { "/usr/bin/cargo", "build", "--offline", (char *)0 };
+        char *cargo_envp[] = {
+            "HOME=/root",
+            "TMPDIR=/tmp",
+            "PATH=/usr/bin:/bin",
+            "CARGO_HOME=/tmp/cargo-home",
+            "RUSTC=/usr/bin/rustc",
+            "RUSTUP_HOME=/tmp/rustup",
+            "CARGO_TERM_COLOR=never",
+            (char *)0,
+        };
+        char *bin_argv[] = { "/work/parallel_app/target/debug/app", (char *)0 };
+        if (run_child("parallel-build", "/work/parallel_app", "/usr/bin/cargo", cargo_argv, cargo_envp) != 0 ||
+            run_child("parallel-run", "/work/parallel_app", bin_argv[0], bin_argv, cargo_envp) != 0) {
+            failed++;
+        } else {
+            puts_stdout("LX32_PARALLEL_PASS\n");
         }
     }
 
