@@ -12,18 +12,23 @@ mod kernel_entry {
     use core::panic::PanicInfo;
     use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-    use frame_api::VerifiedFrame;
+    use frame_api::{UserRun, Vcpu, VerifiedFrame};
     use hv_abi::arena::{
         ConsoleRingHeader, CONSOLE_RING, CONSOLE_RING_DATA, CONSOLE_RING_DATA_LEN,
     };
-    use hv_abi::BootInfo;
+    use hv_abi::{BootInfo, MAX_AGENT_VCPUS};
+    use linux_abi::agent_kernel::{
+        run_cpu, AgentKernel, AgentKernelConfig, AgentKernelError, VirtioBlkBlockIo,
+    };
     use linux_abi::{EntropyMode, EntropySource};
     use net_core::{
         instant_from_nanos, L3Config, L3Interface, NetDevice, SocketStack, VirtioNetAdapter,
     };
     use ostd_hv::allocator::{KernelHeap, DEFAULT_AGENT_HEAP_SIZE};
     use ostd_hv::{
-        boot_with_entry, hv_poll_or_halt, OstdFrame, OstdNetDmaRegion, RdseedRdrandEntropy,
+        boot_with_entry, hv_poll_or_halt, KernelMutex, OstdBlkDmaRegion, OstdBlkTransport,
+        OstdFrame, OstdNetDmaRegion, OstdUserSpace, OstdVcpu, RdseedRdrandEntropy, UserAsids,
+        VcpuStack, VcpuStates,
     };
 
     // Track linker script as a build input so edits trigger a rebuild and relink.
@@ -136,6 +141,7 @@ mod kernel_entry {
     }
 
     extern crate alloc;
+    use alloc::boxed::Box;
     use alloc::collections::{BTreeMap, VecDeque};
     use alloc::vec::Vec;
     use frame_api::{EventMask, FrameError, VmSpaceOps};
@@ -149,8 +155,16 @@ mod kernel_entry {
     #[repr(C, align(64))]
     struct AlignedXsaveBuf([u8; XSAVE_SYNC_BYTES]);
 
-    struct FullShadowUserSpace<S: VmSpaceOps> {
-        inner: S,
+    /// Which programs the vCPUs run.
+    static USER_ASIDS: UserAsids = UserAsids::new();
+
+    /// The stacks of all vCPUs but the first one, which has that from `cvm-hv`.
+    static STACKS: [VcpuStack<{ 512 * 1024 }>; MAX_AGENT_VCPUS - 1] =
+        [const { VcpuStack::new() }; MAX_AGENT_VCPUS - 1];
+
+    struct FullShadowUserSpace {
+        inner: OstdUserSpace<'static>,
+        vcpus: VcpuStates<'static>,
         shadow: BTreeMap<(u16, u64), (u64, ProtFlags)>,
         current_ctx_id: u64,
         pending_resets: Vec<u64>,
@@ -158,10 +172,11 @@ mod kernel_entry {
         pending_frees: VecDeque<u64>,
     }
 
-    impl<S: VmSpaceOps> FullShadowUserSpace<S> {
-        fn new(inner: S) -> Self {
+    impl FullShadowUserSpace {
+        fn new(inner: OstdUserSpace<'static>, vcpus: VcpuStates<'static>) -> Self {
             Self {
                 inner,
+                vcpus,
                 shadow: BTreeMap::new(),
                 current_ctx_id: 0,
                 pending_resets: Vec::new(),
@@ -230,7 +245,7 @@ mod kernel_entry {
         }
     }
 
-    impl<S: VmSpaceOps> VmSpaceOps for FullShadowUserSpace<S> {
+    impl VmSpaceOps for FullShadowUserSpace {
         fn untyped_ram_range(&self) -> (u64, u64) {
             self.inner.untyped_ram_range()
         }
@@ -273,6 +288,12 @@ mod kernel_entry {
         }
 
         fn run_user(&mut self, asid: u16, regs: &mut UserRegs) -> Result<UserExitInfo, FrameError> {
+            let run = self.prepare_user_run(asid)?;
+            let vcpu = self.vcpus.current_index();
+            OstdVcpu::new(vcpu, &self.vcpus, &USER_ASIDS).run_user(&run, regs)
+        }
+
+        fn prepare_user_run(&mut self, asid: u16) -> Result<UserRun, FrameError> {
             let ctx_id = self.current_ctx_id & RUN_USER_XSAVE_CTX_ID_MASK;
             let reset = if let Some(pos) = self.pending_resets.iter().position(|&id| id == ctx_id) {
                 self.pending_resets.swap_remove(pos);
@@ -281,6 +302,18 @@ mod kernel_entry {
             } else {
                 false
             };
+            if self.vcpus.count() > 1 {
+                // Another vCPU may run one of these threads before this one comes to `cvm-hv`.
+                while let Some((clone_parent_id, clone_child_id)) =
+                    self.pending_eager_clones.pop_front()
+                {
+                    ostd_hv::hv_update_task_xsave(RunUserXsaveTag {
+                        clone_parent_id,
+                        clone_child_id,
+                        ..RunUserXsaveTag::default()
+                    })?;
+                }
+            }
             // Always flush eager clone snapshot FIRST (even if parent resumed or exited before child).
             let (clone_parent_id, clone_child_id) =
                 self.pending_eager_clones.pop_front().unwrap_or((0, 0));
@@ -295,16 +328,36 @@ mod kernel_entry {
                     free_ctx_id = id;
                 }
             }
-            let (ctx_tag, free_id, clone_pair) = RunUserXsaveTag {
-                ctx_id,
-                reset,
-                free_ctx_id,
-                clone_parent_id,
-                clone_child_id,
-            }
-            .encode_r10_r8_r9();
-            ostd_hv::set_next_run_user_ctx_with_clone(ctx_tag, free_id, clone_pair);
-            self.inner.run_user(asid, regs)
+            USER_ASIDS.enter(self.vcpus.current_index(), asid);
+            Ok(UserRun {
+                asid,
+                xsave: RunUserXsaveTag {
+                    ctx_id,
+                    reset,
+                    free_ctx_id,
+                    clone_parent_id,
+                    clone_child_id,
+                },
+            })
+        }
+
+        fn stop_user_code(&mut self, asid: u16) {
+            USER_ASIDS.stop(asid, ostd_hv::interrupt_vcpu);
+        }
+
+        fn compare_exchange_user(
+            &mut self,
+            asid: u16,
+            user_vaddr: u64,
+            current: u32,
+            new: u32,
+        ) -> Result<u32, FrameError> {
+            self.validate_range(asid, user_vaddr, size_of::<u32>(), true)?;
+            let offset = user_vaddr % PAGE_SIZE;
+            let page = self.shadow.get(&(asid, user_vaddr - offset));
+            let &(gpa, _) = page.ok_or(FrameError::Fault)?;
+            self.inner
+                .compare_exchange_untyped(gpa + offset, current, new)
         }
 
         fn set_current_task_ctx(&mut self, ctx_id: u64) {
@@ -492,13 +545,13 @@ mod kernel_entry {
 
     struct FullShadowFrame {
         boot_info: BootInfo,
-        us: FullShadowUserSpace<ostd_hv::OstdUserSpace<'static>>,
+        us: FullShadowUserSpace,
         dma: ostd_hv::OstdUserDmaRegion,
-        vcpu_state: ostd_hv::VcpuStateView<'static>,
+        vcpus: VcpuStates<'static>,
     }
 
     impl VerifiedFrame for FullShadowFrame {
-        type UserSpace = FullShadowUserSpace<ostd_hv::OstdUserSpace<'static>>;
+        type UserSpace = FullShadowUserSpace;
         type DmaRegion = ostd_hv::OstdUserDmaRegion;
 
         fn boot_info(&self) -> &BootInfo {
@@ -517,10 +570,10 @@ mod kernel_entry {
             &mut self.dma
         }
         fn take_pending_events(&mut self) -> EventMask {
-            self.vcpu_state.take_pending_events()
+            self.vcpus.current().take_pending_events()
         }
         fn set_events_masked(&mut self, masked: bool) {
-            self.vcpu_state.set_evt_masked(masked);
+            self.vcpus.current().set_evt_masked(masked);
         }
         fn dma_notify(&mut self, dev_queue_mask: u32) {
             let _ = ostd_hv::hv_dma_notify(dev_queue_mask);
@@ -529,19 +582,42 @@ mod kernel_entry {
             let _ = ostd_hv::hv_set_timer(deadline_ns);
         }
         fn monotonic_ns(&self) -> u64 {
-            self.vcpu_state.monotonic_ns()
+            self.vcpus.current().monotonic_ns()
         }
         fn wall_clock_ns(&self) -> u64 {
-            self.vcpu_state.wall_clock_ns()
+            self.vcpus.current().wall_clock_ns()
         }
         fn halt_until_event(&mut self) {
-            let _ = ostd_hv::halt_until_event(&self.vcpu_state);
+            let _ = ostd_hv::halt_until_event(&self.vcpus.current());
+        }
+        fn vcpu_count(&self) -> usize {
+            self.vcpus.count()
+        }
+        fn enter_vcpu(&mut self, vcpu: usize) {
+            self.vcpus.set_current(vcpu);
+            // It is in the kernel now, and that is all that the sender wants.
+            self.vcpus.get(vcpu).drop_events(EventMask::VCPU);
+        }
+        fn send_device_events_to(&mut self, vcpu: usize) {
+            self.vcpus.set_current(vcpu);
+        }
+        fn interrupt_vcpu(&mut self, vcpu: usize) {
+            ostd_hv::interrupt_vcpu(vcpu);
         }
         fn ack_snapshot_commit(&mut self, ack: &SnapAck) -> Result<(), FrameError> {
             ostd_hv::ack_snapshot_commit(&self.dma, ack)
                 .map(|_| ())
                 .map_err(FrameError::from)
         }
+    }
+
+    type AgentBlkIo = VirtioBlkBlockIo<OstdBlkDmaRegion, OstdBlkTransport>;
+    type Kernel = KernelMutex<AgentKernel<FullShadowFrame, AgentBlkIo, RdseedRdrandEntropy>>;
+
+    /// What a vCPU gets when it starts.
+    struct VcpuStart {
+        kernel: &'static Kernel,
+        vcpu: OstdVcpu,
     }
 
     fn agent_kernel_main(frame: OstdFrame) -> ! {
@@ -552,7 +628,7 @@ mod kernel_entry {
         let (user_frame, blk_dma, blk_transport, net_dma) = frame.into_blk_net_split();
         // Note: `BootInfo` does not yet carry device-offered virtio-blk feature bits,
         // so pass `REQUIRED_BLK_FEATURES` until `BootInfo` exposes them.
-        match linux_abi::agent_kernel::VirtioBlkBlockIo::new(
+        match VirtioBlkBlockIo::new(
             blk_dma,
             blk_transport,
             virtio_guest::REQUIRED_BLK_FEATURES,
@@ -567,12 +643,12 @@ mod kernel_entry {
                     user_frame.monotonic_ns(),
                     &mut entropy,
                 );
-                let (boot_info, user_space, dma_region, vcpu_state) = user_frame.into_parts();
+                let (boot_info, user_space, dma_region, vcpus) = user_frame.into_parts();
                 let wrapped = FullShadowFrame {
                     boot_info,
-                    us: FullShadowUserSpace::new(user_space),
+                    us: FullShadowUserSpace::new(user_space, vcpus),
                     dma: dma_region,
-                    vcpu_state,
+                    vcpus,
                 };
                 #[cfg(not(feature = "large-heap"))]
                 let heap_bytes = DEFAULT_AGENT_HEAP_SIZE;
@@ -580,18 +656,23 @@ mod kernel_entry {
                 let heap_bytes = 8 * 1024 * 1024;
                 #[cfg(feature = "xl-heap")]
                 let heap_bytes = 32 * 1024 * 1024;
-                let cfg = linux_abi::agent_kernel::AgentKernelConfig {
+                let cfg = AgentKernelConfig {
                     lineage_id: boot_info.lineage_id,
                     max_total_pipe_bytes: heap_bytes / 4,
                     #[cfg(feature = "xl-heap")]
                     snapfs_cache_capacity: 1024,
                     #[cfg(feature = "xl-heap")]
                     file_page_cache_capacity: 32768,
-                    ..linux_abi::agent_kernel::AgentKernelConfig::default()
+                    ..AgentKernelConfig::default()
                 };
-                if let Err(_err) = linux_abi::agent_kernel::run_agent_kernel_with_net(
-                    wrapped, blk, cfg, entropy, net_stack,
-                ) {
+                let kernel = AgentKernel::boot(wrapped, blk, cfg, entropy);
+                let result = kernel.map(|mut kernel| {
+                    if let Some(stack) = net_stack {
+                        kernel.attach_net(stack);
+                    }
+                    run_on_all_vcpus(kernel, &vcpus)
+                });
+                if !matches!(result, Ok(Ok(_))) {
                     write_diag(b"agent-kernel: fatal boot or run error\n", Some(127));
                 }
             }
@@ -599,6 +680,35 @@ mod kernel_entry {
                 write_diag(b"agent-kernel: virtio-blk init failed\n", Some(127));
             }
         }
+        halt_forever()
+    }
+
+    /// Starts the other vCPUs, and runs the kernel on all of them.
+    fn run_on_all_vcpus(
+        kernel: AgentKernel<FullShadowFrame, AgentBlkIo, RdseedRdrandEntropy>,
+        vcpus: &VcpuStates<'static>,
+    ) -> Result<i32, AgentKernelError> {
+        // SAFETY: the kernel has no data in common with the rest of this program except for memory
+        // that is mapped on all vCPUs.
+        let kernel: &Kernel = Box::leak(Box::new(unsafe { KernelMutex::new(kernel) }));
+        for (i, stack) in STACKS[..vcpus.count() - 1].iter().enumerate() {
+            let index = i + 1;
+            let vcpu = OstdVcpu::new(index, vcpus, &USER_ASIDS);
+            let start: *mut VcpuStart = Box::leak(Box::new(VcpuStart { kernel, vcpu }));
+            // SAFETY: this function runs once, so each vCPU has its own stack and `start`. What
+            // that points to is never freed.
+            let started =
+                unsafe { ostd_hv::start_vcpu(index, stack, vcpu_main, start as usize as u64) };
+            started.map_err(|status| AgentKernelError::Frame(FrameError::from(status)))?;
+        }
+        run_cpu(kernel, &mut OstdVcpu::new(0, vcpus, &USER_ASIDS))
+    }
+
+    extern "C" fn vcpu_main(start: u64) -> ! {
+        // SAFETY: `run_on_all_vcpus` passes the address of a `VcpuStart` that only this vCPU uses.
+        let start = unsafe { &mut *(start as usize as *mut VcpuStart) };
+        // If it fails, vCPU 0 reports that.
+        let _ = run_cpu(start.kernel, &mut start.vcpu);
         halt_forever()
     }
 

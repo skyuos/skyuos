@@ -39,6 +39,7 @@ use crate::events_time::{ack_snapshot_commit, halt_until_event, VcpuStateView};
 use crate::hypercalls::{hv_dma_notify, hv_set_timer};
 use crate::layout::{FrameBootError, GpaSplit};
 use crate::userspace::OstdUserSpace;
+use crate::vcpus::VcpuStates;
 
 /// Initialized trusted guest frame joining the validated [`BootInfo`] page,
 /// [`GpaSplit`], [`OstdUserSpace`], [`OstdDmaRegion`], and [`VcpuStateView`].
@@ -51,7 +52,7 @@ pub struct OstdFrame {
     gpa_split: GpaSplit,
     user_space: OstdUserSpace<'static>,
     dma_region: OstdDmaRegion,
-    vcpu_state: VcpuStateView<'static>,
+    vcpus: VcpuStates<'static>,
 }
 
 impl OstdFrame {
@@ -78,7 +79,8 @@ impl OstdFrame {
             gpa_split,
             user_space,
             dma_region,
-            vcpu_state,
+            // SAFETY: Caller guarantees that `vcpu_state` refers to valid memory.
+            vcpus: unsafe { VcpuStates::from_ptr(vcpu_state.as_ptr(), 1) },
         })
     }
 
@@ -101,17 +103,14 @@ impl OstdFrame {
     ///   [`crate::events_time::halt_until_event`] (preserving `evt_masked`).
     pub fn into_blk_split(self) -> (OstdUserFrame, OstdBlkDmaRegion, OstdBlkTransport) {
         let (user_dma, blk_dma) = self.dma_region.into_blk_split();
-        let blk_vcpu_state = self.vcpu_state.duplicate();
         let user_frame = OstdUserFrame {
             boot_info: self.boot_info,
             gpa_split: self.gpa_split,
             user_space: self.user_space,
             dma_region: user_dma,
-            vcpu_state: self.vcpu_state,
+            vcpus: self.vcpus,
         };
-        let transport = OstdBlkTransport {
-            vcpu_state: blk_vcpu_state,
-        };
+        let transport = OstdBlkTransport { vcpus: self.vcpus };
         (user_frame, blk_dma, transport)
     }
 
@@ -126,17 +125,14 @@ impl OstdFrame {
         OstdNetDmaRegion,
     ) {
         let (user_dma, blk_dma, net_dma) = self.dma_region.into_blk_net_split();
-        let blk_vcpu_state = self.vcpu_state.duplicate();
         let user_frame = OstdUserFrame {
             boot_info: self.boot_info,
             gpa_split: self.gpa_split,
             user_space: self.user_space,
             dma_region: user_dma,
-            vcpu_state: self.vcpu_state,
+            vcpus: self.vcpus,
         };
-        let transport = OstdBlkTransport {
-            vcpu_state: blk_vcpu_state,
-        };
+        let transport = OstdBlkTransport { vcpus: self.vcpus };
         (user_frame, blk_dma, transport, net_dma)
     }
 }
@@ -150,7 +146,7 @@ pub struct OstdUserFrame {
     gpa_split: GpaSplit,
     user_space: OstdUserSpace<'static>,
     dma_region: OstdUserDmaRegion,
-    vcpu_state: VcpuStateView<'static>,
+    vcpus: VcpuStates<'static>,
 }
 
 impl OstdUserFrame {
@@ -173,14 +169,9 @@ impl OstdUserFrame {
         BootInfo,
         OstdUserSpace<'static>,
         OstdUserDmaRegion,
-        VcpuStateView<'static>,
+        VcpuStates<'static>,
     ) {
-        (
-            self.boot_info,
-            self.user_space,
-            self.dma_region,
-            self.vcpu_state,
-        )
+        (self.boot_info, self.user_space, self.dma_region, self.vcpus)
     }
 }
 
@@ -209,11 +200,11 @@ impl VerifiedFrame for OstdUserFrame {
     }
 
     fn take_pending_events(&mut self) -> EventMask {
-        self.vcpu_state.take_pending_events()
+        self.vcpus.current().take_pending_events()
     }
 
     fn set_events_masked(&mut self, masked: bool) {
-        self.vcpu_state.set_evt_masked(masked);
+        self.vcpus.current().set_evt_masked(masked);
     }
 
     fn dma_notify(&mut self, dev_queue_mask: u32) {
@@ -225,15 +216,15 @@ impl VerifiedFrame for OstdUserFrame {
     }
 
     fn monotonic_ns(&self) -> u64 {
-        self.vcpu_state.monotonic_ns()
+        self.vcpus.current().monotonic_ns()
     }
 
     fn wall_clock_ns(&self) -> u64 {
-        self.vcpu_state.wall_clock_ns()
+        self.vcpus.current().wall_clock_ns()
     }
 
     fn halt_until_event(&mut self) {
-        let _ = halt_until_event(&self.vcpu_state);
+        let _ = halt_until_event(&self.vcpus.current());
     }
 
     fn ack_snapshot_commit(&mut self, ack: &SnapAck) -> Result<(), FrameError> {
@@ -251,7 +242,7 @@ impl VerifiedFrame for OstdUserFrame {
 /// on return (including on error).
 #[derive(Debug)]
 pub struct OstdBlkTransport {
-    vcpu_state: VcpuStateView<'static>,
+    vcpus: VcpuStates<'static>,
 }
 
 impl OstdBlkTransport {
@@ -262,7 +253,7 @@ impl OstdBlkTransport {
 
     /// Waits for a completion event while clearing and restoring `evt_masked`.
     pub fn wait_for_event(&mut self) {
-        let _ = halt_until_event(&self.vcpu_state);
+        let _ = halt_until_event(&self.vcpus.current());
     }
 }
 
@@ -302,11 +293,11 @@ impl VerifiedFrame for OstdFrame {
     }
 
     fn take_pending_events(&mut self) -> EventMask {
-        self.vcpu_state.take_pending_events()
+        self.vcpus.current().take_pending_events()
     }
 
     fn set_events_masked(&mut self, masked: bool) {
-        self.vcpu_state.set_evt_masked(masked);
+        self.vcpus.current().set_evt_masked(masked);
     }
 
     fn dma_notify(&mut self, dev_queue_mask: u32) {
@@ -320,17 +311,17 @@ impl VerifiedFrame for OstdFrame {
     }
 
     fn monotonic_ns(&self) -> u64 {
-        self.vcpu_state.monotonic_ns()
+        self.vcpus.current().monotonic_ns()
     }
 
     fn wall_clock_ns(&self) -> u64 {
-        self.vcpu_state.wall_clock_ns()
+        self.vcpus.current().wall_clock_ns()
     }
 
     fn halt_until_event(&mut self) {
         // See module docs: clears `evt_masked` across `hv_poll_or_halt` and restores
         // it on return (including errors); errors are ignored after restoration.
-        let _ = halt_until_event(&self.vcpu_state);
+        let _ = halt_until_event(&self.vcpus.current());
     }
 
     fn ack_snapshot_commit(&mut self, ack: &SnapAck) -> Result<(), FrameError> {
@@ -367,7 +358,7 @@ pub unsafe fn init_from_boot_info(boot_info: &BootInfo) -> Result<OstdFrame, Fra
     // `'static` and follow same-width atomic access rules.
     let dma_region = unsafe { OstdDmaRegion::from_gpa_split(&gpa_split) }
         .map_err(|_| FrameBootError::InvalidLayout)?;
-    let frame_vcpu_state = unsafe { VcpuStateView::from_gpa_split(&gpa_split) }
+    let vcpus = unsafe { VcpuStates::from_boot_info(boot_info, &gpa_split) }
         .map_err(|_| FrameBootError::InvalidLayout)?;
     let us_vcpu_state = unsafe { VcpuStateView::from_gpa_split(&gpa_split) }
         .map_err(|_| FrameBootError::InvalidLayout)?;
@@ -379,7 +370,7 @@ pub unsafe fn init_from_boot_info(boot_info: &BootInfo) -> Result<OstdFrame, Fra
         gpa_split,
         user_space,
         dma_region,
-        vcpu_state: frame_vcpu_state,
+        vcpus,
     })
 }
 

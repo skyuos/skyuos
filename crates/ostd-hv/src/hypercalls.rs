@@ -1,8 +1,9 @@
-//! Typed wrappers and `SYSCALL` transport for the 8 agent hypercalls (`WS04`, design §3.2).
+//! Typed wrappers and `SYSCALL` transport for the agent hypercalls (`WS04`, design §3.2).
 //!
 //! # Calling Convention
 //!
-//! - Inputs: `RAX = nr` (`0..=7`), `RDI = arg0`, `RSI = arg1`, `RDX = arg2`, `R10 = arg3`.
+//! - Inputs: `RAX = nr`, `RDI = arg0`, `RSI = arg1`, `RDX = arg2`, `R10 = arg3`. `RunUserAsid` also
+//!   takes `R8` and `R9`.
 //! - Outputs: `RAX = HvStatus`, `RDX`, `RSI`, `RDI`.
 //! - Clobbers: `RCX`, `R11` (hardware), `RAX`, `RDI`, `RSI`, `RDX`, `R8`, `R9`, `R10`.
 //! - Preserved: `RBX`, `RBP`, `R12..R15`, `RSP`.
@@ -10,32 +11,7 @@
 //! For [`hv_run_user_asid`], `RAX == HvStatus::Ok` **must** be verified before decoding
 //! [`UserExitInfo`] from `[RDI, RSI, RDX]`, because `UserExitReason::Syscall == 0`.
 
-use hv_abi::{HvCall, HvStatus, MmuProgress, ProtFlags, UserExitInfo};
-
-use core::sync::atomic::{AtomicU64, Ordering};
-
-/// Encodes `(ctx_id & 0x7FFF_FFFF_FFFF_FFFF) | (reset_flag << 63)` forwarded in `R10` on the
-/// next `HvCall::RunUserAsid` invocation.
-static NEXT_RUN_USER_CTX: AtomicU64 = AtomicU64::new(0);
-/// Encodes a dead `ctx_id` to reclaim (`0` = none) forwarded in `R8` on the next
-/// `HvCall::RunUserAsid` invocation.
-static NEXT_RUN_USER_FREE: AtomicU64 = AtomicU64::new(0);
-/// Encodes a parent `ctx_id` whose XSAVE image should be cloned into the entering child (`0` = none),
-/// forwarded in `R9` on the next `HvCall::RunUserAsid` invocation.
-static NEXT_RUN_USER_CLONE: AtomicU64 = AtomicU64::new(0);
-
-/// Configures the per-task XSAVE context tag (`r10`), optional reclaimed context ID (`r8`),
-/// and optional parent context ID to clone (`r9`) for the next `HvCall::RunUserAsid` hypercall.
-pub fn set_next_run_user_ctx(ctx_tag: u64, free_ctx_id: u64) {
-    set_next_run_user_ctx_with_clone(ctx_tag, free_ctx_id, 0);
-}
-
-/// Same as [`set_next_run_user_ctx`] with an explicit `clone_from_ctx_id` passed in `R9`.
-pub fn set_next_run_user_ctx_with_clone(ctx_tag: u64, free_ctx_id: u64, clone_from_ctx_id: u64) {
-    NEXT_RUN_USER_CTX.store(ctx_tag, Ordering::Release);
-    NEXT_RUN_USER_FREE.store(free_ctx_id, Ordering::Release);
-    NEXT_RUN_USER_CLONE.store(clone_from_ctx_id, Ordering::Release);
-}
+use hv_abi::{HvCall, HvStatus, MmuProgress, ProtFlags, RunUserXsaveTag, UserExitInfo};
 
 /// Invokes a raw hypercall via x86-64 `SYSCALL`.
 ///
@@ -55,22 +31,21 @@ pub fn set_next_run_user_ctx_with_clone(ctx_tag: u64, free_ctx_id: u64, clone_fr
 /// do not violate Rust aliasing or memory safety invariants (for example,
 /// `RunUserAsid`'s `regs_gpa` must point to a valid, aligned, exclusively owned
 /// 160-byte [`hv_abi::UserRegs`] frame that `cvm-hv` may update in place).
+pub unsafe fn raw_hypercall(regs: [u64; 5]) -> [u64; 4] {
+    let [rax, rdi, rsi, rdx, r10] = regs;
+    // SAFETY: the same contract.
+    unsafe { raw_hypercall7([rax, rdi, rsi, rdx, r10, 0, 0]) }
+}
+
+/// Like [`raw_hypercall`], with `[rax, rdi, rsi, rdx, r10, r8, r9]`.
+///
+/// # Safety
+///
+/// Same contract as [`raw_hypercall`].
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[inline(never)]
-pub unsafe fn raw_hypercall(regs: [u64; 5]) -> [u64; 4] {
-    let mut rax = regs[0];
-    let mut rdi = regs[1];
-    let mut rsi = regs[2];
-    let mut rdx = regs[3];
-    let (r10, r8, r9) = if rax == hv_abi::HvCallNumber::RunUserAsid.as_u64() && regs[4] == 0 {
-        (
-            NEXT_RUN_USER_CTX.swap(0, Ordering::AcqRel),
-            NEXT_RUN_USER_FREE.swap(0, Ordering::AcqRel),
-            NEXT_RUN_USER_CLONE.swap(0, Ordering::AcqRel),
-        )
-    } else {
-        (regs[4], 0, 0)
-    };
+unsafe fn raw_hypercall7(regs: [u64; 7]) -> [u64; 4] {
+    let [mut rax, mut rdi, mut rsi, mut rdx, r10, r8, r9] = regs;
 
     // SAFETY: Caller guarantees the ABI and memory-safety preconditions above.
     // All hardware-clobbered (`rcx`, `r11`) and caller-saved (`r8`, `r9`, `r10`)
@@ -95,7 +70,7 @@ pub unsafe fn raw_hypercall(regs: [u64; 5]) -> [u64; 4] {
     [rax, rdx, rsi, rdi]
 }
 
-/// Host stub for [`raw_hypercall`].
+/// Host stub for [`raw_hypercall7`].
 ///
 /// Returns `[HvStatus::Enosys, 0, 0, 0]` so host builds, `clippy`, and unit tests
 /// run without executing `SYSCALL`.
@@ -104,7 +79,7 @@ pub unsafe fn raw_hypercall(regs: [u64; 5]) -> [u64; 4] {
 ///
 /// Same contract as the bare-metal `x86_64-unknown-none` implementation.
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-pub unsafe fn raw_hypercall(_regs: [u64; 5]) -> [u64; 4] {
+unsafe fn raw_hypercall7(_regs: [u64; 7]) -> [u64; 4] {
     [HvStatus::Enosys.as_u64(), 0, 0, 0]
 }
 
@@ -115,45 +90,28 @@ pub unsafe fn raw_hypercall(_regs: [u64; 5]) -> [u64; 4] {
 ///
 /// `buf_gpa` must be a 64-byte-aligned guest physical address inside `[KERNEL_TYPED_MEM]`
 /// pointing to an exclusively owned buffer of at least `hv_abi::XSAVE_SYNC_BYTES` bytes.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-#[inline(never)]
 pub unsafe fn hv_sync_task_xsave(op: hv_abi::RunUserXsaveSyncOp, buf_gpa: u64) -> HvStatus {
-    let mut rax = hv_abi::HvCallNumber::RunUserAsid.as_u64();
-    let rdi = hv_abi::KERNEL_ASID as u64;
-    let rsi = buf_gpa;
-    let rdx = 0u64;
-    let r10 = op.encode_r10();
-    let r8 = 0u64;
-    let r9 = 0u64;
-
+    let nr = hv_abi::HvCallNumber::RunUserAsid.as_u64();
+    let asid = u64::from(hv_abi::KERNEL_ASID);
     // SAFETY: Caller guarantees `buf_gpa` alignment, ownership, and length.
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inout("rax") rax,
-            inlateout("rdi") rdi => _,
-            inlateout("rsi") rsi => _,
-            inlateout("rdx") rdx => _,
-            inlateout("r10") r10 => _,
-            inlateout("r8") r8 => _,
-            inlateout("r9") r9 => _,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-
-    HvStatus::try_from(rax as u32).unwrap_or(HvStatus::Einval)
+    let [rax, ..] = unsafe { raw_hypercall([nr, asid, buf_gpa, 0, op.encode_r10()]) };
+    HvStatus::try_from(rax).unwrap_or(HvStatus::Einval)
 }
 
-/// Host stub for [`hv_sync_task_xsave`].
-///
-/// # Safety
-///
-/// Same contract as the bare-metal `x86_64-unknown-none` implementation.
-#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-pub unsafe fn hv_sync_task_xsave(_op: hv_abi::RunUserXsaveSyncOp, _buf_gpa: u64) -> HvStatus {
-    HvStatus::Enosys
+/// Frees `tag.free_ctx_id` and clones `tag.clone_parent_id` to `tag.clone_child_id`, without
+/// running user code.
+pub fn hv_update_task_xsave(tag: RunUserXsaveTag) -> Result<(), HvStatus> {
+    let nr = hv_abi::HvCallNumber::RunUserAsid.as_u64();
+    let asid = u64::from(hv_abi::KERNEL_ASID);
+    let (_, r8, r9) = tag.encode_r10_r8_r9();
+    // SAFETY: this call accesses no guest memory.
+    let [rax, ..] =
+        unsafe { raw_hypercall7([nr, asid, 0, 0, RunUserXsaveTag::UPDATE_R10, r8, r9]) };
+    match HvStatus::try_from(rax) {
+        Ok(HvStatus::Ok) => Ok(()),
+        Ok(status) => Err(status),
+        Err(_) => Err(HvStatus::Einval),
+    }
 }
 
 fn call_mmu_with(
@@ -283,12 +241,25 @@ pub unsafe fn hv_mmu_batch(
 /// [`hv_abi::UserRegs`] frame in guest RAM that `cvm-hv` may read and update in place
 /// when returning `HvStatus::Ok`.
 pub unsafe fn hv_run_user_asid(asid: u16, regs_gpa: u64) -> Result<UserExitInfo, HvStatus> {
-    call_run_user_asid_with(
-        asid,
-        regs_gpa,
+    // SAFETY: the same contract.
+    unsafe { hv_run_user_asid_with_xsave(asid, regs_gpa, RunUserXsaveTag::default()) }
+}
+
+/// Like [`hv_run_user_asid`], with the `XSAVE` state of a task. `xsave` says which.
+///
+/// # Safety
+///
+/// Same contract as [`hv_run_user_asid`].
+pub unsafe fn hv_run_user_asid_with_xsave(
+    asid: u16,
+    regs_gpa: u64,
+    xsave: RunUserXsaveTag,
+) -> Result<UserExitInfo, HvStatus> {
+    let (r10, r8, r9) = xsave.encode_r10_r8_r9();
+    call_run_user_asid_with(asid, regs_gpa, |[rax, rdi, rsi, rdx, _]| {
         // SAFETY: Caller guarantees `regs_gpa` meets the `UserRegs` frame contract.
-        |regs| unsafe { raw_hypercall(regs) },
-    )
+        unsafe { raw_hypercall7([rax, rdi, rsi, rdx, r10, r8, r9]) }
+    })
 }
 
 /// Calls `HvCall::DmaNotify` (`RAX = 4`) to ring the coalesced Partition 0 doorbell.
@@ -324,6 +295,34 @@ pub fn hv_snap_commit_ack(ack_dma_off: u32) -> Result<(), HvStatus> {
     call_status_with(
         HvCall::SnapCommitAck { ack_dma_off },
         // SAFETY: `SnapCommitAck` passes an arena offset that `cvm-hv`/Partition 0 bounds-checks.
+        |regs| unsafe { raw_hypercall(regs) },
+    )
+}
+
+/// Calls `HvCall::StartVcpu` to start vCPU `vcpu` at `entry`, with the stack pointer `stack` and
+/// `arg` in `RDI`.
+///
+/// # Safety
+///
+/// `entry` must be a function that never returns and that takes `arg`. `stack` must point to the
+/// end of a stack that nobody else uses, as at the start of a function: 8 bytes below a multiple
+/// of 16.
+pub unsafe fn hv_start_vcpu(vcpu: u16, entry: u64, stack: u64, arg: u64) -> Result<(), HvStatus> {
+    let call = HvCall::StartVcpu {
+        vcpu,
+        entry,
+        stack,
+        arg,
+    };
+    // SAFETY: Caller guarantees that the new vCPU runs sound code.
+    call_status_with(call, |regs| unsafe { raw_hypercall(regs) })
+}
+
+/// Calls `HvCall::InterruptVcpu` to send [`hv_abi::EV_VCPU`] to vCPU `vcpu`.
+pub fn hv_interrupt_vcpu(vcpu: u16) -> Result<(), HvStatus> {
+    call_status_with(
+        HvCall::InterruptVcpu { vcpu },
+        // SAFETY: `InterruptVcpu` takes only a number and does not access guest memory.
         |regs| unsafe { raw_hypercall(regs) },
     )
 }

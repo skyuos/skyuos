@@ -1896,9 +1896,9 @@ pub fn resolve_pseudo_path(path: &[u8], reader: ProcTask) -> Result<PseudoPathMa
 pub struct SystemView<'a> {
     /// The memory for programs and file pages.
     pub memory: &'a FrameAllocator,
-    /// Time since the kernel started, and how much of it programs have run.
+    /// Time since the kernel started, and how much of it programs have run on each CPU.
     pub monotonic_ns: u64,
-    pub busy_ns: u64,
+    pub busy_ns: &'a [u64],
     /// When the kernel started, since 1970.
     pub boot_ns: u64,
     /// How many threads there are, and how many of them could run now.
@@ -1908,6 +1908,14 @@ pub struct SystemView<'a> {
     pub last_id: u32,
     pub uts: &'a UtsName,
     pub boot_id: [u8; 16],
+}
+
+impl SystemView<'_> {
+    /// How long each CPU has run no program.
+    fn idle_ns(&self) -> impl Iterator<Item = u64> + '_ {
+        let busy_ns = self.busy_ns.iter();
+        busy_ns.map(|&busy_ns| self.monotonic_ns.saturating_sub(busy_ns))
+    }
 }
 
 /// Formats a default target string for `/proc/self/fd/<fd>` when no explicit path is recorded.
@@ -1965,15 +1973,21 @@ pub fn render_proc_node(
             let _ = writeln!(out, "SwapFree:       0 kB");
         }
         PseudoNode::ProcCpuinfo => {
-            let _ = writeln!(out, "processor\t: 0");
-            let _ = writeln!(out, "vendor_id\t: SkyuOS");
-            let _ = writeln!(out, "model name\t: SkyuOS vCPU");
-            let _ = writeln!(out, "cpu cores\t: 1");
-            let _ = writeln!(out, "siblings\t: 1");
-            let _ = writeln!(out, "flags\t\t: fpu sse sse2 sse4_1 sse4_2 x2apic rdrand");
+            let count = system.busy_ns.len();
+            for cpu in 0..count {
+                let _ = writeln!(out, "processor\t: {cpu}");
+                let _ = writeln!(out, "vendor_id\t: SkyuOS");
+                let _ = writeln!(out, "model name\t: SkyuOS vCPU");
+                let _ = writeln!(out, "physical id\t: 0");
+                let _ = writeln!(out, "siblings\t: {count}");
+                let _ = writeln!(out, "core id\t\t: {cpu}");
+                let _ = writeln!(out, "cpu cores\t: {count}");
+                let _ = writeln!(out, "flags\t\t: fpu sse sse2 sse4_1 sse4_2 x2apic rdrand");
+                let _ = writeln!(out);
+            }
         }
         PseudoNode::ProcUptime => {
-            let idle_ns = system.monotonic_ns.saturating_sub(system.busy_ns);
+            let idle_ns = system.idle_ns().sum::<u64>();
             let [up, idle] = [system.monotonic_ns, idle_ns].map(|ns| ns / 10_000_000);
             let _ = writeln!(
                 out,
@@ -1993,10 +2007,14 @@ pub fn render_proc_node(
             );
         }
         PseudoNode::ProcStat => {
-            let busy = system.busy_ns / 10_000_000;
-            let idle = (system.monotonic_ns / 10_000_000).saturating_sub(busy);
+            let ticks = |ns: u64| ns / 10_000_000;
+            let busy = ticks(system.busy_ns.iter().sum());
+            let idle = ticks(system.idle_ns().sum());
             let _ = writeln!(out, "cpu  {busy} 0 0 {idle} 0 0 0 0 0 0");
-            let _ = writeln!(out, "cpu0 {busy} 0 0 {idle} 0 0 0 0 0 0");
+            for (cpu, (&busy, idle)) in system.busy_ns.iter().zip(system.idle_ns()).enumerate() {
+                let (busy, idle) = (ticks(busy), ticks(idle));
+                let _ = writeln!(out, "cpu{cpu} {busy} 0 0 {idle} 0 0 0 0 0 0");
+            }
             let _ = writeln!(out, "intr 0\nctxt 0");
             let _ = writeln!(out, "btime {}", system.boot_ns / NSEC_PER_SEC);
             let _ = writeln!(out, "processes {}", system.last_id);
@@ -3840,7 +3858,7 @@ mod tests {
         SystemView {
             memory,
             monotonic_ns: 42 * NSEC_PER_SEC + 70_000_000,
-            busy_ns: 2 * NSEC_PER_SEC + 50_000_000,
+            busy_ns: &[2 * NSEC_PER_SEC + 50_000_000],
             boot_ns: 1_700_000_000 * NSEC_PER_SEC,
             threads: 5,
             running: 2,

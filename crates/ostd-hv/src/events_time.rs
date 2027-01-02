@@ -203,19 +203,7 @@ pub struct VcpuStateView<'a> {
     _marker: PhantomData<&'a VcpuSharedState>,
 }
 
-impl<'a> VcpuStateView<'a> {
-    /// Returns a duplicate handle to the same same-width-atomic [`VcpuSharedState`].
-    ///
-    /// Safe because every accessor on [`VcpuStateView`] uses same-width atomic
-    /// operations over the shared page without creating `&`/`&mut` references
-    /// (matching `boot::init_from_boot_info`).
-    pub(crate) const fn duplicate(&self) -> Self {
-        Self {
-            base: self.base,
-            _marker: PhantomData,
-        }
-    }
-}
+impl<'a> VcpuStateView<'a> {}
 
 impl VcpuStateView<'static> {
     /// Constructs a [`VcpuStateView<'static>`] from a raw pointer to
@@ -267,7 +255,7 @@ impl<'a> VcpuStateView<'a> {
     /// Caller guarantees `ptr` is non-null, 64-byte aligned, valid for
     /// lifetime `'a`, and accessed concurrently only via same-width atomics.
     #[inline]
-    unsafe fn from_ptr_unchecked(ptr: *mut VcpuSharedState) -> Self {
+    pub(crate) unsafe fn from_ptr_unchecked(ptr: *mut VcpuSharedState) -> Self {
         Self {
             base: ptr,
             _marker: PhantomData,
@@ -293,6 +281,41 @@ impl<'a> VcpuStateView<'a> {
             AtomicU32::from_ptr(ptr).swap(0, Ordering::AcqRel)
         };
         EventMask::from_bits_truncate(raw)
+    }
+
+    /// Atomically clears `events` in `VcpuSharedState::pending_events`, if any of them is there.
+    pub fn drop_events(&self, events: EventMask) {
+        // SAFETY: `pending_events` is a valid, 4-byte-aligned `u32` field.
+        let pending = unsafe {
+            let ptr = self.field_ptr::<u32>(offset_of!(VcpuSharedState, pending_events));
+            AtomicU32::from_ptr(ptr)
+        };
+        if pending.load(Ordering::Relaxed) & events.bits() != 0 {
+            pending.fetch_and(!events.bits(), Ordering::AcqRel);
+        }
+    }
+
+    /// Returns `VcpuSharedState::device_event_vcpu`, which only counts in the state of vCPU 0.
+    pub(crate) fn device_event_vcpu(&self) -> usize {
+        // SAFETY: `device_event_vcpu` is a valid, 4-byte-aligned `u32` field.
+        unsafe {
+            let ptr = self.field_ptr::<u32>(offset_of!(VcpuSharedState, device_event_vcpu));
+            AtomicU32::from_ptr(ptr).load(Ordering::Relaxed) as usize
+        }
+    }
+
+    /// Sets `VcpuSharedState::device_event_vcpu`.
+    pub(crate) fn set_device_event_vcpu(&self, vcpu: usize) {
+        // SAFETY: `device_event_vcpu` is a valid, 4-byte-aligned `u32` field.
+        unsafe {
+            let ptr = self.field_ptr::<u32>(offset_of!(VcpuSharedState, device_event_vcpu));
+            AtomicU32::from_ptr(ptr).store(vcpu as u32, Ordering::Release);
+        }
+    }
+
+    /// Returns the pointer that this view was made from.
+    pub(crate) const fn as_ptr(&self) -> *mut VcpuSharedState {
+        self.base
     }
 
     /// Sets (`1`) or clears (`0`) `VcpuSharedState::evt_masked`.
@@ -699,6 +722,7 @@ mod tests {
             EventMask::VIRTIO_BLK,
             EventMask::VIRTIO_NET,
             EventMask::SNAP_DOORBELL,
+            EventMask::VCPU,
         ];
 
         let mut writers = std::vec::Vec::new();
