@@ -54,9 +54,11 @@ const _: () = {
     assert!(EV_ALL_VALID == P0_EV_ALL_VALID);
 };
 
-/// Fallback nominal TSC frequency (2 GHz) used on bare metal when CPUID leaves
-/// `0x15` and `0x16` report zero (common under virtualized/TCG CPUs).
+/// TSC frequency (2 GHz) that is assumed when neither CPUID nor the PIT tells it.
 pub const DEFAULT_FALLBACK_TSC_KHZ: u64 = 2_000_000;
+
+/// Frequency of the counters of the PIT (Intel 8254).
+const PIT_HZ: u64 = 1_193_182;
 
 /// Expected architectural PTE flags for a mapped [`VcpuSharedState`] page:
 /// present, user-accessible, writable, and non-executable (`U/S = 1, RW-, NX`).
@@ -580,6 +582,56 @@ pub const fn tsc_khz_from_cpuid(
         return base_mhz.checked_mul(1_000);
     }
     None
+}
+
+/// A reading of a PIT counter that counts down from `0xFFFF` once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PitSample {
+    /// TSC right before and right after the PIT latched its counter.
+    pub tsc_before: u64,
+    pub tsc_after: u64,
+    pub count: u16,
+    /// Whether the counter had passed zero soon after that. Then it has started over, and `count`
+    /// doesn't show how often.
+    pub expired: bool,
+}
+
+impl PitSample {
+    /// How much later than `tsc_before` the PIT can have latched the counter.
+    const fn uncertainty(&self) -> u64 {
+        self.tsc_after.saturating_sub(self.tsc_before)
+    }
+
+    /// Returns the sample with the smaller uncertainty. The first one wins a tie.
+    #[must_use]
+    pub const fn better(self, other: Self) -> Self {
+        if other.uncertainty() < self.uncertainty() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// Derives the TSC frequency in kHz from two readings of a PIT counter.
+///
+/// Returns `None` if the counter had passed zero, if the result could be off by more than 1%, for
+/// example because there is no PIT, or if it is not a plausible frequency (500 MHz to 10 GHz).
+#[must_use]
+pub fn tsc_khz_from_pit(start: PitSample, end: PitSample) -> Option<u64> {
+    if end.expired {
+        return None;
+    }
+    let ticks = u64::from(start.count.checked_sub(end.count)?);
+    let middle = |s: &PitSample| s.tsc_before + s.uncertainty() / 2;
+    let cycles = middle(&end).checked_sub(middle(&start))?;
+    let error = (start.uncertainty() + end.uncertainty()) / 2;
+    if ticks < 100 || error > cycles / 100 {
+        return None;
+    }
+    let khz = u128::from(cycles) * u128::from(PIT_HZ) / (u128::from(ticks) * 1000);
+    let khz = u64::try_from(khz).ok()?;
+    (500_000..=10_000_000).contains(&khz).then_some(khz)
 }
 
 /// Same-width atomic operations over a partition's 64-byte [`VcpuSharedState`].
@@ -1440,8 +1492,11 @@ where
 /// fenced `RDTSC`, and CPUID TSC-frequency discovery.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod arch {
-    use super::{tsc_khz_from_cpuid, HaltCpuBackend, DEFAULT_FALLBACK_TSC_KHZ};
+    use super::{
+        tsc_khz_from_cpuid, tsc_khz_from_pit, HaltCpuBackend, PitSample, DEFAULT_FALLBACK_TSC_KHZ,
+    };
     use crate::smp::cpuid_count;
+    use crate::{inb, outb};
 
     /// Hardware implementation of [`HaltCpuBackend`].
     #[derive(Clone, Copy, Debug, Default)]
@@ -1492,8 +1547,10 @@ pub mod arch {
         (u64::from(hi) << 32) | u64::from(lo)
     }
 
-    /// Detects nominal TSC frequency in kHz from CPUID leaves `0x15` / `0x16`,
-    /// falling back to [`DEFAULT_FALLBACK_TSC_KHZ`] when unavailable.
+    /// Detects the TSC frequency in kHz from CPUID leaves `0x15` / `0x16`.
+    ///
+    /// AMD processors don't have these leaves, and neither has QEMU's TCG. There this measures the
+    /// TSC with the PIT for about 10 ms, and assumes [`DEFAULT_FALLBACK_TSC_KHZ`] if that fails too.
     #[must_use]
     pub fn detect_tsc_khz() -> u64 {
         let max_basic = cpuid_count(0, 0).eax;
@@ -1509,7 +1566,55 @@ pub mod arch {
         } else {
             (0, 0, 0, 0)
         };
-        tsc_khz_from_cpuid(leaf15, leaf16).unwrap_or(DEFAULT_FALLBACK_TSC_KHZ)
+        tsc_khz_from_cpuid(leaf15, leaf16)
+            .or_else(measure_tsc_khz)
+            .unwrap_or(DEFAULT_FALLBACK_TSC_KHZ)
+    }
+
+    /// Measures the TSC frequency in kHz with channel 2 of the PIT, which nothing else uses.
+    fn measure_tsc_khz() -> Option<u64> {
+        const PIT_CHANNEL_2: u16 = 0x42;
+        const PIT_COMMAND: u16 = 0x43;
+        /// Bit 0 lets channel 2 count, bit 1 connects it to the speaker, and bit 5 is its output.
+        const PIT_GATE: u16 = 0x61;
+        const PIT_OUTPUT: u8 = 1 << 5;
+        /// 50 ms at 500 MHz, and 2.5 ms at 10 GHz.
+        const CYCLES: u64 = 25_000_000;
+
+        // Safety: `cvm-hv` executes at CPL0 and owns these ports. Without a PIT, reads return ones.
+        let sample = || unsafe {
+            let tsc_before = rdtsc();
+            // Latch the counter. The device does that during the `out`.
+            outb(PIT_COMMAND, 0b1000_0000);
+            let tsc_after = rdtsc();
+            let count = u16::from_le_bytes([inb(PIT_CHANNEL_2), inb(PIT_CHANNEL_2)]);
+            PitSample {
+                tsc_before,
+                tsc_after,
+                count,
+                expired: inb(PIT_GATE) & PIT_OUTPUT != 0,
+            }
+        };
+        // The host can take the processor away between two instructions, so use the best of a few.
+        let best_sample = || (0..4).fold(sample(), |best, _| best.better(sample()));
+
+        // The host can also take it away for longer than the counter runs (55 ms).
+        (0..3).find_map(|_| {
+            // Safety: as above.
+            unsafe {
+                outb(PIT_GATE, (inb(PIT_GATE) & !0b10) | 0b01);
+                // Channel 2, low and then high byte, mode 0: count down from 0xFFFF. The output is
+                // low until the counter passes zero, and then stays high.
+                outb(PIT_COMMAND, 0b1011_0000);
+                outb(PIT_CHANNEL_2, 0xFF);
+                outb(PIT_CHANNEL_2, 0xFF);
+            }
+            let start = best_sample();
+            while rdtsc().wrapping_sub(start.tsc_after) < CYCLES {
+                core::hint::spin_loop();
+            }
+            tsc_khz_from_pit(start, best_sample())
+        })
     }
 }
 
@@ -2432,6 +2537,49 @@ mod tests {
             Some(3_200_000)
         );
         assert_eq!(tsc_khz_from_cpuid((0, 0, 0, 0), (0, 0, 0, 0)), None);
+    }
+
+    #[test]
+    fn tsc_frequency_from_two_pit_readings() {
+        let sample = |tsc_before, took, count| PitSample {
+            tsc_before,
+            tsc_after: tsc_before + took,
+            count,
+            expired: false,
+        };
+        // 10 ms at 2.445 GHz are 11932 ticks of the PIT.
+        let start = sample(1_000_000, 20_000, 0xFF00);
+        let end = sample(1_000_000 + 24_450_000, 20_000, 0xFF00 - 11_932);
+        let khz = tsc_khz_from_pit(start, end).unwrap();
+        assert!(khz.abs_diff(2_445_000) < 500, "{khz}");
+
+        // The host stopped this processor for 80 ms, which is longer than the counter runs. The
+        // readings look like 25 ms, and a TSC of 6.4 GHz instead of 2.
+        let start_2ghz = sample(1_000_000, 100, 65_000);
+        let late = sample(161_000_000, 100, 35_081);
+        assert_eq!(tsc_khz_from_pit(start_2ghz, late), Some(6_380_865));
+        let late = PitSample {
+            expired: true,
+            ..late
+        };
+        assert_eq!(tsc_khz_from_pit(start_2ghz, late), None);
+        // The same if the count is higher than at the start.
+        let higher = sample(end.tsc_before, 20_000, 0xFF01);
+        assert_eq!(tsc_khz_from_pit(start, higher), None);
+
+        // A reading that took long says little, so the other one counts.
+        let slow = sample(start.tsc_before, 900_000, 0xFF00);
+        assert_eq!(slow.better(start), start);
+        assert_eq!(start.better(slow), start);
+        assert_eq!(tsc_khz_from_pit(slow, end), None);
+
+        // Without a PIT, the count never changes.
+        let none = [start, end].map(|s| PitSample { count: 0xFFFF, ..s });
+        assert_eq!(tsc_khz_from_pit(none[0], none[1]), None);
+        // Implausible: 24 GHz, and a TSC that goes back.
+        let fast = sample(end.tsc_before, 20_000, 0xFF00 - 1_193);
+        assert_eq!(tsc_khz_from_pit(start, fast), None);
+        assert_eq!(tsc_khz_from_pit(end, start), None);
     }
 
     #[test]
