@@ -14,6 +14,8 @@ RUN_GCC=1
 RUN_PIP=1
 RUN_NPM=1
 RUN_CARGO=1
+RUN_PARALLEL=0 # Only on request, because it takes minutes without KVM.
+PROFILE_GUEST=0
 TIMEOUT_SECS="${LX32_QEMU_TIMEOUT:-600}"
 
 while [[ $# -gt 0 ]]; do
@@ -21,6 +23,10 @@ while [[ $# -gt 0 ]]; do
     --release)
       PROFILE="release"
       CARGO_PROFILE_ARGS=(--release)
+      shift
+      ;;
+    --profile-guest)
+      PROFILE_GUEST=1
       shift
       ;;
     --only)
@@ -34,8 +40,9 @@ while [[ $# -gt 0 ]]; do
         pip) RUN_PIP=1 ;;
         npm) RUN_NPM=1 ;;
         cargo) RUN_CARGO=1 ;;
+        parallel) RUN_PARALLEL=1 ;;
         *)
-          echo "error: --only expects 'gcc', 'pip', 'npm', or 'cargo'" >&2
+          echo "error: --only expects 'gcc', 'pip', 'npm', 'cargo', or 'parallel'" >&2
           exit 2
           ;;
       esac
@@ -43,7 +50,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "error: unknown argument: $1" >&2
-      echo "usage: $0 [--release] [--only gcc|pip|npm|cargo]" >&2
+      echo "usage: $0 [--release] [--profile-guest] [--only gcc|pip|npm|cargo|parallel]" >&2
       exit 2
       ;;
   esac
@@ -184,6 +191,50 @@ stage_gcc_toolchain() {
   done
 }
 
+# Stage cargo, rustc, the standard library and the gcc toolchain, and the launcher.
+stage_rust_toolchain() {
+  local root="$1"
+  local SYSROOT
+  SYSROOT="$(rustc --print sysroot)"
+  local RUSTC_BIN="${LX32_RUSTC_BIN:-${SYSROOT}/bin/rustc}"
+  local CARGO_BIN="${LX32_CARGO_BIN:-${SYSROOT}/bin/cargo}"
+  echo "==> Rust sysroot: ${SYSROOT}"
+  mkdir -p "${root}/usr/bin" "${root}/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib" \
+    "${root}/tmp/cargo-home" "${root}/tmp/rustup" "${root}/root"
+  cp "${WORK_DIR}/init" "${root}/init"
+  stage_gcc_toolchain "${root}"
+  cp -aL "${CARGO_BIN}" "${root}/usr/bin/cargo"
+  cp -aL "${RUSTC_BIN}" "${root}/usr/bin/rustc"
+  copy_ldd_deps "${CARGO_BIN}" "${root}" "${SYSROOT}/"
+  copy_ldd_deps "${RUSTC_BIN}" "${root}" "${SYSROOT}/"
+  local so item base
+  for so in "${SYSROOT}"/lib/librustc_driver-*.so "${SYSROOT}"/lib/libLLVM*.so*; do
+    if [[ -e "${so}" ]]; then
+      cp -aL "${so}" "${root}/usr/lib/$(basename "${so}")"
+    fi
+  done
+  if [[ -x "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" ]]; then
+    mkdir -p "${root}/usr/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld"
+    cp -aL "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" \
+      "${root}/usr/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+    copy_ldd_deps "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" "${root}" "${SYSROOT}/"
+    if [[ -x "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld" ]]; then
+      cp -aL "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld" \
+        "${root}/usr/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld"
+      copy_ldd_deps "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld" "${root}" "${SYSROOT}/"
+    fi
+  fi
+  for item in "${SYSROOT}"/lib/rustlib/x86_64-unknown-linux-gnu/lib/*; do
+    base="$(basename "${item}")"
+    # Skip duplicate libLLVM inside rustlib/lib when already copied to /usr/lib.
+    if [[ "${base}" == libLLVM.so.* && -e "${root}/usr/lib/${base}" ]]; then
+      ln -sf "../../../${base}" "${root}/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib/${base}"
+      continue
+    fi
+    cp -aL "${item}" "${root}/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib/${base}"
+  done
+}
+
 # 1. Compile static freestanding x86-64 C /init launcher.
 echo "==> Compiling LX32 /init launcher"
 CC="${CC:-gcc}"
@@ -296,10 +347,10 @@ REG_PORT="$(tr -d '[:space:]' < "${REG_PORT_FILE}")"
 echo "==> Started host-local HTTP registries at 127.0.0.1:${REG_PORT} (guest: http://192.168.76.2:${REG_PORT})"
 
 ACCEL_ARGS=(-accel tcg)
-CPU_ARG=(-cpu max)
+CPU_ARG=(-cpu max,vendor=GenuineIntel)
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
   ACCEL_ARGS=(-accel kvm)
-  CPU_ARG=(-cpu host)
+  CPU_ARG=(-cpu host,topoext=on)
   echo "==> Running QEMU with KVM acceleration"
 else
   echo "==> /dev/kvm unavailable; falling back to TCG"
@@ -313,12 +364,23 @@ run_qemu_case() {
 
   echo "==> Booting ${label} in QEMU (-m 1536M, timeout=${TIMEOUT_SECS}s)"
   local case_start="${SECONDS}"
+  local qmp_args=()
+  local profiler_pid=""
+  if [[ "${PROFILE_GUEST}" -eq 1 ]]; then
+    local qmp_sock="${WORK_DIR}/qmp-${label}.sock"
+    qmp_args=(-qmp "unix:${qmp_sock},server=on,wait=off")
+    python3 "${REPO_ROOT}/scripts/profile-guest.py" --qmp "${qmp_sock}" \
+      --hv "${KERNEL_ELF}" --p0 "${IT02_P0_ELF}" --agent "${IT02_AGENT_ELF}" \
+      > "${WORK_DIR}/profile-${label}.txt" 2>&1 &
+    profiler_pid=$!
+  fi
   set +e
   echo "--- QEMU COM1 output (${label}) ---"
   timeout "${TIMEOUT_SECS}" qemu-system-x86_64 \
     -machine q35 \
     "${CPU_ARG[@]}" \
     "${ACCEL_ARGS[@]}" \
+    -smp "${QEMU_CORES:-2},sockets=1,cores=${QEMU_CORES:-2},threads=1" \
     -m 1536M \
     -nographic \
     -no-reboot \
@@ -328,6 +390,7 @@ run_qemu_case() {
     -netdev "user,id=n0,net=192.168.76.0/24,host=192.168.76.2,dhcpstart=192.168.76.15" \
     -device "virtio-net-pci,netdev=n0,disable-legacy=on" \
     -kernel "${KERNEL_ELF}" \
+    "${qmp_args[@]}" \
     < /dev/null > "${out_file}" 2>&1 &
   local qemu_pid=$!
   (
@@ -347,6 +410,11 @@ run_qemu_case() {
   wait "${qemu_pid}"
   local qemu_exit=$?
   local case_elapsed=$((SECONDS - case_start))
+  if [[ -n "${profiler_pid}" ]]; then
+    wait "${profiler_pid}"
+    echo "--- where the guest spent its time (${label}) ---"
+    cat "${WORK_DIR}/profile-${label}.txt"
+  fi
   set -e
   echo
   echo "--- end QEMU COM1 output (${label}, exit=${qemu_exit}, elapsed=${case_elapsed}s) ---"
@@ -549,45 +617,9 @@ fi
 
 # Workload 4: cargo build from host-local Cargo sparse HTTP registry.
 if [[ "${RUN_CARGO}" -eq 1 ]]; then
-  SYSROOT="$(rustc --print sysroot)"
-  RUSTC_BIN="${LX32_RUSTC_BIN:-${SYSROOT}/bin/rustc}"
-  CARGO_BIN="${LX32_CARGO_BIN:-${SYSROOT}/bin/cargo}"
-  echo "==> Rust sysroot: ${SYSROOT}"
   CARGO_STAGE="${WORK_DIR}/cargo-root"
-  mkdir -p "${CARGO_STAGE}/usr/bin" "${CARGO_STAGE}/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib" \
-    "${CARGO_STAGE}/work/cargo_app/.cargo" "${CARGO_STAGE}/work/cargo_app/src" \
-    "${CARGO_STAGE}/tmp/cargo-home" "${CARGO_STAGE}/tmp/rustup" "${CARGO_STAGE}/root"
-  cp "${WORK_DIR}/init" "${CARGO_STAGE}/init"
-  stage_gcc_toolchain "${CARGO_STAGE}"
-  cp -aL "${CARGO_BIN}" "${CARGO_STAGE}/usr/bin/cargo"
-  cp -aL "${RUSTC_BIN}" "${CARGO_STAGE}/usr/bin/rustc"
-  copy_ldd_deps "${CARGO_BIN}" "${CARGO_STAGE}" "${SYSROOT}/"
-  copy_ldd_deps "${RUSTC_BIN}" "${CARGO_STAGE}" "${SYSROOT}/"
-  for so in "${SYSROOT}"/lib/librustc_driver-*.so "${SYSROOT}"/lib/libLLVM*.so*; do
-    if [[ -e "${so}" ]]; then
-      cp -aL "${so}" "${CARGO_STAGE}/usr/lib/$(basename "${so}")"
-    fi
-  done
-  if [[ -x "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" ]]; then
-    mkdir -p "${CARGO_STAGE}/usr/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld"
-    cp -aL "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" \
-      "${CARGO_STAGE}/usr/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
-    copy_ldd_deps "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" "${CARGO_STAGE}" "${SYSROOT}/"
-    if [[ -x "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld" ]]; then
-      cp -aL "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld" \
-        "${CARGO_STAGE}/usr/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld"
-      copy_ldd_deps "${SYSROOT}/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld" "${CARGO_STAGE}" "${SYSROOT}/"
-    fi
-  fi
-  for item in "${SYSROOT}"/lib/rustlib/x86_64-unknown-linux-gnu/lib/*; do
-    base="$(basename "${item}")"
-    # Skip duplicate libLLVM inside rustlib/lib when already copied to /usr/lib.
-    if [[ "${base}" == libLLVM.so.* && -e "${CARGO_STAGE}/usr/lib/${base}" ]]; then
-      ln -sf "../../../${base}" "${CARGO_STAGE}/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib/${base}"
-      continue
-    fi
-    cp -aL "${item}" "${CARGO_STAGE}/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib/${base}"
-  done
+  mkdir -p "${CARGO_STAGE}/work/cargo_app/.cargo" "${CARGO_STAGE}/work/cargo_app/src"
+  stage_rust_toolchain "${CARGO_STAGE}"
   echo "${REG_PORT}" > "${CARGO_STAGE}/work/port"
   cat > "${CARGO_STAGE}/work/cargo_app/.cargo/config.toml" <<TOML
 [registries.lx32]
@@ -615,6 +647,16 @@ RS
     "/cargo/index/config.json" \
     "/cargo/index/sk/yu/skyu_dep" \
     "/cargo/crates/skyu_dep/0.1.0/download"
+fi
+
+# Workload 5: cargo build of several crates, with one job per CPU of the guest and no network.
+if [[ "${RUN_PARALLEL}" -eq 1 ]]; then
+  PARALLEL_STAGE="${WORK_DIR}/parallel-root"
+  mkdir -p "${PARALLEL_STAGE}/work"
+  stage_rust_toolchain "${PARALLEL_STAGE}"
+  python3 "${REPO_ROOT}/tests/lx32-builds/make_workspace.py" "${PARALLEL_STAGE}/work/parallel_app"
+  pack_fixture "${PARALLEL_STAGE}" "${WORK_DIR}/lx32-parallel.img" 768
+  run_qemu_case "parallel" "${WORK_DIR}/lx32-parallel.img" "LX32_PARALLEL_PASS"
 fi
 
 echo "LX32-runtime-builds QEMU checks passed (${PROFILE})."

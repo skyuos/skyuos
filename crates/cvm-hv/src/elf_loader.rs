@@ -612,7 +612,7 @@ pub fn encode_boot_info_page(boot_info: &BootInfo) -> Result<[u8; BOOT_INFO_PAGE
     write_u32_le(&mut page, 116, boot_info.tsc_shift);
     write_u64_le(&mut page, 120, boot_info.tsc_khz);
     write_u32_le(&mut page, 128, boot_info.init_cmdline_len);
-    write_u32_le(&mut page, 132, boot_info.reserved0);
+    write_u32_le(&mut page, 132, boot_info.extra_vcpus);
     page[136..136 + INIT_CMDLINE_MAX].copy_from_slice(&boot_info.init_cmdline);
     page[648..664].copy_from_slice(&boot_info.lineage_id);
     page[664..664 + BOOT_INFO_RESERVED1_LEN].copy_from_slice(&boot_info.reserved1);
@@ -646,7 +646,7 @@ pub fn decode_boot_info_page(page: &[u8; BOOT_INFO_PAGE_LEN]) -> Result<BootInfo
     bi.tsc_shift = read_u32_le(page, 116).ok_or(ElfError::TooShort)?;
     bi.tsc_khz = read_u64_le(page, 120).ok_or(ElfError::TooShort)?;
     bi.init_cmdline_len = read_u32_le(page, 128).ok_or(ElfError::TooShort)?;
-    bi.reserved0 = read_u32_le(page, 132).ok_or(ElfError::TooShort)?;
+    bi.extra_vcpus = read_u32_le(page, 132).ok_or(ElfError::TooShort)?;
     bi.init_cmdline
         .copy_from_slice(&page[136..136 + INIT_CMDLINE_MAX]);
     bi.lineage_id.copy_from_slice(&page[648..664]);
@@ -744,11 +744,13 @@ fn validate_placement(
     }
 
     let state_start = boot_info.vcpu_shared_state_gpa;
-    let state_end = state_start
-        .checked_add(core::mem::size_of::<VcpuSharedState>() as u64)
-        .ok_or(ElfError::InvalidBootInfo(
-            BootInfoError::InvalidSharedStateGpa,
-        ))?;
+    let states_size = core::mem::size_of::<VcpuSharedState>() * boot_info.vcpu_count();
+    let state_end =
+        state_start
+            .checked_add(states_size as u64)
+            .ok_or(ElfError::InvalidBootInfo(
+                BootInfoError::InvalidSharedStateGpa,
+            ))?;
     let state_page_start = state_start & !(PAGE_SIZE - 1);
     let state_page_end = align_up_page_checked(state_end).ok_or(ElfError::InvalidBootInfo(
         BootInfoError::InvalidSharedStateGpa,
@@ -1163,7 +1165,7 @@ const _: () = {
     assert!(offset_of!(BootInfo, tsc_shift) == 116);
     assert!(offset_of!(BootInfo, tsc_khz) == 120);
     assert!(offset_of!(BootInfo, init_cmdline_len) == 128);
-    assert!(offset_of!(BootInfo, reserved0) == 132);
+    assert!(offset_of!(BootInfo, extra_vcpus) == 132);
     assert!(offset_of!(BootInfo, init_cmdline) == 136);
     assert!(offset_of!(BootInfo, lineage_id) == 648);
     assert!(offset_of!(BootInfo, reserved1) == 664);
@@ -1978,6 +1980,15 @@ mod tests {
         // BootInfo overlapping VcpuSharedState rejected.
         assert_eq!(
             stage_elf_into_ram(&elf, &bi, 0x1000, 0x20_0000, &mut ram).err(),
+            Some(ElfError::BootInfoOverlapsSharedState)
+        );
+
+        // The states of all vCPUs count, not just that of the first one.
+        let mut last_state = bi;
+        last_state.vcpu_shared_state_gpa = 0x1000 - 64;
+        last_state.extra_vcpus = 1;
+        assert_eq!(
+            stage_elf_into_ram(&elf, &last_state, 0x1000, 0x20_0000, &mut ram).err(),
             Some(ElfError::BootInfoOverlapsSharedState)
         );
 

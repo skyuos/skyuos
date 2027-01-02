@@ -11,6 +11,18 @@ on:
         description: "Run live KVM QEMU LX32 build suite (gcc/pip/npm/cargo)"
         type: boolean
         default: true
+      profile_guest:
+        description: "Show which functions take the time in the LX32 build suite (slows it down a little), and in an extra run of the parallel build"
+        type: boolean
+        default: false
+      compare_ref:
+        description: "Also compare the LX32 build suite with this branch or full commit SHA, on the same machine"
+        type: string
+        default: ""
+      run_parallel_build:
+        description: "Compare a parallel cargo build in guests with 1 to 4 vCPUs"
+        type: boolean
+        default: false
       run_gvisor:
         description: "Run Native Linux vs gVisor (systrap + kvm) benchmarks"
         type: boolean
@@ -106,12 +118,60 @@ jobs:
         continue-on-error: true
         env:
           LX32_PYTHON_BIN: ${{ steps.setup_python.outputs.python-path }}
+          PROFILE_ARG: ${{ inputs.profile_guest && '--profile-guest' || '' }}
         run: |
           set -euo pipefail
-          ./scripts/run-qemu-lx32.sh --release 2>&1 | tee bench-out/qemu-lx32-kvm.log
+          ./scripts/run-qemu-lx32.sh --release ${PROFILE_ARG} 2>&1 | tee bench-out/qemu-lx32-kvm.log
           grep -qF "Running QEMU with KVM acceleration" bench-out/qemu-lx32-kvm.log
           grep -qF "LX32_PIP_PASS" bench-out/qemu-lx32-kvm.log
           grep -qF "Verified HTTP 200 registry hits for pip" bench-out/qemu-lx32-kvm.log
+
+      # Runners have different processors, so only runs in the same job compare well. Both versions
+      # take turns, three times each.
+      - name: Compare the LX32 build suite with another version
+        id: compare
+        if: inputs.run_qemu_lx32 && inputs.compare_ref != ''
+        continue-on-error: true
+        env:
+          LX32_PYTHON_BIN: ${{ steps.setup_python.outputs.python-path }}
+          COMPARE_REF: ${{ inputs.compare_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 -- origin "${COMPARE_REF}"
+          base="$(git rev-parse FETCH_HEAD)"
+          git worktree add --detach "${RUNNER_TEMP}/base" "${base}"
+          mkdir -p bench-out/compare
+          echo "${COMPARE_REF} (${base})" > bench-out/compare/base.txt
+          for round in 1 2 3; do
+            (cd "${RUNNER_TEMP}/base" && ./scripts/run-qemu-lx32.sh --release) \
+              > "bench-out/compare/base-${round}.log" 2>&1
+            ./scripts/run-qemu-lx32.sh --release > "bench-out/compare/head-${round}.log" 2>&1
+          done
+
+      # The runner has 4 CPUs. With 4 vCPUs, Partition 0 shares them with the agent.
+      - name: Compare a parallel cargo build with 1 to 4 vCPUs
+        id: parallel
+        if: inputs.run_parallel_build
+        continue-on-error: true
+        env:
+          PROFILE: ${{ inputs.profile_guest }}
+        run: |
+          set -euo pipefail
+          mkdir -p bench-out/parallel
+          failed=0
+          for round in 1 2 3; do
+            for vcpus in 1 2 3 4; do
+              QEMU_CORES=$((vcpus + 1)) ./scripts/run-qemu-lx32.sh --release --only parallel \
+                > "bench-out/parallel/vcpus-${vcpus}-${round}.log" 2>&1 || failed=1
+            done
+          done
+          if [[ "${PROFILE}" == true ]]; then
+            for vcpus in 1 3; do
+              QEMU_CORES=$((vcpus + 1)) ./scripts/run-qemu-lx32.sh --release --only parallel \
+                --profile-guest > "bench-out/parallel/profile-${vcpus}.log" 2>&1 || failed=1
+            done
+          fi
+          exit "${failed}"
 
       - name: Run Native Linux vs gVisor (systrap) benchmarks
         id: gvisor_systrap
@@ -156,6 +216,7 @@ jobs:
               --suite-status "gvisor_systrap=${OUTCOME_GVISOR_SYSTRAP}" \
               --suite-status "gvisor_kvm=${OUTCOME_GVISOR_KVM}" \
               | tee bench-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+            cat bench-out/summary.md
           fi
 
       - name: Upload benchmark artifacts
@@ -171,6 +232,8 @@ jobs:
         env:
           OUTCOME_IT09A: ${{ steps.it09a.outcome }}
           OUTCOME_LX32: ${{ steps.lx32.outcome }}
+          OUTCOME_COMPARE: ${{ steps.compare.outcome }}
+          OUTCOME_PARALLEL: ${{ steps.parallel.outcome }}
           OUTCOME_GVISOR_SYSTRAP: ${{ steps.gvisor_systrap.outcome }}
           OUTCOME_GVISOR_KVM: ${{ steps.gvisor_kvm.outcome }}
         run: |
@@ -179,6 +242,8 @@ jobs:
           for pair in \
             "it09a=${OUTCOME_IT09A}" \
             "lx32=${OUTCOME_LX32}" \
+            "compare=${OUTCOME_COMPARE}" \
+            "parallel=${OUTCOME_PARALLEL}" \
             "gvisor_systrap=${OUTCOME_GVISOR_SYSTRAP}" \
             "gvisor_kvm=${OUTCOME_GVISOR_KVM}"; do
             val="${pair#*=}"

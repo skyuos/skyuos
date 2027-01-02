@@ -302,12 +302,8 @@ impl ZeroizingChunk {
 
 impl Drop for ZeroizingChunk {
     fn drop(&mut self) {
-        for b in &mut self.0 {
-            // Safety: valid writable stack slot owned exclusively by `self`.
-            unsafe {
-                write_volatile(b, 0);
-            }
-        }
+        // Safety: an exclusive reference is valid for a write of its own type.
+        unsafe { write_volatile(&mut self.0, [0u8; COPY_CHUNK_LEN]) };
     }
 }
 
@@ -4407,10 +4403,11 @@ pub mod arch {
     use hv_abi::HvStatus;
 
     use super::{BounceMem, MmioBus};
+    use crate::shared_copy::{read_shared, write_shared, zero_shared};
 
-    /// Volatile byte-by-byte [`BounceMem`] over an identity-mapped `L0_SWIOTLB`
-    /// region, with single-instruction same-width atomic `u16`/`u32` ring
-    /// accessors so concurrent device updates on multi-threaded KVM never tear.
+    /// [`BounceMem`] over an identity-mapped `L0_SWIOTLB` region that devices change too, with
+    /// single-instruction same-width atomic `u16`/`u32` ring accessors so concurrent device
+    /// updates on multi-threaded KVM never tear.
     pub struct VolatileBounceMem {
         base_va: *mut u8,
         len: usize,
@@ -4459,10 +4456,8 @@ pub mod arch {
             if end > self.len {
                 return Err(HvStatus::Einval);
             }
-            for (i, byte) in dst.iter_mut().enumerate() {
-                // Safety: bounds checked above against `[base_va, base_va + len)`.
-                *byte = unsafe { read_volatile(self.base_va.add(swiotlb_offset + i)) };
-            }
+            // Safety: bounds checked above against `[base_va, base_va + len)`.
+            unsafe { read_shared(self.base_va.add(swiotlb_offset), dst) };
             Ok(())
         }
 
@@ -4473,10 +4468,8 @@ pub mod arch {
             if end > self.len {
                 return Err(HvStatus::Einval);
             }
-            for (i, &byte) in src.iter().enumerate() {
-                // Safety: bounds checked above against `[base_va, base_va + len)`.
-                unsafe { write_volatile(self.base_va.add(swiotlb_offset + i), byte) };
-            }
+            // Safety: bounds checked above against `[base_va, base_va + len)`.
+            unsafe { write_shared(self.base_va.add(swiotlb_offset), src) };
             Ok(())
         }
 
@@ -4485,10 +4478,8 @@ pub mod arch {
             if end > self.len {
                 return Err(HvStatus::Einval);
             }
-            for i in 0..len {
-                // Safety: bounds checked above against `[base_va, base_va + len)`.
-                unsafe { write_volatile(self.base_va.add(swiotlb_offset + i), 0) };
-            }
+            // Safety: bounds checked above against `[base_va, base_va + len)`.
+            unsafe { zero_shared(self.base_va.add(swiotlb_offset), len) };
             Ok(())
         }
 
@@ -4627,6 +4618,7 @@ mod tests {
             dma_offset: 0,
             kernel_typed_len: 0,
             core_id: 0,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 128,
         });
@@ -4637,6 +4629,7 @@ mod tests {
             dma_offset: AGENT_FIXED_KERNEL_MEM,
             kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
             core_id: 1,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 128,
         });

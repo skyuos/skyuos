@@ -3339,17 +3339,22 @@ static int case_proc_restart(void) {
         if (r != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 5 || g_alarm_count != 1)
             return fail_val("restarted wait4", r);
     }
-    /* Without it, and in calls with a timeout, they fail. */
+    /* Without it, and in calls with a timeout, they fail. On a slow machine, the timer can run
+     * out before the call, so it repeats. */
+    const struct itimerval off = { { 0, 0 }, { 0, 0 } };
+    soon.it_interval = soon.it_value;
     r = sc3(SYS_SETITIMER, ITIMER_REAL, (long)&soon, 0);
+    if (r != 0) return fail_val("repeated setitimer", r);
     struct timespec nap = { 60, 0 };
     r = sc2(SYS_NANOSLEEP, (long)&nap, (long)&nap);
     if (r != -EINTR || nap.tv_sec != 59) return fail_val("nanosleep", r);
     act.sa_flags &= ~SA_RESTART;
     r = sc4(SYS_RT_SIGACTION, SIGALRM, (long)&act, 0, 8);
     if (r != 0) return fail_val("rt_sigaction without SA_RESTART", r);
-    r = sc3(SYS_SETITIMER, ITIMER_REAL, (long)&soon, 0);
     r = sc3(SYS_READ, pfd[0], (long)&c, 1);
     if (r != -EINTR) return fail_val("interrupted read", r);
+    r = sc3(SYS_SETITIMER, ITIMER_REAL, (long)&off, 0);
+    if (r != 0) return fail_val("setitimer off", r);
 
     /* A stopped process goes on with its wait. */
     const u64 set = 1UL << (SIGALRM - 1);

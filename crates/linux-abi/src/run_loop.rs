@@ -1,7 +1,7 @@
-//! Cooperative 1-vCPU user execution loop wrapping [`VerifiedFrame`].
+//! Cooperative user execution loop wrapping [`VerifiedFrame`].
 
 use frame_api::{EventMask, FrameError, VerifiedFrame, VmSpaceOps};
-use hv_abi::{HvStatus, UserExitReason};
+use hv_abi::{HvStatus, UserExitInfo, UserExitReason};
 
 use crate::errno::Errno;
 use crate::syscall::{SyscallArgs, SyscallHandler, SyscallOutcome};
@@ -168,6 +168,22 @@ impl<S, P, E> KernelLoop<S, P, E> {
         frame.set_events_masked(false);
         let exit_res = frame.user_space_mut().run_user(task.asid(), &mut task.regs);
         frame.set_events_masked(true);
+        self.handle_exit(frame, task, exit_res)
+    }
+
+    /// Handles what `run_user` has returned for `task`, like the second half of
+    /// [`Self::step_once`].
+    pub fn handle_exit<F: VerifiedFrame>(
+        &mut self,
+        frame: &mut F,
+        task: &mut Task,
+        exit_res: Result<UserExitInfo, FrameError>,
+    ) -> Result<StepOutcome, FrameError>
+    where
+        S: SyscallHandler<F>,
+        P: PageFaultHandler<F>,
+        E: EventHandler<F>,
+    {
         let exit_info = match exit_res {
             Ok(info) => info,
             Err(FrameError::Hypercall(HvStatus::Einval) | FrameError::InvalidRange) => {

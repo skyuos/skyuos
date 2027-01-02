@@ -8,17 +8,19 @@
 > (`crates/linux-abi/tests/lx31_runtime_smoke.rs`), and this bare-metal QEMU smoke suite
 > (`tests/lx31-runtime/runtime_smoke.c` via `scripts/run-qemu-lx31.sh`).
 
-## QEMU Bare-Metal Cases (7 cases)
+## QEMU Bare-Metal Cases (9 cases)
 
 | Case | Syscalls / Mechanism Exercised | Runtime Domain |
 | :--- | :--- | :--- |
 | `vm_prot_none_512m_and_madvise` | `mmap(512 MiB, PROT_NONE \| MAP_NORESERVE)`, `mprotect(RW)`, demand-zero fault, `madvise(MADV_DONTNEED)` zero-refill, `MADV_NORMAL`/`MADV_FREE`/invalid `EINVAL`, `munmap`, `MAP_STACK \| MAP_POPULATE` | Virtual Memory |
 | `fs_cwd_chdir_newfstatat_access` | `getcwd`, `mkdirat`, `chdir`, `..` normalization, `ENOTDIR` rejection, `openat`, `newfstatat` (relative + `/dev/null`), `access`, `faccessat`, `faccessat2(AT_EACCESS)`, `unlinkat`, `rmdir` | Files |
 | `fs_readlink_pseudo_and_reg` | `readlink("/proc/self/exe")`, `readlinkat("/proc/self/fd/1")`, `EINVAL` on regular file and `buf_len == 0` | Files / PseudoFS |
-| `startup_ioctl_capget_prctl_aff` | `ioctl` (`TCGETS`/`TIOCGWINSZ` → `ENOTTY`, `FIOCLEX`, `FIONCLEX`, `FIONBIO`), `capget` v3 + bad-version v3 writeback, `prctl` (`PR_SET_NAME`, `PR_GET_NAME`, `PR_GET_DUMPABLE`, `PR_SET_NO_NEW_PRIVS`, `PR_GET_NO_NEW_PRIVS`, `PR_SET_VMA`), `sched_getaffinity` (`0x1`), `sched_yield`, `getrusage` | Startup / Misc |
-| `proc_threads_futex_rseq` | `rseq` register (`cpu_id == 0`), `fork` + `rseq` inherit + child unregister, `wait4`, `clone3` thread + `CLONE_CHILD_SETTID`/`CLONE_CHILD_CLEARTID` + `FUTEX_WAIT` | Processes / Threads |
+| `startup_ioctl_capget_prctl_aff` | `ioctl` (`TCGETS`/`TIOCGWINSZ` → `ENOTTY`, `FIOCLEX`, `FIONCLEX`, `FIONBIO`), `capget` v3 + bad-version v3 writeback, `prctl` (`PR_SET_NAME`, `PR_GET_NAME`, `PR_GET_DUMPABLE`, `PR_SET_NO_NEW_PRIVS`, `PR_GET_NO_NEW_PRIVS`, `PR_SET_VMA`), `sched_getaffinity` (one bit per vCPU), `sched_yield`, `getrusage` | Startup / Misc |
+| `proc_threads_futex_rseq` | `rseq` register (`cpu_id` of a vCPU that exists), `fork` + `rseq` inherit + child unregister, `wait4`, `clone3` thread + `CLONE_CHILD_SETTID`/`CLONE_CHILD_CLEARTID` + `FUTEX_WAIT` | Processes / Threads |
 | `sig_altstack_and_timers` | `sigaltstack` (query, `ENOMEM` tiny stack, install, disable), `clock_gettime(CLOCK_MONOTONIC)`, `nanosleep(2 ms)` | Signals / Timers |
 | `ipc_poll_and_ppoll` | `poll` (`POLLNVAL`, negative fd skip, ready pipe + `eventfd2`), `ppoll` timeout `0`, blocking `poll` woken by forked child after `nanosleep` | IPC / Timers |
+| `user_flags` | `popf` with `AC` or `NT`, then a loop that the timer interrupts, a page fault and a system call | Processes / Threads |
+| `console_output_larger_than_its_ring` | `write` of 128 KiB to the console, which waits for room in the 32 KiB ring | Files |
 
 ## Host Integration Suite (`crates/linux-abi/tests/lx31_runtime_smoke.rs`)
 

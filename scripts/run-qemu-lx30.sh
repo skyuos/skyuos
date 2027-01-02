@@ -59,6 +59,9 @@ IT02_DEK_HEX="495430325f464958545552455f44454b9173553719fbddbf20426486a8caec0e"
 
 PROFILE="debug"
 CARGO_PROFILE_ARGS=()
+AGENT_FEATURES=agent-kernel
+HV_FEATURES=it02-first-boot
+MEMORY=256M
 LARGE_FILE_KIB=256
 IMAGE_MIB=16
 while [[ $# -gt 0 ]]; do
@@ -72,9 +75,17 @@ while [[ $# -gt 0 ]]; do
       IMAGE_MIB=160
       shift
       ;;
+    --large-guest)
+      # Takes no checkpoints. With KVM, the test console gets so many that the copies that it keeps
+      # fill Partition 0's heap.
+      AGENT_FEATURES=agent-kernel,large-heap
+      HV_FEATURES=lx31b-large-guest
+      MEMORY=512M
+      shift
+      ;;
     *)
       echo "error: unknown argument: $1" >&2
-      echo "usage: $0 [--release]" >&2
+      echo "usage: $0 [--release] [--large-guest]" >&2
       exit 2
       ;;
   esac
@@ -195,7 +206,7 @@ cargo rustc --locked \
   --manifest-path "${MANIFEST_PATH}" \
   -p ostd-hv \
   --target x86_64-unknown-none \
-  --features agent-kernel \
+  --features "${AGENT_FEATURES}" \
   --bin agent-kernel \
   "${CARGO_PROFILE_ARGS[@]}" \
   -- \
@@ -216,12 +227,12 @@ for f in "${IT02_P0_ELF}" "${IT02_AGENT_ELF}"; do
 done
 
 # 5. Build `cvm-hv` with `it02-first-boot` (with RFLAGS.RF exit-capture fix in run_user.rs).
-echo "==> Building cvm-hv with it02-first-boot (${PROFILE}, x86_64-unknown-none)"
+echo "==> Building cvm-hv with ${HV_FEATURES} (${PROFILE}, x86_64-unknown-none)"
 cargo rustc --locked \
   --manifest-path "${MANIFEST_PATH}" \
   -p cvm-hv \
   --target x86_64-unknown-none \
-  --features it02-first-boot \
+  --features "${HV_FEATURES}" \
   --bin cvm-hv \
   "${CARGO_PROFILE_ARGS[@]}" \
   -- \
@@ -237,10 +248,10 @@ fi
 
 # 6. Select KVM when /dev/kvm is accessible, otherwise auto-fallback to TCG.
 ACCEL_ARGS=(-accel tcg)
-CPU_ARG=(-cpu max)
+CPU_ARG=(-cpu max,vendor=GenuineIntel)
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
   ACCEL_ARGS=(-accel kvm)
-  CPU_ARG=(-cpu host)
+  CPU_ARG=(-cpu host,topoext=on)
   echo "==> Running QEMU with KVM acceleration"
 else
   echo "==> /dev/kvm unavailable; falling back to TCG"
@@ -253,7 +264,8 @@ timeout 480 qemu-system-x86_64 \
   -machine q35 \
   "${CPU_ARG[@]}" \
   "${ACCEL_ARGS[@]}" \
-  -m 256M \
+  -smp "${QEMU_CORES:-2},sockets=1,cores=${QEMU_CORES:-2},threads=1" \
+  -m "${MEMORY}" \
   -nographic \
   -no-reboot \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \

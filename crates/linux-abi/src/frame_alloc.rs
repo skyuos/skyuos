@@ -6,6 +6,9 @@ use core::fmt;
 use frame_api::{FrameError, VmSpaceOps};
 use hv_abi::PAGE_SIZE;
 
+use crate::file_mmap::FileCacheKey;
+use crate::file_pages::FilePages;
+
 /// A page-aligned guest physical address identifying a 4 KiB frame in `[USER_AND_CACHE_UNTYPED]`.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -44,12 +47,16 @@ impl fmt::Display for PageFrame {
 /// Manages 4 KiB pages in the `[USER_AND_CACHE_UNTYPED]` guest physical memory segment
 /// (design §4.2). Every operation validates alignment, bounds, and reference-count state
 /// without panicking.
+///
+/// It also owns the clean pages of files that stay in memory. When no page is free, an allocation
+/// takes one of them that no process has mapped.
 #[derive(Debug)]
 pub struct FrameAllocator {
     base_gpa: u64,
     end_gpa: u64,
     ref_counts: Vec<u32>,
     free_list: Vec<usize>,
+    pub(crate) file_pages: FilePages,
 }
 
 impl FrameAllocator {
@@ -87,6 +94,7 @@ impl FrameAllocator {
             end_gpa,
             ref_counts,
             free_list,
+            file_pages: FilePages::default(),
         })
     }
 
@@ -121,6 +129,19 @@ impl FrameAllocator {
         self.free_list.len()
     }
 
+    /// Returns the number of clean file pages in memory.
+    pub fn cached_pages(&self) -> usize {
+        self.file_pages.len()
+    }
+
+    /// Returns how many pages allocations can get: the free ones, and clean file pages that no
+    /// process has mapped.
+    pub fn available_pages(&self) -> usize {
+        let cached = self.file_pages.iter();
+        let unmapped = cached.filter(|(_, frame)| self.ref_count(frame.gpa()) == Ok(1));
+        self.free_pages() + unmapped.count()
+    }
+
     /// Returns the number of currently allocated 4 KiB pages (`ref_count >= 1`).
     pub fn used_pages(&self) -> usize {
         self.total_pages().saturating_sub(self.free_pages())
@@ -147,8 +168,17 @@ impl FrameAllocator {
 
     /// Allocates one uninitialized 4 KiB page frame with reference count `1`.
     ///
-    /// Returns [`FrameError::NoMemory`] when the free list is empty.
+    /// If no page is free, this takes back a clean file page that no process has mapped. The frame
+    /// then still has the old data, so a caller that can't use it has to release it with
+    /// [`Self::dec_ref_and_scrub`]. Returns [`FrameError::NoMemory`] if there is none either.
     pub fn alloc(&mut self) -> Result<PageFrame, FrameError> {
+        if self.free_list.is_empty() {
+            return match self.take_unmapped_file_page() {
+                // The reference of the file page goes to the caller.
+                Some((_, frame)) => Ok(frame),
+                None => Err(FrameError::NoMemory),
+            };
+        }
         let idx = self.free_list.pop().ok_or(FrameError::NoMemory)?;
         let frame = self.index_to_frame(idx)?;
         let Some(rc) = self.ref_counts.get_mut(idx) else {
@@ -164,14 +194,28 @@ impl FrameAllocator {
     /// Allocates one 4 KiB page frame with reference count `1` and zeroes it via
     /// [`VmSpaceOps::zero_untyped_page`].
     ///
-    /// If zeroing fails, the frame is rolled back to the free list before returning the error.
+    /// If zeroing fails, a frame from the free list goes back there. One that still has the data of
+    /// a file page stays allocated, so that nobody else gets the data.
     pub fn alloc_zeroed<S: VmSpaceOps>(&mut self, space: &mut S) -> Result<PageFrame, FrameError> {
+        let was_free = !self.free_list.is_empty();
         let frame = self.alloc()?;
         if let Err(err) = space.zero_untyped_page(frame.gpa()) {
-            let _ = self.dec_ref(frame.gpa());
+            if was_free {
+                let _ = self.dec_ref(frame.gpa());
+            }
             return Err(err);
         }
         Ok(frame)
+    }
+
+    /// Removes a clean file page that no process has mapped from [`Self::file_pages`]. The caller
+    /// gets its reference to the frame.
+    pub(crate) fn take_unmapped_file_page(&mut self) -> Option<(FileCacheKey, PageFrame)> {
+        let (base_gpa, ref_counts) = (self.base_gpa, &self.ref_counts);
+        self.file_pages.take_unmapped(|frame| {
+            let idx = usize::try_from((frame.gpa() - base_gpa) / PAGE_SIZE);
+            idx.is_ok_and(|idx| ref_counts.get(idx) == Some(&1))
+        })
     }
 
     /// Increments the reference count of an already-allocated page at `gpa`.
@@ -285,8 +329,10 @@ mod tests {
     use frame_api::{VerifiedFrame, VmSpaceOps};
     use frame_mock::MockFrame;
     use hv_abi::{MmuOp, MmuProgress, ProtFlags, UserExitInfo, UserRegs};
+    use snapfs_core::{ObjHandle, ObjectId};
 
     use super::*;
+    use crate::file_mmap::FileStamp;
 
     struct FailingZeroSpace {
         base: u64,
@@ -526,6 +572,21 @@ mod tests {
         assert_eq!(alloc.free_pages(), 2);
         assert_eq!(alloc.used_pages(), 0);
         assert_eq!(alloc.ref_count(base), Ok(0));
+
+        // But a page that still has the data of a file never gets there.
+        let pages = [alloc.alloc().unwrap(), alloc.alloc().unwrap()];
+        let key = FileCacheKey {
+            handle: ObjHandle::new(ObjectId::new(7), 1),
+            page_index: 0,
+        };
+        assert!(alloc.file_pages.insert(key, pages[1], FileStamp::default()));
+        assert_eq!(alloc.alloc_zeroed(&mut bad_space), Err(FrameError::Fault));
+        assert_eq!(alloc.free_pages(), 0);
+        assert_eq!(alloc.cached_pages(), 0);
+        assert_eq!(alloc.ref_count(pages[1].gpa()), Ok(1));
+        for page in pages.into_iter().rev() {
+            assert_eq!(alloc.dec_ref(page.gpa()), Ok(true));
+        }
 
         // dec_ref_and_scrub does not scrub when refcount > 1.
         let frame = alloc.alloc().unwrap();

@@ -15,6 +15,7 @@ pub mod execve;
 pub mod fd_table;
 pub mod file_locks;
 pub mod file_mmap;
+mod file_pages;
 pub mod file_syscalls;
 pub mod frame_alloc;
 pub mod futex_rseq;
@@ -46,8 +47,8 @@ pub mod wait_queue;
 
 pub use agent_kernel::{
     parse_init_cmdline, run_agent_kernel, run_agent_kernel_with, run_agent_kernel_with_net,
-    AgentKernel, AgentKernelConfig, AgentKernelError, CmdlineError, ParsedCmdline, UnseededEntropy,
-    VirtioBlkBlockIo, DEFAULT_SNAPFS_CACHE_CAPACITY,
+    run_cpu, AgentKernel, AgentKernelConfig, AgentKernelError, CmdlineError, ParsedCmdline,
+    UnseededEntropy, VirtioBlkBlockIo, DEFAULT_SNAPFS_CACHE_CAPACITY,
 };
 pub use console::{
     init_stdio_fds, mask_exit_status, sys_exit, sys_exit_group, sys_exit_group_init, sys_exit_init,
@@ -87,7 +88,7 @@ pub use fd_table::{
     O_RDWR, O_TRUNC, O_WRONLY,
 };
 pub use file_mmap::{
-    compute_fault_around_window, mmap_file, munmap_file, resolve_file_page_fault, FileCacheKey,
+    compute_fault_around_window, mmap_file, resolve_file_page_fault, FileCacheKey,
     FileFaultOutcome, FileMmapBacking, FilePageCache, FilePageCacheStats, MmapArgs,
     DEFAULT_FILE_PAGE_CACHE_CAPACITY, FAULT_AROUND_PAGES, SIGBUS,
 };

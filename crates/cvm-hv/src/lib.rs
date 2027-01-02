@@ -5,6 +5,7 @@
 pub mod address_space;
 pub mod bounce_io;
 pub mod context_switch;
+pub mod core_root;
 pub mod dma_notify;
 pub mod elf_loader;
 pub mod entry_area;
@@ -24,11 +25,15 @@ pub mod partition_map;
 pub mod run_user;
 pub mod scheduler;
 pub mod serial;
+#[path = "../../ostd-hv/src/shared_copy.rs"]
+pub mod shared_copy;
+pub mod shootdown;
 pub mod smp;
 #[cfg(feature = "tee")]
 pub mod snp;
 #[cfg(feature = "tee")]
 pub mod snp_attestation;
+pub mod spin_lock;
 pub mod syscall;
 pub mod tdx;
 pub mod tdx_report;
@@ -112,11 +117,11 @@ pub use events_timer::arch::{detect_tsc_khz, rdtsc, HardwareHaltCpu};
 pub use events_timer::{
     deliver_timer_tick_events, dispatch_timer_or_halt_call, handle_set_timer,
     handle_set_timer_with_backend, has_unmasked_pending_events, inject_guest_event,
-    map_vcpu_shared_state_page, poll_or_halt_with_backend, tsc_khz_from_cpuid,
+    map_vcpu_shared_state_page, poll_or_halt_with_backend, tsc_khz_from_cpuid, tsc_khz_from_pit,
     valid_event_mask_for_partition, validate_vcpu_shared_state_gpa,
     verify_vcpu_shared_state_mapping, AtomicVcpuSharedState, EventsError, HaltCpuBackend,
-    PollOrHaltOutcome, PvClockParams, RawVcpuSharedState, SetTimerOutcome, SharedStateOps,
-    TscScale, DEFAULT_FALLBACK_TSC_KHZ,
+    PitSample, PollOrHaltOutcome, PvClockParams, RawVcpuSharedState, SetTimerOutcome,
+    SharedStateOps, TscScale, DEFAULT_FALLBACK_TSC_KHZ,
 };
 pub use iommu::*;
 pub use lapic::*;

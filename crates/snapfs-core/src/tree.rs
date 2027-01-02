@@ -15,11 +15,14 @@
 //! capacity promptly and avoid serving obsolete pointers that were not
 //! invalidated after revocation.
 
+use alloc::boxed::Box;
 use alloc::vec;
+use alloc::vec::Vec;
 use core::fmt;
+use core::ops::Range;
 
 use crate::blkptr::{BlkPtr, BlkPtrError, BLKPTRS_PER_INDIRECT, BLKPTR_LEN};
-use crate::block_io::BlockIo;
+use crate::block_io::{BlockIo, ReadRequest};
 use crate::cache::{BlockCache, BlockProvenance, CacheError};
 use crate::codec::{decode_from_io_block, CodecError};
 use crate::dnode::{max_blocks_for_nlevels, Dnode, DnodeError};
@@ -249,6 +252,161 @@ pub fn read_object_block<D: BlockIo>(
     Err(TreeError::InvalidBlockIndex)
 }
 
+/// Most blocks that [`prefetch_object_blocks`] reads from the device at once.
+pub const MAX_PREFETCH_BLOCKS: usize = 32;
+
+/// Reads blocks of an object into `cache`, with as few requests to the device as possible.
+///
+/// Takes just the first [`MAX_PREFETCH_BLOCKS`] of `blocks`, or fewer if the cache is small, and
+/// returns the first block that it left out. Skips blocks that the cache has.
+///
+/// This is only a hint, so it reports no errors: a block that it could not read or verify is not in
+/// the cache, and [`read_object_block`] then finds out why.
+pub fn prefetch_object_blocks<D: BlockIo>(
+    io: &mut D,
+    cache: &mut BlockCache,
+    layout: &PoolLayout,
+    dnode: &Dnode,
+    blocks: Range<u64>,
+) -> u64 {
+    let limit = MAX_PREFETCH_BLOCKS.min(cache.capacity().div_ceil(4));
+    let end = (blocks.end).min(blocks.start.saturating_add(limit as u64));
+    // One block needs no batch.
+    if end.saturating_sub(blocks.start) < 2 {
+        return end;
+    }
+    let Ok(mut missing) = leaf_pointers(io, cache, layout, dnode, blocks.start..end) else {
+        return end;
+    };
+    missing
+        .retain(|bp| layout.is_data_block(bp.offset_blocks) && !cache.contains(bp.offset_blocks));
+    missing.sort_unstable_by_key(|bp| bp.offset_blocks);
+    if missing.len() < 2 {
+        return end;
+    }
+
+    let mut data = Vec::new();
+    if data.try_reserve_exact(missing.len() * BLOCK_SIZE).is_err() {
+        return end;
+    }
+    data.resize(missing.len() * BLOCK_SIZE, 0);
+
+    // Blocks that follow each other on the device need just one request.
+    let mut reqs = Vec::new();
+    let mut rest = data.as_mut_slice();
+    for run in missing.chunk_by(|a, b| a.offset_blocks.get() + 1 == b.offset_blocks.get()) {
+        let (buf, after) = rest.split_at_mut(run.len() * BLOCK_SIZE);
+        rest = after;
+        let start = run[0].offset_blocks;
+        reqs.push(ReadRequest { start, buf });
+    }
+    if io.read_batch(&mut reqs).is_err() {
+        return end;
+    }
+
+    let mut out = Box::new([0u8; BLOCK_SIZE]);
+    let (stored, _) = data.as_chunks::<BLOCK_SIZE>();
+    for (bp, stored) in missing.iter().zip(stored) {
+        if decode_from_io_block(stored, bp, &mut out).is_ok() {
+            let provenance = BlockProvenance::from_blkptr(bp);
+            let _ = cache.insert_verified(bp.offset_blocks, &out, provenance, None);
+        }
+    }
+    end
+}
+
+/// Returns the pointers to the blocks that [`read_object_block`] would have to read from the
+/// device for `blocks`. Each of them is there once, in the order of the device.
+///
+/// What is below an indirect block that is missing too can't be known yet.
+pub(crate) fn missing_blocks(
+    cache: &mut BlockCache,
+    layout: &PoolLayout,
+    dnode: &Dnode,
+    blocks: Range<u64>,
+) -> Result<Vec<BlkPtr>, TreeError> {
+    let mut missing = Vec::new();
+    if dnode.is_free() {
+        return Ok(missing);
+    }
+    dnode.validate()?;
+    let expected_type = dnode.obj_type.as_u8();
+    let end = (blocks.end).min(max_blocks_for_nlevels(dnode.nlevels)?);
+    for block_idx in blocks.start..end {
+        let mut bp = dnode.root_bp;
+        for level in (0..dnode.nlevels).rev() {
+            if bp.is_hole() {
+                break;
+            }
+            check_position(&bp, level, expected_type)?;
+            if !layout.is_data_block(bp.offset_blocks) {
+                return Err(TreeError::OutOfDataRegion(bp.offset_blocks));
+            }
+            let provenance = BlockProvenance::from_blkptr(&bp);
+            let Some(cached) = cache.get_verified(bp.offset_blocks, provenance) else {
+                missing.push(bp);
+                break;
+            };
+            if level > 0 {
+                let slot_idx = ((block_idx >> (6 * u32::from(level - 1))) & 0x3F) as usize;
+                bp = child_pointer(cached, slot_idx, bp.birth_txg)?;
+            }
+        }
+    }
+    missing.sort_unstable_by_key(|bp| bp.offset_blocks);
+    missing.dedup_by_key(|bp| bp.offset_blocks);
+    Ok(missing)
+}
+
+/// Returns the pointers to the data blocks among `blocks`, without holes.
+fn leaf_pointers<D: BlockIo>(
+    io: &mut D,
+    cache: &mut BlockCache,
+    layout: &PoolLayout,
+    dnode: &Dnode,
+    blocks: Range<u64>,
+) -> Result<Vec<BlkPtr>, TreeError> {
+    dnode.validate()?;
+    let expected_type = dnode.obj_type.as_u8();
+    let end = (blocks.end).min(max_blocks_for_nlevels(dnode.nlevels)?);
+    let mut pointers = Vec::new();
+    // A tree of one level has just one data block.
+    if dnode.is_free() || dnode.nlevels < 2 {
+        return Ok(pointers);
+    }
+
+    let mut scratch = [0u8; BLOCK_SIZE];
+    let mut indirect = [0u8; BLOCK_SIZE];
+    let mut next = blocks.start;
+    while next < end {
+        // Blocks up to here have the same parent.
+        let siblings_end = end.min((next | 0x3F) + 1);
+        let mut bp = dnode.root_bp;
+        for level in (1..dnode.nlevels).rev() {
+            if bp.is_hole() {
+                break;
+            }
+            check_position(&bp, level, expected_type)?;
+            let parent_txg = bp.birth_txg;
+            read_verified_block(io, cache, layout, &bp, &mut indirect, &mut scratch)?;
+            if level > 1 {
+                let slot_idx = ((next >> (6 * u32::from(level - 1))) & 0x3F) as usize;
+                bp = child_pointer(&indirect, slot_idx, parent_txg)?;
+                continue;
+            }
+            for block_idx in next..siblings_end {
+                let leaf = child_pointer(&indirect, (block_idx & 0x3F) as usize, parent_txg)?;
+                if !leaf.is_hole() {
+                    check_position(&leaf, 0, expected_type)?;
+                    pointers.push(leaf);
+                }
+            }
+        }
+        next = siblings_end;
+    }
+    Ok(pointers)
+}
+
 /// Returns the logical block index from which on an object has `max_blocks`
 /// allocated blocks, or `0` if it does not have more than that.
 ///
@@ -337,6 +495,7 @@ fn child_pointer(
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
+    use core::mem;
 
     use super::*;
     use crate::block_io::validate_block_range;
@@ -347,6 +506,8 @@ mod tests {
     struct MemBlockIo {
         blocks: Vec<[u8; BLOCK_SIZE]>,
         reads: u64,
+        /// First block and number of blocks of every request.
+        requests: Vec<(u64, u64)>,
     }
 
     impl MemBlockIo {
@@ -354,6 +515,7 @@ mod tests {
             Self {
                 blocks: vec![[0u8; BLOCK_SIZE]; num_blocks as usize],
                 reads: 0,
+                requests: Vec::new(),
             }
         }
 
@@ -371,6 +533,7 @@ mod tests {
         fn read_blocks(&mut self, start: BlockId, buf: &mut [u8]) -> Result<(), BlockIoError> {
             let count = validate_block_range(self.num_blocks(), start, buf.len())? as usize;
             self.reads += count as u64;
+            self.requests.push((start.get(), count as u64));
             let base = start.get() as usize;
             for i in 0..count {
                 let dst = &mut buf[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE];
@@ -619,6 +782,126 @@ mod tests {
         // Beyond span (4096) returns zeros.
         read_object_block(&mut io, &mut cache, &layout, &d3, 4096, &mut out).unwrap();
         assert_eq!(out, [0u8; BLOCK_SIZE]);
+    }
+
+    /// A file whose block `i` is on the device at `data_start + places[i]`, or is a hole. Its
+    /// indirect blocks start at `data_start + 99`.
+    fn file_at(
+        io: &mut MemBlockIo,
+        layout: &PoolLayout,
+        places: &[Option<u64>],
+    ) -> (Dnode, Vec<[u8; BLOCK_SIZE]>) {
+        let base = layout.data_start().get();
+        let mut root = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+        let mut contents = Vec::new();
+        for (i, places) in places.chunks(BLKPTRS_PER_INDIRECT).enumerate() {
+            let mut leaves = [BlkPtr::hole(); BLKPTRS_PER_INDIRECT];
+            for (leaf, place) in leaves.iter_mut().zip(places) {
+                let plain = match place {
+                    Some(_) => pattern_block(contents.len() as u8 | 1),
+                    None => [0; BLOCK_SIZE],
+                };
+                if let Some(place) = place {
+                    let block = BlockId::new(base + place);
+                    *leaf = store_leaf(io, block, ObjectType::FileData, &plain, false);
+                }
+                contents.push(plain);
+            }
+            let block = BlockId::new(base + 100 + i as u64);
+            root[i] = store_indirect(io, block, 1, ObjectType::FileData, &leaves, false);
+        }
+        let block = BlockId::new(base + 99);
+        let root_bp = store_indirect(io, block, 2, ObjectType::FileData, &root, false);
+        (make_dnode(ObjectType::FileData, 3, root_bp), contents)
+    }
+
+    /// The requests for data blocks since the last call, relative to `data_start`.
+    fn take_data_requests(io: &mut MemBlockIo, layout: &PoolLayout) -> Vec<(u64, u64)> {
+        let base = layout.data_start().get();
+        let requests = mem::take(&mut io.requests).into_iter();
+        let relative = requests.map(|(start, count)| (start - base, count));
+        relative.filter(|&(start, _)| start < 99).collect()
+    }
+
+    #[test]
+    fn prefetch_joins_neighbors_and_skips_holes_and_cached_blocks() {
+        let layout = make_layout();
+        let mut io = MemBlockIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(64).unwrap();
+        // Blocks 2 and 3 are in reverse order on the device, 4 is a hole, 5 and 6 are elsewhere.
+        let places = [10, 11, 13, 12, 0, 40, 41, 50].map(|p| (p != 0).then_some(p));
+        let (dnode, contents) = file_at(&mut io, &layout, &places);
+        let mut out = [0u8; BLOCK_SIZE];
+
+        // Block 6 is in the cache already.
+        read_object_block(&mut io, &mut cache, &layout, &dnode, 6, &mut out).unwrap();
+        take_data_requests(&mut io, &layout);
+
+        let next = prefetch_object_blocks(&mut io, &mut cache, &layout, &dnode, 0..7);
+        assert_eq!(next, 7);
+        assert_eq!(take_data_requests(&mut io, &layout), [(10, 4), (40, 1)]);
+
+        for (i, plain) in contents.iter().enumerate() {
+            read_object_block(&mut io, &mut cache, &layout, &dnode, i as u64, &mut out).unwrap();
+            assert_eq!(out, *plain, "block {i}");
+        }
+        // Only the last block was not asked for before.
+        assert_eq!(take_data_requests(&mut io, &layout), [(50, 1)]);
+    }
+
+    #[test]
+    fn prefetch_crosses_indirect_blocks_and_stops_at_its_limit() {
+        let layout = make_layout();
+        let mut io = MemBlockIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(256).unwrap();
+        let places: Vec<_> = (0..90).map(Some).collect();
+        let (dnode, _) = file_at(&mut io, &layout, &places);
+
+        let next = prefetch_object_blocks(&mut io, &mut cache, &layout, &dnode, 50..90);
+        assert_eq!(next, 50 + MAX_PREFETCH_BLOCKS as u64);
+        assert_eq!(take_data_requests(&mut io, &layout), [(50, 32)]);
+
+        // A small cache must not lose the first blocks to the last ones.
+        let mut small = BlockCache::new(16).unwrap();
+        let next = prefetch_object_blocks(&mut io, &mut small, &layout, &dnode, 0..90);
+        assert_eq!(next, 4);
+        assert_eq!(take_data_requests(&mut io, &layout), [(0, 4)]);
+
+        // Nothing is left to read past the end of the tree, and an empty range reads nothing.
+        prefetch_object_blocks(&mut io, &mut cache, &layout, &dnode, 4096..5000);
+        prefetch_object_blocks(&mut io, &mut cache, &layout, &dnode, u64::MAX..u64::MAX);
+        prefetch_object_blocks(&mut io, &mut cache, &layout, &dnode, 7..7);
+        assert_eq!(take_data_requests(&mut io, &layout), []);
+
+        // For a single block, it doesn't even look for the block.
+        let mut empty = BlockCache::new(256).unwrap();
+        prefetch_object_blocks(&mut io, &mut empty, &layout, &dnode, 7..8);
+        assert_eq!(io.requests, []);
+    }
+
+    #[test]
+    fn prefetch_leaves_a_corrupt_block_to_the_read() {
+        let layout = make_layout();
+        let mut io = MemBlockIo::new(layout.total_blocks());
+        let mut cache = BlockCache::new(64).unwrap();
+        let places: Vec<_> = (0..6).map(Some).collect();
+        let (dnode, contents) = file_at(&mut io, &layout, &places);
+        io.blocks[layout.data_start().get() as usize + 3][7] ^= 1;
+
+        prefetch_object_blocks(&mut io, &mut cache, &layout, &dnode, 0..6);
+        assert_eq!(take_data_requests(&mut io, &layout), [(0, 6)]);
+
+        let mut out = [0u8; BLOCK_SIZE];
+        for (i, plain) in contents.iter().enumerate() {
+            let read = read_object_block(&mut io, &mut cache, &layout, &dnode, i as u64, &mut out);
+            if i == 3 {
+                assert!(matches!(read, Err(TreeError::Codec(_))), "{read:?}");
+            } else {
+                read.unwrap();
+                assert_eq!(out, *plain, "block {i}");
+            }
+        }
+        assert_eq!(take_data_requests(&mut io, &layout), [(3, 1)]);
     }
 
     #[test]

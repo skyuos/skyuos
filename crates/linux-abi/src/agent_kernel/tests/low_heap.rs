@@ -473,17 +473,20 @@ fn inotify_events_lost_during_a_call_are_an_overflow() {
     assert_eq!(p.call(SYS_CLOSE, &[file]), Ok(0));
 }
 
-/// A `poll` or `select` waits at each of its files, so many of them take much memory.
+/// A `poll` or `select` waits at each of its files, and all threads can do that at once.
 #[test]
 fn waiting_for_many_files_needs_the_reserve() {
-    let mut p = Stepped::boot(&[]);
-    let fds: Vec<u64> = (0..65)
+    let mut p = Stepped::boot(&[("/f", b"")]);
+    // With 32 processes, each can have 128 files or buffers.
+    let children: Vec<_> = (1..32).map(|_| p.fork()).collect();
+    assert_eq!(p.kernel.procs.task_count(), 1 + children.len());
+    let fds: Vec<u64> = (0..129)
         .map(|_| p.call(SYS_EVENTFD2, &[0, 0]).unwrap())
         .collect();
     let entries: Vec<u8> = fds.iter().flat_map(|&fd| two(fd as u32, 1)).collect();
     p.store(SCRATCH, &entries).unwrap();
-    let set = SCRATCH + 1024;
-    let mut bits = [0u8; 16];
+    let set = SCRATCH + 1100;
+    let mut bits = [0u8; 32];
     for &fd in &fds {
         bits[fd as usize / 8] |= 1 << (fd % 8);
     }
@@ -493,11 +496,11 @@ fn waiting_for_many_files_needs_the_reserve() {
 
     let forever = u64::MAX;
     let poll = |count: u64, timeout: u64| (SYS_POLL, [SCRATCH, count, timeout, 0, 0]);
-    let select = |timeout: u64| (SYS_SELECT, [fds[64] + 1, set, 0, 0, timeout]);
+    let select = |timeout: u64| (SYS_SELECT, [fds[128] + 1, set, 0, 0, timeout]);
     // Without a wait, there is no such need.
     let calls = [
-        (poll(65, 0), Ok(0)),
-        (poll(65, forever), err(Errno::ENOMEM)),
+        (poll(129, 0), Ok(0)),
+        (poll(129, forever), err(Errno::ENOMEM)),
         (select(time), Ok(0)),
         (select(0), err(Errno::ENOMEM)),
     ];
@@ -505,12 +508,19 @@ fn waiting_for_many_files_needs_the_reserve() {
         p.store(set, &bits).unwrap();
         assert_eq!(with_heap(LOW, || p.call(nr, &args)), expected, "{nr}");
     }
+    let file = p.open("/f", 0);
+    let iov = SCRATCH + 2000;
+    p.store(iov, &[0; 16 * 129]).unwrap();
+    for (count, expected) in [(128, Ok(0)), (129, err(Errno::ENOMEM))] {
+        let args = [file, iov, count];
+        assert_eq!(with_heap(LOW, || p.call(SYS_READV, &args)), expected);
+    }
     // Entries without a file don't count.
     p.store(SCRATCH, &two(u32::MAX, 1)).unwrap();
     let tid = p.task.tid;
     // Only the task that the scheduler has picked can wait.
     assert_eq!(p.kernel.sched.pick_next(&mut p.kernel.frame), Some(tid));
-    let (nr, args) = poll(65, forever);
+    let (nr, args) = poll(129, forever);
     with_heap(LOW, || p.call(nr, &args)).unwrap();
     assert!(p.kernel.pending_syscall.contains_key(&tid));
 }

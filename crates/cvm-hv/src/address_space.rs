@@ -2025,6 +2025,7 @@ mod tests {
             dma_offset: 0,
             kernel_typed_len: 0,
             core_id: 0,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: p0_quota,
         });
@@ -2035,6 +2036,7 @@ mod tests {
             dma_offset: kernel_typed_len,
             kernel_typed_len,
             core_id: 1,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: agent_quota,
         });
@@ -2045,6 +2047,7 @@ mod tests {
             dma_offset: kernel_typed_len,
             kernel_typed_len,
             core_id: 2,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: agent_quota,
         });
@@ -2079,6 +2082,7 @@ mod tests {
             dma_offset: 0,
             kernel_typed_len: 0,
             core_id: 0,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: p0_quota,
         });
@@ -2089,6 +2093,7 @@ mod tests {
             dma_offset: LARGE_PAGE_SIZE,
             kernel_typed_len: LARGE_PAGE_SIZE,
             core_id: 2,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 64,
         });
@@ -2099,6 +2104,7 @@ mod tests {
             dma_offset: LARGE_PAGE_SIZE,
             kernel_typed_len: LARGE_PAGE_SIZE,
             core_id: 3,
+            vcpu_count: 1,
             p0_worker_id: 1,
             pt_quota_frames: 64,
         });

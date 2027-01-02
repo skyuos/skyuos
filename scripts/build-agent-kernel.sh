@@ -72,6 +72,6 @@ for i in range(e_phnum):
 
 assert entry_exec, "entry point not inside executable segment"
 max_end = max(e for _, _, e in segs)
-print(f"HV09 PASS: e_entry={e_entry:#x} max_page_end={max_end:#x} ({max_end / (1024 * 1024):.2f} MiB <= 16.00 MiB)")
 assert max_end <= KERNEL_TYPED_LEN, f"exceeds 16 MiB: {max_end:#x}"
+print(f"HV09 PASS: e_entry={e_entry:#x} max_page_end={max_end:#x} ({max_end / (1024 * 1024):.2f} MiB <= 16.00 MiB)")
 PY

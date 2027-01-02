@@ -21,6 +21,9 @@ pub mod mock;
 
 pub mod scoped_demux;
 
+#[path = "../../ostd-hv/src/shared_copy.rs"]
+pub mod shared_copy;
+
 pub use arena::{RawArenaView, RawBounceStagingView};
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use bare_metal::{invoke_p0_call, p0_syscall, BareMetalP0Frame, SyscallResult};

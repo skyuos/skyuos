@@ -370,6 +370,8 @@ pub struct TaskRuntimeState {
     pub pending_sigmask_restore: Option<u64>,
     /// Number of the system call that the thread is blocked in.
     pub blocked_syscall: Option<u64>,
+    /// How often in a row the thread has waited for storage without getting further.
+    pub(crate) storage_waits: u8,
     /// Accumulated user-mode execution time in nanoseconds (`getrusage`).
     pub user_cpu_ns: u64,
     /// When the thread started, in nanoseconds since the kernel did.
@@ -399,6 +401,7 @@ impl TaskRuntimeState {
             fs_info,
             pending_sigmask_restore: None,
             blocked_syscall: None,
+            storage_waits: 0,
             user_cpu_ns: 0,
             start_ns: 0,
             xsave_ctx_id: 0,
@@ -636,24 +639,16 @@ pub fn sys_capget<F: VerifiedFrame>(
     Ok(0)
 }
 
-/// Implements `sched_getaffinity(pid, cpusetsize, mask)` for single-vCPU agent partitions.
-#[allow(clippy::too_many_arguments)]
+/// Implements `sched_getaffinity(pid, cpusetsize, mask)` for a thread that may run on `cpus`, a
+/// mask with one bit for each CPU.
 pub fn sys_sched_getaffinity<F: VerifiedFrame>(
     frame: &mut F,
     asid: u16,
-    caller_pid: TaskId,
-    caller_tgid: TaskId,
-    pid: i32,
+    cpus: u32,
     cpusetsize: u64,
     mask_va: u64,
     mut ensure_writable: impl FnMut(&mut F, u64, usize) -> Result<(), Errno>,
 ) -> Result<u64, Errno> {
-    if pid < 0 {
-        return Err(Errno::EINVAL);
-    }
-    if pid != 0 && pid as u32 != caller_pid.get() && pid as u32 != caller_tgid.get() {
-        return Err(Errno::ESRCH);
-    }
     if cpusetsize < 8 || !cpusetsize.is_multiple_of(8) {
         return Err(Errno::EINVAL);
     }
@@ -661,12 +656,27 @@ pub fn sys_sched_getaffinity<F: VerifiedFrame>(
     validate_user_range(mask_va, write_len)?;
     ensure_writable(frame, mask_va, write_len)?;
     let mut mask = vec![0u8; write_len];
-    mask[0] = 0x01; // Single vCPU (CPU 0) online in SkyuOS agent partitions.
+    mask[..4].copy_from_slice(&cpus.to_le_bytes());
     frame
         .user_space_mut()
         .copy_to_user(asid, mask_va, &mask)
         .map_err(Errno::from)?;
     Ok(8)
+}
+
+/// Reads the mask of `sched_setaffinity(pid, cpusetsize, mask)`, with one bit for each CPU.
+pub fn read_affinity<V: VmSpaceOps>(
+    space: &V,
+    asid: u16,
+    cpusetsize: u64,
+    mask_va: u64,
+) -> Result<u32, Errno> {
+    // There are no more CPUs than the first bytes can name.
+    let len = usize::try_from(cpusetsize.min(4)).map_err(|_| Errno::EINVAL)?;
+    validate_user_range(mask_va, len)?;
+    let mut mask = [0; 4];
+    space.copy_from_user(asid, mask_va, &mut mask[..len])?;
+    Ok(u32::from_le_bytes(mask))
 }
 
 /// Implements `getrusage(who, usage)` with accumulated per-task `user_cpu_ns`.

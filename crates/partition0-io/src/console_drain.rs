@@ -9,6 +9,8 @@
 //!   [`ConsoleDrainError::CorruptCursor`] without panicking or looping.
 //! - Applies a bounded per-agent byte budget on multi-agent sweeps so one noisy
 //!   agent cannot starve sibling tenants.
+//! - Sends the agent an event when it makes room in a full ring, because a vCPU
+//!   that waits for that halts.
 //! - **Security invariant (§8):**
 //!   - Under `#[cfg(feature = "test-console")]`, copies bytes in at most two
 //!     wrapped chunks into a fixed private buffer (zero heap allocation on the
@@ -28,7 +30,7 @@ use frame_api::P0Frame;
 use frame_api::{FrameError, UntypedSliceOps};
 use hv_abi::{
     ConsoleRingHeader, CONSOLE_RING, CONSOLE_RING_DATA, CONSOLE_RING_DATA_LEN,
-    CONSOLE_RING_HEADER_LEN, STATIC_DMA_ARENA_SIZE,
+    CONSOLE_RING_HEADER_LEN, EV_VIRTIO_BLK, STATIC_DMA_ARENA_SIZE,
 };
 
 /// Byte offset of [`ConsoleRingHeader::head`] within an agent's `[STATIC_DMA_ARENA]`.
@@ -126,6 +128,8 @@ pub enum ConsoleDrainError {
     /// Forwarding drained bytes to the `test-console` sink failed.
     #[cfg(feature = "test-console")]
     Sink(FrameError),
+    /// The agent could not be told that its ring has room again.
+    Event(FrameError),
 }
 
 impl fmt::Display for ConsoleDrainError {
@@ -148,6 +152,7 @@ impl fmt::Display for ConsoleDrainError {
             ),
             #[cfg(feature = "test-console")]
             Self::Sink(err) => write!(f, "test console sink error: {err}"),
+            Self::Event(err) => write!(f, "console event error: {err}"),
         }
     }
 }
@@ -215,6 +220,30 @@ fn inspect_console_ring(
         });
     }
     Ok(Some((tail, available)))
+}
+
+/// Returns whether the ring may have been full before the last `drained` bytes
+/// were taken from it.
+///
+/// An agent halts if it sees a full ring after it has stored `head`, and this looks
+/// at `head` after `tail` was stored. With a fence on both sides, either the agent
+/// sees the new `tail`, or this sees the `head` that filled the ring.
+fn ring_was_full<F: P0Frame>(
+    frame: &F,
+    partition_id: u16,
+    drained: usize,
+) -> Result<bool, ConsoleDrainError> {
+    let arena = frame
+        .agent_arena(partition_id)
+        .ok_or(ConsoleDrainError::UnknownPartition(partition_id))?;
+    arena.fence_seq_cst();
+    let load = |offset| {
+        arena
+            .load_u32_acquire(offset)
+            .map_err(ConsoleDrainError::Arena)
+    };
+    let left = load(CONSOLE_RING_HEAD_OFFSET)?.wrapping_sub(load(CONSOLE_RING_TAIL_OFFSET)?);
+    Ok((left as usize).saturating_add(drained) >= CONSOLE_RING_DATA_LEN)
 }
 
 /// Reads an agent's published `init` exit status from [`ConsoleRingHeader`].
@@ -359,9 +388,7 @@ impl ConsoleDrainer {
     }
 
     /// Drains up to `per_agent_budget` bytes from `partition_id`'s console ring
-    /// on `frame`, forwarding them via [`P0Frame::console_write`]
-    /// (`test-console` feature).
-    #[cfg(feature = "test-console")]
+    /// on `frame`, and then sends the agent an event if it may wait for room.
     pub fn drain_frame_agent<F: P0Frame>(
         &mut self,
         frame: &mut F,
@@ -370,6 +397,22 @@ impl ConsoleDrainer {
         if partition_id == 0 {
             return Err(ConsoleDrainError::InvalidPartitionId);
         }
+        let drained = self.drain_ring(frame, partition_id)?;
+        if drained > 0 && ring_was_full(frame, partition_id, drained)? {
+            frame
+                .inject_agent_event(partition_id, EV_VIRTIO_BLK)
+                .map_err(ConsoleDrainError::Event)?;
+        }
+        Ok(drained)
+    }
+
+    /// Forwards the bytes via [`P0Frame::console_write`] (`test-console` feature).
+    #[cfg(feature = "test-console")]
+    fn drain_ring<F: P0Frame>(
+        &mut self,
+        frame: &mut F,
+        partition_id: u16,
+    ) -> Result<usize, ConsoleDrainError> {
         let Some((tail, available)) = ({
             let arena = frame
                 .agent_arena(partition_id)
@@ -431,17 +474,13 @@ impl ConsoleDrainer {
         Ok(drain_len)
     }
 
-    /// Drains and **unconditionally discards** up to `per_agent_budget` bytes
-    /// from `partition_id`'s console ring on `frame`.
+    /// **Unconditionally discards** the bytes.
     #[cfg(not(feature = "test-console"))]
-    pub fn drain_frame_agent<F: P0Frame>(
+    fn drain_ring<F: P0Frame>(
         &mut self,
         frame: &mut F,
         partition_id: u16,
     ) -> Result<usize, ConsoleDrainError> {
-        if partition_id == 0 {
-            return Err(ConsoleDrainError::InvalidPartitionId);
-        }
         let arena = frame
             .agent_arena(partition_id)
             .ok_or(ConsoleDrainError::UnknownPartition(partition_id))?;
@@ -645,6 +684,33 @@ mod tests {
         let mut drainer = ConsoleDrainer::new();
         assert_eq!(drainer.drain_frame_agent(&mut frame, 1), Ok(0));
         assert_eq!(read_cursors(frame.agent_arena(1).unwrap()), (0, 0));
+    }
+
+    #[test]
+    fn an_agent_gets_an_event_when_its_full_ring_has_room_again() {
+        let mut frame = MockP0Frame::with_arena_size(0, 1, CONSOLE_RING.end()).unwrap();
+        let arena = frame.agent_arena(1).unwrap().clone();
+        let mut drainer = ConsoleDrainer::with_budget(4096).unwrap();
+
+        set_cursors(&arena, u32::MAX - 99, u32::MAX - 99);
+        write_guest_console(&arena, &[b'x'; CONSOLE_RING_DATA_LEN - 1]);
+        assert_eq!(drainer.drain_frame_agent(&mut frame, 1), Ok(4096));
+        assert_eq!(frame.injected_events, []);
+
+        write_guest_console(&arena, &[b'y'; 4097]);
+        assert_eq!(drainer.drain_frame_agent(&mut frame, 1), Ok(4096));
+        assert_eq!(frame.injected_events, [(1, EV_VIRTIO_BLK)]);
+        for _ in 0..8 {
+            drainer.drain_frame_agent(&mut frame, 1).unwrap();
+        }
+        assert_eq!(frame.injected_events.len(), 1);
+
+        // The agent fills the ring while Partition 0 already drains it.
+        write_guest_console(&arena, &[b'z'; 4096]);
+        drainer.drain_ring(&mut frame, 1).unwrap();
+        assert!(!ring_was_full(&frame, 1, 4096).unwrap());
+        write_guest_console(&arena, &[b'z'; CONSOLE_RING_DATA_LEN - 4096]);
+        assert!(ring_was_full(&frame, 1, 4096).unwrap());
     }
 
     #[test]

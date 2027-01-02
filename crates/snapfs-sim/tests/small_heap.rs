@@ -8,7 +8,7 @@
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
-use ostd_hv::allocator::{BumpFreeListAllocator, DEFAULT_AGENT_HEAP_SIZE};
+use ostd_hv::allocator::{KernelHeap, DEFAULT_AGENT_HEAP_SIZE};
 use snapfs_core::{
     record_len_blocks, BlockId, BlockIo, BlockIoError, CreateAttrs, FsError, FsOps, ObjHandle,
     PoolLayout, SnapFs, BLOCK_SIZE, DEFAULT_LOG_BLOCKS, LOG_KEY_LEN, MAX_PATH_LEN,
@@ -16,7 +16,7 @@ use snapfs_core::{
 };
 
 #[global_allocator]
-static HEAP: BumpFreeListAllocator<DEFAULT_AGENT_HEAP_SIZE> = BumpFreeListAllocator::new();
+static HEAP: KernelHeap<DEFAULT_AGENT_HEAP_SIZE> = KernelHeap::new();
 
 const TOTAL_BLOCKS: u64 = 40 * 1024;
 const CACHE_BLOCKS: usize = 64;
@@ -101,7 +101,7 @@ fn write_then_shrink(name: &str, shrink: impl FnOnce(&mut SnapFs<FileIo>, ObjHan
     fs.sync(3).unwrap();
     let before = fs.pool().used_blocks();
     let data = vec![7u8; 64 * 1024];
-    let heap_before = HEAP.allocated_bytes().unwrap();
+    let heap_before = HEAP.allocated_bytes();
     for i in 0..2048 {
         fs.write(f, i * data.len() as u64, &data, 3).unwrap();
     }
@@ -111,7 +111,7 @@ fn write_then_shrink(name: &str, shrink: impl FnOnce(&mut SnapFs<FileIo>, ObjHan
     fs.sync(6).unwrap();
     assert!(fs.pool().used_blocks() <= before);
     // The lists of blocks that changed are gone.
-    let heap_kept = HEAP.allocated_bytes().unwrap() - heap_before;
+    let heap_kept = HEAP.allocated_bytes() - heap_before;
     assert!(heap_kept < 128 * 1024, "{heap_kept}");
 }
 
@@ -349,6 +349,6 @@ fn main() {
     change_with_a_full_heap();
     use_a_large_directory(1_500);
 
-    let used = HEAP.bump_cursor().unwrap();
+    let used = HEAP.peak_bytes();
     println!("ok, using at most {used} of {DEFAULT_AGENT_HEAP_SIZE} heap bytes");
 }

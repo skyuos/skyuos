@@ -1,6 +1,6 @@
 # Linux calls in the agent kernel
 
-What programs inside an agent can use, and what they can't. The agent kernel implements 185 of the
+What programs inside an agent can use, and what they can't. The agent kernel implements 186 of the
 system calls of x86-64 Linux. All others fail with `ENOSYS`.
 
 `crates/linux-abi/tests/linux_calls_doc.rs` checks that the tables below name exactly the calls that
@@ -49,7 +49,7 @@ The last column says where a call does less than on Linux.
 | `getrlimit`, `setrlimit`, `prlimit64`, `getrusage` | Limits are stored but have no effect. All CPU time counts as user time |
 | `prctl`, `arch_prctl` | `prctl` knows names, `PR_SET_DUMPABLE`, `PR_SET_NO_NEW_PRIVS` and the names of memory areas |
 | `futex`, `set_robust_list`, `get_robust_list`, `set_tid_address`, `rseq` | No priority inheritance |
-| `sched_yield`, `sched_getaffinity`, `getcpu` | There is one CPU |
+| `sched_yield`, `sched_getaffinity`, `sched_setaffinity`, `getcpu` | There is one CPU by default and there are at most 4 |
 
 ### Signals and timers
 
@@ -103,7 +103,7 @@ These fail with `ENOSYS`. Many programs use something else then, as the last col
 | `utime`, `utimes`, `futimesat`, `getdents` | glibc uses the newer calls |
 | `mlock`, `munlock`, `mlockall`, `munlockall`, `mlock2`, `mincore` | |
 | `getpriority`, `setpriority`, `ioprio_get`, `ioprio_set` | `nice` fails |
-| `sched_setaffinity`, `sched_setparam`, `sched_getparam`, `sched_setscheduler`, `sched_getscheduler`, `sched_get_priority_max`, `sched_get_priority_min`, `sched_rr_get_interval`, `sched_setattr`, `sched_getattr`, `membarrier` | |
+| `sched_setparam`, `sched_getparam`, `sched_setscheduler`, `sched_getscheduler`, `sched_get_priority_max`, `sched_get_priority_min`, `sched_rr_get_interval`, `sched_setattr`, `sched_getattr`, `membarrier` | |
 | `times`, `capset`, `setfsuid`, `setfsgid`, `personality`, `vhangup`, `restart_syscall` | |
 | `rt_sigqueueinfo`, `rt_tgsigqueueinfo` | `sigqueue` fails |
 | `ptrace`, `process_vm_readv`, `process_vm_writev`, `kcmp`, `seccomp`, `perf_event_open`, `bpf` | `gdb` and `strace` |
@@ -151,7 +151,7 @@ These fail with `ENOSYS`. Many programs use something else then, as the last col
 ## Kernel memory
 
 The kernel has a heap of 4 MiB for what it knows about the processes, files and sockets of an agent.
-Builds for large programs have 8 or 32 MiB. The limits below still allow more than fits, for example
+Builds for large programs have 8 or 64 MiB. The limits below still allow more than fits, for example
 with many processes that each have many mappings. When less than 512 KiB would be left after the next
 commit of the file system:
 
@@ -161,8 +161,8 @@ commit of the file system:
   `ENOBUFS`.
 - **Calls that release something, wait, or read still work**, such as `close`, `munmap`, `exit`,
   `kill` with other signals, `wait4`, `read`, `poll` and `fsync`. So does a `write` to a pipe or a
-  TCP socket. Only a `poll` or `select` that waits for more than 64 files, and a `readv` with more
-  than 64 buffers, fail with `ENOMEM`.
+  TCP socket. Only a `poll` or `select` that waits for many files, and a `readv` with many buffers,
+  fail with `ENOMEM`. 4,096 divided by the number of threads in the agent are still possible.
 - **Programs can use new pages** of the memory they have until 256 KiB are left. After that, such an
   access ends the program with `SIGSEGV`.
 - `inotify` reports lost events with `IN_Q_OVERFLOW`, and a listening TCP socket can refuse
@@ -172,7 +172,7 @@ commit of the file system:
 
 | What | Limit |
 |---|---|
-| Processes and threads | 64 in an agent. Chrome needs 50 to 130 |
+| Processes and threads | 256 in an agent |
 | Open files | 1,024 in a process |
 | Arguments and variables for `execve` | 128 KiB each, as on Linux, and 1 MiB in all. Each counts 64 bytes more than its length. Those from `#!` lines count too. More gives `E2BIG`, though Linux usually allows 2 MiB. Less can give `ENOMEM`, see [kernel memory](#kernel-memory) |
 | Paths | 4,096 bytes, as on Linux. Through symbolic links, a path can lead at most 2,048 directories below its start |

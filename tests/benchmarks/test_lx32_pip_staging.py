@@ -105,8 +105,8 @@ class Lx32PipStagingTests(unittest.TestCase):
         with open(script_path, "r", encoding="utf-8") as f:
             src = f.read()
         self.assertNotIn('"/opt/rustup/"', src)
-        self.assertIn('copy_ldd_deps "${CARGO_BIN}" "${CARGO_STAGE}" "${SYSROOT}/"', src)
-        self.assertIn('copy_ldd_deps "${RUSTC_BIN}" "${CARGO_STAGE}" "${SYSROOT}/"', src)
+        self.assertIn('copy_ldd_deps "${CARGO_BIN}" "${root}" "${SYSROOT}/"', src)
+        self.assertIn('copy_ldd_deps "${RUSTC_BIN}" "${root}" "${SYSROOT}/"', src)
         self.assertIn('if [[ "${PY_MM}" != "3.12" ]]; then', src)
 
 

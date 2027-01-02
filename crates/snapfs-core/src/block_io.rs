@@ -46,6 +46,9 @@ pub fn validate_block_range(
     Ok(count)
 }
 
+/// What [`BlockIo::finish_reads`] calls with each block.
+pub type ReadDone<'a> = dyn FnMut(BlockId, Result<&[u8; BLOCK_SIZE], BlockIoError>) + 'a;
+
 /// Synchronous, object-safe 4 KiB block device interface.
 ///
 /// Shared between `no_std` guest drivers (`virtio-guest`) and `std` host
@@ -65,8 +68,10 @@ pub trait BlockIo {
     /// Writes `buf.len() / BLOCK_SIZE` contiguous blocks starting at `start`.
     ///
     /// Data is not guaranteed to be durable until a subsequent [`Self::flush`]
-    /// succeeds. Implementations must validate alignment and bounds identically
-    /// to [`Self::read_blocks`].
+    /// succeeds. The write may still be in progress when this returns. Then reads and writes of
+    /// these blocks wait for it, and if it fails, all later writes and flushes do too.
+    /// Implementations must validate alignment and bounds identically to
+    /// [`Self::read_blocks`].
     fn write_blocks(&mut self, start: BlockId, buf: &[u8]) -> Result<(), BlockIoError>;
 
     /// Flushes all prior writes to durable storage.
@@ -94,6 +99,27 @@ pub trait BlockIo {
             self.write_blocks(req.start, req.buf)?;
         }
         Ok(())
+    }
+
+    /// Starts to read up to `count` blocks from `start` on in the background, and returns how
+    /// many it reads. [`Self::finish_reads`] hands them over. Other calls don't wait for them.
+    ///
+    /// Returns 0 if the device can't do that now, or never, as by default.
+    fn start_read(&mut self, start: BlockId, count: usize) -> usize {
+        let _ = (start, count);
+        0
+    }
+
+    /// Calls `done` with each block that reads of [`Self::start_read`] have read since the last
+    /// call.
+    fn finish_reads(&mut self, done: &mut ReadDone<'_>) {
+        let _ = done;
+    }
+
+    /// Asks the device for an event when it ends the next read of [`Self::start_read`]. Returns
+    /// `true` if one has ended already, so that there may be no event.
+    fn watch_reads(&mut self) -> bool {
+        false
     }
 }
 
@@ -126,6 +152,21 @@ impl<T: BlockIo + ?Sized> BlockIo for &mut T {
     #[inline]
     fn write_batch(&mut self, reqs: &[WriteRequest<'_>]) -> Result<(), BlockIoError> {
         (**self).write_batch(reqs)
+    }
+
+    #[inline]
+    fn start_read(&mut self, start: BlockId, count: usize) -> usize {
+        (**self).start_read(start, count)
+    }
+
+    #[inline]
+    fn finish_reads(&mut self, done: &mut ReadDone<'_>) {
+        (**self).finish_reads(done);
+    }
+
+    #[inline]
+    fn watch_reads(&mut self) -> bool {
+        (**self).watch_reads()
     }
 }
 

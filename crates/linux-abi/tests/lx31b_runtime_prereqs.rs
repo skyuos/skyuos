@@ -318,7 +318,7 @@ fn run_kernel(files: &[(&str, &[u8])], cb: RunCb) -> i32 {
         blk,
         AgentKernelConfig {
             log_blocks: 8,
-            max_steps: Some(4000),
+            max_steps: Some(100_000),
             ..AgentKernelConfig::default()
         },
         TestEntropy(0x5e),
@@ -1822,7 +1822,7 @@ fn lx31b_wildcard_bind_uses_nic_and_failed_promotion_preserves_local() {
 }
 
 #[test]
-fn lx31b_live_xsave_ctx_limit_refuses_65th_and_reuses_after_exit() {
+fn a_thread_over_the_limit_is_refused_until_another_one_ends() {
     use linux_abi::process::{CLONE_FILES, CLONE_FS, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM};
     use linux_abi::syscall::{SYS_CLONE, SYS_EXIT};
 
@@ -1877,8 +1877,7 @@ fn lx31b_live_xsave_ctx_limit_refuses_65th_and_reuses_after_exit() {
                 0 => {
                     let prev_attempts = ca.load(Ordering::SeqCst);
                     if prev_attempts > 0 {
-                        if prev_attempts == 64 {
-                            // 64th clone (65th live context) MUST fail with EAGAIN.
+                        if prev_attempts == hv_abi::MAX_USER_THREADS {
                             assert_eq!(regs.rax, Errno::EAGAIN.to_linux_ret());
                             eagain.store(1, Ordering::SeqCst);
                             ph.store(1, Ordering::SeqCst);

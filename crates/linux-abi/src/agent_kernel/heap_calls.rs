@@ -9,11 +9,10 @@ use crate::signals::is_rt_signal;
 
 /// SnapFS has to hold at least this many bytes for a commit to be worth it.
 const MIN_RELEASE: usize = 16 * 1024;
-/// A `readv` with more buffers than this keeps a long list of them while it waits.
-const MANY_BUFFERS: u64 = 64;
-/// A `poll` or `select` with more files than this needs much heap while it waits, because it waits
-/// at each of them.
-const MANY_FILES: usize = 64;
+/// While the heap is nearly full, a `poll`, `select` or `readv` can have this many files or buffers,
+/// divided by the number of threads. It needs memory for each of them while it waits, and all
+/// threads can do that at once.
+const MOST_WAITS: usize = 4096;
 
 /// The operation of `flock` that releases a lock.
 const LOCK_UN: i32 = 8;
@@ -85,6 +84,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         );
         if released.processes {
             self.release_unused_files();
+            self.file_cache.pages_were_unmapped();
         }
         released != Released::default()
     }
@@ -101,6 +101,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         }
         let resolve = |this: &mut Self, task: &mut Task| {
             resolve_fault_with_state(
+                this.sched.cpu_count() > 1,
                 &mut this.procs,
                 &mut this.frame_alloc,
                 &mut this.file_cache,
@@ -156,6 +157,11 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         }
     }
 
+    /// Returns `true` if a call that waits for `count` things needs [`HEAP_RESERVE`] for that.
+    fn is_large_wait(&self, count: usize) -> bool {
+        count.saturating_mul(self.procs.task_count()) > MOST_WAITS
+    }
+
     /// For a `poll` or `select` that is about to wait for `files`: fails like [`Self::require_heap`]
     /// if these are many, and the heap has less than [`HEAP_RESERVE`].
     pub(super) fn require_heap_to_poll<F: VerifiedFrame>(
@@ -163,10 +169,12 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         frame: &mut F,
         files: &[PollFd],
     ) -> Result<(), Errno> {
-        if files.iter().filter(|file| file.fd >= 0).count() <= MANY_FILES {
-            return Ok(());
+        let count = files.iter().filter(|file| file.fd >= 0).count();
+        if self.is_large_wait(count) {
+            self.require_heap(frame, HEAP_RESERVE)
+        } else {
+            Ok(())
         }
-        self.require_heap(frame, HEAP_RESERVE)
     }
 
     /// Returns the error of a call that may leave the kernel with more memory in use, for when the
@@ -185,7 +193,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 );
                 grows.then_some(Errno::ENOMEM)
             }
-            SYS_READV => (args[2] > MANY_BUFFERS).then_some(Errno::ENOMEM),
+            SYS_READV => self
+                .is_large_wait(args[2] as usize)
+                .then_some(Errno::ENOMEM),
             // For locks, `SYS_FCNTL` has to read the arguments first.
             SYS_FCNTL => {
                 let is_dup = matches!(args[1] as i32, F_DUPFD | F_DUPFD_CLOEXEC);

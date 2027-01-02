@@ -1324,6 +1324,8 @@ pub struct SignalTable {
     waited: BTreeMap<TaskId, SigSet>,
     /// The system call that the next handler interrupts and that it may restart.
     restart_nr: Option<u64>,
+    /// A signal has been sent since [`Self::take_has_new`].
+    has_new: bool,
     max_rt_queued: usize,
 }
 
@@ -1364,8 +1366,14 @@ impl SignalTable {
             stopped_groups: BTreeMap::new(),
             waited: BTreeMap::new(),
             restart_nr: None,
+            has_new: false,
             max_rt_queued,
         }
+    }
+
+    /// Returns `true` if somebody has sent a signal since the last call of this function.
+    pub fn take_has_new(&mut self) -> bool {
+        core::mem::take(&mut self.has_new)
     }
 
     /// Returns the configured per-task/per-group RT queue cap.
@@ -1535,6 +1543,7 @@ impl SignalTable {
     /// Enqueues a thread-directed signal on `tid`.
     pub fn enqueue_task(&mut self, tid: TaskId, sig: u32, info: SigInfo) -> Result<bool, Errno> {
         let cap = self.max_rt_queued;
+        self.has_new = true;
         let q = self
             .pending_by_task
             .entry(tid)
@@ -1545,6 +1554,7 @@ impl SignalTable {
     /// Enqueues a group-directed signal on `tgid`.
     pub fn enqueue_group(&mut self, tgid: TaskId, sig: u32, info: SigInfo) -> Result<bool, Errno> {
         let cap = self.max_rt_queued;
+        self.has_new = true;
         let q = self
             .pending_by_group
             .entry(tgid)

@@ -14,6 +14,8 @@ EXPECTED_CASES=(
   proc_threads_futex_rseq
   sig_altstack_and_timers
   ipc_poll_and_ppoll
+  user_flags
+  console_output_larger_than_its_ring
 )
 EXPECTED_SUITE_OK="LX31_SUITE_OK"
 EXPECTED_SUMMARY="LX31_RUNTIME_SUMMARY: ${#EXPECTED_CASES[@]}/${#EXPECTED_CASES[@]} TPASS"
@@ -23,6 +25,9 @@ IT02_DEK_HEX="495430325f464958545552455f44454b9173553719fbddbf20426486a8caec0e"
 
 PROFILE="debug"
 CARGO_PROFILE_ARGS=()
+AGENT_FEATURES=agent-kernel
+HV_FEATURES=it02-first-boot
+MEMORY=256M
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --release)
@@ -30,9 +35,17 @@ while [[ $# -gt 0 ]]; do
       CARGO_PROFILE_ARGS=(--release)
       shift
       ;;
+    --large-guest)
+      # Takes no checkpoints. With KVM, the test console gets so many that the copies that it keeps
+      # fill Partition 0's heap.
+      AGENT_FEATURES=agent-kernel,large-heap
+      HV_FEATURES=lx31b-large-guest
+      MEMORY=512M
+      shift
+      ;;
     *)
       echo "error: unknown argument: $1" >&2
-      echo "usage: $0 [--release]" >&2
+      echo "usage: $0 [--release] [--large-guest]" >&2
       exit 2
       ;;
   esac
@@ -83,7 +96,9 @@ if printf 'void _start(void){}\n' | "${CC}" -x c - -static -nostdlib -no-pie -We
   CFLAGS+=(-no-pie)
 fi
 rm -f "${CC_PROBE}" "${CC_PROBE}.o"
-"${CC}" "${CFLAGS[@]}" "${REPO_ROOT}/tests/lx31-runtime/runtime_smoke.c" -o "${WORK_DIR}/init"
+# One core is for Partition 0, and the others are for the vCPUs of the agent.
+CPUS=$((${QEMU_CORES:-2} > 2 ? QEMU_CORES - 1 : 1))
+"${CC}" "${CFLAGS[@]}" -DCPUS="${CPUS}" "${REPO_ROOT}/tests/lx31-runtime/runtime_smoke.c" -o "${WORK_DIR}/init"
 
 phdrs_file="${WORK_DIR}/init.phdrs"
 relocs_file="${WORK_DIR}/init.relocs"
@@ -141,7 +156,7 @@ cargo rustc --locked \
   --manifest-path "${MANIFEST_PATH}" \
   -p ostd-hv \
   --target x86_64-unknown-none \
-  --features agent-kernel \
+  --features "${AGENT_FEATURES}" \
   --bin agent-kernel \
   "${CARGO_PROFILE_ARGS[@]}" \
   -- \
@@ -155,12 +170,12 @@ export IT02_AGENT_ELF="${TARGET_DIR}/x86_64-unknown-none/${PROFILE}/agent-kernel
 export IT02_DEK_HEX
 
 # 5. Build `cvm-hv` with `it02-first-boot`.
-echo "==> Building cvm-hv with it02-first-boot (${PROFILE}, x86_64-unknown-none)"
+echo "==> Building cvm-hv with ${HV_FEATURES} (${PROFILE}, x86_64-unknown-none)"
 cargo rustc --locked \
   --manifest-path "${MANIFEST_PATH}" \
   -p cvm-hv \
   --target x86_64-unknown-none \
-  --features it02-first-boot \
+  --features "${HV_FEATURES}" \
   --bin cvm-hv \
   "${CARGO_PROFILE_ARGS[@]}" \
   -- \
@@ -172,10 +187,10 @@ KERNEL_ELF="${TARGET_DIR}/x86_64-unknown-none/${PROFILE}/cvm-hv"
 
 # 6. Run QEMU with KVM when accessible, otherwise TCG.
 ACCEL_ARGS=(-accel tcg)
-CPU_ARG=(-cpu max)
+CPU_ARG=(-cpu max,vendor=GenuineIntel)
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
   ACCEL_ARGS=(-accel kvm)
-  CPU_ARG=(-cpu host)
+  CPU_ARG=(-cpu host,topoext=on)
   echo "==> Running QEMU with KVM acceleration"
 else
   echo "==> /dev/kvm unavailable; falling back to TCG"
@@ -187,7 +202,8 @@ timeout 240 qemu-system-x86_64 \
   -machine q35 \
   "${CPU_ARG[@]}" \
   "${ACCEL_ARGS[@]}" \
-  -m 256M \
+  -smp "${QEMU_CORES:-2},sockets=1,cores=${QEMU_CORES:-2},threads=1" \
+  -m "${MEMORY}" \
   -nographic \
   -no-reboot \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \

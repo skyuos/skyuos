@@ -360,6 +360,9 @@ where
             return Err(err);
         }
         // Re-check after unmasking/preemption so we never halt past an already-drained tail.
+        // Partition 0 first moves the tail and then looks for a full ring to send an event. With
+        // a fence on both sides, either this sees the tail, or Partition 0 sees the full ring.
+        frame.dma_region().fence_seq_cst();
         match writer.free_bytes(frame.dma_region()) {
             Ok(free) if free > 0 => {
                 frame.set_events_masked(true);

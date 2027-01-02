@@ -48,15 +48,18 @@ use crate::scheduler::{
 };
 use crate::syscall::{HypercallRegs, HypercallResult};
 
-// Verify event-bit alignment between agent and Partition 0 ABIs.
+// Verify event-bit alignment between agent and Partition 0 ABIs. The scheduler uses the mask of
+// agents for both.
 const _: () = {
     assert!(EV_TIMER == P0_EV_TIMER);
-    assert!(EV_ALL_VALID == P0_EV_ALL_VALID);
+    assert!(P0_EV_ALL_VALID & !EV_ALL_VALID == 0);
 };
 
-/// Fallback nominal TSC frequency (2 GHz) used on bare metal when CPUID leaves
-/// `0x15` and `0x16` report zero (common under virtualized/TCG CPUs).
+/// TSC frequency (2 GHz) that is assumed when neither CPUID nor the PIT tells it.
 pub const DEFAULT_FALLBACK_TSC_KHZ: u64 = 2_000_000;
+
+/// Frequency of the counters of the PIT (Intel 8254).
+const PIT_HZ: u64 = 1_193_182;
 
 /// Expected architectural PTE flags for a mapped [`VcpuSharedState`] page:
 /// present, user-accessible, writable, and non-executable (`U/S = 1, RW-, NX`).
@@ -582,6 +585,56 @@ pub const fn tsc_khz_from_cpuid(
     None
 }
 
+/// A reading of a PIT counter that counts down from `0xFFFF` once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PitSample {
+    /// TSC right before and right after the PIT latched its counter.
+    pub tsc_before: u64,
+    pub tsc_after: u64,
+    pub count: u16,
+    /// Whether the counter had passed zero soon after that. Then it has started over, and `count`
+    /// doesn't show how often.
+    pub expired: bool,
+}
+
+impl PitSample {
+    /// How much later than `tsc_before` the PIT can have latched the counter.
+    const fn uncertainty(&self) -> u64 {
+        self.tsc_after.saturating_sub(self.tsc_before)
+    }
+
+    /// Returns the sample with the smaller uncertainty. The first one wins a tie.
+    #[must_use]
+    pub const fn better(self, other: Self) -> Self {
+        if other.uncertainty() < self.uncertainty() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// Derives the TSC frequency in kHz from two readings of a PIT counter.
+///
+/// Returns `None` if the counter had passed zero, if the result could be off by more than 1%, for
+/// example because there is no PIT, or if it is not a plausible frequency (500 MHz to 10 GHz).
+#[must_use]
+pub fn tsc_khz_from_pit(start: PitSample, end: PitSample) -> Option<u64> {
+    if end.expired {
+        return None;
+    }
+    let ticks = u64::from(start.count.checked_sub(end.count)?);
+    let middle = |s: &PitSample| s.tsc_before + s.uncertainty() / 2;
+    let cycles = middle(&end).checked_sub(middle(&start))?;
+    let error = (start.uncertainty() + end.uncertainty()) / 2;
+    if ticks < 100 || error > cycles / 100 {
+        return None;
+    }
+    let khz = u128::from(cycles) * u128::from(PIT_HZ) / (u128::from(ticks) * 1000);
+    let khz = u64::try_from(khz).ok()?;
+    (500_000..=10_000_000).contains(&khz).then_some(khz)
+}
+
 /// Same-width atomic operations over a partition's 64-byte [`VcpuSharedState`].
 pub trait SharedStateOps {
     /// Atomically loads `pending_events` with `ordering`.
@@ -613,6 +666,9 @@ pub trait SharedStateOps {
     /// Atomically stores `poll_active` (`1` if `active`, else `0`) with `Release` ordering.
     fn store_poll_active(&self, active: bool);
 
+    /// Atomically loads `device_event_vcpu` (`Acquire`).
+    fn load_device_event_vcpu(&self) -> u32;
+
     /// Atomically loads `seq` with `ordering`.
     fn load_seq(&self, ordering: Ordering) -> u32;
 
@@ -642,7 +698,7 @@ pub struct AtomicVcpuSharedState {
     pending_events: AtomicU32,
     evt_masked: AtomicU32,
     poll_active: AtomicU32,
-    reserved0: AtomicU32,
+    device_event_vcpu: AtomicU32,
     tsc_mult: AtomicU32,
     tsc_shift: AtomicU32,
     tsc_epoch_raw: AtomicU64,
@@ -669,7 +725,10 @@ const _: () = {
     assert!(
         offset_of!(AtomicVcpuSharedState, poll_active) == offset_of!(VcpuSharedState, poll_active)
     );
-    assert!(offset_of!(AtomicVcpuSharedState, reserved0) == offset_of!(VcpuSharedState, reserved0));
+    assert!(
+        offset_of!(AtomicVcpuSharedState, device_event_vcpu)
+            == offset_of!(VcpuSharedState, device_event_vcpu)
+    );
     assert!(offset_of!(AtomicVcpuSharedState, tsc_mult) == offset_of!(VcpuSharedState, tsc_mult));
     assert!(offset_of!(AtomicVcpuSharedState, tsc_shift) == offset_of!(VcpuSharedState, tsc_shift));
     assert!(
@@ -702,7 +761,7 @@ impl AtomicVcpuSharedState {
             pending_events: AtomicU32::new(0),
             evt_masked: AtomicU32::new(0),
             poll_active: AtomicU32::new(0),
-            reserved0: AtomicU32::new(0),
+            device_event_vcpu: AtomicU32::new(0),
             tsc_mult: AtomicU32::new(0),
             tsc_shift: AtomicU32::new(0),
             tsc_epoch_raw: AtomicU64::new(0),
@@ -719,12 +778,17 @@ impl AtomicVcpuSharedState {
         self.evt_masked.store(u32::from(masked), Ordering::Release);
     }
 
+    /// Chooses the vCPU that gets the events of devices, as the guest does.
+    pub fn set_device_event_vcpu(&self, vcpu: u32) {
+        self.device_event_vcpu.store(vcpu, Ordering::Release);
+    }
+
     /// Resets all event, flag, and clock fields to zero.
     pub fn reset_zeroed(&self) {
         self.pending_events.store(0, Ordering::Release);
         self.evt_masked.store(0, Ordering::Release);
         self.poll_active.store(0, Ordering::Release);
-        self.reserved0.store(0, Ordering::Relaxed);
+        self.device_event_vcpu.store(0, Ordering::Relaxed);
         let odd = self.seq.load(Ordering::Relaxed).wrapping_add(1) | 1;
         self.seq.store(odd, Ordering::Relaxed);
         fence(Ordering::Release);
@@ -746,7 +810,7 @@ impl AtomicVcpuSharedState {
             pending_events: self.pending_events.load(Ordering::Acquire),
             evt_masked: self.evt_masked.load(Ordering::Acquire),
             poll_active: self.poll_active.load(Ordering::Acquire),
-            reserved0: self.reserved0.load(Ordering::Relaxed),
+            device_event_vcpu: self.device_event_vcpu.load(Ordering::Relaxed),
             tsc_mult: self.tsc_mult.load(Ordering::Relaxed),
             tsc_shift: self.tsc_shift.load(Ordering::Relaxed),
             tsc_epoch_raw: self.tsc_epoch_raw.load(Ordering::Relaxed),
@@ -791,6 +855,10 @@ impl SharedStateOps for AtomicVcpuSharedState {
 
     fn store_poll_active(&self, active: bool) {
         self.poll_active.store(u32::from(active), Ordering::Release);
+    }
+
+    fn load_device_event_vcpu(&self) -> u32 {
+        self.device_event_vcpu.load(Ordering::Acquire)
     }
 
     fn load_seq(&self, ordering: Ordering) -> u32 {
@@ -964,6 +1032,12 @@ impl SharedStateOps for RawVcpuSharedState {
             .store(u32::from(active), Ordering::Release);
     }
 
+    fn load_device_event_vcpu(&self) -> u32 {
+        // Safety: `device_event_vcpu` is a 4-byte-aligned u32 field.
+        unsafe { self.atomic_u32(offset_of!(VcpuSharedState, device_event_vcpu)) }
+            .load(Ordering::Acquire)
+    }
+
     fn load_seq(&self, ordering: Ordering) -> u32 {
         // Safety: `seq` is a 4-byte-aligned u32 field.
         unsafe { self.atomic_u32(offset_of!(VcpuSharedState, seq)) }.load(ordering)
@@ -1132,6 +1206,30 @@ pub trait HaltCpuBackend {
     /// Bare-metal implementations **must** place `sti` and `hlt` adjacent inside
     /// a single `asm!` block so no instruction can break the shadow.
     fn sti_hlt_cli(&mut self);
+}
+
+/// The longest time for which [`halt_until`] halts a core without looking for events.
+pub const MAX_HALT_NS: u64 = 100_000_000;
+
+/// Halts a core until `has_event` or until the time `until_ns`.
+///
+/// `halt(now_ns, at_ns)` halts until an interrupt arrives, and at `at_ns` at the
+/// latest. A sender of events interrupts a halted core, but the LAPIC can fail to
+/// take that interrupt. So this also looks for events from time to time.
+pub fn halt_until(
+    until_ns: Option<u64>,
+    mut now_ns: impl FnMut() -> u64,
+    has_event: impl Fn() -> bool,
+    mut halt: impl FnMut(u64, u64),
+) {
+    loop {
+        let now = now_ns();
+        if has_event() || until_ns.is_some_and(|until| until <= now) {
+            return;
+        }
+        let at = now.saturating_add(MAX_HALT_NS);
+        halt(now, until_ns.map_or(at, |until| until.min(at)));
+    }
 }
 
 /// Returns `true` iff `partition_id`'s shared state has `evt_masked == 0` and at
@@ -1440,8 +1538,11 @@ where
 /// fenced `RDTSC`, and CPUID TSC-frequency discovery.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod arch {
-    use super::{tsc_khz_from_cpuid, HaltCpuBackend, DEFAULT_FALLBACK_TSC_KHZ};
+    use super::{
+        tsc_khz_from_cpuid, tsc_khz_from_pit, HaltCpuBackend, PitSample, DEFAULT_FALLBACK_TSC_KHZ,
+    };
     use crate::smp::cpuid_count;
+    use crate::{inb, outb};
 
     /// Hardware implementation of [`HaltCpuBackend`].
     #[derive(Clone, Copy, Debug, Default)]
@@ -1492,8 +1593,10 @@ pub mod arch {
         (u64::from(hi) << 32) | u64::from(lo)
     }
 
-    /// Detects nominal TSC frequency in kHz from CPUID leaves `0x15` / `0x16`,
-    /// falling back to [`DEFAULT_FALLBACK_TSC_KHZ`] when unavailable.
+    /// Detects the TSC frequency in kHz from CPUID leaves `0x15` / `0x16`.
+    ///
+    /// AMD processors don't have these leaves, and neither has QEMU's TCG. There this measures the
+    /// TSC with the PIT for about 10 ms, and assumes [`DEFAULT_FALLBACK_TSC_KHZ`] if that fails too.
     #[must_use]
     pub fn detect_tsc_khz() -> u64 {
         let max_basic = cpuid_count(0, 0).eax;
@@ -1509,7 +1612,55 @@ pub mod arch {
         } else {
             (0, 0, 0, 0)
         };
-        tsc_khz_from_cpuid(leaf15, leaf16).unwrap_or(DEFAULT_FALLBACK_TSC_KHZ)
+        tsc_khz_from_cpuid(leaf15, leaf16)
+            .or_else(measure_tsc_khz)
+            .unwrap_or(DEFAULT_FALLBACK_TSC_KHZ)
+    }
+
+    /// Measures the TSC frequency in kHz with channel 2 of the PIT, which nothing else uses.
+    fn measure_tsc_khz() -> Option<u64> {
+        const PIT_CHANNEL_2: u16 = 0x42;
+        const PIT_COMMAND: u16 = 0x43;
+        /// Bit 0 lets channel 2 count, bit 1 connects it to the speaker, and bit 5 is its output.
+        const PIT_GATE: u16 = 0x61;
+        const PIT_OUTPUT: u8 = 1 << 5;
+        /// 50 ms at 500 MHz, and 2.5 ms at 10 GHz.
+        const CYCLES: u64 = 25_000_000;
+
+        // Safety: `cvm-hv` executes at CPL0 and owns these ports. Without a PIT, reads return ones.
+        let sample = || unsafe {
+            let tsc_before = rdtsc();
+            // Latch the counter. The device does that during the `out`.
+            outb(PIT_COMMAND, 0b1000_0000);
+            let tsc_after = rdtsc();
+            let count = u16::from_le_bytes([inb(PIT_CHANNEL_2), inb(PIT_CHANNEL_2)]);
+            PitSample {
+                tsc_before,
+                tsc_after,
+                count,
+                expired: inb(PIT_GATE) & PIT_OUTPUT != 0,
+            }
+        };
+        // The host can take the processor away between two instructions, so use the best of a few.
+        let best_sample = || (0..4).fold(sample(), |best, _| best.better(sample()));
+
+        // The host can also take it away for longer than the counter runs (55 ms).
+        (0..3).find_map(|_| {
+            // Safety: as above.
+            unsafe {
+                outb(PIT_GATE, (inb(PIT_GATE) & !0b10) | 0b01);
+                // Channel 2, low and then high byte, mode 0: count down from 0xFFFF. The output is
+                // low until the counter passes zero, and then stays high.
+                outb(PIT_COMMAND, 0b1011_0000);
+                outb(PIT_CHANNEL_2, 0xFF);
+                outb(PIT_CHANNEL_2, 0xFF);
+            }
+            let start = best_sample();
+            while rdtsc().wrapping_sub(start.tsc_after) < CYCLES {
+                core::hint::spin_loop();
+            }
+            tsc_khz_from_pit(start, best_sample())
+        })
     }
 }
 
@@ -1664,6 +1815,7 @@ mod tests {
             kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
             dma_offset: AGENT_FIXED_KERNEL_MEM,
             core_id: 2,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 64,
         }
@@ -1677,6 +1829,7 @@ mod tests {
             kernel_typed_len: 0,
             dma_offset: 0,
             core_id: 0,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 64,
         }
@@ -2432,6 +2585,49 @@ mod tests {
             Some(3_200_000)
         );
         assert_eq!(tsc_khz_from_cpuid((0, 0, 0, 0), (0, 0, 0, 0)), None);
+    }
+
+    #[test]
+    fn tsc_frequency_from_two_pit_readings() {
+        let sample = |tsc_before, took, count| PitSample {
+            tsc_before,
+            tsc_after: tsc_before + took,
+            count,
+            expired: false,
+        };
+        // 10 ms at 2.445 GHz are 11932 ticks of the PIT.
+        let start = sample(1_000_000, 20_000, 0xFF00);
+        let end = sample(1_000_000 + 24_450_000, 20_000, 0xFF00 - 11_932);
+        let khz = tsc_khz_from_pit(start, end).unwrap();
+        assert!(khz.abs_diff(2_445_000) < 500, "{khz}");
+
+        // The host stopped this processor for 80 ms, which is longer than the counter runs. The
+        // readings look like 25 ms, and a TSC of 6.4 GHz instead of 2.
+        let start_2ghz = sample(1_000_000, 100, 65_000);
+        let late = sample(161_000_000, 100, 35_081);
+        assert_eq!(tsc_khz_from_pit(start_2ghz, late), Some(6_380_865));
+        let late = PitSample {
+            expired: true,
+            ..late
+        };
+        assert_eq!(tsc_khz_from_pit(start_2ghz, late), None);
+        // The same if the count is higher than at the start.
+        let higher = sample(end.tsc_before, 20_000, 0xFF01);
+        assert_eq!(tsc_khz_from_pit(start, higher), None);
+
+        // A reading that took long says little, so the other one counts.
+        let slow = sample(start.tsc_before, 900_000, 0xFF00);
+        assert_eq!(slow.better(start), start);
+        assert_eq!(start.better(slow), start);
+        assert_eq!(tsc_khz_from_pit(slow, end), None);
+
+        // Without a PIT, the count never changes.
+        let none = [start, end].map(|s| PitSample { count: 0xFFFF, ..s });
+        assert_eq!(tsc_khz_from_pit(none[0], none[1]), None);
+        // Implausible: 24 GHz, and a TSC that goes back.
+        let fast = sample(end.tsc_before, 20_000, 0xFF00 - 1_193);
+        assert_eq!(tsc_khz_from_pit(start, fast), None);
+        assert_eq!(tsc_khz_from_pit(end, start), None);
     }
 
     #[test]
