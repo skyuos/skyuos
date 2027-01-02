@@ -84,7 +84,7 @@ pub const STATIC_DMA_ARENA_SIZE: u64 = 16 * 1024 * 1024;
 pub const PARTITION_ZERO_ID: u16 = 0;
 pub const P0_CALL_BASE: u64 = 0x0100;
 
-pub const EV_ALL_VALID: u32 = 0x0F;
+pub const EV_ALL_VALID: u32 = 0x1F;
 pub const SNAP_CTRL_G2P_SLOTS: usize = 32;
 
 pub const RFLAGS_ALWAYS_1: u64 = 1u64 << 1;

@@ -97,6 +97,10 @@ Times on KVM, Intel Xeon 6975P-C, medians of three ([run 53233958613](https://gi
 | `cargo build` | 11.8 s | 6.7 s | −43% |
 | `pip install` | 3.0 s | 2.7 s | −11% |
 
+## The TSC frequency without CPUID
+
+`cvm-hv` reads the frequency of the TSC from CPUID leaves `0x15` and `0x16`. AMD processors don't have them, so there it assumed 2 GHz, and the clock of every guest ran up to 1.3 times too fast. Now it measures the TSC for about 10 ms with channel 2 of the PIT, and repeats that if the host stopped it for longer than the PIT counts. It assumes 2 GHz only if that fails too, for example in a machine without a PIT. The boot log of the IT02 guests shows the frequency.
+
 ## File pages that outlive their last mapping
 
 When a program exited, the agent kernel dropped the file pages that no other program had mapped. The next program read them again from the disk, for example the C library or the compiler. Now `file_pages.rs` keeps them until an allocation finds no free page. Then the kernel takes back the pages that nobody has used for the longest time. `/proc/meminfo` counts them as `Cached` and as part of `MemAvailable`.
@@ -125,10 +129,6 @@ Times on KVM, AMD EPYC 7763, medians of three ([run 53236204924](https://github.
 | `cargo build` | 5.3 s | 4.5 s | −15% |
 | `pip install` | 3.2 s | 3.1 s | −2% |
 
-## The TSC frequency without CPUID
-
-`cvm-hv` reads the frequency of the TSC from CPUID leaves `0x15` and `0x16`. AMD processors don't have them, so there it assumed 2 GHz, and the clock of every guest ran up to 1.3 times too fast. Now it measures the TSC for about 10 ms with channel 2 of the PIT, and repeats that if the host stopped it for longer than the PIT counts. It assumes 2 GHz only if that fails too, for example in a machine without a PIT. The boot log of the IT02 guests shows the frequency.
-
 ## Partition 0 on its own core
 
 With two cores, core 0 runs Partition 0 and core 1 runs the agent at the same time. Before, both took turns on core 0. With one core they still do. The guests see no difference, and the boot log says how many cores are in use.
@@ -153,3 +153,28 @@ Times on KVM, Intel Xeon 6975P-C, medians of three ([run 53240976550](https://gi
 | `npm install` | 2.8 s | 2.8 s | 1% |
 | `cargo build` | 3.5 s | 3.5 s | 0% |
 | `pip install` | 2.6 s | 2.5 s | −4% |
+
+## Several vCPUs in the hypervisor
+
+An agent can now have up to four vCPUs, each on a core of its own (design §3.4). With `QEMU_CORES=n`, the scripts give it `n - 1`. The agent kernel doesn't start the additional ones yet, so guests behave as before.
+
+- **Calls:** `StartVcpu` starts a vCPU, once. `InterruptVcpu` sends the event `EV_VCPU`, which stays pending until the vCPU takes it. It costs an interrupt only if the vCPU halts or runs user code.
+- **Events of devices:** they go to one vCPU, which the guest chooses in `device_event_vcpu`. If it chooses one that doesn't exist, vCPU 0 gets them.
+- **Top-level page tables:** the entry area is at the same address on each core, but with other memory behind it. So each core has its own copy of the top level, and takes it again at each entry to user code.
+- **TLB:** a call that removes or changes an entry makes the other cores that run the same address space leave user mode, and waits for that. `CR4.PCIDE` is off, so their next entry drops the TLB. A new entry interrupts nobody, so a guest can get a page fault for a page that another vCPU has just mapped, and has to accept that.
+- **Freed page-table frames** are used again only after that wait, because a TLB can hold pointers to them.
+- **Locks:** one lock protects the page tables and the list of `XSAVE` states. A core that has shown which address space it runs never waits for that lock before it has left user mode, so the one that holds the lock doesn't wait for ever.
+- **`XSAVE` states:** there are 256 instead of 64, one for each thread. A call for the state of a thread that runs on another vCPU returns `EBUSY`. A clone for which there is no state left now returns `ENOMEM`. Before, the new thread silently began with clean registers.
+- **Stop, scrub and restart** of an agent with several vCPUs return `ENOSYS`.
+
+[`hv_tlb_shootdown.rs`](../verify/verus/hv_tlb_shootdown.rs) proves the part with the TLB. The map of the partitions now refuses two agents on one core if one of them has several vCPUs, and [`hv_disjointness.rs`](../verify/verus/hv_disjointness.rs) proves that no such map is accepted.
+
+## The kernel lock and the frame
+
+The guest frame (`ostd-hv`) can now start vCPUs, and has the lock that lets one of them at a time into the kernel (design §4.2). The agent kernel doesn't use the lock yet.
+
+- **`KernelMutex`** hands out the kernel for the time of one call. A vCPU that waits for it halts after a few microseconds, and whoever gives the lock back wakes the next one in turn. At first, waiting vCPUs only spun. With as many vCPUs as the host had CPUs, they took the CPU from the vCPU that had the lock and from Partition 0, and the parallel build took twice as long with 4 vCPUs as with one.
+- **Without the lock** (`OstdVcpu`), a vCPU can only run user code and wait. `prepare_user_run` puts together all that the run needs while the lock is still held. That includes the calls that copy `XSAVE` states for clones, because another vCPU can run the parent or the child as soon as the lock is free.
+- **Whose events:** `VcpuStates::current` is the state of the vCPU that holds the lock. The frame needs no number of its own for that: it is in `device_event_vcpu`, since the lock holder also gets the events of devices.
+- **`stop_user_code`** makes the other vCPUs leave an address space and waits for that. The kernel needs this before it reads memory that user code may still change, for example for the value of a futex.
+- **Waiting for the disk:** the block driver never cleared the event of a completed request. So after the first one, each wait returned at once, and the driver polled with one hypercall per round. It now clears the event before it looks at the ring, and other pending events don't end the wait either. This is the second part of [#259](https://github.com/skyuos/skyuos/issues/259).
