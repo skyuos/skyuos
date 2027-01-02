@@ -367,7 +367,7 @@ def format_comparison(compare_dir: str) -> Optional[str]:
 
 
 def format_parallel_build(logs_dir: str) -> Optional[str]:
-    """Shows how long the parallel `cargo` build takes with 1, 2 and 4 vCPUs on one machine."""
+    """Shows how long the parallel `cargo` build takes with 1 to 4 vCPUs on one machine."""
     times: Dict[int, List[float]] = {}
     runs: Dict[int, int] = {}
     for path in sorted(glob.glob(os.path.join(logs_dir, "vcpus-*.log"))):

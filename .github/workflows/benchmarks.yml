@@ -12,7 +12,7 @@ on:
         type: boolean
         default: true
       profile_guest:
-        description: "Show which functions take the time in the LX32 build suite (slows it down a little)"
+        description: "Show which functions take the time in the LX32 build suite (slows it down a little), and in an extra run of the parallel build"
         type: boolean
         default: false
       compare_ref:
@@ -20,7 +20,7 @@ on:
         type: string
         default: ""
       run_parallel_build:
-        description: "Compare a parallel cargo build in guests with 1, 2 and 4 vCPUs"
+        description: "Compare a parallel cargo build in guests with 1 to 4 vCPUs"
         type: boolean
         default: false
       run_gvisor:
@@ -149,20 +149,28 @@ jobs:
           done
 
       # The runner has 4 CPUs. With 4 vCPUs, Partition 0 shares them with the agent.
-      - name: Compare a parallel cargo build with 1, 2 and 4 vCPUs
+      - name: Compare a parallel cargo build with 1 to 4 vCPUs
         id: parallel
         if: inputs.run_parallel_build
         continue-on-error: true
+        env:
+          PROFILE: ${{ inputs.profile_guest }}
         run: |
           set -euo pipefail
           mkdir -p bench-out/parallel
           failed=0
           for round in 1 2 3; do
-            for vcpus in 1 2 4; do
+            for vcpus in 1 2 3 4; do
               QEMU_CORES=$((vcpus + 1)) ./scripts/run-qemu-lx32.sh --release --only parallel \
                 > "bench-out/parallel/vcpus-${vcpus}-${round}.log" 2>&1 || failed=1
             done
           done
+          if [[ "${PROFILE}" == true ]]; then
+            for vcpus in 1 3; do
+              QEMU_CORES=$((vcpus + 1)) ./scripts/run-qemu-lx32.sh --release --only parallel \
+                --profile-guest > "bench-out/parallel/profile-${vcpus}.log" 2>&1 || failed=1
+            done
+          fi
           exit "${failed}"
 
       - name: Run Native Linux vs gVisor (systrap) benchmarks
