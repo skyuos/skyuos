@@ -257,12 +257,13 @@ TIME_SPLIT_RE = re.compile(
 
 def format_time_split(text: str) -> List[str]:
     """Formats the TIME_SPLIT lines of cvm-hv: one row per command of a build."""
-    # Older versions don't print how long the kernel waited, but count it as work.
+    # Older versions print no `p0`, or not how long the kernel waited either. Then `us` is both.
     cause_re = re.compile(
-        r"TIME_SPLIT (\S+) (\S+) us=(\d+)(?: waiting=(\d+) p0=(\d+))? count=(\d+)"
+        r"TIME_SPLIT (\S+) (\S+) us=(\d+)(?: waiting=(\d+)(?: p0=(\d+))?)? count=(\d+)"
     )
     out: List[str] = []
     causes: List[str] = []
+    work_is_total = False
     for line in text.splitlines():
         m = TIME_SPLIT_RE.search(line)
         if m:
@@ -274,6 +275,9 @@ def format_time_split(text: str) -> List[str]:
         if m:
             label, cause, *times, count = m.groups()
             cells = [f"{int(t) / 1000:.1f} ms" if t else "?" for t in times]
+            if times[1] is None:
+                cells[0] += "*"
+                work_is_total = True
             causes.append(f"{label:<12} {cause:<12} {''.join(f'{c:>13}' for c in cells)} {count:>8}")
     if not out:
         return []
@@ -289,6 +293,8 @@ def format_time_split(text: str) -> List[str]:
     ]
     names = "".join(f"{name:>13}" for name in ("Work", "Waiting", "P0"))
     title = f"{'Command':<12} {'Cause':<12} {names} {'Count':>8}"
+    if work_is_total:
+        causes.append("* includes the time in which the kernel waited")
     return header + out + ["", "```text", title, *causes, "```"]
 
 

@@ -95,6 +95,8 @@ const NO_CAUSE: CauseTotal = CauseTotal {
 pub struct TimeSplit {
     last_tsc: u64,
     bucket: Bucket,
+    /// User code has run since the agent kernel did.
+    ran_user: bool,
     totals: [u64; BUCKETS],
     /// Kernel time since the agent last halted or ran user code.
     since_halt: u64,
@@ -119,6 +121,7 @@ impl TimeSplit {
         Self {
             last_tsc: 0,
             bucket: Bucket::P0,
+            ran_user: false,
             totals: [0; BUCKETS],
             since_halt: 0,
             waiting: 0,
@@ -152,12 +155,24 @@ impl TimeSplit {
 
     /// Charges the time since the last call to the current bucket, and the time
     /// from `tsc` on to `bucket`.
+    ///
+    /// [`Bucket::HvRunUser`] becomes [`Bucket::HvAgent`] if the call ends before
+    /// any user code has run, for example because an event is pending.
     pub fn switch_to(&mut self, bucket: Bucket, tsc: u64) {
         let elapsed = tsc.saturating_sub(self.last_tsc);
         self.last_tsc = self.last_tsc.max(tsc);
-        self.totals[self.bucket as usize] += elapsed;
+        let last = match (self.bucket, bucket) {
+            (Bucket::HvRunUser, Bucket::Kernel | Bucket::P0) if !self.ran_user => Bucket::HvAgent,
+            (last, _) => last,
+        };
+        match bucket {
+            Bucket::User => self.ran_user = true,
+            Bucket::Kernel => self.ran_user = false,
+            _ => {}
+        }
+        self.totals[last as usize] += elapsed;
         let cause = &mut self.causes[self.cause];
-        match self.bucket {
+        match last {
             Bucket::Kernel | Bucket::HvAgent => {
                 self.since_halt += elapsed;
                 cause.cycles += elapsed;
@@ -304,6 +319,27 @@ mod tests {
     use std::string::ToString;
 
     use super::*;
+
+    #[test]
+    fn a_call_that_runs_no_user_code_counts_as_kernel_work() {
+        let mut s = TimeSplit::new();
+        s.restart(b"run", 0);
+        s.switch_to(Bucket::Kernel, 0);
+        s.switch_to(Bucket::HvRunUser, 10);
+        s.switch_to(Bucket::User, 13);
+        s.switch_to(Bucket::HvRunUser, 20);
+        s.user_exit(Cause::Syscall(1));
+        s.switch_to(Bucket::Kernel, 24);
+        assert_eq!(s.total(Bucket::HvRunUser), 3 + 4);
+
+        // An event is pending, so this one returns at once.
+        s.switch_to(Bucket::HvRunUser, 30);
+        s.switch_to(Bucket::Kernel, 35);
+        assert_eq!(s.total(Bucket::HvRunUser), 3 + 4);
+        assert_eq!(s.total(Bucket::HvAgent), 5);
+        assert_eq!(s.causes[1].cycles, 6 + 5);
+        assert_eq!(s.serial(), 10 + 6 + 5);
+    }
 
     #[test]
     fn buckets_add_up_to_the_elapsed_time() {
