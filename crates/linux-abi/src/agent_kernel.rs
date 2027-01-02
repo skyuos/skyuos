@@ -24694,6 +24694,44 @@ mod tests {
     }
 
     #[test]
+    fn a_process_can_stop_while_it_reads_from_the_disk() {
+        for has_thread in [false, true] {
+            let mut slow = SlowRead::new();
+            let pid = slow.pid;
+            if has_thread {
+                let flags = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | CLONE_FILES;
+                let thread = slow.crowd.call(pid, SYS_CLONE, [flags, 0, 0, 0]);
+                assert!(thread.is_ok());
+            }
+            slow.crowd.start_read(pid, slow.fd, 16);
+            // The other thread goes on, which looks as if the call was over.
+            assert_eq!(slow.waits(), !has_thread);
+            let signal = |slow: &mut SlowRead, sig: u32| {
+                let kill = [pid.into(), sig.into(), 0, 0];
+                assert_eq!(slow.crowd.call(1, SYS_KILL, kill), Ok(0));
+            };
+
+            // If the other thread takes the signal, the read still waits after that.
+            signal(&mut slow, SIGSTOP);
+            let stopped = Some((pid, SIGSTOP << 8 | 0x7f));
+            assert_eq!(slow.crowd.wait(1), stopped);
+            let reads = slow.crowd.kernel.waiting_file_reads().count();
+            assert_eq!(reads, usize::from(has_thread));
+
+            // No thread runs again before the process goes on, also when the disk is done.
+            for _ in 0..3 {
+                slow.end_reads();
+                assert_eq!(slow.crowd.finish(pid), None);
+            }
+            signal(&mut slow, SIGCONT);
+            let result = slow.crowd.finish(pid);
+            assert_eq!(result, (!has_thread).then_some(Ok(16)));
+            assert_eq!(slow.crowd.kernel.waiting_file_reads().count(), 0);
+            assert_eq!(slow.crowd.load::<16>(pid), [1; 16]);
+        }
+    }
+
+    #[test]
     fn others_run_while_a_page_comes_from_the_disk() {
         const MAP: u64 = 0x6000_0000;
         let mut slow = SlowRead::new();

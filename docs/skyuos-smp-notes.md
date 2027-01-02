@@ -250,6 +250,7 @@ A page fault or a `read` whose blocks weren't in memory kept the kernel until th
 - **Only for file contents:** these are the blocks of the file and the indirect blocks that point to them. Directories and inodes are still read in the kernel. Writes don't wait anyway, and a flush still does.
 - **Open files:** a waiting `read` keeps its file open. So other threads can close or replace the descriptor meanwhile, or delete the file. The file's locks also stay until the read is over, and `inotify` reports the end of the read before it reports that the file was closed. If a signal comes, the kernel finishes the read without waiting again, and then the handler runs.
 - **Many buffers:** a `readv` with more than 8 buffers reads in the kernel. The program could change its array of buffers during a wait, and the kernel doesn't keep a copy of a long one.
+- **Large reads:** the kernel lets others run for the first 256 KiB of a call. If more of it isn't in memory, it reads the rest in the kernel.
 - **Slots of the driver:** these reads take at most half of them, so other requests always find one.
 - **Errors:** SnapFS checks these blocks like all others. If one is corrupt or can't be read, the thread finds that out when it goes on, and gets the error.
 - **Limit:** after 8 waits in a row, a thread reads in the kernel. So it gets further even if others always push its blocks out of memory.
