@@ -1299,6 +1299,11 @@ pub fn run_first_boot(cores: &[&'static PerCoreState], boot_pdpt_hpa: u64, tsc_k
     let agent_entry_area_hpa =
         cores[if parallel { AGENT_CORE } else { P0_CORE }].entry_area_pdpt_hpa;
     cvm_hv::serial::write_str("cvm-hv: IT02 first boot starting\n");
+    cvm_hv::serial::write_str(if parallel {
+        "cvm-hv: IT02 Partition 0 on core 0, agent on core 1\n"
+    } else {
+        "cvm-hv: IT02 Partition 0 and agent on core 0\n"
+    });
 
     map_pci_mmio_window(boot_pdpt_hpa);
     let pci = PioPciConfig;
