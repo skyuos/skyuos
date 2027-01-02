@@ -187,11 +187,15 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             SYS_WRITE | SYS_WRITEV | SYS_SENDTO | SYS_SENDMSG | SYS_SENDMMSG => {
                 let fds = self.procs.fd_table(fd_id).map(|(fds, _)| fds);
                 let kind = fds.and_then(|fds| Some(fds.get(args[0] as i32).ok()?.kind));
-                // The others have a buffer of a fixed size, or none.
-                let grows = matches!(
-                    kind,
-                    Some(OfdKind::File(_) | OfdKind::Unix(_) | OfdKind::Custom(_))
-                );
+                let grows = match kind {
+                    Some(OfdKind::File(_) | OfdKind::Unix(_) | OfdKind::Custom(_)) => true,
+                    Some(OfdKind::Socket(id)) => {
+                        let sockets = self.sockets.as_ref();
+                        sockets.is_some_and(|sockets| sockets.needs_heap_to_send(id))
+                    }
+                    // The others have a buffer of a fixed size, or none.
+                    _ => false,
+                };
                 grows.then_some(Errno::ENOMEM)
             }
             SYS_READV => self

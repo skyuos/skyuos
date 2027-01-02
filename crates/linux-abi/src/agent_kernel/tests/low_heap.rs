@@ -1,6 +1,13 @@
 //! Tests of what the kernel does when its heap is nearly full.
 
 use core::cell::Cell;
+use core::convert::Infallible;
+
+use net_core::{
+    instant_from_nanos, L3Config, L3Interface, NetDevice, NetTokenTransport, RxFillStatus,
+    SocketStack, TransportError, TransportSlotCounts,
+};
+use virtio_guest::net::VirtioNetHdr;
 
 use super::*;
 use crate::epoll::{EPOLL_CTL_ADD, EPOLL_CTL_DEL};
@@ -77,6 +84,8 @@ fn calls_that_keep_memory_fail_without_reserve() {
     p.store(out, &[0; 4]).unwrap();
     let unlock = [terminal, TIOCSPTLCK.into(), out];
     assert_eq!(p.call(SYS_IOCTL, &unlock), Ok(0));
+    let (stream, _) = loopback_pair(&mut p, SOCK_STREAM as u64);
+    let (datagram, _) = loopback_pair(&mut p, SOCK_DGRAM as u64);
     let child = p.fork();
     let pid = u64::from(child.tid.get());
 
@@ -121,6 +130,11 @@ fn calls_that_keep_memory_fail_without_reserve() {
         (SYS_TIMER_CREATE, &[1, 0, out], enomem),
         (SYS_IOCTL, &[terminal, TIOCGPTPEER.into(), RDWR], enomem),
         (SYS_WRITE, &[fd, data, 3], enomem),
+        (SYS_WRITE, &[stream, data, 3], enomem),
+        (SYS_WRITEV, &[stream, iov, 2], enomem),
+        (SYS_SENDTO, &[datagram, data, 3, 0, 0], enomem),
+        (SYS_SENDMSG, &[datagram, out, 0], enomem),
+        (SYS_SENDMMSG, &[datagram, out, 1, 0], enomem),
         (SYS_PWRITE64, &[fd, data, 3, 0], enomem),
         (SYS_WRITEV, &[fd, iov, 2], enomem),
         (SYS_FORK, &[], enomem),
@@ -419,29 +433,178 @@ fn unix_sockets_refuse_data_without_room() {
         assert_eq!(p.call(SYS_SOCKETPAIR, &args), Ok(0));
         let pair = p.load(fds, 8).unwrap();
         let [a, b] = [0, 4].map(|i| u64::from(pair[i]));
-        // The call starts, and there is no room for what it sends.
-        let mut sent = 0;
-        let mut errors = 0;
-        for left in 0..6 {
-            let heap = TestHeap::ChecksLeft(left);
-            match with_heap(heap, || p.call(SYS_SENDTO, &[a, SCRATCH, 1000, 0, 0])) {
-                Ok(len) => sent += len,
-                Err(errno) => {
-                    let gate = left < 2 && errno == Errno::ENOMEM as i64;
-                    assert!(gate || errno == Errno::ENOBUFS as i64, "{errno}");
-                    errors += 1;
-                }
+        refuses_data_without_room(&mut p, a, b);
+    }
+}
+
+/// The same for sockets on 127.0.0.1.
+#[test]
+fn loopback_sockets_refuse_data_without_room() {
+    for kind in [SOCK_STREAM as u64, SOCK_DGRAM as u64] {
+        let mut p = Stepped::boot(&[]);
+        let (a, b) = loopback_pair(&mut p, kind);
+        refuses_data_without_room(&mut p, a, b);
+    }
+}
+
+/// Sends from `a` to `b` while the heap has room for some of the data only.
+fn refuses_data_without_room(p: &mut Stepped, a: u64, b: u64) {
+    // The call starts, and there is no room for what it sends.
+    let mut sent = 0;
+    let mut errors = 0;
+    for left in 0..6 {
+        let heap = TestHeap::ChecksLeft(left);
+        match with_heap(heap, || p.call(SYS_SENDTO, &[a, SCRATCH, 1000, 0, 0])) {
+            Ok(len) => sent += len,
+            Err(errno) => {
+                let gate = left < 2 && errno == Errno::ENOMEM as i64;
+                assert!(gate || errno == Errno::ENOBUFS as i64, "{errno}");
+                errors += 1;
             }
         }
-        assert!(errors >= 3 && sent > 0, "{errors} {sent}");
-        // What was sent arrives, even without any room.
-        let mut received = 0;
-        let none = TestHeap::Free(0, 0);
-        while let Ok(len) = with_heap(none, || p.call(SYS_READ, &[b, SCRATCH, 2000])) {
-            received += len;
-        }
-        assert_eq!(received, sent);
     }
+    assert!(errors >= 3 && sent > 0, "{errors} {sent}");
+    // What was sent arrives, even without any room.
+    let mut received = 0;
+    let none = TestHeap::Free(0, 0);
+    while let Ok(len) = with_heap(none, || p.call(SYS_READ, &[b, SCRATCH, 2000])) {
+        received += len;
+    }
+    assert_eq!(received, sent);
+}
+
+/// Returns two sockets on 127.0.0.1 that are connected to each other and don't wait.
+fn loopback_pair(p: &mut Stepped, kind: u64) -> (u64, u64) {
+    let nonblock = 0o4000;
+    let socket = |p: &mut Stepped| p.call(SYS_SOCKET, &[2, kind | nonblock, 0]).unwrap();
+    let (a, b) = (socket(p), socket(p));
+    let to_b = address(p, [127, 0, 0, 1], 7000);
+    assert_eq!(p.call(SYS_BIND, &[b, to_b, 16]), Ok(0));
+    if kind == SOCK_STREAM as u64 {
+        assert_eq!(p.call(SYS_LISTEN, &[b, 1]), Ok(0));
+    }
+    assert_eq!(p.call(SYS_CONNECT, &[a, to_b, 16]), Ok(0));
+    if kind == SOCK_STREAM as u64 {
+        let other_end = p.call(SYS_ACCEPT4, &[b, 0, 0, nonblock]).unwrap();
+        return (a, other_end);
+    }
+    (a, b)
+}
+
+/// Stores an IPv4 address in the memory of the process, and returns where.
+fn address(p: &mut Stepped, ip: [u8; 4], port: u16) -> u64 {
+    let va = SCRATCH + 3000;
+    let [high, low] = port.to_be_bytes();
+    let bytes = [&[2, 0, high, low][..], &ip, &[0; 8]].concat();
+    p.store(va, &bytes).unwrap();
+    va
+}
+
+/// A network card that loses whatever it sends.
+struct LossyCard;
+
+impl NetTokenTransport for LossyCard {
+    type RxToken = Infallible;
+
+    fn fill_rx(&mut self) -> Result<RxFillStatus, TransportError> {
+        Ok(RxFillStatus {
+            posted: 0,
+            should_notify: false,
+        })
+    }
+
+    fn poll_rx_token(
+        &mut self,
+    ) -> Result<Option<(Self::RxToken, VirtioNetHdr, usize)>, TransportError> {
+        Ok(None)
+    }
+
+    fn read_rx_payload(
+        &self,
+        token: &Self::RxToken,
+        _payload_off: usize,
+        _dst: &mut [u8],
+    ) -> Result<(), TransportError> {
+        match *token {}
+    }
+
+    fn repost_rx_token(&mut self, token: Self::RxToken) -> Result<bool, TransportError> {
+        match token {}
+    }
+
+    fn release_rx_token(&mut self, token: Self::RxToken) -> Result<(), TransportError> {
+        match token {}
+    }
+
+    fn submit_tx(
+        &mut self,
+        _header: &VirtioNetHdr,
+        _payload: &[u8],
+    ) -> Result<bool, TransportError> {
+        Ok(false)
+    }
+
+    fn reclaim_tx(&mut self) -> Result<usize, TransportError> {
+        Ok(0)
+    }
+
+    fn can_transmit(&self) -> bool {
+        true
+    }
+
+    fn slot_counts(&self) -> TransportSlotCounts {
+        TransportSlotCounts {
+            rx_free: 0,
+            rx_in_flight: 16,
+            tx_free: 16,
+            tx_in_flight: 0,
+        }
+    }
+}
+
+/// What a socket sends to the network goes through a buffer of a fixed size.
+#[test]
+fn network_sockets_send_without_reserve() {
+    let mut p = Stepped::boot(&[]);
+    let (mtu, mss) = (1500, 1460);
+    let config = L3Config::new([10, 0, 2, 2], 30, [10, 0, 2, 1], mtu, mss, 1).unwrap();
+    let mut card = NetDevice::try_new(LossyCard, mtu, mss).unwrap();
+    let interface = L3Interface::new(config, &mut card, instant_from_nanos(0)).unwrap();
+    let stack = SocketStack::from_interface(interface, card).unwrap();
+    p.kernel.attach_net(stack);
+
+    let socket = |p: &mut Stepped| {
+        let kind = SOCK_DGRAM as u64;
+        p.call(SYS_SOCKET, &[2, kind, 0]).unwrap()
+    };
+    let send = |p: &mut Stepped, heap, from, ip| {
+        let to = address(p, ip, 7001);
+        p.task.regs.r9 = 16;
+        with_heap(heap, || p.call(SYS_SENDTO, &[from, SCRATCH, 1000, 0, to]))
+    };
+    let (network, here) = ([10, 0, 2, 1], [127, 0, 0, 1]);
+    let receiver = socket(&mut p);
+    let to = address(&mut p, here, 7001);
+    assert_eq!(p.call(SYS_BIND, &[receiver, to, 16]), Ok(0));
+
+    // A socket on all addresses can send to both.
+    let bound = socket(&mut p);
+    let any = address(&mut p, [0; 4], 7002);
+    assert_eq!(p.call(SYS_BIND, &[bound, any, 16]), Ok(0));
+    let none = TestHeap::Free(0, 0);
+    for heap in [LOW, none] {
+        assert_eq!(send(&mut p, heap, bound, network), Ok(1000));
+    }
+    assert_eq!(send(&mut p, none, bound, here), err(Errno::ENOBUFS));
+
+    // A new socket needs memory for its buffers first.
+    let new = socket(&mut p);
+    for ip in [network, here] {
+        assert_eq!(send(&mut p, LOW, new, ip), err(Errno::ENOMEM));
+    }
+    let room = TestHeap::Free(usize::MAX, usize::MAX);
+    assert_eq!(send(&mut p, room, new, network), Ok(1000));
+    assert_eq!(send(&mut p, LOW, new, network), Ok(1000));
 }
 
 /// Events that don't fit become an overflow event, as when there are too many.

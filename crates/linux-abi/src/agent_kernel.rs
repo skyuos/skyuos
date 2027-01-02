@@ -1151,6 +1151,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let mut events = EventObjects::default();
         events.unix.set_heap(config.heap);
         events.inotify.set_heap(config.heap);
+        let mut sockets = SocketTable::new(BoxedSocketStack::new(NoNicSocketOps));
+        sockets.set_heap(config.heap);
 
         Ok(Self {
             frame,
@@ -1167,7 +1169,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             process_timers: ProcessTimers::default(),
             last_syscall_nr: 0,
             epolls: EpollTable::new(),
-            sockets: Some(SocketTable::new(BoxedSocketStack::new(NoNicSocketOps))),
+            sockets: Some(sockets),
             net_poll_deadline_ns: None,
             futexes: FutexTable::new(),
             rseqs: RseqTable::new(),
@@ -1202,6 +1204,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
     /// Attaches a network socket stack (`SocketStack<T>` or mock) to this kernel.
     pub fn attach_net<S: SocketPollOps + 'static>(&mut self, stack: S) {
         let mut table = SocketTable::new(BoxedSocketStack::new(stack));
+        table.set_heap(self.heap);
         let notify = table.fill_rx();
         self.sockets = Some(table);
         self.net_poll_deadline_ns = None;
