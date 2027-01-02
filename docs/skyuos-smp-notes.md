@@ -73,7 +73,7 @@ Times on KVM, AMD EPYC 9V45, medians of three ([run 53233952027](https://github.
 
 The kernels copied and cleared memory that others can change at the same time byte by byte, with one volatile access each. `shared_copy.rs` in `ostd-hv` now does this for all of them, with the string instructions of the processor (`rep movs` and `rep stos`) from 32 bytes on.
 
-Aligned values of 2, 4 and 8 bytes are one atomic access. This matters for several vCPUs: a futex check must not see half of a value that another thread is writing.
+Aligned values of 2, 4 and 8 bytes are one load and one store. This matters for several vCPUs: a futex check must not see half of a value that another thread is writing. These accesses are `mov` instructions in `asm!` and not atomic types, because Rust doesn't allow overlapping atomic accesses of different widths, and one side can write a byte of a word that the other reads.
 
 Times on KVM, AMD EPYC 9V45, medians of three ([run 53233956600](https://github.com/skyuos/skyuos/actions/runs/53233956600)):
 
