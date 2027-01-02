@@ -1,8 +1,9 @@
 //! Shared wait queues, Linux `poll`/`epoll` readiness bitmasks, and readiness notification hooks.
 //!
-//! Designed for single-vCPU sequential execution (no `Rc`/`RefCell`/`unsafe`) so `LX13`
-//! (`pipe2`, `eventfd2`), `LX14` (`epoll`), and `LX15` (sockets) can share readiness notifications
-//! through integer [`WaitQueueId`] and [`WatcherId`] handles.
+//! Designed for sequential execution, because one vCPU at a time runs the kernel (no
+//! `Rc`/`RefCell`/`unsafe`), so `LX13` (`pipe2`, `eventfd2`), `LX14` (`epoll`), and `LX15`
+//! (sockets) can share readiness notifications through integer [`WaitQueueId`] and [`WatcherId`]
+//! handles.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
