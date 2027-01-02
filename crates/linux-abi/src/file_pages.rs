@@ -68,8 +68,8 @@ impl FilePages {
         true
     }
 
-    /// Makes space for one more page in the queue, which never has space for more than about 1.6
-    /// times the pages. Returns `false` if the kernel has no memory for that.
+    /// Makes space for one more page in the queue, but never for more than about 1.6 times the pages.
+    /// Returns `false` if the kernel has no memory for that.
     fn reserve_in_queue(&mut self) -> bool {
         let len = self.queue.len();
         if len < self.queue.capacity() {

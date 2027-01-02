@@ -193,6 +193,9 @@ const SIZE: usize = 2;
 /// The size again, in the last granule of a free block. That may be the same granule.
 const SIZE_AT_END: usize = 3;
 
+/// How many blocks of the same size class an allocation looks at before it takes a larger one.
+const MAX_TRIES: usize = 4;
+
 #[derive(Clone, Copy)]
 enum Edge {
     Start = 0,
@@ -354,7 +357,6 @@ impl<const N: usize> Locked<'_, N> {
     /// Returns a free block for `size` granules with this alignment, in bytes. It may miss some.
     fn find(&self, size: u32, align: usize) -> Option<u32> {
         // If these blocks were left alone, holes of one size would pile up.
-        const MAX_TRIES: usize = 4;
         let (level, class) = class_of(size);
         let same_size = self.heads[level][class];
         if let Some(block) = self.find_in_list(same_size, size, align, MAX_TRIES) {
@@ -593,23 +595,35 @@ mod tests {
         }
     }
 
-    /// The fast search skips the list of this size, because other blocks in it can be too small.
+    /// The fast search looks at the first blocks of this size class only, because all of them can be
+    /// too small.
     #[test]
     fn a_block_of_just_the_right_size_is_found_when_memory_is_short() {
         let heap = KernelHeap::<8192>::new();
         unsafe {
             let size = layout(33 * 16, 16);
-            let hole = heap.alloc(size);
-            let rest = heap.allocate_rest();
-            heap.dealloc(hole, size);
+            let too_small = layout(32 * 16, 16);
+            assert_eq!(class_of(32), class_of(33));
             assert_ne!(class_that_fits(33), class_of(33));
+            // The last hole is the first one in the list, and blocks between them keep them apart.
+            let holes = [size].into_iter().chain([too_small; MAX_TRIES]);
+            let holes: Vec<_> = holes
+                .map(|size| {
+                    let hole = heap.alloc(size);
+                    assert!(!heap.alloc(layout(16, 16)).is_null());
+                    (hole, size)
+                })
+                .collect();
+            assert!(!heap.allocate_rest().is_null());
+            for &(hole, size) in &holes {
+                heap.dealloc(hole, size);
+            }
+            let hole = holes[0].0;
             assert_eq!(heap.alloc(size), hole);
             heap.dealloc(hole, size);
             // An aligned allocation that fits only because of where the block is.
             let align = 1 << (hole as usize).trailing_zeros();
-            let aligned = layout(33 * 16, align);
-            assert_eq!(heap.alloc(aligned), hole);
-            assert!(!rest.is_null());
+            assert_eq!(heap.alloc(layout(33 * 16, align)), hole);
         }
     }
 
@@ -628,7 +642,11 @@ mod tests {
         static HEAPS: [KernelHeap<{ 4 * 1024 * 1024 }>; 4] = [const { KernelHeap::new() }; 4];
         for (heap, size) in HEAPS.iter().zip([520, 808, 2000, 3488]) {
             let object = layout(size, 8);
-            let alloc = || unsafe { heap.alloc(object) };
+            let alloc = || {
+                let p = unsafe { heap.alloc(object) };
+                assert!(!p.is_null(), "{size} bytes");
+                p
+            };
             let mut live: Vec<*mut u8> = (0..LIVE).map(|_| alloc()).collect();
             let peak = heap.peak_bytes();
             for _ in 0..20_000 {
