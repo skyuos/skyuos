@@ -63,4 +63,5 @@ Verus and Kani proofs ([docs/verification.md](docs/verification.md)).
   them.
 - `docs/skyuos-m*-notes.md` are the implementation notes for each milestone.
   Each task writes only in its own section, so parallel pull requests don't
-  conflict.
+  conflict. `docs/skyuos-smp-notes.md` is the same for the work on more than one
+  vCPU per guest.

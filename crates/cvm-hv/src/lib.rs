@@ -34,6 +34,7 @@ pub mod tdx;
 pub mod tdx_report;
 #[cfg(any(kani, test))]
 mod tee_kani;
+pub mod time_split;
 pub mod uefi_acpi;
 
 pub use address_space::{

@@ -236,6 +236,39 @@ class FormatBenchmarkSummaryTests(unittest.TestCase):
             lx32_part = md[md.find("### Live QEMU LX32 Build Suite") :]
             self.assertNotIn("**`PASS`**", lx32_part)
 
+    def test_time_split_of_a_build_becomes_a_table(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            write(
+                os.path.join(td, "qemu-lx32-kvm.log"),
+                "\n".join(
+                    [
+                        "==> Running QEMU with KVM acceleration",
+                        "--- QEMU COM1 output (gcc) ---",
+                        "LX32_RUN gcc-run",
+                        "TIME_SPLIT gcc-compile user=151144 run_user=6132 kernel=770157 mmu=6186"
+                        " waiting=488298 p0=3403565 us exits=6492 serial=64.6%\r",
+                        "TIME_SPLIT gcc-compile page_fault us=548439 count=1730\r",
+                        "TIME_SPLIT gcc-compile syscall_89 us=42350 count=1235\r",
+                        "LX32_GCC_PASS",
+                        "LX32_SUITE_OK",
+                        "--- end QEMU COM1 output (gcc, exit=33, elapsed=5s) ---",
+                        "LX32-runtime-builds QEMU checks passed (release).",
+                    ]
+                ),
+            )
+            proc = subprocess.run(
+                [sys.executable, self.script, "--bench-dir", td],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            md = proc.stdout
+            self.assertIn(
+                "| `gcc-compile` | 151.1 | 6.1 | 770.2 | 6.2 | 488.3 | 3403.6 | 6492 | 64.6% |", md
+            )
+            self.assertRegex(md, r"gcc-compile +page_fault +548\.4 ms +1730")
+            self.assertRegex(md, r"gcc-compile +syscall_89 +42\.[34] ms +1235")
+
     def test_partial_bench_dir_exits_zero(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             write(os.path.join(td, "host-info.txt"), "CPU: Test CPU\n")

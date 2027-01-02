@@ -593,6 +593,78 @@ impl DmaArenaReader for DirectDmaOps {
     }
 }
 
+/// Splits the time of the LX32 builds between user code, the kernels and
+/// `cvm-hv`, and prints the split at the end of each command.
+#[cfg(feature = "lx32-build-guest")]
+mod timing {
+    use super::{rdtsc, Slot, UnsafeCell};
+    use cvm_hv::context_switch::SavedGprs;
+    use cvm_hv::time_split::{phase_name, TimeSplit};
+    pub use cvm_hv::time_split::{Bucket, Cause};
+
+    struct State {
+        split: TimeSplit,
+        tsc_khz: u64,
+    }
+
+    static STATE: Slot<State> = Slot(UnsafeCell::new(State {
+        split: TimeSplit::new(),
+        tsc_khz: 1,
+    }));
+
+    fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+        // SAFETY: only core 0 runs the IT02 loop, and no `f` below calls `with`.
+        f(unsafe { &mut *STATE.0.get() })
+    }
+
+    pub fn start(tsc_khz: u64) {
+        with(|s| {
+            s.tsc_khz = tsc_khz;
+            s.split.restart(b"boot", rdtsc());
+        });
+    }
+
+    pub fn switch_to(bucket: Bucket) {
+        with(|s| s.split.switch_to(bucket, rdtsc()));
+    }
+
+    pub fn user_exit(cause: Cause) {
+        with(|s| s.split.user_exit(cause));
+    }
+
+    pub fn agent_halts() {
+        with(|s| s.split.agent_halts());
+    }
+
+    /// Prints the current phase, up to now.
+    pub fn print() {
+        with(|s| {
+            s.split.charge_until(rdtsc());
+            cvm_hv::serial::write_fmt(format_args!("{}", s.split.report(s.tsc_khz)));
+        });
+    }
+
+    /// Starts a new phase if that is what the system call of user code asks for.
+    pub fn user_syscall(gprs: &SavedGprs) {
+        if let Some(name) = phase_name(gprs.rax, [gprs.rdi, gprs.rsi, gprs.rdx]) {
+            print();
+            with(|s| s.split.restart(&name, rdtsc()));
+        }
+    }
+}
+
+#[cfg(not(feature = "lx32-build-guest"))]
+mod timing {
+    pub use cvm_hv::time_split::{Bucket, Cause};
+
+    pub fn start(_tsc_khz: u64) {}
+    pub fn switch_to(_bucket: Bucket) {}
+    pub fn user_exit(_cause: Cause) {}
+    pub fn agent_halts() {}
+    pub fn print() {}
+    pub fn user_syscall(_gprs: &cvm_hv::context_switch::SavedGprs) {}
+}
+
 struct It02Tlb {
     hv_cr3: u64,
 }
@@ -694,6 +766,7 @@ impl UserRunBackend for It02UserRun<'_> {
         segments: &SegmentBases,
         xsave: &XsaveArea,
     ) -> UserExitTrap {
+        timing::switch_to(timing::Bucket::User);
         // SAFETY: core 0 runs on `hv_cr3[0]` with IF=0 and HV04/HV06/HV07/HV14 installed.
         let captured = unsafe {
             execute_user_asid_via_trampoline(
@@ -706,6 +779,15 @@ impl UserRunBackend for It02UserRun<'_> {
             )
         }
         .expect("IT02: nested execute_user_asid_via_trampoline failed");
+        timing::switch_to(timing::Bucket::HvRunUser);
+        timing::user_exit(match captured.reason {
+            UserExitReason::Syscall => {
+                timing::user_syscall(&captured.gprs);
+                timing::Cause::Syscall(captured.gprs.rax)
+            }
+            UserExitReason::PageFault => timing::Cause::PageFault,
+            _ => timing::Cause::Other,
+        });
         let out_xsave = *self.user_out_xsave;
         match captured.reason {
             UserExitReason::Syscall => UserExitTrap::Syscall {
@@ -1237,6 +1319,7 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
     #[cfg(feature = "lx32-build-guest")]
     const MAX_TOTAL_STEPS: usize = 50_000_000;
 
+    timing::start(tsc_khz);
     for _step in 0..MAX_TOTAL_STEPS {
         let (root, gprs, segs, xsave, out_xsave, caller_shared, caller_worker_id) =
             if current_partition == 0 {
@@ -1261,11 +1344,29 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
                 )
             };
 
+        timing::switch_to(if current_partition == 0 {
+            timing::Bucket::P0
+        } else {
+            timing::Bucket::Kernel
+        });
         // SAFETY: core 0 runs on `hv_cr3_0` with IF=0 and HV04/HV06/HV07/HV14 installed.
         let exit = unsafe {
             execute_user_asid_via_trampoline(root, gprs, segs, xsave, out_xsave, &xsave_cfg)
         }
         .expect("IT02: execute_user_asid_via_trampoline failed");
+        if current_partition != 0 {
+            let is_call = |call: HvCallNumber| {
+                exit.reason == UserExitReason::Syscall && exit.gprs.rax == call.as_u64()
+            };
+            timing::switch_to(if is_call(HvCallNumber::RunUserAsid) {
+                timing::Bucket::HvRunUser
+            } else {
+                timing::Bucket::HvAgent
+            });
+            if is_call(HvCallNumber::PollOrHalt) {
+                timing::agent_halts();
+            }
+        }
         core::mem::swap(xsave, out_xsave);
         *segs = exit.segments;
 
@@ -1490,6 +1591,7 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
                 gprs.r10 = 0;
 
                 if console.is_complete() {
+                    timing::print();
                     cvm_hv::serial::write_str("cvm-hv: IT02 first boot ok\n");
                     return;
                 }
