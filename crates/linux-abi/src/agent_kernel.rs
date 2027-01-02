@@ -62,7 +62,7 @@ use crate::file_locks::{
     SetLockError,
 };
 use crate::file_mmap::{
-    mmap_file, munmap_file, resolve_file_page_fault, FileFaultOutcome, FilePageCache, MmapArgs,
+    mmap_file, resolve_file_page_fault, FileFaultOutcome, FilePageCache, MmapArgs,
     DEFAULT_FILE_PAGE_CACHE_CAPACITY,
 };
 use crate::file_syscalls::{
@@ -1647,6 +1647,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     .step_teardown(self.frame.user_space_mut(), &mut self.frame_alloc);
                 if self.procs.pending_teardown_count() == 0 {
                     self.release_unused_files();
+                    self.file_cache.pages_were_unmapped();
                 }
             }
 
@@ -3859,6 +3860,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             ptys.leave_session(&mut self.procs, group_tgid);
             self.settle_terminals();
             self.settle_unix_sockets();
+            self.file_cache.pages_were_unmapped();
             for pgid in outcome.orphaned_groups {
                 let is_stopped = |(&tgid, tg): (&TaskId, &ThreadGroup)| {
                     tg.pgid == pgid && self.signals.is_group_stopped(tgid)
@@ -3869,9 +3871,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 }
             }
         }
-        let _ = self
-            .file_cache
-            .evict_unreferenced(self.frame.user_space_mut(), &mut self.frame_alloc);
         self.release_unused_files();
     }
 
@@ -9456,11 +9455,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             }
             SYS_MUNMAP => {
                 let (_, vmas, _) = self.procs.addr_space_mut(as_id).ok_or(Errno::EINVAL)?;
-                munmap_file(
+                vmas.munmap(
                     frame.user_space_mut(),
                     self.frame_alloc,
-                    vmas,
-                    self.file_cache,
                     asid,
                     args.args[0],
                     args.args[1],
@@ -13965,6 +13962,56 @@ mod tests {
             assert_eq!(p.call(SYS_MSYNC, &[map, 2 * PAGE_SIZE, 4]), Ok(0));
             assert_eq!(p.contents("/data")[page..][..2], *b"!a");
         }
+    }
+
+    #[test]
+    fn a_new_private_file_map_sees_what_a_shared_one_wrote() {
+        let mut p = Stepped::boot(&[("/data", &[7; BLOCK_SIZE])]);
+        let fd = p.open("/data", 0);
+        // All writes get the same time here, so the times of the file don't show that it changed.
+        p.store(TEST_SCRATCH_VA, b"A").unwrap();
+        assert_eq!(p.call(SYS_PWRITE64, &[fd, TEST_SCRATCH_VA, 1, 0]), Ok(1));
+        let private = [0, PAGE_SIZE, 1, 2, fd];
+        let map = p.call(SYS_MMAP, &private).unwrap();
+        assert_eq!(p.load(map, 2).unwrap(), b"A\x07");
+        assert_eq!(p.call(SYS_MUNMAP, &[map, PAGE_SIZE]), Ok(0));
+
+        let map = p.call(SYS_MMAP, &map_shared(1, fd)).unwrap();
+        p.store(map, b"B").unwrap();
+        let during = p.call(SYS_MMAP, &private).unwrap();
+        assert_eq!(p.load(during, 2).unwrap(), b"B\x07");
+        p.store(map, b"C").unwrap();
+        for map in [map, during] {
+            assert_eq!(p.call(SYS_MUNMAP, &[map, PAGE_SIZE]), Ok(0));
+        }
+
+        let map = p.call(SYS_MMAP, &private).unwrap();
+        assert_eq!(p.load(map, 2).unwrap(), b"C\x07");
+    }
+
+    #[test]
+    fn a_full_page_cache_uses_the_pages_of_a_process_that_has_ended() {
+        const PAGES: u64 = 300;
+        let mut p = Stepped::boot(&[("/data", b"")]);
+        p.kernel.file_cache = FilePageCache::new(PAGES as usize - 2);
+        let fd = p.open("/data", 0);
+        assert_eq!(p.call(SYS_FTRUNCATE, &[fd, PAGES * PAGE_SIZE]), Ok(0));
+        let mut child = p.fork();
+        let read = |p: &mut Stepped, first: u64, pages: u64| {
+            p.task.regs.r9 = first * PAGE_SIZE;
+            let map = [0, pages * PAGE_SIZE, 1, 2, fd];
+            let map = p.call(SYS_MMAP, &map).unwrap();
+            for page in 0..pages {
+                assert_eq!(p.load(map + page * PAGE_SIZE, 1).unwrap(), [0]);
+            }
+        };
+        // The cache is full of mapped pages, so it stops looking for others for a while.
+        p.on(&mut child, |p| read(p, 0, PAGES - 1));
+        assert_eq!(p.kernel.file_cache.stats().evictions, 0);
+
+        p.kernel.handle_task_exit(child.tid, 0, true);
+        read(&mut p, PAGES - 1, 1);
+        assert_eq!(p.kernel.file_cache.stats().evictions, 1);
     }
 
     #[test]
