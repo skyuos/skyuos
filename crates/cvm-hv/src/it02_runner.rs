@@ -1355,7 +1355,9 @@ pub fn run_first_boot(hv_cr3_0: u64, entry_area_pdpt_hpa: u64, boot_pdpt_hpa: u6
             let is_call = |call: HvCallNumber| {
                 exit.reason == UserExitReason::Syscall && exit.gprs.rax == call.as_u64()
             };
-            timing::switch_to(if is_call(HvCallNumber::RunUserAsid) {
+            // With ASID 0, the call only copies SIMD state for the kernel.
+            let runs_user = is_call(HvCallNumber::RunUserAsid) && exit.gprs.rdi != 0;
+            timing::switch_to(if runs_user {
                 timing::Bucket::HvRunUser
             } else {
                 timing::Bucket::HvAgent
