@@ -110,9 +110,9 @@ Times on KVM, Intel Xeon 6975P-C, medians of three ([run 53234931280](https://gi
 | `cargo build` | 6.8 s | 4.5 s | −34% |
 | `pip install` | 2.7 s | 2.7 s | −2% |
 
-## A heap with constant-time calls
+## A heap with short searches
 
-The heap of the agent kernel kept its free blocks in one list in the order of their addresses, and searched it for each allocation and each free. In a `cargo` build that took about a fifth of the whole time. Now `allocator.rs` has lists by size, and bitmaps that show which lists have blocks and where free blocks begin and end. So each call takes the same few steps, and a freed block still joins its free neighbors. The bitmaps take 1/64 of the heap.
+The heap of the agent kernel kept its free blocks in one list in the order of their addresses, and searched it for each allocation and each free. In a `cargo` build that took about a fifth of the whole time. Now `allocator.rs` has lists by size, and bitmaps that show which lists have blocks and where free blocks begin and end. So each call takes the same few steps, and a freed block still joins its free neighbors. Only when the heap is almost full, an allocation looks at all blocks that could be large enough before it fails. The bitmaps take 1/64 of the heap.
 
 A vCPU now waits while another one is in the heap. Before, its allocation failed, or its freed block was lost.
 
