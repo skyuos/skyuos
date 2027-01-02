@@ -225,3 +225,20 @@ The agent kernel now runs on all vCPUs of its guest. One is still the default. `
 - **Memory:** the stacks are at the end of the kernel's memory, 1.5 MiB for each vCPU. Debug builds use up to 0.9 MiB of that, and release builds 0.3 MiB. There are no guard pages between them. The kernel checks at boot that they all fit behind its image. With four vCPUs, a release build of the small guest still fits into the 16 MiB of the design, and a debug build needs 20 MiB. So all guests have 4 to 8 MiB more for their kernel now.
 
 [`run-qemu-smp.sh`](../scripts/run-qemu-smp.sh) boots guests with 1, 2 and 4 vCPUs and runs [`stress.c`](../tests/smp-stress/stress.c) in them: programs that map, unmap, fork, signal, lock and exit on all CPUs at once. In CI, the job `several-vcpus` of `qemu.yml` does this on KVM, because without it races are rare. It also runs the LTP subset and LX31 with 2 and 4 vCPUs. If someone starts the workflow by hand, it also runs Python and Node (LX31b, LX31c) and a `gcc` build (LX32) with 1 and 4 vCPUs.
+
+## A parallel build as the benchmark
+
+`run-qemu-lx32.sh --only parallel` builds a generated workspace with `cargo`: eight crates that don't depend on each other, and a program that uses them, with one job per CPU of the guest. It builds it twice. The first build reads the compiler from the disk, and the second one finds it in memory. The input `run_parallel_build` of the *Benchmarks (KVM)* workflow does this three times each with 1 to 4 vCPUs, in turns on the same machine.
+
+The build guest now keeps up to 512 MiB of file pages in memory instead of 128 MiB. With less, the compiler didn't stay there from one process to the next. The list of these pages needs a larger heap, so that has 64 MiB instead of 32.
+
+Times on KVM, AMD EPYC 9V74 with 4 CPUs, medians of three ([run 53271713452](https://github.com/skyuos/skyuos/actions/runs/53271713452)):
+
+| vCPUs | First build | Speed | Second build | Speed |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 18.7 s | 1.00x | 15.1 s | 1.00x |
+| 2 | 18.1 s | 1.04x | 14.1 s | 1.07x |
+| 3 | 18.0 s | 1.04x | 14.1 s | 1.07x |
+| 4 | 17.6 s | 1.06x | 13.1 s | 1.15x |
+
+The user code does run in parallel: with one vCPU it takes 5.5 s of the first build, and with four, vCPU 0 spends 2.3 s on it. But most of the time goes to the disk. While the kernel waits for a read or write, it keeps its lock, so no other vCPU can enter it. With 4 vCPUs, Partition 0 also has to share the 4 CPUs of the machine with them.

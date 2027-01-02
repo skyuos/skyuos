@@ -378,6 +378,43 @@ def format_comparison(compare_dir: str) -> Optional[str]:
     return "\n".join(out)
 
 
+def format_parallel_build(logs_dir: str) -> Optional[str]:
+    """Shows how long the parallel `cargo` build takes with 1 to 4 vCPUs on one machine."""
+    # The first build of each boot, and the second one.
+    times: List[Dict[int, List[float]]] = [{}, {}]
+    runs: Dict[int, int] = {}
+    for path in sorted(glob.glob(os.path.join(logs_dir, "vcpus-*.log"))):
+        vcpus = int(os.path.basename(path).split("-")[1])
+        text = read_text(path) or ""
+        runs[vcpus] = runs.get(vcpus, 0) + 1
+        if "==> LX32 case passed (parallel," not in text:
+            continue
+        # How long `cargo` says that the builds took.
+        finished = re.finditer(r"Finished `dev` profile .* in (?:(\d+)m )?([\d.]+)s", text)
+        for build, m in zip(times, finished):
+            build.setdefault(vcpus, []).append(60 * int(m.group(1) or 0) + float(m.group(2)))
+    if not runs:
+        return None
+    out = [
+        "### Parallel `cargo` build with several vCPUs",
+        "",
+        "Medians on the same machine, of the builds that passed. The first build of each boot reads"
+        " the compiler from storage, and the second one has it in memory.",
+        "",
+        "| vCPUs | First build (s) | Speed | Second build (s) | Speed | Passed |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    medians = [{vcpus: statistics.median(t) for vcpus, t in build.items()} for build in times]
+    for vcpus, count in sorted(runs.items()):
+        cells = [str(vcpus)]
+        for build in medians:
+            time, one = build.get(vcpus), build.get(1)
+            cells.append("–" if time is None else f"{time:.1f}")
+            cells.append(f"{one / time:.2f}x" if time and one else "–")
+        out.append(f"| {' | '.join(cells)} | {len(times[0].get(vcpus, []))} of {count} |")
+    return "\n".join(out)
+
+
 def format_lx32(text: str, status_override: Optional[str] = None) -> str:
     accel, rows = parse_lx32_cases(text)
     passed = lx32_log_passed(text)
@@ -524,6 +561,10 @@ def build_summary(
     comparison = format_comparison(os.path.join(bench_dir, "compare"))
     if comparison is not None:
         parts.append(comparison)
+
+    parallel_build = format_parallel_build(os.path.join(bench_dir, "parallel"))
+    if parallel_build is not None:
+        parts.append(parallel_build)
 
     for key, platform in (("gvisor_systrap", "systrap"), ("gvisor_kvm", "kvm")):
         if texts[key] is not None:

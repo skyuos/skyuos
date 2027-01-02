@@ -16582,6 +16582,11 @@ mod tests {
         assert_eq!(kernel.init_exit_code(), Some(128 + SIGBUS as i32));
         let frame = kernel.into_frame();
         assert_eq!(read_exit_status(&frame), (1, 128 + SIGBUS as i32));
+        let fault = mmap_va.load(Ordering::SeqCst) + PAGE_SIZE;
+        let console = read_console_output(&frame);
+        let console = std::string::String::from_utf8_lossy(&console);
+        assert!(console.contains("agent-kernel: exception 14 ends init: rip 0x"));
+        assert!(console.contains(&format!("address {fault:#x}, error code 0x4, code [")));
     }
 
     #[test]
