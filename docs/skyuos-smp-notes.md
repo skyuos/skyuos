@@ -223,3 +223,22 @@ Times on KVM, AMD EPYC 9V74 with 4 CPUs, medians of three ([run 53271713452](htt
 | 4 | 17.6 s | 1.06x | 13.1 s | 1.15x |
 
 The user code does run in parallel: with one vCPU it takes 5.5 s of the first build, and with four, vCPU 0 spends 2.3 s on it. But most of the time goes to the disk. While the kernel waits for a read or write, it keeps its lock, so no other vCPU can enter it. With 4 vCPUs, Partition 0 also has to share the 4 CPUs of the machine with them.
+
+## Writes that don't wait for the disk
+
+Each `write` of a file waited until Partition 0 had encrypted the blocks and written them, one block after the other. With several vCPUs, this also kept all others out of the kernel.
+
+Now the block driver returns as soon as the device has the requests. They hold copies of the data, so the caller can reuse its buffer. There are 61 slots for requests, and the driver waits only if all are taken.
+
+- **Order:** the device may run requests in any order. So reads and writes of the same blocks wait for earlier writes, and a flush first waits for all writes.
+- **Crashes:** nothing changes for SnapFS. A write was never safe before the next flush, and the crash tests of `snapfs-sim` already keep only some of these writes, in any order.
+- **Errors:** once the device has reported that a write failed, all later writes and flushes fail, so the volume stops at its last complete transaction. Before, only the one write failed.
+
+Times on KVM with one vCPU, AMD EPYC 9V74, medians of three ([run 53274389982](https://github.com/skyuos/skyuos/actions/runs/53274389982)):
+
+| Command | `main` | This change | Change |
+| :--- | ---: | ---: | ---: |
+| `gcc` compile | 749 ms | 740 ms | −1% |
+| `npm install` | 3061 ms | 2866 ms | −6% |
+| `cargo build` | 4825 ms | 4632 ms | −4% |
+| `pip install` | 2775 ms | 2868 ms | +3% |
