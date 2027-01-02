@@ -774,6 +774,14 @@ impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlk<D, T> {
         result.and(freed.map(|_| ()).map_err(|_| self.ring_error()))
     }
 
+    /// Takes what the device has ended since the last look, without waiting.
+    fn retire_ended_writes(&mut self) -> Result<(), BlockIoError> {
+        while let Some(elem) = (self.ring.pop_used(&self.dma)).map_err(|_| self.ring_error())? {
+            self.retire_used(elem, None)?;
+        }
+        Ok(())
+    }
+
     /// Waits until the device has ended all requests that `picks` picks, and returns the first
     /// error.
     fn drain(
@@ -884,16 +892,17 @@ impl<D: UntypedSliceOps, T: BlkTransport> BlockIo for VirtioBlk<D, T> {
     }
 
     /// Hands all writes to the device, but doesn't wait for them. So an error of the device comes
-    /// with a later write or flush.
+    /// with a later write or flush. Nothing is written once an error is known.
     fn write_batch(&mut self, reqs: &[WriteRequest<'_>]) -> Result<(), BlockIoError> {
         for req in reqs {
             validate_block_range(self.num_blocks, req.start, req.buf.len())?;
         }
         self.check_ring()?;
-        self.check_writes()?;
+        self.retire_ended_writes()?;
         let submitted = reqs.iter().enumerate().try_for_each(|(req_idx, req)| {
             self.for_each_chunk(req.start, req.buf.len(), |blk, sector, off, len| {
                 blk.wait_for_slot(sector, len, None)?;
+                blk.check_writes()?;
                 let data = Some(&req.buf[off..off + len]);
                 blk.submit_rw(ReqKind::Write, sector, req_idx, off, len, data)
             })
@@ -1838,6 +1847,35 @@ mod tests {
             let mut buf = [0; BLOCK_SIZE];
             assert_eq!(blk.read_blocks(BlockId::new(1), &mut buf), Ok(()));
             assert_eq!(buf, data);
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_after_a_known_error() {
+        // The device may have told the result before the next write, or only while that waits for
+        // the blocks or for a slot.
+        for (defers, next) in [(false, 0), (false, 63), (true, 0), (true, 63)] {
+            let (mut blk, dev) = make_blk(64);
+            let data = [0xAA; BLOCK_SIZE];
+            dev.borrow_mut().defer_until_wait = defers;
+            dev.borrow_mut().next_fault = FaultMode::IoErrStatusOnly;
+            blk.write_blocks(BlockId::new(0), &data).unwrap();
+            let mut writes = 0;
+            if (defers, next) == (true, 63) {
+                // These can't know it yet, and take all other slots.
+                for i in 1..blk.slot_count() as u64 {
+                    blk.write_blocks(BlockId::new(i), &data).unwrap();
+                    writes += 1;
+                }
+            }
+            for _ in 0..2 {
+                let again = blk.write_blocks(BlockId::new(next), &data);
+                assert_eq!(again, Err(BlockIoError::IoError), "{defers} {next}");
+            }
+            assert_eq!(blk.flush(), Err(BlockIoError::IoError));
+            assert_eq!(dev.borrow().processed_writes, writes);
+            assert_eq!(dev.borrow().flushes, 0);
+            assert_eq!(blk.in_flight_count(), 0);
         }
     }
 
