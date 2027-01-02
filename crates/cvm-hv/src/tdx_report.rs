@@ -1650,6 +1650,7 @@ mod tests {
             dma_offset: 0,
             kernel_typed_len: 0,
             core_id: 0,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 512,
         });
@@ -1660,6 +1661,7 @@ mod tests {
             dma_offset: crate::partition_map::AGENT_FIXED_KERNEL_MEM,
             kernel_typed_len: crate::partition_map::AGENT_FIXED_KERNEL_MEM,
             core_id: 1,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 512,
         });
@@ -2673,7 +2675,7 @@ mod tests {
             rcx: 0,
             r11: 0,
         };
-        let agent_shared: [Option<&crate::events_timer::AtomicVcpuSharedState>; 2] = [None, None];
+        let agent_shared: [&[&crate::events_timer::AtomicVcpuSharedState]; 2] = [&[], &[]];
         #[cfg(feature = "test-console")]
         struct DropConsole;
         #[cfg(feature = "test-console")]
@@ -3447,7 +3449,7 @@ mod tests {
             rcx: 0,
             r11: 0,
         };
-        let agent_shared: [Option<&crate::events_timer::AtomicVcpuSharedState>; 2] = [None, None];
+        let agent_shared: [&[&crate::events_timer::AtomicVcpuSharedState]; 2] = [&[], &[]];
         #[cfg(feature = "test-console")]
         struct DropConsole;
         #[cfg(feature = "test-console")]

@@ -165,6 +165,21 @@ Times on KVM, Intel Xeon 6975P-C, medians of three ([run 53240976550](https://gi
 | `cargo build` | 3.5 s | 3.5 s | 0% |
 | `pip install` | 2.6 s | 2.5 s | −4% |
 
+## Several vCPUs in the hypervisor
+
+An agent can now have up to four vCPUs, each on a core of its own (design §3.4). With `QEMU_CORES=n`, the scripts give it `n - 1`, but never more than four. The agent kernel doesn't start the additional ones yet, so guests behave as before.
+
+- **Calls:** `StartVcpu` starts a vCPU, once. `InterruptVcpu` sends the event `EV_VCPU`, which stays pending until the vCPU takes it. It costs an interrupt only if the vCPU halts or runs user code.
+- **Events of devices:** they go to one vCPU, which the guest chooses in `device_event_vcpu`. If it chooses one that doesn't exist, vCPU 0 gets them.
+- **Top-level page tables:** the entry area is at the same address on each core, but with other memory behind it. So each core has its own copy of the top level, and takes it again at each entry to user code.
+- **TLB:** a call that removes or changes an entry makes the other cores that run the same address space leave user mode, and waits for that. `CR4.PCIDE` is off, so their next entry drops the TLB. A new entry interrupts nobody, so a guest can get a page fault for a page that another vCPU has just mapped, and has to accept that.
+- **Freed page-table frames** are used again only after that wait, because a TLB can hold pointers to them.
+- **Locks:** one lock protects the page tables and the list of `XSAVE` states. A core that has shown which address space it runs never waits for that lock before it has left user mode, so the one that holds the lock doesn't wait for ever.
+- **`XSAVE` states:** there are 256 instead of 64, one for each thread. A call for the state of a thread that runs on another vCPU returns `EBUSY`. A clone for which there is no state left now returns `ENOMEM`. Before, the new thread silently began with clean registers.
+- **Stop, scrub and restart** of an agent with several vCPUs return `ENOSYS`.
+
+[`hv_tlb_shootdown.rs`](../verify/verus/hv_tlb_shootdown.rs) proves the part with the TLB. The map of the partitions now refuses two agents on one core if one of them has several vCPUs, and [`hv_disjointness.rs`](../verify/verus/hv_disjointness.rs) proves that no such map is accepted.
+
 ## Writes that don't wait for the disk
 
 Each `write` of a file waited until Partition 0 had encrypted the blocks and written them, one block after the other. With several vCPUs, this also kept all others out of the kernel.

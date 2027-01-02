@@ -699,6 +699,7 @@ mod tests {
             EventMask::VIRTIO_BLK,
             EventMask::VIRTIO_NET,
             EventMask::SNAP_DOORBELL,
+            EventMask::VCPU,
         ];
 
         let mut writers = std::vec::Vec::new();

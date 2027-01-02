@@ -18,8 +18,14 @@ pub const EV_VIRTIO_NET: u32 = 1 << 2;
 /// Snapshot control doorbell (checkpoint tick from Partition 0 or `SnapRelease` queued).
 pub const EV_SNAP_DOORBELL: u32 = 1 << 3;
 
-/// Bitmask of all valid guest event bits (`0x0F`).
-pub const EV_ALL_VALID: u32 = EV_TIMER | EV_VIRTIO_BLK | EV_VIRTIO_NET | EV_SNAP_DOORBELL;
+/// Another vCPU of the partition wants the attention of this one (`HvCall::InterruptVcpu`).
+pub const EV_VCPU: u32 = 1 << 4;
+
+/// Bitmask of all valid guest event bits (`0x1F`).
+pub const EV_ALL_VALID: u32 = EV_TIMER | EV_VIRTIO_BLK | EV_VIRTIO_NET | EV_SNAP_DOORBELL | EV_VCPU;
+
+/// The most vCPUs that an agent partition can have.
+pub const MAX_AGENT_VCPUS: usize = 4;
 
 /// Magic value stored in [`BootInfo::magic`] (`"SKYUBOOT"` in big-endian byte order).
 pub const BOOT_INFO_MAGIC: u64 = 0x534B_5955_424F_4F54;
@@ -41,8 +47,8 @@ const IPV4_TCP_HEADER_LEN: u16 = 40;
 
 /// Cache-line-aligned per-vCPU event and paravirtual time state shared with `cvm-hv`.
 ///
-/// Each agent partition has one `VcpuSharedState`, and each Partition 0 worker core has
-/// its own instance (design §3.1, §4.2, §7.1).
+/// Each vCPU of an agent partition and each Partition 0 worker core has its own instance
+/// (design §3.1, §4.2, §7.1).
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VcpuSharedState {
@@ -52,8 +58,9 @@ pub struct VcpuSharedState {
     pub evt_masked: u32,
     /// Nonzero while a Partition 0 worker is hot-polling (`cvm-hv` elides the doorbell IPI).
     pub poll_active: u32,
-    /// Reserved padding; must be zero.
-    pub reserved0: u32,
+    /// In the state of vCPU 0 of an agent: the vCPU that gets the events of devices. The guest can
+    /// change it at any time. Otherwise reserved; must be zero.
+    pub device_event_vcpu: u32,
     /// Fixed-point multiplier converting `RDTSC` deltas to nanoseconds.
     pub tsc_mult: u32,
     /// Right-shift exponent paired with `tsc_mult` (must be `< 64`).
@@ -83,7 +90,7 @@ impl VcpuSharedState {
             pending_events: 0,
             evt_masked: 0,
             poll_active: 0,
-            reserved0: 0,
+            device_event_vcpu: 0,
             tsc_mult: 0,
             tsc_shift: 0,
             tsc_epoch_raw: 0,
@@ -121,6 +128,8 @@ pub enum BootInfoError {
     BadVersion,
     /// A reserved or padding field contains nonzero bytes.
     NonZeroReserved,
+    /// There are more than [`MAX_AGENT_VCPUS`] vCPUs.
+    TooManyVcpus,
     /// `ipv4_prefix_len` exceeds `32`.
     InvalidPrefixLen,
     /// `ext_mtu` is below [`MIN_EXT_MTU`].
@@ -174,7 +183,8 @@ pub struct BootInfo {
     pub user_untyped_base: u64,
     /// Length in bytes of `[USER_AND_CACHE_UNTYPED]`.
     pub user_untyped_len: u64,
-    /// GPA of this partition's 64-byte [`VcpuSharedState`] (must not overlap user or DMA regions).
+    /// GPA of an array with the 64-byte [`VcpuSharedState`] of each vCPU (must not overlap user or
+    /// DMA regions).
     pub vcpu_shared_state_gpa: u64,
     /// Guest point-to-point IPv4 address (e.g., `[10, 0, 2, 2]`).
     pub ipv4_addr: [u8; 4],
@@ -200,8 +210,9 @@ pub struct BootInfo {
     pub tsc_khz: u64,
     /// Number of valid bytes in `init_cmdline` (`0..=INIT_CMDLINE_MAX`).
     pub init_cmdline_len: u32,
-    /// Reserved padding; must be zero.
-    pub reserved0: u32,
+    /// Number of vCPUs besides vCPU 0, which [`HvCall::StartVcpu`](crate::HvCall::StartVcpu)
+    /// starts.
+    pub extra_vcpus: u32,
     /// NUL-separated `argv` bytes for the guest `init` process (trailing unused bytes zero).
     pub init_cmdline: [u8; INIT_CMDLINE_MAX],
     /// Snapshot lineage identifier for this partition's checkpoint stream (§6.3).
@@ -243,11 +254,16 @@ impl BootInfo {
             tsc_shift: 0,
             tsc_khz: 0,
             init_cmdline_len: 0,
-            reserved0: 0,
+            extra_vcpus: 0,
             init_cmdline: [0; INIT_CMDLINE_MAX],
             lineage_id: [0; 16],
             reserved1: [0; BOOT_INFO_RESERVED1_LEN],
         }
+    }
+
+    /// Returns the number of vCPUs of this partition.
+    pub const fn vcpu_count(&self) -> usize {
+        1 + self.extra_vcpus as usize
     }
 
     /// Validates all header, reserved-field, network, TSC, command-line, and GPA layout
@@ -259,8 +275,11 @@ impl BootInfo {
         if self.version != BOOT_INFO_VERSION {
             return Err(BootInfoError::BadVersion);
         }
-        if self.ipv4_pad != [0; 3] || self.reserved0 != 0 {
+        if self.ipv4_pad != [0; 3] {
             return Err(BootInfoError::NonZeroReserved);
+        }
+        if self.extra_vcpus as usize >= MAX_AGENT_VCPUS {
+            return Err(BootInfoError::TooManyVcpus);
         }
         if self.reserved1.iter().any(|&b| b != 0) {
             return Err(BootInfoError::NonZeroReserved);
@@ -329,7 +348,7 @@ impl BootInfo {
         }
 
         let state_align = core::mem::align_of::<VcpuSharedState>() as u64;
-        let state_size = core::mem::size_of::<VcpuSharedState>() as u64;
+        let state_size = core::mem::size_of::<VcpuSharedState>() as u64 * self.vcpu_count() as u64;
         if (self.vcpu_shared_state_gpa & (state_align - 1)) != 0 {
             return Err(BootInfoError::InvalidSharedStateGpa);
         }
@@ -469,7 +488,8 @@ mod tests {
         assert_eq!(EV_VIRTIO_BLK, 1 << 1);
         assert_eq!(EV_VIRTIO_NET, 1 << 2);
         assert_eq!(EV_SNAP_DOORBELL, 1 << 3);
-        assert_eq!(EV_ALL_VALID, 0x0F);
+        assert_eq!(EV_VCPU, 1 << 4);
+        assert_eq!(EV_ALL_VALID, 0x1F);
         assert_eq!(EV_TIMER & EV_VIRTIO_BLK, 0);
         assert_eq!(EV_VIRTIO_NET & EV_SNAP_DOORBELL, 0);
     }
@@ -481,7 +501,7 @@ mod tests {
         assert_eq!(offset_of!(VcpuSharedState, pending_events), 0);
         assert_eq!(offset_of!(VcpuSharedState, evt_masked), 4);
         assert_eq!(offset_of!(VcpuSharedState, poll_active), 8);
-        assert_eq!(offset_of!(VcpuSharedState, reserved0), 12);
+        assert_eq!(offset_of!(VcpuSharedState, device_event_vcpu), 12);
         assert_eq!(offset_of!(VcpuSharedState, tsc_mult), 16);
         assert_eq!(offset_of!(VcpuSharedState, tsc_shift), 20);
         assert_eq!(offset_of!(VcpuSharedState, tsc_epoch_raw), 24);
@@ -518,7 +538,7 @@ mod tests {
         assert_eq!(offset_of!(BootInfo, tsc_shift), 116);
         assert_eq!(offset_of!(BootInfo, tsc_khz), 120);
         assert_eq!(offset_of!(BootInfo, init_cmdline_len), 128);
-        assert_eq!(offset_of!(BootInfo, reserved0), 132);
+        assert_eq!(offset_of!(BootInfo, extra_vcpus), 132);
         assert_eq!(offset_of!(BootInfo, init_cmdline), 136);
         assert_eq!(offset_of!(BootInfo, lineage_id), 648);
         assert_eq!(offset_of!(BootInfo, reserved1), 664);
@@ -578,8 +598,15 @@ mod tests {
         assert_eq!(bi.validate(), Err(BootInfoError::NonZeroReserved));
 
         let mut bi = base;
-        bi.reserved0 = 1;
-        assert_eq!(bi.validate(), Err(BootInfoError::NonZeroReserved));
+        bi.extra_vcpus = MAX_AGENT_VCPUS as u32 - 1;
+        assert_eq!(bi.validate(), Ok(()));
+        assert_eq!(bi.vcpu_count(), MAX_AGENT_VCPUS);
+        bi.vcpu_shared_state_gpa = bi.kernel_typed_len - 64;
+        assert_eq!(bi.validate(), Err(BootInfoError::InvalidSharedStateGpa));
+
+        let mut bi = base;
+        bi.extra_vcpus = MAX_AGENT_VCPUS as u32;
+        assert_eq!(bi.validate(), Err(BootInfoError::TooManyVcpus));
 
         let mut bi = base;
         bi.reserved1[BOOT_INFO_RESERVED1_LEN - 1] = 0xAA;
