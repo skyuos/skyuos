@@ -452,27 +452,37 @@ impl virtio_guest::BlkTransport for LoopbackBlkTransport {
     }
 }
 
+/// Returns a guest driver for `guest_sectors`, and the other side, which grants it
+/// [`BLK_VOLUME_SECTORS`].
+fn new_loopback_blk(
+    guest_sectors: u64,
+) -> (
+    VirtioBlk<MockArenaView, LoopbackBlkTransport>,
+    Rc<RefCell<LoopbackBlkState>>,
+    MockArenaView,
+) {
+    let (frame, arena) = new_shared_harness();
+    let extent = VolumeExtent::new(BLK_DEVICE_ID, BLK_START_SECTOR, BLK_VOLUME_SECTORS).unwrap();
+    let state = LoopbackBlkState::new(frame, arena.clone(), extent);
+    let state = Rc::new(RefCell::new(state));
+    let transport = LoopbackBlkTransport {
+        state: Rc::clone(&state),
+    };
+    let blk = VirtioBlk::new(
+        arena.clone(),
+        transport,
+        REQUIRED_BLK_FEATURES,
+        guest_sectors,
+    )
+    .expect("init VirtioBlk");
+    (blk, state, arena)
+}
+
 // --- Tests ---
 
 #[test]
 fn blk_read_write_batch_and_flush_deferred_ordering() {
-    let (frame, arena) = new_shared_harness();
-    let extent = VolumeExtent::new(BLK_DEVICE_ID, BLK_START_SECTOR, BLK_VOLUME_SECTORS).unwrap();
-    let state = Rc::new(RefCell::new(LoopbackBlkState::new(
-        frame,
-        arena.clone(),
-        extent,
-    )));
-    let transport = LoopbackBlkTransport {
-        state: Rc::clone(&state),
-    };
-    let mut blk = VirtioBlk::new(
-        arena.clone(),
-        transport,
-        REQUIRED_BLK_FEATURES,
-        BLK_VOLUME_SECTORS,
-    )
-    .expect("init VirtioBlk");
+    let (mut blk, state, _) = new_loopback_blk(BLK_VOLUME_SECTORS);
 
     assert_eq!(blk.num_blocks(), BLK_VOLUME_BLOCKS);
     assert_eq!(blk.negotiated_features(), REQUIRED_BLK_FEATURES);
@@ -481,6 +491,7 @@ fn blk_read_write_batch_and_flush_deferred_ordering() {
     let b0_data = pattern_bytes(0x11, BLOCK_SIZE);
     blk.write_blocks(BlockId(0), &b0_data)
         .expect("single write succeeds");
+    blk.flush().expect("flush succeeds");
     {
         let st = state.borrow();
         assert_eq!(
@@ -519,6 +530,7 @@ fn blk_read_write_batch_and_flush_deferred_ordering() {
         },
     ];
     blk.write_batch(&writes).expect("write_batch succeeds");
+    blk.flush().expect("flush succeeds");
 
     // Verify backing store holds every written byte at the translated sectors.
     {
@@ -591,31 +603,16 @@ fn blk_read_write_batch_and_flush_deferred_ordering() {
 
 #[test]
 fn blk_ioerr_unsupp_out_of_extent_and_boundary_checks() {
-    let (frame, arena) = new_shared_harness();
     // P0 only grants 64 blocks, while we intentionally configure the guest with 128 blocks
     // to exercise P0-side out-of-extent rejection directly.
-    let extent = VolumeExtent::new(BLK_DEVICE_ID, BLK_START_SECTOR, BLK_VOLUME_SECTORS).unwrap();
-    let state = Rc::new(RefCell::new(LoopbackBlkState::new(
-        frame,
-        arena.clone(),
-        extent,
-    )));
-    let transport = LoopbackBlkTransport {
-        state: Rc::clone(&state),
-    };
     let guest_sectors = BLK_VOLUME_SECTORS * 2;
-    let mut blk = VirtioBlk::new(
-        arena.clone(),
-        transport,
-        REQUIRED_BLK_FEATURES,
-        guest_sectors,
-    )
-    .expect("init VirtioBlk");
+    let (mut blk, state, arena) = new_loopback_blk(guest_sectors);
 
     // Seed exact last valid block (63).
     let last_valid = pattern_bytes(0x7E, BLOCK_SIZE);
     blk.write_blocks(BlockId(BLK_VOLUME_BLOCKS - 1), &last_valid)
         .expect("last in-extent block succeeds");
+    blk.flush().expect("flush succeeds");
 
     // 1. Out-of-extent at P0 (block 64, strictly past extent).
     let submitted_before = state.borrow().upstream.submitted_ops.len();
@@ -634,7 +631,7 @@ fn blk_ioerr_unsupp_out_of_extent_and_boundary_checks() {
 
     // 2. Straddling range (blocks 63..65).
     let err = blk
-        .write_blocks(BlockId(BLK_VOLUME_BLOCKS - 1), &[0xAA; 2 * BLOCK_SIZE])
+        .read_blocks(BlockId(BLK_VOLUME_BLOCKS - 1), &mut [0u8; 2 * BLOCK_SIZE])
         .unwrap_err();
     assert_eq!(err, BlockIoError::IoError);
     assert_eq!(
@@ -663,12 +660,7 @@ fn blk_ioerr_unsupp_out_of_extent_and_boundary_checks() {
         .unwrap();
     assert_eq!(avail_after, avail_before);
 
-    // 4. Upstream async IOERR on write, read, and flush.
-    state.borrow_mut().upstream.next_complete_override = Some(UpstreamResult::IoError);
-    assert_eq!(
-        blk.write_blocks(BlockId(1), &[0x33; BLOCK_SIZE]),
-        Err(BlockIoError::IoError)
-    );
+    // 4. Upstream async IOERR on read and flush.
     state.borrow_mut().upstream.next_complete_override = Some(UpstreamResult::IoError);
     assert_eq!(
         blk.read_blocks(BlockId(1), &mut [0u8; BLOCK_SIZE]),
@@ -684,7 +676,7 @@ fn blk_ioerr_unsupp_out_of_extent_and_boundary_checks() {
     // 6. Upstream synchronous submit rejection -> BlockIoError::IoError.
     state.borrow_mut().upstream.next_submit_err = Some(UpstreamResult::IoError);
     assert_eq!(
-        blk.write_blocks(BlockId(2), &[0x44; BLOCK_SIZE]),
+        blk.read_blocks(BlockId(2), &mut [0u8; BLOCK_SIZE]),
         Err(BlockIoError::IoError)
     );
 
@@ -726,6 +718,52 @@ fn blk_ioerr_unsupp_out_of_extent_and_boundary_checks() {
     assert_eq!(blk.ring().num_in_flight(), 0);
     assert_eq!(state.borrow().backend.in_flight_count(), 0);
     assert_eq!(state.borrow().backend.ring().num_in_flight(), 0);
+}
+
+/// The call that writes doesn't wait, so the next flush has to report the error, and nothing may
+/// become durable after it.
+#[test]
+fn blk_failed_writes_fail_the_next_flush() {
+    type Fault = fn(&mut LoopbackBlkState);
+    let last = BLK_VOLUME_BLOCKS - 1;
+    let io_error = BlockIoError::IoError;
+    let cases: [(&str, u64, Fault, BlockIoError); 4] = [
+        ("partly outside of the extent", last, |_| {}, io_error),
+        (
+            "upstream error",
+            1,
+            |st| st.upstream.next_complete_override = Some(UpstreamResult::IoError),
+            io_error,
+        ),
+        (
+            "not supported upstream",
+            1,
+            |st| st.upstream.next_complete_override = Some(UpstreamResult::Unsupported),
+            BlockIoError::NotSupported,
+        ),
+        (
+            "not accepted upstream",
+            2,
+            |st| st.upstream.next_submit_err = Some(UpstreamResult::IoError),
+            io_error,
+        ),
+    ];
+    for (name, block, set_fault, error) in cases {
+        let (mut blk, state, _) = new_loopback_blk(BLK_VOLUME_SECTORS * 2);
+        set_fault(&mut state.borrow_mut());
+        let data = [0xAA; 2 * BLOCK_SIZE];
+        assert_eq!(blk.write_blocks(BlockId(block), &data), Ok(()), "{name}");
+
+        assert_eq!(blk.flush(), Err(error), "{name}");
+        assert_eq!(blk.write_blocks(BlockId(0), &data), Err(error), "{name}");
+        assert_eq!(blk.flush(), Err(error), "{name}");
+        let st = state.borrow();
+        assert_eq!(st.upstream.flush_count, 0, "{name}");
+        let written = st.upstream.read_backing(BLK_START_SECTOR, BLOCK_SIZE);
+        assert!(written.iter().all(|&byte| byte == 0), "{name}");
+        assert_eq!(blk.in_flight_count(), 0, "{name}");
+        assert_eq!(st.backend.in_flight_count(), 0, "{name}");
+    }
 }
 
 #[test]

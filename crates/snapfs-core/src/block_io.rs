@@ -65,8 +65,10 @@ pub trait BlockIo {
     /// Writes `buf.len() / BLOCK_SIZE` contiguous blocks starting at `start`.
     ///
     /// Data is not guaranteed to be durable until a subsequent [`Self::flush`]
-    /// succeeds. Implementations must validate alignment and bounds identically
-    /// to [`Self::read_blocks`].
+    /// succeeds. The write may still be in progress when this returns. Then reads and writes of
+    /// these blocks wait for it, and if it fails, all later writes and flushes do too.
+    /// Implementations must validate alignment and bounds identically to
+    /// [`Self::read_blocks`].
     fn write_blocks(&mut self, start: BlockId, buf: &[u8]) -> Result<(), BlockIoError>;
 
     /// Flushes all prior writes to durable storage.
