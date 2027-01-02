@@ -178,6 +178,10 @@ impl Vcpu for OstdVcpu {
         })
     }
 
+    fn monotonic_ns(&self) -> u64 {
+        self.state.monotonic_ns()
+    }
+
     fn halt_until_event(&mut self) {
         // The kernel looks at the events after this, so it doesn't matter why it ends.
         let _ = halt_until_event(&self.state);
@@ -468,6 +472,10 @@ mod tests {
         }
 
         fn run_user(&mut self, _: &UserRun, _: &mut UserRegs) -> Result<UserExitInfo, FrameError> {
+            unreachable!()
+        }
+
+        fn monotonic_ns(&self) -> u64 {
             unreachable!()
         }
 

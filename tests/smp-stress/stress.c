@@ -431,6 +431,59 @@ static void fork_while_others_write(void)
 	CHECK(forks > 0);
 }
 
+/* ---- Stopped processes ---- */
+
+static atomic_long *counters; /* In shared memory. */
+
+static void count_up(int index)
+{
+	for (;;)
+		atomic_fetch_add(&counters[index * 8], 1);
+}
+
+/* No thread of a process runs after its parent has seen that it has stopped, until it goes on. */
+static void stopped_processes(void)
+{
+	counters = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	CHECK(counters != MAP_FAILED);
+	long before[MAX_THREADS] = {0};
+	pid_t pid = fork();
+	if (pid == 0) {
+		start_threads(cpus, count_up);
+		for (;;)
+			pause();
+	}
+	CHECK(pid > 0);
+	double end = now() + seconds;
+	int status, stops = 0;
+	while (now() < end && !atomic_load(&stop)) {
+		double limit = now() + 20;
+		for (int i = 0; i < cpus; i++) {
+			while (atomic_load(&counters[i * 8]) == before[i] && !atomic_load(&stop)) {
+				if (now() > limit)
+					fail("thread %d doesn't go on", i);
+				usleep(100);
+			}
+		}
+		CHECK(kill(pid, SIGSTOP) == 0);
+		CHECK(waitpid(pid, &status, WUNTRACED) == pid);
+		CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+		for (int i = 0; i < cpus; i++)
+			before[i] = atomic_load(&counters[i * 8]);
+		usleep(100);
+		for (int i = 0; i < cpus; i++)
+			if (atomic_load(&counters[i * 8]) != before[i])
+				fail("thread %d runs in a stopped process", i);
+		CHECK(kill(pid, SIGCONT) == 0);
+		CHECK(waitpid(pid, &status, WCONTINUED) == pid && WIFCONTINUED(status));
+		stops++;
+	}
+	CHECK(stops > 0);
+	CHECK(kill(pid, SIGKILL) == 0);
+	CHECK(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status));
+	CHECK(munmap(counters, PAGE) == 0);
+}
+
 /* ---- Signals ---- */
 
 static atomic_long signals_seen[MAX_THREADS];
@@ -629,6 +682,54 @@ static void use_files(int index)
 	}
 }
 
+static int shared_fd;
+static atomic_long added;
+
+/* Each thread has its own mapping of the file, and all add to the same numbers in it. */
+static void add_in_file(int index)
+{
+	long own = 0;
+	for (int round = 0; !atomic_load(&stop); round++) {
+		off_t offset = (round + index) % 4 * PAGE;
+		atomic_long *page = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED,
+					 shared_fd, offset);
+		if (page == MAP_FAILED) {
+			fail("no mapping, errno %d", errno);
+			return;
+		}
+		for (int i = 0; i < 100; i++, own++)
+			atomic_fetch_add(&page[0], 1);
+		atomic_store(&page[1 + index], own);
+		if (round % 8 == index % 8)
+			CHECK(msync(page, PAGE, MS_SYNC) == 0);
+		CHECK(munmap(page, PAGE) == 0);
+		long seen;
+		off_t at = offset + (1 + index) * sizeof(seen);
+		CHECK(pread(shared_fd, &seen, sizeof(seen), at) == sizeof(seen));
+		if (seen != own)
+			fail("thread %d read %ld instead of %ld", index, seen, own);
+	}
+	atomic_fetch_add(&added, own);
+}
+
+static void shared_files(void)
+{
+	shared_fd = open("/tmp-smp-shared", O_CREAT | O_TRUNC | O_RDWR, 0600);
+	CHECK(shared_fd >= 0 && ftruncate(shared_fd, 4 * PAGE) == 0);
+	atomic_store(&added, 0);
+	run_for_a_while(2 * cpus, add_in_file);
+	long sum = 0;
+	for (int i = 0; i < 4; i++) {
+		long value;
+		CHECK(pread(shared_fd, &value, sizeof(value), i * PAGE) == sizeof(value));
+		sum += value;
+	}
+	if (sum != atomic_load(&added))
+		fail("the file has %ld instead of %ld", sum, atomic_load(&added));
+	CHECK(close(shared_fd) == 0);
+	CHECK(unlink("/tmp-smp-shared") == 0);
+}
+
 static int pipes[2];
 static atomic_long sent, received;
 
@@ -774,12 +875,14 @@ int main(int argc, char **argv)
 		{"address_space", address_space},
 		{"faults_on_one_page", faults_on_one_page},
 		{"fork_while_others_write", fork_while_others_write},
+		{"stopped_processes", stopped_processes},
 		{"signals_to_running_threads", signals_to_running_threads},
 		{"end_while_threads_run", end_while_threads_run},
 		{"short_threads", short_threads},
 		{"robust_mutexes", robust_mutexes},
 		{"vector_registers", vector_registers},
 		{"files_and_pipes", files_and_pipes},
+		{"shared_files", shared_files},
 		{"changing_arguments", changing_arguments},
 		{"programs", programs},
 	};

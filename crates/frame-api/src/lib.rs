@@ -472,6 +472,9 @@ pub trait Vcpu {
     /// `regs` is updated in place **only** when `Ok(exit_info)` is returned.
     fn run_user(&mut self, run: &UserRun, regs: &mut UserRegs) -> Result<UserExitInfo, FrameError>;
 
+    /// Returns the same time as [`VerifiedFrame::monotonic_ns`].
+    fn monotonic_ns(&self) -> u64;
+
     /// Waits for an event of this vCPU, or the time that it has set with
     /// [`VerifiedFrame::arm_timer`].
     fn halt_until_event(&mut self);

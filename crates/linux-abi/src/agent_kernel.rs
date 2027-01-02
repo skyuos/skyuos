@@ -887,6 +887,8 @@ struct RunningThread {
     run: UserRun,
     regs: UserRegs,
     start_ns: u64,
+    /// When it has left user code. Its CPU may have to wait for the kernel after that.
+    end_ns: u64,
 }
 
 /// Runs the CPU `vcpu` until `init` (PID 1) exits, like [`AgentKernel::run`].
@@ -903,6 +905,7 @@ pub fn run_cpu<F: VerifiedFrame, B: BlockIo, E: EntropySource>(
         work = match work {
             CpuWork::Run(mut thread) => {
                 let exit = vcpu.run_user(&thread.run, &mut thread.regs);
+                thread.end_ns = vcpu.monotonic_ns();
                 kernel.with(vcpu, |kernel| {
                     kernel.visit(cpu, |kernel| kernel.finish_run(thread, exit))
                 })
@@ -1810,6 +1813,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 self.sched.reprogram_timer(&mut self.frame);
             }
         }
+        self.service_deferred_snap_doorbell();
         let net_active = self
             .sockets
             .as_ref()
@@ -2099,6 +2103,9 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     woken_waiters,
                     ..
                 } => {
+                    // The parent can rely on that once it knows that the process has stopped.
+                    self.procs
+                        .stop_thread_group(self.frame.user_space_mut(), tid);
                     for stid in stopped_tids {
                         if stid == tid && self.sched.current_id() == Some(stid) {
                             let _ = self.sched.block_current();
@@ -2164,11 +2171,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let space = self.frame.user_space_mut();
         space.set_current_task_ctx(ctx_id);
         let run = space.prepare_user_run(task.asid());
+        let start_ns = self.frame.monotonic_ns();
         Ok(CpuWork::Run(RunningThread {
             tid,
             run: run.map_err(AgentKernelError::Frame)?,
             regs: task.regs,
-            start_ns: self.frame.monotonic_ns(),
+            start_ns,
+            end_ns: start_ns,
         }))
     }
 
@@ -2234,11 +2243,20 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             if let Some(st) = self.sched.task_mut(tid) {
                 st.regs = task.regs;
             }
-            let _ = self.sched.block_current();
+            self.count_cpu_time(tid, run.end_ns.saturating_sub(run.start_ns));
+            // It may go on on another CPU.
+            if self.check_rseq_abort(tid).is_err() {
+                self.terminate_task_by_signal(tid, SIGSEGV);
+            } else {
+                let _ = self.sched.block_current();
+            }
             return Ok(());
         }
 
-        let (step_outcome, rt_sigreturn_exit) = self.handle_exit(&mut task, run.start_ns, exit)?;
+        // The thread has not used the time in which its CPU waited for the kernel.
+        let waited_ns = self.frame.monotonic_ns().saturating_sub(run.end_ns);
+        let start_ns = run.start_ns.saturating_add(waited_ns);
+        let (step_outcome, rt_sigreturn_exit) = self.handle_exit(&mut task, start_ns, exit)?;
 
         if let Some((exit_outcome, exit_ppid, exit_tgid, exit_ctid_keys)) = rt_sigreturn_exit {
             self.handle_exit_outcome(exit_outcome, exit_ppid, exit_tgid, &exit_ctid_keys);
@@ -2354,6 +2372,16 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             );
         }
         Ok(())
+    }
+
+    /// Adds what `tid` has used of the time of this CPU.
+    fn count_cpu_time(&mut self, tid: TaskId, ns: u64) {
+        if let Some(busy_ns) = self.busy_ns.get_mut(self.sched.cpu()) {
+            *busy_ns = busy_ns.saturating_add(ns);
+        }
+        if let Some(rt) = self.task_runtime.get_mut(&tid) {
+            rt.user_cpu_ns = rt.user_cpu_ns.saturating_add(ns);
+        }
     }
 
     /// Keeps the events that have ended a run of user code for later.
@@ -4848,14 +4876,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 .map_err(AgentKernelError::Frame)?
         };
         let step_elapsed = self.frame.monotonic_ns().saturating_sub(start_ns);
-        if step_elapsed > 0 {
-            if let Some(busy_ns) = self.busy_ns.get_mut(self.sched.cpu()) {
-                *busy_ns = busy_ns.saturating_add(step_elapsed);
-            }
-            if let Some(rt) = self.task_runtime.get_mut(&task.tid) {
-                rt.user_cpu_ns = rt.user_cpu_ns.saturating_add(step_elapsed);
-            }
-        }
+        self.count_cpu_time(task.tid, step_elapsed);
 
         let result = if pending_exit.is_some() {
             (raw_outcome, pending_exit)
@@ -15935,6 +15956,10 @@ mod tests {
         kernel: TestKernel,
         /// What each of them does now.
         work: Vec<CpuWork>,
+        /// How long a thread runs before it makes a call, and how long its CPU waits for the kernel
+        /// then.
+        run_ns: u64,
+        wait_ns: u64,
     }
 
     impl Cpus {
@@ -15951,6 +15976,8 @@ mod tests {
             let mut this = Self {
                 kernel: AgentKernel::boot(frame, blk, config, rng).unwrap(),
                 work: Vec::new(),
+                run_ns: 0,
+                wait_ns: 0,
             };
             for cpu in 0..count {
                 let work = this.kernel.visit(cpu, |_| Ok(())).unwrap();
@@ -15988,6 +16015,9 @@ mod tests {
                 panic!("CPU {cpu} runs no thread");
             };
             let exit = syscall_exit(nr, a[0], a[1], a[2], a[3], a[4], &mut thread.regs);
+            self.kernel.frame.inner.advance_ns(self.run_ns);
+            thread.end_ns = self.kernel.frame.monotonic_ns();
+            self.kernel.frame.inner.advance_ns(self.wait_ns);
             let finish = |kernel: &mut TestKernel| kernel.finish_run(thread, Ok(exit));
             self.work[cpu] = self.kernel.visit(cpu, finish).unwrap();
         }
@@ -16127,16 +16157,26 @@ mod tests {
             let args = [child.into(), sig.into()];
             assert_eq!(p.call(0, SYS_KILL, &args), Ok(0));
         };
+        let stored = TEST_SCRATCH_VA + 64;
+        p.write(1, stored, &[0; 4]);
         kill(&mut p, SIGSTOP);
+        let store = (p.running(1).run.asid, stored, vec![77, 0, 0, 0]);
+        p.kernel.frame.user_space_mut().stores_before_stop = vec![store];
         // One of its CPUs is the first to come into the kernel and stops both threads.
         let first = p.kernel.frame.interrupted[0];
         p.kernel.frame.interrupted = vec![first];
         assert_eq!(p.interrupt(), [first]);
         assert_eq!(p.thread(first), None);
         let second = 3 - first;
+        // Its user code had ended by then.
+        assert_eq!(p.read_u32(second, stored), 77);
         let rip = p.running(second).regs.rip;
         let caller = p.thread(second).unwrap();
+        let busy_ns = p.kernel.busy_ns[second];
+        (p.run_ns, p.wait_ns) = (7_000, 1_000);
         p.start_call(second, SYS_MKDIR, &MKDIR_ARGS);
+        assert_eq!(p.kernel.busy_ns[second], busy_ns + 7_000);
+        (p.run_ns, p.wait_ns) = (0, 0);
         assert_eq!(p.thread(second), None);
         assert!(!p.made_dir());
         p.interrupt();
@@ -16153,6 +16193,91 @@ mod tests {
         assert_eq!([regs.rdi, regs.rsi], MKDIR_ARGS);
         assert_eq!(p.call(cpu, SYS_MKDIR, &MKDIR_ARGS), Ok(0));
         assert!(p.made_dir());
+    }
+
+    #[test]
+    fn an_event_is_not_lost_if_another_cpu_has_stopped_the_thread() {
+        let mut p = Cpus::boot(3);
+        let child = p.start(0, false);
+        p.interrupt();
+        p.start(1, true);
+        p.interrupt();
+        let args = [child.into(), SIGSTOP.into()];
+        assert_eq!(p.call(0, SYS_KILL, &args), Ok(0));
+        let first = p.kernel.frame.interrupted[0];
+        p.kernel.frame.interrupted = vec![first];
+        assert_eq!(p.interrupt(), [first]);
+
+        // The other CPU gets the event together with the interrupt. Nothing may come after that.
+        let report = p.kernel.last_snap_report();
+        let doorbell = EventMask::SNAP_DOORBELL;
+        p.kernel.frame.inner.inject_events(doorbell);
+        assert_eq!(p.interrupt(), [3 - first]);
+        assert!(!p.kernel.deferred_events.contains(doorbell));
+        assert_ne!(p.kernel.last_snap_report(), report);
+    }
+
+    #[test]
+    fn a_stopped_thread_starts_its_restartable_sequence_again() {
+        const CODE: u64 = TEST_SCRATCH_VA + 512;
+        const ABORT: u64 = TEST_SCRATCH_VA + 1024;
+        let (area, descriptor) = (TEST_SCRATCH_VA + 64, TEST_SCRATCH_VA + 128);
+        let mut p = Cpus::boot(3);
+        p.write(0, ABORT - 4, &0xabcd_u32.to_le_bytes());
+        let sequence = [0, CODE, 32, ABORT].map(u64::to_le_bytes).concat();
+        p.write(0, descriptor, &sequence);
+        let child = p.start(0, false);
+        p.interrupt();
+        p.start(1, true);
+        p.interrupt();
+        for (cpu, area) in [(1, area), (2, area + 32)] {
+            assert_eq!(p.call(cpu, SYS_RSEQ, &[area, 32, 0, 0xabcd]), Ok(0));
+        }
+        let kill = |p: &mut Cpus, sig: u32| {
+            let args = [child.into(), sig.into()];
+            assert_eq!(p.call(0, SYS_KILL, &args), Ok(0));
+        };
+
+        // Both are in the sequence when the signal comes. Whichever of them takes it, the other one
+        // comes into the kernel after that.
+        for (cpu, area) in [(1, area), (2, area + 32)] {
+            p.write(cpu, area + 8, &descriptor.to_le_bytes());
+            let CpuWork::Run(thread) = &mut p.work[cpu] else {
+                panic!("CPU {cpu} runs no thread");
+            };
+            thread.regs.rip = CODE + 8;
+        }
+        kill(&mut p, SIGSTOP);
+        while !p.interrupt().is_empty() {}
+        assert_eq!([p.thread(1), p.thread(2)], [None, None]);
+        kill(&mut p, SIGCONT);
+        p.interrupt();
+        for cpu in [1, 2] {
+            assert_eq!(p.running(cpu).regs.rip, ABORT);
+        }
+        assert_eq!(p.read_u32(1, area + 8), 0);
+        assert_eq!(p.read_u32(1, area + 40), 0);
+    }
+
+    #[test]
+    fn waiting_for_the_kernel_takes_no_cpu_time() {
+        let mut p = Cpus::boot(2);
+        let busy_ns = p.kernel.busy_ns.clone();
+        let out = TEST_SCRATCH_VA + 64;
+        let cpu_time = |p: &mut Cpus| {
+            const CLOCK_THREAD_CPUTIME_ID: u64 = 3;
+            let args = [CLOCK_THREAD_CPUTIME_ID, out];
+            assert_eq!(p.call(0, SYS_CLOCK_GETTIME, &args), Ok(0));
+            [p.read_u32(0, out), p.read_u32(0, out + 8)]
+        };
+        let [secs, nanos] = cpu_time(&mut p);
+        (p.run_ns, p.wait_ns) = (3_000, 5_000_000_000);
+        for _ in 0..4 {
+            assert_eq!(p.call(0, SYS_GETPID, &[]), Ok(1));
+        }
+        (p.run_ns, p.wait_ns) = (0, 0);
+        assert_eq!(cpu_time(&mut p), [secs, nanos + 4 * 3_000]);
+        assert_eq!(p.kernel.busy_ns[0], busy_ns[0] + 4 * 3_000);
     }
 
     #[test]
