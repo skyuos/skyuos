@@ -175,7 +175,9 @@ CORES_BANNER="cvm-hv: IT02 Partition 0 on core 0, agent on core 1"
 if [[ "${QEMU_CORES:-2}" -eq 1 ]]; then
   CORES_BANNER="cvm-hv: IT02 Partition 0 and agent on core 0"
 elif [[ "${QEMU_CORES:-2}" -gt 2 ]]; then
-  CORES_BANNER="cvm-hv: IT02 Partition 0 on core 0, agent on cores 1 to $((QEMU_CORES - 1))"
+  # An agent has at most 4 vCPUs.
+  LAST_CORE=$((QEMU_CORES > 5 ? 4 : QEMU_CORES - 1))
+  CORES_BANNER="cvm-hv: IT02 Partition 0 on core 0, agent on cores 1 to ${LAST_CORE}"
 fi
 for needle in "${EXPECTED_MARKER}" "${EXPECTED_BANNER}" "${CORES_BANNER}" "p0-kernel: checkpoint pinned"; do
   if ! grep -qF "${needle}" "${OUT_FILE}"; then
