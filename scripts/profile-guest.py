@@ -3,7 +3,8 @@
 
 Start QEMU with `-qmp unix:<socket>,server=on,wait=off`, then run this script until
 QEMU exits. It asks QEMU for the registers of the first CPU about `--hz` times a
-second, finds the function that ran, and prints the functions with the most samples.
+second, finds the function that ran, and prints the functions and the instructions with the most
+samples.
 Works with KVM and TCG. TCG shows how many instructions a function takes rather
 than how long it runs.
 """
@@ -54,12 +55,12 @@ class Image:
         else:
             raise ValueError(f"{path} has no code")
 
-    def function(self, rip: int) -> str:
-        """Returns the name of the function at `rip`."""
+    def function(self, rip: int) -> tuple[str, int]:
+        """Returns the name of the function at `rip`, and how far into it `rip` is."""
         i = bisect.bisect_right(self.addrs, rip) - 1
         if i < 0 or not self.start <= rip < self.end:
-            return "?"
-        return self.names[i]
+            return "?", rip
+        return self.names[i], rip - self.addrs[i]
 
 
 class Qmp:
@@ -72,7 +73,7 @@ class Qmp:
             try:
                 self.sock.connect(path)
                 break
-            except OSError:
+            except OSError:  # QEMU does not listen yet.
                 self.sock.close()
                 if time.monotonic() > deadline:
                     raise
@@ -136,9 +137,9 @@ def sample(qmp: Qmp, hv: Image, guests: list[Image], hz: float) -> collections.C
                 qmp.run("cont")
             image = hv if cpl == 0 else spaces[cr3]
             if image is None:
-                counts["user", "(user code)"] += 1
+                counts["user", "(user code)", 0] += 1
             else:
-                counts[image.label, image.function(rip)] += 1
+                counts[image.label, *image.function(rip)] += 1
             time.sleep(max(0.0, interval - (time.monotonic() - started)))
     except (EOFError, OSError):
         return counts
@@ -148,15 +149,20 @@ def report(counts: collections.Counter, top: int) -> str:
     total = sum(counts.values())
     if total == 0:
         return "no samples"
-    lines = [f"{total} samples", ""]
     images: collections.Counter = collections.Counter()
-    for (image, _), n in counts.items():
+    functions: collections.Counter = collections.Counter()
+    for (image, function, _), n in counts.items():
         images[image] += n
+        functions[image, function] += n
+    lines = [f"{total} samples", ""]
     for image, n in images.most_common():
         lines.append(f"{100 * n / total:6.1f}%  {image}")
     lines.append("")
-    for (image, function), n in counts.most_common(top):
+    for (image, function), n in functions.most_common(top):
         lines.append(f"{100 * n / total:6.1f}%  {image:6} {function}")
+    lines.append("")
+    for (image, function, offset), n in counts.most_common(top // 2):
+        lines.append(f"{100 * n / total:6.1f}%  {image:6} {function}+{offset:#x}")
     return "\n".join(lines)
 
 
@@ -169,9 +175,11 @@ def main() -> int:
     parser.add_argument("--hz", type=float, default=500)
     parser.add_argument("--top", type=int, default=40)
     args = parser.parse_args()
+    # Connect first, because loading the symbols can take longer than a short run.
+    qmp = Qmp(args.qmp, 30)
     hv = Image("hv", args.hv)
     guests = [Image("p0", args.p0), Image("kernel", args.agent)]
-    print(report(sample(Qmp(args.qmp, 30), hv, guests, args.hz), args.top))
+    print(report(sample(qmp, hv, guests, args.hz), args.top))
     return 0
 
 
