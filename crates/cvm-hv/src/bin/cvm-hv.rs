@@ -1739,6 +1739,7 @@ mod boot {
             kind: PartitionKind::Partition0,
             hpa: HpaRange::new(0x0400_0000, 0x0100_0000),
             core_id: 0,
+            vcpu_count: 1,
             p0_worker_id: 0,
             kernel_typed_len: 0,
             dma_offset: 0,
@@ -1749,6 +1750,7 @@ mod boot {
             kind: PartitionKind::Agent,
             hpa: HpaRange::new(0x0500_0000, 0x0300_0000),
             core_id: 0,
+            vcpu_count: 1,
             p0_worker_id: 0,
             kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
             dma_offset: AGENT_FIXED_KERNEL_MEM,
@@ -1771,7 +1773,7 @@ mod boot {
         }
 
         let map = build_core0_p0_smoke_map();
-        let agent_shared = [None, Some(&CORE0_SHARED_STATE)];
+        let agent_shared: [&[&AtomicVcpuSharedState]; 2] = [&[], &[&CORE0_SHARED_STATE]];
         let queues = cvm_hv::p0_gate::SnapAckQueueTable::new();
         let mut p0_mem = SmokeP0Mem;
         let mut no_ipi = NoopEventIpi;
@@ -1840,7 +1842,7 @@ mod boot {
         // 1. Verify Partition 0 call gate rejects agent callers uniformly with Eperm
         //    across 0x0100..=0x0107 (including 0x0106 regardless of `test-console`).
         let map = build_core0_p0_smoke_map();
-        let agent_shared = [None, Some(&CORE0_SHARED_STATE)];
+        let agent_shared: [&[&AtomicVcpuSharedState]; 2] = [&[], &[&CORE0_SHARED_STATE]];
         let queues = SnapAckQueueTable::new();
         let mut p0_mem = SmokeP0Mem;
         let mut ipi = NoopEventIpi;
@@ -2879,6 +2881,7 @@ mod boot {
                 kind: PartitionKind::Partition0,
                 hpa: HpaRange::new(p0_hpa, LARGE_PAGE_SIZE),
                 core_id: 0,
+                vcpu_count: 1,
                 p0_worker_id: 0,
                 kernel_typed_len: 0,
                 dma_offset: 0,
@@ -2889,6 +2892,7 @@ mod boot {
                 kind: PartitionKind::Agent,
                 hpa: HpaRange::new(agent_hpa, HV30_AGENT_RAM_LEN as u64),
                 core_id: 1,
+                vcpu_count: 1,
                 p0_worker_id: 0,
                 kernel_typed_len: HV30_AGENT_KERNEL_LEN,
                 dma_offset: HV30_AGENT_KERNEL_LEN,
@@ -3007,8 +3011,7 @@ mod boot {
                 scrub_buf,
             };
             let worker_shared: [&AtomicVcpuSharedState; 1] = [&HV30_P0_SHARED];
-            let agent_shared_slice: [Option<&AtomicVcpuSharedState>; 2] =
-                [None, Some(agent_shared)];
+            let agent_shared_slice: [&[&AtomicVcpuSharedState]; 2] = [&[], &[agent_shared]];
             let mut now_ns = base_ns;
             let mut now_fn = || -> u64 {
                 now_ns = now_ns.saturating_add(1_000);
@@ -3732,6 +3735,7 @@ mod boot {
             dma_offset: 0,
             kernel_typed_len: 0,
             core_id: 0,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 64,
         });
@@ -3742,6 +3746,7 @@ mod boot {
             dma_offset: LC_DMA_OFF,
             kernel_typed_len: LC_KERNEL_LEN,
             core_id: 1, // Pinned to AP 1 for real remote-core shootdown IPI!
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 256,
         });
@@ -3863,7 +3868,7 @@ mod boot {
                 1,
                 0,
                 &regs,
-                &agent_shared,
+                &[] as &[&[&AtomicVcpuSharedState]],
                 None,
                 &LC_ACTIVE_USERS,
                 &LC_ACK_QUEUES,
@@ -3971,7 +3976,7 @@ mod boot {
                 1,
                 0,
                 &regs,
-                &agent_shared,
+                &[] as &[&[&AtomicVcpuSharedState]],
                 None,
                 &LC_ACTIVE_USERS,
                 &LC_ACK_QUEUES,
@@ -4022,7 +4027,7 @@ mod boot {
                 1,
                 0,
                 &regs,
-                &agent_shared,
+                &[] as &[&[&AtomicVcpuSharedState]],
                 None,
                 &LC_ACTIVE_USERS,
                 &LC_ACK_QUEUES,

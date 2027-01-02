@@ -5,7 +5,7 @@
 //!
 //! This module is pure safe Rust (`#![no_std]`, zero heap allocation, zero `unsafe`).
 
-use hv_abi::{LARGE_PAGE_SIZE, PAGE_SIZE, STATIC_DMA_ARENA_SIZE, USER_VA_LIMIT};
+use hv_abi::{LARGE_PAGE_SIZE, MAX_AGENT_VCPUS, PAGE_SIZE, STATIC_DMA_ARENA_SIZE, USER_VA_LIMIT};
 
 /// Maximum number of concurrent agent partitions (`1..=MAX_AGENTS`).
 pub const MAX_AGENTS: usize = 64;
@@ -147,7 +147,7 @@ impl HpaRange {
 pub enum PartitionKind {
     /// Privileged `CPL3` I/O, crypto, and backup service partition (ID `0`).
     Partition0,
-    /// Isolated 1-vCPU agent microVM partition (ID `1..=MAX_AGENTS`).
+    /// Isolated agent microVM partition (ID `1..=MAX_AGENTS`).
     Agent,
 }
 
@@ -168,8 +168,11 @@ pub struct PartitionSlice {
     /// (2 MiB-aligned, typically [`AGENT_FIXED_KERNEL_MEM`]).
     /// Must be `0` for Partition 0.
     pub kernel_typed_len: u64,
-    /// Pinned physical CPU core ID (single-threaded, `nosmt`).
+    /// Pinned physical CPU core ID (single-threaded, `nosmt`). vCPU `n` of an agent runs on core
+    /// `core_id + n`.
     pub core_id: u16,
+    /// Number of vCPUs: `1..=MAX_AGENT_VCPUS` for an agent, and `1` for Partition 0.
+    pub vcpu_count: u16,
     /// Static Partition 0 worker index (`0..p0_worker_count`).
     ///
     /// For agents, this selects the worker serving the agent (§7.1). For
@@ -254,6 +257,8 @@ pub enum PartitionMapError {
     InvalidDmaOffset { partition_id: u16 },
     /// An agent's DMA sub-slice overlaps its `[0, kernel_typed_len)` region.
     DmaOverlapsKernelTyped { partition_id: u16 },
+    /// Partition 0 doesn't have one vCPU, or an agent doesn't have `1..=MAX_AGENT_VCPUS`.
+    InvalidVcpuCount { partition_id: u16, vcpu_count: u16 },
     /// A partition's `core_id` is `>= total_cores` (or Partition 0 is not on a
     /// configured P0 worker core).
     InvalidCoreId { partition_id: u16, core_id: u16 },
@@ -345,6 +350,7 @@ impl StaticPartitionMap {
             dma_offset: 0,
             kernel_typed_len: 0,
             core_id: 0,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: P0_PT_QUOTA_FRAMES,
         });
@@ -367,6 +373,7 @@ impl StaticPartitionMap {
                 dma_offset: AGENT_FIXED_KERNEL_MEM,
                 kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
                 core_id: (REF_P0_WORKER_COUNT + (i % agent_cores)) as u16,
+                vcpu_count: 1,
                 p0_worker_id: (i % REF_P0_WORKER_COUNT) as u16,
                 pt_quota_frames: AGENT_PT_QUOTA_FRAMES,
             });
@@ -480,7 +487,18 @@ impl StaticPartitionMap {
                 });
             }
 
-            if part.core_id >= self.total_cores {
+            let max_vcpus = match part.kind {
+                PartitionKind::Partition0 => 1,
+                PartitionKind::Agent => MAX_AGENT_VCPUS as u16,
+            };
+            if part.vcpu_count == 0 || part.vcpu_count > max_vcpus {
+                return Err(PartitionMapError::InvalidVcpuCount {
+                    partition_id: part.partition_id,
+                    vcpu_count: part.vcpu_count,
+                });
+            }
+            if part.core_id >= self.total_cores || part.vcpu_count > self.total_cores - part.core_id
+            {
                 return Err(PartitionMapError::InvalidCoreId {
                     partition_id: part.partition_id,
                     core_id: part.core_id,
@@ -545,10 +563,11 @@ impl StaticPartitionMap {
                         });
                     }
 
-                    if p0_cores.contains(&part.core_id) {
+                    let mut cores = part.core_id..part.core_id + part.vcpu_count;
+                    if let Some(core_id) = cores.find(|core_id| p0_cores.contains(core_id)) {
                         return Err(PartitionMapError::AgentOnP0WorkerCore {
                             partition_id: part.partition_id,
-                            core_id: part.core_id,
+                            core_id,
                         });
                     }
                     if (part.p0_worker_id as usize) >= self.p0_worker_count {
@@ -694,6 +713,7 @@ mod tests {
             dma_offset: 0,
             kernel_typed_len: 0,
             core_id: 0,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 512,
         });
@@ -704,6 +724,7 @@ mod tests {
             dma_offset: AGENT_FIXED_KERNEL_MEM,
             kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
             core_id: 2,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 512,
         });
@@ -714,6 +735,7 @@ mod tests {
             dma_offset: AGENT_FIXED_KERNEL_MEM,
             kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
             core_id: 3,
+            vcpu_count: 1,
             p0_worker_id: 1,
             pt_quota_frames: 512,
         });

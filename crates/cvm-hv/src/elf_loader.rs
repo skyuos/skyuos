@@ -612,7 +612,7 @@ pub fn encode_boot_info_page(boot_info: &BootInfo) -> Result<[u8; BOOT_INFO_PAGE
     write_u32_le(&mut page, 116, boot_info.tsc_shift);
     write_u64_le(&mut page, 120, boot_info.tsc_khz);
     write_u32_le(&mut page, 128, boot_info.init_cmdline_len);
-    write_u32_le(&mut page, 132, boot_info.reserved0);
+    write_u32_le(&mut page, 132, boot_info.extra_vcpus);
     page[136..136 + INIT_CMDLINE_MAX].copy_from_slice(&boot_info.init_cmdline);
     page[648..664].copy_from_slice(&boot_info.lineage_id);
     page[664..664 + BOOT_INFO_RESERVED1_LEN].copy_from_slice(&boot_info.reserved1);
@@ -646,7 +646,7 @@ pub fn decode_boot_info_page(page: &[u8; BOOT_INFO_PAGE_LEN]) -> Result<BootInfo
     bi.tsc_shift = read_u32_le(page, 116).ok_or(ElfError::TooShort)?;
     bi.tsc_khz = read_u64_le(page, 120).ok_or(ElfError::TooShort)?;
     bi.init_cmdline_len = read_u32_le(page, 128).ok_or(ElfError::TooShort)?;
-    bi.reserved0 = read_u32_le(page, 132).ok_or(ElfError::TooShort)?;
+    bi.extra_vcpus = read_u32_le(page, 132).ok_or(ElfError::TooShort)?;
     bi.init_cmdline
         .copy_from_slice(&page[136..136 + INIT_CMDLINE_MAX]);
     bi.lineage_id.copy_from_slice(&page[648..664]);
@@ -1163,7 +1163,7 @@ const _: () = {
     assert!(offset_of!(BootInfo, tsc_shift) == 116);
     assert!(offset_of!(BootInfo, tsc_khz) == 120);
     assert!(offset_of!(BootInfo, init_cmdline_len) == 128);
-    assert!(offset_of!(BootInfo, reserved0) == 132);
+    assert!(offset_of!(BootInfo, extra_vcpus) == 132);
     assert!(offset_of!(BootInfo, init_cmdline) == 136);
     assert!(offset_of!(BootInfo, lineage_id) == 648);
     assert!(offset_of!(BootInfo, reserved1) == 664);

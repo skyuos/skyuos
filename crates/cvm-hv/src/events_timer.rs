@@ -48,10 +48,11 @@ use crate::scheduler::{
 };
 use crate::syscall::{HypercallRegs, HypercallResult};
 
-// Verify event-bit alignment between agent and Partition 0 ABIs.
+// Verify event-bit alignment between agent and Partition 0 ABIs. The scheduler uses the mask of
+// agents for both.
 const _: () = {
     assert!(EV_TIMER == P0_EV_TIMER);
-    assert!(EV_ALL_VALID == P0_EV_ALL_VALID);
+    assert!(P0_EV_ALL_VALID & !EV_ALL_VALID == 0);
 };
 
 /// TSC frequency (2 GHz) that is assumed when neither CPUID nor the PIT tells it.
@@ -660,6 +661,9 @@ pub trait SharedStateOps {
     /// Atomically stores `poll_active` (`1` if `active`, else `0`) with `Release` ordering.
     fn store_poll_active(&self, active: bool);
 
+    /// Atomically loads `device_event_vcpu` (`Acquire`).
+    fn load_device_event_vcpu(&self) -> u32;
+
     /// Atomically loads `seq` with `ordering`.
     fn load_seq(&self, ordering: Ordering) -> u32;
 
@@ -689,7 +693,7 @@ pub struct AtomicVcpuSharedState {
     pending_events: AtomicU32,
     evt_masked: AtomicU32,
     poll_active: AtomicU32,
-    reserved0: AtomicU32,
+    device_event_vcpu: AtomicU32,
     tsc_mult: AtomicU32,
     tsc_shift: AtomicU32,
     tsc_epoch_raw: AtomicU64,
@@ -716,7 +720,10 @@ const _: () = {
     assert!(
         offset_of!(AtomicVcpuSharedState, poll_active) == offset_of!(VcpuSharedState, poll_active)
     );
-    assert!(offset_of!(AtomicVcpuSharedState, reserved0) == offset_of!(VcpuSharedState, reserved0));
+    assert!(
+        offset_of!(AtomicVcpuSharedState, device_event_vcpu)
+            == offset_of!(VcpuSharedState, device_event_vcpu)
+    );
     assert!(offset_of!(AtomicVcpuSharedState, tsc_mult) == offset_of!(VcpuSharedState, tsc_mult));
     assert!(offset_of!(AtomicVcpuSharedState, tsc_shift) == offset_of!(VcpuSharedState, tsc_shift));
     assert!(
@@ -749,7 +756,7 @@ impl AtomicVcpuSharedState {
             pending_events: AtomicU32::new(0),
             evt_masked: AtomicU32::new(0),
             poll_active: AtomicU32::new(0),
-            reserved0: AtomicU32::new(0),
+            device_event_vcpu: AtomicU32::new(0),
             tsc_mult: AtomicU32::new(0),
             tsc_shift: AtomicU32::new(0),
             tsc_epoch_raw: AtomicU64::new(0),
@@ -766,12 +773,17 @@ impl AtomicVcpuSharedState {
         self.evt_masked.store(u32::from(masked), Ordering::Release);
     }
 
+    /// Chooses the vCPU that gets the events of devices, as the guest does.
+    pub fn set_device_event_vcpu(&self, vcpu: u32) {
+        self.device_event_vcpu.store(vcpu, Ordering::Release);
+    }
+
     /// Resets all event, flag, and clock fields to zero.
     pub fn reset_zeroed(&self) {
         self.pending_events.store(0, Ordering::Release);
         self.evt_masked.store(0, Ordering::Release);
         self.poll_active.store(0, Ordering::Release);
-        self.reserved0.store(0, Ordering::Relaxed);
+        self.device_event_vcpu.store(0, Ordering::Relaxed);
         let odd = self.seq.load(Ordering::Relaxed).wrapping_add(1) | 1;
         self.seq.store(odd, Ordering::Relaxed);
         fence(Ordering::Release);
@@ -793,7 +805,7 @@ impl AtomicVcpuSharedState {
             pending_events: self.pending_events.load(Ordering::Acquire),
             evt_masked: self.evt_masked.load(Ordering::Acquire),
             poll_active: self.poll_active.load(Ordering::Acquire),
-            reserved0: self.reserved0.load(Ordering::Relaxed),
+            device_event_vcpu: self.device_event_vcpu.load(Ordering::Relaxed),
             tsc_mult: self.tsc_mult.load(Ordering::Relaxed),
             tsc_shift: self.tsc_shift.load(Ordering::Relaxed),
             tsc_epoch_raw: self.tsc_epoch_raw.load(Ordering::Relaxed),
@@ -838,6 +850,10 @@ impl SharedStateOps for AtomicVcpuSharedState {
 
     fn store_poll_active(&self, active: bool) {
         self.poll_active.store(u32::from(active), Ordering::Release);
+    }
+
+    fn load_device_event_vcpu(&self) -> u32 {
+        self.device_event_vcpu.load(Ordering::Acquire)
     }
 
     fn load_seq(&self, ordering: Ordering) -> u32 {
@@ -1009,6 +1025,12 @@ impl SharedStateOps for RawVcpuSharedState {
         // Safety: `poll_active` is a 4-byte-aligned u32 field.
         unsafe { self.atomic_u32(offset_of!(VcpuSharedState, poll_active)) }
             .store(u32::from(active), Ordering::Release);
+    }
+
+    fn load_device_event_vcpu(&self) -> u32 {
+        // Safety: `device_event_vcpu` is a 4-byte-aligned u32 field.
+        unsafe { self.atomic_u32(offset_of!(VcpuSharedState, device_event_vcpu)) }
+            .load(Ordering::Acquire)
     }
 
     fn load_seq(&self, ordering: Ordering) -> u32 {
@@ -1758,6 +1780,7 @@ mod tests {
             kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
             dma_offset: AGENT_FIXED_KERNEL_MEM,
             core_id: 2,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 64,
         }
@@ -1771,6 +1794,7 @@ mod tests {
             kernel_typed_len: 0,
             dma_offset: 0,
             core_id: 0,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: 64,
         }

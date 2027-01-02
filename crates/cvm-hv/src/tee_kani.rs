@@ -108,6 +108,7 @@ fn kani_partition_map() -> StaticPartitionMap {
         dma_offset: 0,
         kernel_typed_len: 0,
         core_id: 0,
+        vcpu_count: 1,
         p0_worker_id: 0,
         pt_quota_frames: 64,
     });
@@ -121,6 +122,7 @@ fn kani_partition_map() -> StaticPartitionMap {
         dma_offset: AGENT_FIXED_KERNEL_MEM,
         kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
         core_id: 1,
+        vcpu_count: 1,
         p0_worker_id: 0,
         pt_quota_frames: 64,
     });

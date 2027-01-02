@@ -19,12 +19,12 @@ use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
 use hv_abi::{
     BootInfo, HvStatus, MmuOp, MmuProgress, ProtFlags, SnapAck, SnapCtrlError, UserExitInfo,
-    UserRegs, EV_ALL_VALID, EV_SNAP_DOORBELL, EV_TIMER, EV_VIRTIO_BLK, EV_VIRTIO_NET,
+    UserRegs, EV_ALL_VALID, EV_SNAP_DOORBELL, EV_TIMER, EV_VCPU, EV_VIRTIO_BLK, EV_VIRTIO_NET,
 };
 
 /// Bitmask of pending guest events mirrored from [`hv_abi::VcpuSharedState::pending_events`].
 ///
-/// Only the four defined event bits ([`EV_ALL_VALID`]) may be set; constructors either reject
+/// Only the defined event bits ([`EV_ALL_VALID`]) may be set; constructors either reject
 /// ([`EventMask::from_bits`]) or mask off ([`EventMask::from_bits_truncate`]) unknown bits.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -41,7 +41,9 @@ impl EventMask {
     pub const VIRTIO_NET: Self = Self(EV_VIRTIO_NET);
     /// Snapshot control doorbell (checkpoint tick from Partition 0 or `SnapRelease` queued).
     pub const SNAP_DOORBELL: Self = Self(EV_SNAP_DOORBELL);
-    /// Bitmask of all valid guest event bits (`0x0F`).
+    /// Another vCPU wants the attention of this one (`HvCall::InterruptVcpu`).
+    pub const VCPU: Self = Self(EV_VCPU);
+    /// Bitmask of all valid guest event bits (`0x1F`).
     pub const ALL_VALID: Self = Self(EV_ALL_VALID);
 
     /// Constructs an [`EventMask`], truncating any unknown bits outside [`Self::ALL_VALID`].
@@ -870,7 +872,8 @@ mod tests {
             EventMask::TIMER
                 | EventMask::VIRTIO_BLK
                 | EventMask::VIRTIO_NET
-                | EventMask::SNAP_DOORBELL,
+                | EventMask::SNAP_DOORBELL
+                | EventMask::VCPU,
             EventMask::ALL_VALID
         );
     }
@@ -882,11 +885,11 @@ mod tests {
             EventMask::from_bits(EV_ALL_VALID),
             Some(EventMask::ALL_VALID)
         );
-        assert_eq!(EventMask::from_bits(EV_ALL_VALID | (1 << 4)), None);
+        assert_eq!(EventMask::from_bits(EV_ALL_VALID | (1 << 5)), None);
         assert_eq!(EventMask::from_bits(1 << 31), None);
 
         assert_eq!(
-            EventMask::from_bits_truncate(EV_TIMER | (1 << 4) | (1 << 31)),
+            EventMask::from_bits_truncate(EV_TIMER | (1 << 5) | (1 << 31)),
             EventMask::TIMER
         );
 

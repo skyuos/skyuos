@@ -30,12 +30,12 @@
 
 use core::fmt;
 use core::mem::{align_of, size_of};
-use core::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use hv_abi::{
-    HvCall, HvCallNumber, HvStatus, P0Call, SnapAck, SnapCommitAckNotice, SnapCtrlError,
-    P0_CALL_BASE, P0_EV_SNAP_ACK, SNAP_ACK_LEN, SNAP_CTRL_G2P_DATA, SNAP_CTRL_G2P_SLOTS,
-    SNAP_CTRL_G2P_SLOT_SIZE,
+    HvCall, HvCallNumber, HvStatus, P0Call, SnapAck, SnapCommitAckNotice, SnapCtrlError, EV_VCPU,
+    MAX_AGENT_VCPUS, P0_CALL_BASE, P0_EV_SNAP_ACK, SNAP_ACK_LEN, SNAP_CTRL_G2P_DATA,
+    SNAP_CTRL_G2P_SLOTS, SNAP_CTRL_G2P_SLOT_SIZE,
 };
 
 use crate::address_space::AddressSpaceSet;
@@ -319,7 +319,7 @@ pub const fn validate_event_ipi_vector(vector: u8) -> Result<(), P0GateError> {
 ///   uniformly with [`HvStatus::Eperm`] (never revealing whether `0x0106`
 ///   `test-console` is compiled in).
 /// - Partition 0 (`caller_partition_id == 0`) calling agent-only hypercalls
-///   (`0..=4`, `7`) is rejected with [`HvStatus::Eperm`].
+///   (`0..=4`, `7..=9`) is rejected with [`HvStatus::Eperm`].
 /// - Partition 0 calling `SetTimer` (`5`), `PollOrHalt` (`6`), or `>= P0_CALL_BASE`
 ///   is permitted through the gate (unknown numbers later yield [`HvStatus::Enosys`]).
 pub const fn check_caller_permission(
@@ -335,7 +335,7 @@ pub const fn check_caller_permission(
     if caller_partition_id == 0 {
         // Partition 0 may only invoke SetTimer (5) and PollOrHalt (6) in the agent range.
         match call_nr {
-            0..=4 | 7 => return Err(HvStatus::Eperm),
+            0..=4 | 7..=9 => return Err(HvStatus::Eperm),
             _ => return Ok(()),
         }
     }
@@ -354,8 +354,9 @@ pub struct ActiveUserTracker {
     active_partition: [AtomicU16; MAX_CORES],
     /// Direct return flag set when `InjectAgentEvent` targets the calling core itself.
     local_interrupt: [AtomicBool; MAX_CORES],
-    /// Per-partition halted state set around `PollOrHalt`'s `STI; HLT` (§7.1 Dekker pairing).
-    halted: [AtomicBool; MAX_PARTITIONS],
+    /// Per-partition mask of the vCPUs that are in `PollOrHalt`'s `STI; HLT` (§7.1 Dekker
+    /// pairing).
+    halted: [AtomicU8; MAX_PARTITIONS],
 }
 
 impl Default for ActiveUserTracker {
@@ -371,7 +372,7 @@ impl ActiveUserTracker {
         Self {
             active_partition: [const { AtomicU16::new(0) }; MAX_CORES],
             local_interrupt: [const { AtomicBool::new(false) }; MAX_CORES],
-            halted: [const { AtomicBool::new(false) }; MAX_PARTITIONS],
+            halted: [const { AtomicU8::new(0) }; MAX_PARTITIONS],
         }
     }
 
@@ -412,29 +413,29 @@ impl ActiveUserTracker {
         }
     }
 
-    /// Marks `partition_id` halted right before entering `STI; HLT` in `PollOrHalt`
+    /// Marks `vcpu` of `partition_id` halted right before entering `STI; HLT` in `PollOrHalt`
     /// (§7.1 Dekker pairing: call `mark_halted` -> `fence(SeqCst)` -> re-check
     /// `pending_events` before executing `STI; HLT`, then `clear_halted` on wake).
-    pub fn mark_halted(&self, partition_id: u16) {
+    pub fn mark_halted(&self, partition_id: u16, vcpu: u16) {
         if let Some(slot) = self.halted.get(usize::from(partition_id)) {
-            slot.store(true, Ordering::Release);
+            slot.fetch_or(vcpu_bit(vcpu), Ordering::AcqRel);
         }
     }
 
-    /// Clears `partition_id`'s halted state after returning from `STI; HLT` (or
+    /// Clears the halted state of `vcpu` of `partition_id` after returning from `STI; HLT` (or
     /// aborting halt because a valid event became pending after the `SeqCst` fence).
-    pub fn clear_halted(&self, partition_id: u16) {
+    pub fn clear_halted(&self, partition_id: u16, vcpu: u16) {
         if let Some(slot) = self.halted.get(usize::from(partition_id)) {
-            slot.store(false, Ordering::Release);
+            slot.fetch_and(!vcpu_bit(vcpu), Ordering::AcqRel);
         }
     }
 
-    /// Returns `true` iff `partition_id` is currently marked halted in `PollOrHalt`.
+    /// Returns `true` iff `vcpu` of `partition_id` is currently marked halted in `PollOrHalt`.
     #[must_use]
-    pub fn is_halted(&self, partition_id: u16) -> bool {
+    pub fn is_halted(&self, partition_id: u16, vcpu: u16) -> bool {
         self.halted
             .get(usize::from(partition_id))
-            .is_some_and(|slot| slot.load(Ordering::Acquire))
+            .is_some_and(|slot| slot.load(Ordering::Acquire) & vcpu_bit(vcpu) != 0)
     }
 
     /// Marks `core_id` as requiring immediate same-core return from user ASID.
@@ -462,12 +463,22 @@ impl ActiveUserTracker {
     }
 }
 
+/// The bit of `vcpu` in a mask of vCPUs, or 0 if there can't be such a vCPU.
+const fn vcpu_bit(vcpu: u16) -> u8 {
+    const { assert!(MAX_AGENT_VCPUS <= 8) };
+    if (vcpu as usize) < MAX_AGENT_VCPUS {
+        1 << vcpu
+    } else {
+        0
+    }
+}
+
 /// Outcome of handling `P0Call::InjectAgentEvent`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InjectEventOutcome {
     /// Target agent partition ID (`1..=MAX_AGENTS`).
     pub target_partition: u16,
-    /// Target agent's pinned physical CPU core.
+    /// The physical CPU core of the vCPU that gets the event.
     pub target_core_id: u16,
     /// Valid pending event mask observed after publishing `event_mask`.
     pub pending_events: u32,
@@ -555,7 +566,9 @@ impl<A: IcrAccess + ?Sized> EventIpiSender for LapicEventIpiSender<'_, A> {
 ///   (`HvStatus::Eperm`).
 /// - Validates `target_partition` exists as an agent in `map` (`1..=MAX_AGENTS`).
 /// - Validates `event_mask` fits within `valid_event_mask_for_partition(target_partition)`.
-/// - Publishes `event_mask` into `target_shared` (delegating to `HV15`'s
+/// - Chooses the vCPU whose state is `target_shared[device_event_vcpu]`. The guest writes that
+///   number into the state of vCPU 0. vCPU 0 gets the event if there is no such vCPU.
+/// - Publishes `event_mask` into the state of that vCPU (delegating to `HV15`'s
 ///   [`inject_guest_event`] when `target_scheduler` is supplied), executes a
 ///   `SeqCst` fence, and checks `!evt_masked` and `active_users`.
 /// - If `event_mask != 0` and either (`!evt_masked` and `target_partition` is
@@ -576,7 +589,7 @@ pub fn handle_inject_agent_event<S, I>(
     caller_core_id: u16,
     target_partition: u16,
     event_mask: u32,
-    target_shared: &S,
+    target_shared: &[&S],
     mut target_scheduler: Option<&mut CoreScheduler>,
     active_users: &ActiveUserTracker,
     ipi_sender: &mut I,
@@ -601,7 +614,17 @@ where
         .ok_or(P0GateError::InvalidAgentPartition {
             partition_id: target_partition,
         })?;
-    let target_core_id = slice.core_id;
+    let vcpu0_shared = target_shared
+        .first()
+        .ok_or(P0GateError::InvalidAgentPartition {
+            partition_id: target_partition,
+        })?;
+    let (vcpu, target_shared) = u16::try_from(vcpu0_shared.load_device_event_vcpu())
+        .ok()
+        .filter(|&vcpu| vcpu < slice.vcpu_count)
+        .and_then(|vcpu| Some((vcpu, *target_shared.get(usize::from(vcpu))?)))
+        .unwrap_or((0, vcpu0_shared));
+    let target_core_id = slice.core_id + vcpu;
     if target_core_id >= map.total_cores || usize::from(target_core_id) >= MAX_CORES {
         return Err(P0GateError::InvalidTargetCore {
             core_id: target_core_id,
@@ -625,34 +648,105 @@ where
         target_shared.load_pending_events(Ordering::Acquire) & valid
     };
 
-    // Store-load barrier paired with both `ActiveUserTracker::try_enter_user_asid`
-    // and `PollOrHalt`'s `mark_halted -> fence(SeqCst) -> re-check` sequence.
-    fence(Ordering::SeqCst);
-
-    let in_user_asid = event_mask != 0
-        && !target_shared.load_evt_masked()
-        && active_users.active_partition(target_core_id) == target_partition;
-    let woke_halted = event_mask != 0 && active_users.is_halted(target_partition);
-
-    let mut ipi_sent = false;
-    if in_user_asid || woke_halted {
-        if target_core_id == caller_core_id {
-            active_users.request_local_interrupt(target_core_id);
-        } else {
-            // Event is already published in `pending_events`; do not return Err
-            // after side effect so callers never duplicate retries.
-            ipi_sent = ipi_sender.send_event_ipi(target_core_id).is_ok();
-        }
-    }
+    let (interrupted_user_asid, woke_halted, ipi_sent) = if event_mask == 0 {
+        (false, false, false)
+    } else {
+        interrupt_for_event(
+            target_partition,
+            vcpu,
+            target_core_id,
+            caller_core_id,
+            target_shared,
+            active_users,
+            ipi_sender,
+        )
+    };
 
     Ok(InjectEventOutcome {
         target_partition,
         target_core_id,
         pending_events,
-        interrupted_user_asid: in_user_asid,
+        interrupted_user_asid,
         woke_halted,
         ipi_sent,
     })
+}
+
+/// Interrupts a vCPU if it has to return to the guest kernel, or wake up, for an event that has
+/// just been published in `shared`.
+///
+/// Returns whether the vCPU ran user code, whether it was halted, and whether the interrupt was
+/// sent.
+fn interrupt_for_event<S, I>(
+    partition_id: u16,
+    vcpu: u16,
+    core_id: u16,
+    caller_core_id: u16,
+    shared: &S,
+    active_users: &ActiveUserTracker,
+    ipi_sender: &mut I,
+) -> (bool, bool, bool)
+where
+    S: SharedStateOps + ?Sized,
+    I: EventIpiSender + ?Sized,
+{
+    // Store-load barrier paired with both `ActiveUserTracker::try_enter_user_asid`
+    // and `PollOrHalt`'s `mark_halted -> fence(SeqCst) -> re-check` sequence.
+    fence(Ordering::SeqCst);
+
+    let in_user_asid =
+        !shared.load_evt_masked() && active_users.active_partition(core_id) == partition_id;
+    let halted = active_users.is_halted(partition_id, vcpu);
+
+    let mut ipi_sent = false;
+    if in_user_asid || halted {
+        if core_id == caller_core_id {
+            active_users.request_local_interrupt(core_id);
+        } else {
+            // Event is already published in `pending_events`; do not return Err
+            // after side effect so callers never duplicate retries.
+            ipi_sent = ipi_sender.send_event_ipi(core_id).is_ok();
+        }
+    }
+    (in_user_asid, halted, ipi_sent)
+}
+
+/// Handles `HvCall::InterruptVcpu`: sends [`EV_VCPU`] to `vcpu` of the calling agent, whose vCPUs
+/// have the states `shared`.
+///
+/// The event stays pending if the vCPU hasn't started yet.
+pub fn handle_interrupt_vcpu<S, I>(
+    map: &StaticPartitionMap,
+    caller_partition_id: u16,
+    caller_core_id: u16,
+    vcpu: u16,
+    shared: &[&S],
+    active_users: &ActiveUserTracker,
+    ipi_sender: &mut I,
+) -> Result<(), HvStatus>
+where
+    S: SharedStateOps + ?Sized,
+    I: EventIpiSender + ?Sized,
+{
+    let slice = map
+        .partition(caller_partition_id)
+        .filter(|p| p.kind == PartitionKind::Agent)
+        .ok_or(HvStatus::Eperm)?;
+    if vcpu >= slice.vcpu_count {
+        return Err(HvStatus::Einval);
+    }
+    let shared = *shared.get(usize::from(vcpu)).ok_or(HvStatus::Einval)?;
+    shared.raise_events(EV_VCPU);
+    interrupt_for_event(
+        caller_partition_id,
+        vcpu,
+        slice.core_id + vcpu,
+        caller_core_id,
+        shared,
+        active_users,
+        ipi_sender,
+    );
+    Ok(())
 }
 
 /// Validates that `ack_dma_off` is 128-byte aligned and covers a full
@@ -1285,7 +1379,7 @@ pub fn dispatch_p0_call<S, M, I, E>(
     caller_worker_id: u16,
     p0_rodata_end: u64,
     regs: &HypercallRegs,
-    agent_shared: &[Option<&S>],
+    agent_shared: &[&[&S]],
     target_scheduler: Option<&mut CoreScheduler>,
     active_users: &ActiveUserTracker,
     ack_queues: &SnapAckQueueTable,
@@ -1312,16 +1406,20 @@ where
             target_partition,
             event_mask,
         } => {
-            let Some(Some(shared)) = agent_shared.get(usize::from(target_partition)) else {
+            let shared = agent_shared
+                .get(usize::from(target_partition))
+                .copied()
+                .unwrap_or(&[]);
+            if shared.is_empty() {
                 return HypercallResult::status(HvStatus::Einval);
-            };
+            }
             match handle_inject_agent_event(
                 map,
                 caller_partition_id,
                 caller_core_id,
                 target_partition,
                 event_mask,
-                *shared,
+                shared,
                 target_scheduler,
                 active_users,
                 event_ipi_sender,
@@ -1374,6 +1472,7 @@ struct HaltedTrackingCpu<'a, H: HaltCpuBackend + ?Sized, S: SharedStateOps + ?Si
     tracker: &'a ActiveUserTracker,
     shared: &'a S,
     partition_id: u16,
+    vcpu: u16,
 }
 
 impl<H: HaltCpuBackend + ?Sized, S: SharedStateOps + ?Sized> HaltCpuBackend
@@ -1392,17 +1491,19 @@ impl<H: HaltCpuBackend + ?Sized, S: SharedStateOps + ?Sized> HaltCpuBackend
         struct ClearHaltedGuard<'g> {
             tracker: &'g ActiveUserTracker,
             partition_id: u16,
+            vcpu: u16,
         }
         impl Drop for ClearHaltedGuard<'_> {
             fn drop(&mut self) {
-                self.tracker.clear_halted(self.partition_id);
+                self.tracker.clear_halted(self.partition_id, self.vcpu);
             }
         }
 
-        self.tracker.mark_halted(self.partition_id);
+        self.tracker.mark_halted(self.partition_id, self.vcpu);
         let _guard = ClearHaltedGuard {
             tracker: self.tracker,
             partition_id: self.partition_id,
+            vcpu: self.vcpu,
         };
         fence(Ordering::SeqCst);
         let valid_mask = valid_event_mask_for_partition(self.partition_id);
@@ -1446,7 +1547,8 @@ where
     pub scheduler: &'a mut CoreScheduler,
     pub caller_shared: &'a S,
     pub worker_shared: &'a [&'a S],
-    pub agent_shared: &'a [Option<&'a S>],
+    /// The states of the vCPUs of each partition.
+    pub agent_shared: &'a [&'a [&'a S]],
     pub doorbells: &'a WorkerDoorbellTable,
     pub ack_queues: &'a SnapAckQueueTable,
     pub active_users: &'a ActiveUserTracker,
@@ -1575,7 +1677,9 @@ pub fn run_unless_event_pending<S: SharedStateOps + ?Sized>(
 }
 
 /// Unified hypercall dispatcher enforcing §3.2 caller separation across the
-/// full agent ABI (`0..=7`) and Partition 0 ABI (`0x0100..`).
+/// full agent ABI (`0..=9`) and Partition 0 ABI (`0x0100..`).
+///
+/// It has no vCPUs to start, so `StartVcpu` returns [`HvStatus::Enosys`].
 #[allow(clippy::type_complexity)]
 pub fn dispatch_unified_hypercall<S, M, T, D, U, P, DI, EI, Q, H, N, E>(
     caller_partition_id: u16,
@@ -1624,11 +1728,17 @@ where
         );
     }
 
-    // 3. Agent ABI range (0..=7); unknown numbers in 8..0x0100 return Enosys.
+    // 3. Agent ABI range (0..=9); unknown numbers in 10..0x0100 return Enosys.
     let call_nr = match HvCallNumber::try_from(regs.rax) {
         Ok(nr) => nr,
         Err(_) => return HypercallResult::status(HvStatus::Enosys),
     };
+
+    let caller_vcpu = ctx
+        .map
+        .partition(caller_partition_id)
+        .and_then(|slice| caller_core_id.checked_sub(slice.core_id))
+        .unwrap_or(0);
 
     // 4. Shared calls permitted for both Partition 0 and agents: SetTimer (5), PollOrHalt (6).
     let mut tracked_halt = HaltedTrackingCpu {
@@ -1636,6 +1746,7 @@ where
         tracker: ctx.active_users,
         shared: ctx.caller_shared,
         partition_id: caller_partition_id,
+        vcpu: caller_vcpu,
     };
     if let Some(res) = dispatch_timer_or_halt_call(
         ctx.scheduler,
@@ -1649,7 +1760,7 @@ where
         return res;
     }
 
-    // 5. Agent-only calls (0..=4, 7); decode strictly via HvCall::from_raw_regs.
+    // 5. Agent-only calls (0..=4, 7..=9); decode strictly via HvCall::from_raw_regs.
     let call = match HvCall::from_raw_regs(regs.as_raw_args()) {
         Ok(c) => c,
         Err(status) => return HypercallResult::status(status),
@@ -1716,6 +1827,22 @@ where
             Ok(_) => HypercallResult::status(HvStatus::Ok),
             Err(err) => HypercallResult::status(err.into()),
         },
+        (_, HvCall::InterruptVcpu { vcpu }) => HypercallResult::status(
+            handle_interrupt_vcpu(
+                ctx.map,
+                caller_partition_id,
+                caller_core_id,
+                vcpu,
+                ctx.agent_shared
+                    .get(usize::from(caller_partition_id))
+                    .copied()
+                    .unwrap_or(&[]),
+                ctx.active_users,
+                ctx.event_ipi,
+            )
+            .err()
+            .unwrap_or(HvStatus::Ok),
+        ),
         _ => HypercallResult::status(HvStatus::Enosys),
     }
 }
@@ -2154,6 +2281,7 @@ mod tests {
             kind: PartitionKind::Partition0,
             hpa: HpaRange::new(p0_base, P0_RAM_SIZE),
             core_id: 0,
+            vcpu_count: 1,
             p0_worker_id: 0,
             kernel_typed_len: 0,
             dma_offset: 0,
@@ -2164,6 +2292,7 @@ mod tests {
             kind: PartitionKind::Agent,
             hpa: HpaRange::new(a1_base, AGENT_RAM_SIZE),
             core_id: 2,
+            vcpu_count: 1,
             p0_worker_id: 0,
             kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
             dma_offset: AGENT_FIXED_KERNEL_MEM,
@@ -2174,6 +2303,7 @@ mod tests {
             kind: PartitionKind::Agent,
             hpa: HpaRange::new(a2_base, AGENT_RAM_SIZE),
             core_id: 3,
+            vcpu_count: 1,
             p0_worker_id: 1,
             kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
             dma_offset: AGENT_FIXED_KERNEL_MEM,
@@ -2326,7 +2456,7 @@ mod tests {
     fn dispatch_p0_call_rejects_agents_before_decoding_even_for_0x0106() {
         let map = test_map_two_agents();
         let a1 = AtomicVcpuSharedState::new();
-        let agent_shared = [None, Some(&a1)];
+        let agent_shared: [&[&AtomicVcpuSharedState]; 2] = [&[], &[&a1]];
         let active = ActiveUserTracker::new();
         let queues = SnapAckQueueTable::new();
         let mut p0_mem = MockP0Mem::new(4096);
@@ -2406,9 +2536,18 @@ mod tests {
 
         // 1. Agent 1 running user ASID on core 2, unmasked -> cross-core IPI sent.
         assert!(active.try_enter_user_asid(2, 1, &a1).unwrap());
-        let out =
-            handle_inject_agent_event(&map, 0, 0, 1, EV_VIRTIO_BLK, &a1, None, &active, &mut ipi)
-                .unwrap();
+        let out = handle_inject_agent_event(
+            &map,
+            0,
+            0,
+            1,
+            EV_VIRTIO_BLK,
+            &[&a1],
+            None,
+            &active,
+            &mut ipi,
+        )
+        .unwrap();
         assert!(out.interrupted_user_asid);
         assert!(out.ipi_sent);
         assert_eq!(out.target_core_id, 2);
@@ -2431,7 +2570,7 @@ mod tests {
             2, // same core as agent 1
             1,
             EV_VIRTIO_NET,
-            &a1,
+            &[&a1],
             None,
             &active,
             &mut ipi,
@@ -2452,7 +2591,7 @@ mod tests {
             0,
             1,
             EV_SNAP_DOORBELL,
-            &a1,
+            &[&a1],
             None,
             &active,
             &mut ipi,
@@ -2465,13 +2604,13 @@ mod tests {
 
         // 5. Rejects invalid target, non-P0 caller, and invalid event mask.
         assert_eq!(
-            handle_inject_agent_event(&map, 1, 2, 2, EV_TIMER, &a1, None, &active, &mut ipi),
+            handle_inject_agent_event(&map, 1, 2, 2, EV_TIMER, &[&a1], None, &active, &mut ipi),
             Err(P0GateError::NotPartition0 {
                 caller_partition_id: 1
             })
         );
         assert_eq!(
-            handle_inject_agent_event(&map, 0, 0, 0, EV_TIMER, &a1, None, &active, &mut ipi),
+            handle_inject_agent_event(&map, 0, 0, 0, EV_TIMER, &[&a1], None, &active, &mut ipi),
             Err(P0GateError::InvalidAgentPartition { partition_id: 0 })
         );
         assert_eq!(
@@ -2481,7 +2620,7 @@ mod tests {
                 0,
                 1,
                 EV_ALL_VALID | (1 << 31),
-                &a1,
+                &[&a1],
                 None,
                 &active,
                 &mut ipi
@@ -2504,7 +2643,7 @@ mod tests {
             0,
             1,
             EV_TIMER,
-            &a1,
+            &[&a1],
             Some(&mut sched),
             &active,
             &mut ipi,
@@ -2908,10 +3047,19 @@ mod tests {
         // 1. Agent 1 halted in PollOrHalt (even with evt_masked = true, PollOrHalt waits
         //    for pending_events != 0): cross-core IPI wakes it!
         a1.set_evt_masked(true);
-        active.mark_halted(1);
-        let out =
-            handle_inject_agent_event(&map, 0, 0, 1, EV_VIRTIO_BLK, &a1, None, &active, &mut ipi)
-                .unwrap();
+        active.mark_halted(1, 0);
+        let out = handle_inject_agent_event(
+            &map,
+            0,
+            0,
+            1,
+            EV_VIRTIO_BLK,
+            &[&a1],
+            None,
+            &active,
+            &mut ipi,
+        )
+        .unwrap();
         assert!(!out.interrupted_user_asid);
         assert!(out.woke_halted);
         assert!(out.ipi_sent);
@@ -2934,11 +3082,12 @@ mod tests {
                 tracker: &active,
                 shared: &a1,
                 partition_id: 1,
+                vcpu: 0,
             };
             tracked.sti_hlt_cli();
         }
         assert!(!halt_called);
-        assert!(!active.is_halted(1));
+        assert!(!active.is_halted(1, 0));
 
         // 3. Clearing pending_events lets sti_hlt_cli run and clears halted afterward.
         a1.swap_pending_events(0, Ordering::AcqRel);
@@ -2949,15 +3098,16 @@ mod tests {
                 tracker: &active,
                 shared: &a1,
                 partition_id: 1,
+                vcpu: 0,
             };
             tracked.sti_hlt_cli();
         }
         assert!(halt_called);
-        assert!(!active.is_halted(1));
+        assert!(!active.is_halted(1, 0));
 
         // 4. IPI failure after publishing returns Ok with ipi_sent = false (event stays set).
         a1.set_evt_masked(false);
-        active.mark_halted(1);
+        active.mark_halted(1, 0);
         let mut failing_event_ipi = FailingEventIpi;
         let out_err = handle_inject_agent_event(
             &map,
@@ -2965,7 +3115,7 @@ mod tests {
             0,
             1,
             EV_VIRTIO_NET,
-            &a1,
+            &[&a1],
             None,
             &active,
             &mut failing_event_ipi,
@@ -3006,10 +3156,11 @@ mod tests {
             tracker: &active,
             shared: &w0,
             partition_id: 0,
+            vcpu: 0,
         };
         tracked_p0.sti_hlt_cli();
         assert!(p0_halt_called);
-        assert!(!active.is_halted(0));
+        assert!(!active.is_halted(0, 0));
     }
 
     #[test]
@@ -3323,7 +3474,7 @@ mod tests {
         let w1 = AtomicVcpuSharedState::new();
         let a1 = AtomicVcpuSharedState::new();
         let worker_shared: [&AtomicVcpuSharedState; 2] = [&w0, &w1];
-        let agent_shared = [None, Some(&a1)];
+        let agent_shared: [&[&AtomicVcpuSharedState]; 2] = [&[], &[&a1]];
         let doorbells = WorkerDoorbellTable::new();
         let ack_queues = SnapAckQueueTable::new();
         let active_users = ActiveUserTracker::new();
@@ -3656,7 +3807,7 @@ mod tests {
                 0,
                 1, // Agent 1 running on core 2
                 EV_VIRTIO_NET,
-                self.shared,
+                &[self.shared],
                 None,
                 self.active_users,
                 &mut ipi,
@@ -3725,7 +3876,7 @@ mod tests {
         sched.register(1).unwrap();
         sched.start(1000).unwrap();
         let worker_shared: [&AtomicVcpuSharedState; 2] = [&w0, &w1];
-        let agent_shared = [None, Some(&a1)];
+        let agent_shared: [&[&AtomicVcpuSharedState]; 2] = [&[], &[&a1]];
         let doorbells = WorkerDoorbellTable::new();
         let ack_queues = SnapAckQueueTable::new();
         let mut p0_mem = MockP0Mem::new(4096);

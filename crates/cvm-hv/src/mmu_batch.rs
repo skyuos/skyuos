@@ -745,6 +745,7 @@ mod tests {
             dma_offset: 0,
             kernel_typed_len: 0,
             core_id: 0,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: TEST_QUOTA as u32,
         });
@@ -755,6 +756,7 @@ mod tests {
             dma_offset: AGENT_DMA_OFFSET,
             kernel_typed_len: AGENT_KERNEL_TYPED,
             core_id: 1,
+            vcpu_count: 1,
             p0_worker_id: 0,
             pt_quota_frames: agent_quota,
         });
