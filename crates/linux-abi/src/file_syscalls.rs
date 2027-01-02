@@ -805,7 +805,7 @@ fn create_file_at<S: FsOps>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_range_into_user<F, S, P>(
+pub(crate) fn read_range_into_user<F, S, P>(
     frame: &mut F,
     task: &Task,
     fs: &mut S,

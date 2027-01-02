@@ -4,6 +4,7 @@
 //! Strictly `#![no_std]` (`extern crate alloc`) and `#![forbid(unsafe_code)]`.
 //! Bare-metal entry glue lives in `crates/ostd-hv/src/bin/agent-kernel.rs`.
 
+mod file_reads;
 mod message_batches;
 mod path_calls;
 mod proc_calls;
@@ -18,6 +19,7 @@ use core::cell::Cell;
 use core::fmt;
 use core::hint::black_box;
 use core::mem::offset_of;
+use file_reads::{FileRead, FileReader};
 use path_calls::Caller;
 use unix_calls::{IoBuffers, UnixIo, UserMemory};
 
@@ -70,9 +72,8 @@ use crate::file_mmap::{
 };
 use crate::file_syscalls::{
     renameat2_with_bases, resolve_base_dir, sys_fdatasync, sys_fsync, sys_ftruncate,
-    sys_getdents64, sys_linkat, sys_lseek, sys_mkdirat, sys_pread64, sys_pwrite64, sys_read_file,
-    sys_readv_file, sys_symlinkat, sys_unlinkat, sys_write_file, sys_writev_file, FsContext,
-    AT_FDCWD, AT_REMOVEDIR, MAX_IO_CHUNK,
+    sys_getdents64, sys_linkat, sys_lseek, sys_mkdirat, sys_pwrite64, sys_symlinkat, sys_unlinkat,
+    sys_write_file, sys_writev_file, FsContext, AT_FDCWD, AT_REMOVEDIR, MAX_IO_CHUNK,
 };
 use crate::frame_alloc::FrameAllocator;
 use crate::futex_rseq::{
@@ -784,12 +785,13 @@ enum PendingSyscall {
     Retry,
     /// The call runs again from its start after other tasks, also if there is a signal.
     StartOver,
-    /// A call or a page fault that waits without the kernel until `blocks` have been read from
-    /// storage. Then it starts over, also if a signal comes first.
-    Storage {
+    /// A page fault that waits until `blocks` have been read from storage. After that, or if a
+    /// signal comes first, the program tries again.
+    PageRead {
         blocks: Vec<BlockId>,
-        is_call: bool,
     },
+    /// A read from a file that waits for storage.
+    FileRead(Box<FileRead>),
 }
 
 /// After so many waits for storage in a row, a thread reads while it holds the kernel, so that it
@@ -2005,10 +2007,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         if let Some(PendingSyscall::Interrupted { wait, sigmask }) = pending {
             interrupted = Some((*wait, sigmask));
             pending = None;
-        } else if matches!(
-            pending,
-            Some(PendingSyscall::Storage { is_call: false, .. })
-        ) {
+        } else if matches!(pending, Some(PendingSyscall::PageRead { .. })) {
             pending = None;
         }
         if let Some(pending) = pending {
@@ -2458,9 +2457,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let Some(blocks) = blocks else {
             return false;
         };
-        let is_call = false;
         self.pending_syscall
-            .insert(task.tid, PendingSyscall::Storage { blocks, is_call });
+            .insert(task.tid, PendingSyscall::PageRead { blocks });
         task.state = TaskState::Blocked;
         true
     }
@@ -2473,12 +2471,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             let read = self.fs.finish_reads();
             let pending = self.pending_syscall.iter_mut();
             for (&tid, pending) in pending.filter(|_| !read.is_empty()) {
-                if let PendingSyscall::Storage { blocks, .. } = pending {
-                    let waits = !blocks.is_empty();
-                    blocks.retain(|block| !read.contains(block));
-                    if waits && blocks.is_empty() {
-                        ready.push(tid);
-                    }
+                let blocks = match pending {
+                    PendingSyscall::PageRead { blocks } => blocks,
+                    PendingSyscall::FileRead(read) => &mut read.blocks,
+                    _ => continue,
+                };
+                let waits = !blocks.is_empty();
+                blocks.retain(|block| !read.contains(block));
+                if waits && blocks.is_empty() {
+                    ready.push(tid);
                 }
             }
             // From here on, the next one sends an event.
@@ -2638,8 +2639,10 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         }
         match pending {
             PendingSyscall::Interrupted { .. } => Err(Errno::EINTR),
+            // Not a call, so the registers stay as they are.
+            PendingSyscall::PageRead { .. } => Ok(Some(task.regs.rax)),
             PendingSyscall::Retry if has_signal => Err(Errno::EINTR),
-            PendingSyscall::Retry | PendingSyscall::StartOver | PendingSyscall::Storage { .. } => {
+            PendingSyscall::Retry | PendingSyscall::StartOver => {
                 let rt = self.task_runtime.get_mut(&tid).ok_or(Errno::ESRCH)?;
                 let nr = rt.blocked_syscall.take().ok_or(Errno::EINTR)?;
                 rewind_to_syscall(&mut task.regs, nr);
@@ -2662,6 +2665,28 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 kernel.run_io(&mut latch, task, io, has_signal)
             }
             PendingSyscall::UnixIo(io) => self.resume_unix_io(task, *io, has_signal),
+            PendingSyscall::FileRead(read) => {
+                let mut latch = EventLatchingFrame {
+                    inner: &mut self.frame,
+                    deferred_events: &mut self.deferred_events,
+                };
+                let reader = FileReader {
+                    procs: &mut self.procs,
+                    frame_alloc: &mut self.frame_alloc,
+                    file_cache: &mut self.file_cache,
+                    fs: &mut self.fs,
+                    inotify: &mut self.events.inotify,
+                    task_runtime: &mut self.task_runtime,
+                    pending_syscall: &mut self.pending_syscall,
+                };
+                // As in Linux, signals come after the read.
+                let result = reader.run(&mut latch, task, *read, !has_signal);
+                if !matches!(result, Ok(None)) {
+                    // The file may have been closed and deleted meanwhile.
+                    self.release_unused_files();
+                }
+                result
+            }
             PendingSyscall::EpollWait(wait) => {
                 self.resume_pending_epoll(task, as_id, wait, has_signal)
             }
@@ -4381,7 +4406,15 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 OfdKind::File(handle) => Some(handle),
                 _ => None,
             });
-        let in_use = self.procs.files_in_use().chain(in_messages).collect();
+        let pending = self.pending_syscall.values();
+        let in_reads = pending.filter_map(|pending| match pending {
+            PendingSyscall::FileRead(read) => Some(read.handle),
+            _ => None,
+        });
+        let in_use = (self.procs.files_in_use())
+            .chain(in_messages)
+            .chain(in_reads);
+        let in_use = in_use.collect();
         // The call that led here has done its work, so there is no one to give an
         // error to. After an I/O error, SnapFS fails every later call.
         let _ = self.fs.reap_unlinked(self.frame.wall_clock_ns(), &in_use);
@@ -6889,53 +6922,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         Ok(done)
     }
 
-    /// Like [`Self::ensure_part_readable`], for memory that the call writes to. Fails only if
-    /// nothing can be loaded.
-    fn ensure_part_writable<F: VerifiedFrame>(
-        &mut self,
-        frame: &mut F,
-        as_id: AddrSpaceId,
-        asid: u16,
-        user_va: u64,
-        len: usize,
-    ) -> Result<usize, Errno> {
-        validate_user_range(user_va, len)?;
-        let mut done = 0;
-        while done < len {
-            let chunk = (len - done).min(MAX_IO_CHUNK);
-            match self.ensure_writable(frame, as_id, asid, user_va + done as u64, chunk) {
-                Ok(()) => done += chunk,
-                Err(_) if done > 0 => break,
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(done)
-    }
-
-    /// Loads the buffers `iovs` as far as a call can fill them with up to `len` bytes.
-    ///
-    /// Fails only if there is no memory for the first of them. The call finds other errors itself
-    /// when it gets there.
-    fn ensure_parts_writable<F: VerifiedFrame>(
-        &mut self,
-        frame: &mut F,
-        as_id: AddrSpaceId,
-        asid: u16,
-        iovs: &[IoVec],
-        len: u64,
-    ) -> Result<(), Errno> {
-        let mut left = len;
-        for iov in iovs {
-            let part = iov.iov_len.min(left);
-            match self.ensure_part_writable(frame, as_id, asid, iov.iov_base, part as usize) {
-                Ok(loaded) if loaded as u64 == part => left -= part,
-                Err(Errno::ENOMEM) if left == len => return Err(Errno::ENOMEM),
-                _ => break,
-            }
-        }
-        Ok(())
-    }
-
     /// Runs [`load_file_pages`].
     fn load_file_pages<F: VerifiedFrame>(&mut self, frame: &mut F, tid: TaskId, va: u64, len: u64) {
         load_file_pages(
@@ -7274,7 +7260,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
     }
 
     /// Notes for `inotify` what a call that has returned `ret` did to the file behind its
-    /// descriptor. Calls that take a path do that themselves.
+    /// descriptor. Calls that take a path do that themselves, and so does [`FileReader`].
     fn log_descriptor_events(&mut self, tid: TaskId, args: &SyscallArgs, ret: u64) {
         if !self.events.inotify.has_watches() {
             return;
@@ -7282,7 +7268,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let mut fd = args.args[0] as i32;
         let mut truncated = false;
         let event = match args.nr {
-            SYS_READ | SYS_READV | SYS_PREAD64 if ret > 0 => IN_ACCESS,
             SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 if ret > 0 => IN_MODIFY,
             SYS_GETDENTS64 => IN_ACCESS,
             SYS_FALLOCATE | SYS_FTRUNCATE => IN_MODIFY,
@@ -7397,26 +7382,6 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             Some(count) => SyscallOutcome::Return(count),
             None => SyscallOutcome::Yield(0),
         })
-    }
-
-    /// Lets other tasks run if this part of a file has to be read from storage first, and returns
-    /// what the current call returns then. It starts over after that.
-    fn wait_for_file(
-        &mut self,
-        task: &mut Task,
-        handle: ObjHandle,
-        offset: u64,
-        len: usize,
-    ) -> Option<SyscallOutcome> {
-        let blocks = blocks_to_wait_for(self.task_runtime.get_mut(&task.tid), || {
-            self.fs.start_read(handle, offset, len as u64)
-        })?;
-        let outcome = self.start_over(task);
-        let is_call = true;
-        self.pending_syscall
-            .insert(task.tid, PendingSyscall::Storage { blocks, is_call });
-        task.state = TaskState::Blocked;
-        Some(outcome)
     }
 
     /// Lets other tasks run. Then the current call starts over.
@@ -7973,76 +7938,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         sys_read_stdin(fds, fd, buf_va, len)?
                     }
                     OfdKind::File(handle) => {
-                        let readable = self
-                            .procs
-                            .fd_table(fd_id)
-                            .ok_or(Errno::EBADF)?
-                            .0
-                            .get(fd)?
-                            .flags()
-                            .is_readable();
-                        if !readable {
-                            return Err(Errno::EBADF);
-                        }
-                        if len == 0 {
-                            0
-                        } else {
-                            self.save_shared_pages(frame, Some(handle))?;
-                            let offset = self.file_offset(fd_id, fd);
-                            if let Some(outcome) = self.wait_for_file(task, handle, offset, len) {
-                                return Ok(outcome);
-                            }
-                            let file_size = self.fs.getattr(handle).map_err(Errno::from)?.size;
-                            let mut total = 0u64;
-                            let mut rem_len = len;
-                            let mut cur_va = buf_va;
-                            while rem_len > 0 {
-                                let off = self
-                                    .procs
-                                    .fd_table(fd_id)
-                                    .ok_or(Errno::EBADF)?
-                                    .0
-                                    .get(fd)?
-                                    .offset();
-                                let avail = usize::try_from(file_size.saturating_sub(off))
-                                    .unwrap_or(usize::MAX);
-                                if avail == 0 {
-                                    break;
-                                }
-                                let chunk = rem_len.min(avail).min(MAX_IO_CHUNK);
-                                if let Err(err) =
-                                    self.ensure_writable(frame, as_id, asid, cur_va, chunk)
-                                {
-                                    if total > 0 {
-                                        break;
-                                    }
-                                    return Err(err);
-                                }
-                                let (fds, _) =
-                                    self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                                let got = match sys_read_file(
-                                    frame, task, fds, self.fs, fd, cur_va, chunk,
-                                ) {
-                                    Ok(g) => g,
-                                    Err(err) => {
-                                        if total > 0 {
-                                            break;
-                                        }
-                                        return Err(err);
-                                    }
-                                };
-                                if got == 0 {
-                                    break;
-                                }
-                                total = total.saturating_add(got);
-                                cur_va = cur_va.saturating_add(got);
-                                rem_len = rem_len.saturating_sub(got as usize);
-                                if (got as usize) < chunk {
-                                    break;
-                                }
-                            }
-                            total
-                        }
+                        let buffers = IoBuffers::one(buf_va, len);
+                        return self.read_file(frame, task, (fd, handle), None, buffers);
                     }
                     OfdKind::Pipe(_) => {
                         let chunk = len.min(64 * 1024);
@@ -8452,24 +8349,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         0
                     }
                     OfdKind::File(handle) => {
-                        let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                        if !fds.get(fd)?.flags().is_readable() {
-                            return Err(Errno::EBADF);
-                        }
-                        self.save_shared_pages(frame, Some(handle))?;
-                        let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
-                        let size = self.fs.getattr(handle).map_err(Errno::from)?.size;
-                        let offset = self.file_offset(fd_id, fd);
-                        let len =
-                            (iovs.iter()).fold(0u64, |len, iov| len.saturating_add(iov.iov_len));
-                        let len = usize::try_from(len).unwrap_or(usize::MAX);
-                        if let Some(outcome) = self.wait_for_file(task, handle, offset, len) {
-                            return Ok(outcome);
-                        }
-                        let left = size.saturating_sub(offset);
-                        self.ensure_parts_writable(frame, as_id, asid, &iovs, left)?;
-                        let (fds, _) = self.procs.fd_table_mut(fd_id).ok_or(Errno::EBADF)?;
-                        sys_readv_file(frame, task, fds, self.fs, fd, iov_va, iovcnt)?
+                        let buffers = self.vector_buffers(frame, task, iov_va, iovcnt)?;
+                        return self.read_file(frame, task, (fd, handle), None, buffers);
                     }
                     OfdKind::Pipe(_) => {
                         let iovs = Self::read_iovecs(frame, asid, iov_va, iovcnt)?;
@@ -8896,76 +8777,19 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                     return Err(Errno::EINVAL);
                 }
                 let ofd = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?.0.get(fd)?;
-                let (kind, readable) = (ofd.kind, ofd.flags().is_readable());
-                let handle = match kind {
-                    OfdKind::File(handle) => handle,
+                match ofd.kind {
+                    OfdKind::File(handle) => {
+                        let (offset, buffers) = (Some(offset as u64), IoBuffers::one(buf_va, len));
+                        self.read_file(frame, task, (fd, handle), offset, buffers)
+                    }
                     OfdKind::Custom(_) => {
                         let buf = (fd, buf_va, len);
                         let read = self.read_pseudo(frame, task, &caller, buf, Some(offset as u64));
                         let read = read?.map(SyscallOutcome::Return);
-                        return Ok(read.unwrap_or_else(|| self.start_over(task)));
+                        Ok(read.unwrap_or_else(|| self.start_over(task)))
                     }
-                    _ => return Err(Errno::ESPIPE),
-                };
-                if !readable {
-                    return Err(Errno::EBADF);
+                    _ => Err(Errno::ESPIPE),
                 }
-                if len == 0 {
-                    return Ok(SyscallOutcome::Return(0));
-                }
-                self.save_shared_pages(frame, Some(handle))?;
-                if let Some(outcome) = self.wait_for_file(task, handle, offset as u64, len) {
-                    return Ok(outcome);
-                }
-                let file_size = self.fs.getattr(handle).map_err(Errno::from)?.size;
-                let mut total = 0u64;
-                let mut rem_len = len;
-                let mut cur_va = buf_va;
-                let mut cur_off = offset as u64;
-                while rem_len > 0 {
-                    let avail =
-                        usize::try_from(file_size.saturating_sub(cur_off)).unwrap_or(usize::MAX);
-                    if avail == 0 {
-                        break;
-                    }
-                    let chunk = rem_len.min(avail).min(MAX_IO_CHUNK);
-                    if let Err(err) = self.ensure_writable(frame, as_id, asid, cur_va, chunk) {
-                        if total > 0 {
-                            break;
-                        }
-                        return Err(err);
-                    }
-                    let (fds, _) = self.procs.fd_table(fd_id).ok_or(Errno::EBADF)?;
-                    let got = match sys_pread64(
-                        frame,
-                        task,
-                        fds,
-                        self.fs,
-                        fd,
-                        cur_va,
-                        chunk,
-                        cur_off as i64,
-                    ) {
-                        Ok(g) => g,
-                        Err(err) => {
-                            if total > 0 {
-                                break;
-                            }
-                            return Err(err);
-                        }
-                    };
-                    if got == 0 {
-                        break;
-                    }
-                    total = total.saturating_add(got);
-                    cur_va = cur_va.saturating_add(got);
-                    cur_off = cur_off.saturating_add(got);
-                    rem_len = rem_len.saturating_sub(got as usize);
-                    if (got as usize) < chunk {
-                        break;
-                    }
-                }
-                Ok(SyscallOutcome::Return(total))
             }
             SYS_PWRITE64 => {
                 self.check_rw()?;
@@ -24613,7 +24437,7 @@ mod tests {
 
         fn new() -> Self {
             let data: Vec<u8> = (0..Self::LEN).map(Self::byte).collect();
-            let mut crowd = Crowd::boot_with(&[("/data", &data)]);
+            let mut crowd = Crowd::boot_with(&[("/data", &data), ("/other", &[9; 99])]);
             let pid = crowd.fork(1);
             let fd = crowd.open(pid, "/data", 0).unwrap();
             crowd.disk.is_slow.set(true);
@@ -24638,6 +24462,14 @@ mod tests {
         /// The disk does all that it has been told to.
         fn end_reads(&mut self) {
             self.crowd.kernel.fs.io_mut().flush().unwrap();
+        }
+
+        /// Returns a process that uses the same descriptors, like another thread.
+        fn sibling(&mut self) -> u32 {
+            let clone = [CLONE_FILES | 17, 0, 0, 0];
+            let sibling = self.crowd.call(self.pid, SYS_CLONE, clone).unwrap() as u32;
+            self.crowd.map_scratch(sibling);
+            sibling
         }
 
         /// Lets the process finish its call, and returns how often that waited, and the result.
@@ -24690,6 +24522,77 @@ mod tests {
             slow.crowd.start(slow.pid, nr, [slow.fd, buffer, 16, 0]);
             assert_eq!(slow.finish(), (0, Ok(16)));
         }
+    }
+
+    #[test]
+    fn a_waiting_read_keeps_its_file() {
+        let mut slow = SlowRead::new();
+        let (pid, fd) = (slow.pid, slow.fd);
+        let sibling = slow.sibling();
+        let other = slow.crowd.open(pid, "/other", 0).unwrap();
+        let spare = slow.crowd.call(pid, SYS_DUP, [fd, 0, 0, 0]).unwrap();
+        let position = |slow: &mut SlowRead, fd| slow.crowd.call(sibling, SYS_LSEEK, [fd, 0, 1, 0]);
+        let buffer = TEST_SCRATCH_VA + 1024;
+        // More buffers than a waiting call keeps.
+        let iov: Vec<u8> = (0..16)
+            .flat_map(|i| [buffer + i, 1].map(u64::to_le_bytes))
+            .flatten()
+            .collect();
+        for (i, nr) in [SYS_READ, SYS_PREAD64, SYS_READV].into_iter().enumerate() {
+            let offset = [0, PAGE_SIZE + 250, 3 * PAGE_SIZE - 8][i];
+            assert_eq!(
+                slow.crowd.call(pid, SYS_LSEEK, [fd, offset, 0, 0]),
+                Ok(offset)
+            );
+            let args = match nr {
+                SYS_READV => [fd, slow.crowd.store(pid, &iov), 16, 0],
+                _ => [fd, buffer, 16, offset],
+            };
+            slow.crowd.start(pid, nr, args);
+            assert!(slow.waits());
+            assert_eq!(
+                slow.crowd.call(sibling, SYS_DUP2, [other, fd, 0, 0]),
+                Ok(fd)
+            );
+            assert_eq!(slow.finish().1, Ok(16));
+            let page = slow.crowd.load::<1040>(pid);
+            let want: Vec<u8> = (offset..offset + 16).map(SlowRead::byte).collect();
+            assert_eq!(page[1024..], want);
+            assert_eq!(position(&mut slow, other), Ok(0));
+            let moved = if nr == SYS_PREAD64 { 0 } else { 16 };
+            assert_eq!(position(&mut slow, spare), Ok(offset + moved));
+            assert_eq!(slow.crowd.call(pid, SYS_DUP2, [spare, fd, 0, 0]), Ok(fd));
+        }
+    }
+
+    #[test]
+    fn a_deleted_file_stays_until_a_waiting_read_is_done() {
+        let mut slow = SlowRead::new();
+        let sibling = slow.sibling();
+        slow.crowd.start_read(slow.pid, slow.fd, 16);
+        assert!(slow.waits());
+        slow.crowd.close(sibling, slow.fd);
+        let path = slow.crowd.store(sibling, b"/data\0");
+        assert_eq!(slow.crowd.call(sibling, SYS_UNLINK, [path, 0, 0, 0]), Ok(0));
+        assert!(slow.crowd.kernel.fs.has_unlinked());
+        assert_eq!(slow.finish(), (2, Ok(16)));
+        assert_eq!(slow.crowd.load::<16>(slow.pid), [1; 16]);
+        assert!(!slow.crowd.kernel.fs.has_unlinked());
+    }
+
+    #[test]
+    fn a_signal_comes_after_a_waiting_read() {
+        let mut slow = SlowRead::new();
+        slow.crowd.handle(slow.pid, &[12]);
+        slow.crowd.start_read(slow.pid, slow.fd, 16);
+        assert!(slow.waits());
+        let waits = slow.crowd.disk.waits.get();
+        let kill = [slow.pid.into(), 12, 0, 0];
+        assert_eq!(slow.crowd.call(1, SYS_KILL, kill), Ok(0));
+        assert_eq!(slow.crowd.finish_read(slow.pid), Some(Ok(vec![1; 16])));
+        assert_eq!(slow.crowd.handled(slow.pid), [12]);
+        // The kernel has waited for the disk, so that the handler doesn't have to.
+        assert!(slow.crowd.disk.waits.get() > waits);
     }
 
     #[test]

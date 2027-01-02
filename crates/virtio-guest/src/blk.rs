@@ -1038,11 +1038,18 @@ impl<D: UntypedSliceOps, T: BlkTransport> BlockIo for VirtioBlk<D, T> {
             return false;
         }
         // A call that waited for something else may have noticed the end of a read too.
-        self.has_ended_read()
-            || !matches!(
-                self.recheck_used_event_before_halt(),
-                Ok(HaltCheck::SafeToHalt)
-            )
+        if self.has_ended_read() {
+            return true;
+        }
+        match self.recheck_used_event_before_halt() {
+            Ok(HaltCheck::SafeToHalt) => false,
+            Ok(HaltCheck::WorkPending { .. }) => true,
+            Err(_) => {
+                // No event would come. So the reads have to fail, which `finish_reads` does now.
+                self.ring_failed = true;
+                true
+            }
+        }
     }
 }
 
@@ -1404,6 +1411,8 @@ mod tests {
         dev: Rc<RefCell<MockBlkDevice>>,
         arm_on_used_event_store: Cell<bool>,
         fire_on_next_fence: Cell<bool>,
+        /// Stores of `used_event` fail.
+        loses_used_event: Cell<bool>,
     }
 
     impl RaceSpyDma {
@@ -1413,6 +1422,7 @@ mod tests {
                 dev,
                 arm_on_used_event_store: Cell::new(false),
                 fire_on_next_fence: Cell::new(false),
+                loses_used_event: Cell::new(false),
             }
         }
     }
@@ -1435,10 +1445,12 @@ mod tests {
         }
 
         fn store_u16_release(&self, off: usize, val: u16) -> Result<(), FrameError> {
+            let is_used_event = off == VIRTIO_BLK_RING.offset + VRING_AVAIL_USED_EVENT_OFFSET;
+            if is_used_event && self.loses_used_event.get() {
+                return Err(FrameError::Fault);
+            }
             let res = self.inner.store_u16_release(off, val);
-            if self.arm_on_used_event_store.get()
-                && off == VIRTIO_BLK_RING.offset + VRING_AVAIL_USED_EVENT_OFFSET
-            {
+            if self.arm_on_used_event_store.get() && is_used_event {
                 self.fire_on_next_fence.set(true);
             }
             res
@@ -1613,6 +1625,24 @@ mod tests {
         let mut buf = vec![0; BLOCK_SIZE];
         assert!(blk.read_blocks(BlockId::new(5), &mut buf).is_err());
         assert_eq!(finished(&mut blk), []);
+    }
+
+    #[test]
+    fn background_reads_end_when_the_driver_cannot_ask_for_an_event() {
+        let (slow, dev) = make_slow_blk(64);
+        let (dma, transport) = (slow.dma.clone(), slow.transport);
+        let spy = RaceSpyDma::new(dma, Rc::clone(&dev));
+        let mut blk = VirtioBlk::new(spy, transport, REQUIRED_BLK_FEATURES, 64 * 8).unwrap();
+        assert_eq!(blk.start_read(BlockId::new(8), 1), 1);
+        assert!(!blk.watch_reads());
+
+        // The ring itself looks fine, and the device hasn't ended the read.
+        blk.dma.loses_used_event.set(true);
+        assert!(blk.watch_reads());
+        assert_eq!(finished(&mut blk), [(8, Err(BlockIoError::IoError))]);
+        assert!(!blk.watch_reads());
+        assert_eq!(blk.in_flight_slots, 1);
+        assert_eq!(blk.start_read(BlockId::new(9), 1), 0);
     }
 
     #[test]
