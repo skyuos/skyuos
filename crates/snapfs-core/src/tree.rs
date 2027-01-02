@@ -271,13 +271,16 @@ pub fn prefetch_object_blocks<D: BlockIo>(
 ) -> u64 {
     let limit = MAX_PREFETCH_BLOCKS.min(cache.capacity().div_ceil(4));
     let end = (blocks.end).min(blocks.start.saturating_add(limit as u64));
+    // One block needs no batch.
+    if end.saturating_sub(blocks.start) < 2 {
+        return end;
+    }
     let Ok(mut missing) = leaf_pointers(io, cache, layout, dnode, blocks.start..end) else {
         return end;
     };
     missing
         .retain(|bp| layout.is_data_block(bp.offset_blocks) && !cache.contains(bp.offset_blocks));
     missing.sort_unstable_by_key(|bp| bp.offset_blocks);
-    // One block needs no batch.
     if missing.len() < 2 {
         return end;
     }
@@ -826,6 +829,11 @@ mod tests {
         prefetch_object_blocks(&mut io, &mut cache, &layout, &dnode, u64::MAX..u64::MAX);
         prefetch_object_blocks(&mut io, &mut cache, &layout, &dnode, 7..7);
         assert_eq!(take_data_requests(&mut io, &layout), []);
+
+        // For a single block, it doesn't even look for the block.
+        let mut empty = BlockCache::new(256).unwrap();
+        prefetch_object_blocks(&mut io, &mut empty, &layout, &dnode, 7..8);
+        assert_eq!(io.requests, []);
     }
 
     #[test]

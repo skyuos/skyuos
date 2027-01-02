@@ -1119,39 +1119,25 @@ fn handle_file_write_fault<S: VmSpaceOps, F: FsOps>(
                 page_index: page_file_offset / PAGE_SIZE,
             };
 
-            let priv_frame = alloc.alloc().map_err(Errno::from)?;
             let is_shared = cache.shared.frame(key).is_some();
-            let cached_fresh = match cache.lookup_matching(key, stamp, space, alloc) {
-                Ok(Some((frame, false))) if !is_shared => Some(frame),
-                Ok(_) => None,
-                Err(err) => {
-                    let _ = alloc.dec_ref(priv_frame.gpa());
-                    return Err(err);
-                }
+            let cached_frame = match cache.lookup_matching(key, stamp, space, alloc)? {
+                Some((frame, false)) if !is_shared => Some(frame),
+                _ => None,
             };
-            let from_cache = if let Some(cached_frame) = cached_fresh {
-                if let Err(err) = space.copy_untyped_page(cached_frame.gpa(), priv_frame.gpa()) {
-                    let _ = alloc.dec_ref_and_scrub(priv_frame.gpa(), space);
-                    return Err(Errno::from(err));
-                }
-                true
+            let from_cache = cached_frame.is_some();
+            let (priv_frame, filled) = if let Some(cached_frame) = cached_frame {
+                let priv_frame = alloc.alloc().map_err(Errno::from)?;
+                // If no other page was left, this is the cached page itself, with its data.
+                let copied = if priv_frame == cached_frame {
+                    Ok(())
+                } else {
+                    space.copy_untyped_page(cached_frame.gpa(), priv_frame.gpa())
+                };
+                (priv_frame, copied)
             } else {
-                let mut scratch = match alloc_page_scratch() {
-                    Ok(buf) => buf,
-                    Err(err) => {
-                        let _ = alloc.dec_ref(priv_frame.gpa());
-                        return Err(err);
-                    }
-                };
-                let bytes_read = match cache.read_page(space, fs, key, &mut scratch) {
-                    Ok(n) => n,
-                    Err(err) => {
-                        let _ = alloc.dec_ref(priv_frame.gpa());
-                        return Err(err);
-                    }
-                };
+                let mut scratch = alloc_page_scratch()?;
+                let bytes_read = cache.read_page(space, fs, key, &mut scratch)?;
                 if bytes_read == 0 {
-                    let _ = alloc.dec_ref(priv_frame.gpa());
                     return Ok(FileFaultOutcome::Sigbus {
                         fault_addr,
                         page_va,
@@ -1159,12 +1145,13 @@ fn handle_file_write_fault<S: VmSpaceOps, F: FsOps>(
                 }
                 cache.stats.misses = cache.stats.misses.saturating_add(1);
                 cache.stats.bytes_read = cache.stats.bytes_read.saturating_add(bytes_read as u64);
-                if let Err(err) = space.write_untyped(priv_frame.gpa(), &scratch) {
-                    let _ = alloc.dec_ref_and_scrub(priv_frame.gpa(), space);
-                    return Err(Errno::from(err));
-                }
-                false
+                let priv_frame = alloc.alloc().map_err(Errno::from)?;
+                (priv_frame, space.write_untyped(priv_frame.gpa(), &scratch))
             };
+            if let Err(err) = filled {
+                let _ = alloc.dec_ref_and_scrub(priv_frame.gpa(), space);
+                return Err(Errno::from(err));
+            }
 
             let full_prot = effective_pte_prot(vma_prot, false);
             if let Err(err) = check_single_mmu_progress(space.map_untyped(
@@ -2745,6 +2732,69 @@ mod tests {
             assert_eq!(env.alloc.dec_ref(f.gpa()), Ok(true));
         }
         assert_eq!(env.alloc.used_pages(), 0);
+    }
+
+    #[test]
+    fn a_write_fault_can_take_the_last_page_which_is_the_one_it_copies() {
+        let mut env = Env::new(8, 16, 16);
+        let data = patterned_bytes(2 * PAGE_SIZE as usize);
+        env.create_file(b"last.bin", &data);
+        let fd = env.open_path(b"last.bin", O_RDONLY);
+
+        let mut vmas = VmMapSet::new();
+        let base = 0x4000_0000u64;
+        let args = MmapArgs {
+            addr: base,
+            len: 2 * PAGE_SIZE,
+            prot: RW,
+            flags: MmapFlags::PRIVATE | MmapFlags::FIXED,
+            fd,
+            offset: 0,
+        };
+        for error_code in [ERR_READ_NP, ERR_WRITE_NP] {
+            mmap_file(
+                &mut env.vm,
+                &mut env.alloc,
+                &mut vmas,
+                &env.fds,
+                ASID_A,
+                &args,
+            )
+            .unwrap();
+            let outcome = resolve_file_page_fault(
+                &mut env.vm,
+                &mut env.alloc,
+                &mut vmas,
+                &mut env.cache,
+                &mut env.fs,
+                ASID_A,
+                base,
+                error_code,
+            )
+            .unwrap();
+            if error_code == ERR_READ_NP {
+                // Both pages are now in memory. Leave no others.
+                vmas.munmap(&mut env.vm, &mut env.alloc, ASID_A, base, args.len)
+                    .unwrap();
+                while env.alloc.free_pages() > 0 {
+                    env.alloc.alloc().unwrap();
+                }
+                assert_eq!(env.alloc.available_pages(), 2);
+                continue;
+            }
+            let FileFaultOutcome::FileWriteAllocated {
+                frame, from_cache, ..
+            } = outcome
+            else {
+                panic!("{outcome:?}");
+            };
+            assert!(from_cache);
+            assert_eq!(env.alloc.ref_count(frame.gpa()), Ok(1));
+            assert_eq!(env.alloc.cached_pages(), 1);
+            let mut page = vec![0; PAGE_SIZE as usize];
+            env.vm.read_untyped(frame.gpa(), &mut page).unwrap();
+            assert_eq!(page, data[..PAGE_SIZE as usize]);
+        }
     }
 
     #[test]

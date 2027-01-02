@@ -169,7 +169,8 @@ impl FrameAllocator {
     /// Allocates one uninitialized 4 KiB page frame with reference count `1`.
     ///
     /// If no page is free, this takes back a clean file page that no process has mapped. The frame
-    /// then still has the old data. Returns [`FrameError::NoMemory`] if there is none either.
+    /// then still has the old data, so a caller that can't use it has to release it with
+    /// [`Self::dec_ref_and_scrub`]. Returns [`FrameError::NoMemory`] if there is none either.
     pub fn alloc(&mut self) -> Result<PageFrame, FrameError> {
         if self.free_list.is_empty() {
             return match self.take_unmapped_file_page() {
@@ -193,11 +194,15 @@ impl FrameAllocator {
     /// Allocates one 4 KiB page frame with reference count `1` and zeroes it via
     /// [`VmSpaceOps::zero_untyped_page`].
     ///
-    /// If zeroing fails, the frame is rolled back to the free list before returning the error.
+    /// If zeroing fails, a frame from the free list goes back there. One that still has the data of
+    /// a file page stays allocated, so that nobody else gets the data.
     pub fn alloc_zeroed<S: VmSpaceOps>(&mut self, space: &mut S) -> Result<PageFrame, FrameError> {
+        let was_free = !self.free_list.is_empty();
         let frame = self.alloc()?;
         if let Err(err) = space.zero_untyped_page(frame.gpa()) {
-            let _ = self.dec_ref(frame.gpa());
+            if was_free {
+                let _ = self.dec_ref(frame.gpa());
+            }
             return Err(err);
         }
         Ok(frame)
@@ -324,8 +329,10 @@ mod tests {
     use frame_api::{VerifiedFrame, VmSpaceOps};
     use frame_mock::MockFrame;
     use hv_abi::{MmuOp, MmuProgress, ProtFlags, UserExitInfo, UserRegs};
+    use snapfs_core::{ObjHandle, ObjectId};
 
     use super::*;
+    use crate::file_mmap::FileStamp;
 
     struct FailingZeroSpace {
         base: u64,
@@ -565,6 +572,21 @@ mod tests {
         assert_eq!(alloc.free_pages(), 2);
         assert_eq!(alloc.used_pages(), 0);
         assert_eq!(alloc.ref_count(base), Ok(0));
+
+        // But a page that still has the data of a file never gets there.
+        let pages = [alloc.alloc().unwrap(), alloc.alloc().unwrap()];
+        let key = FileCacheKey {
+            handle: ObjHandle::new(ObjectId::new(7), 1),
+            page_index: 0,
+        };
+        assert!(alloc.file_pages.insert(key, pages[1], FileStamp::default()));
+        assert_eq!(alloc.alloc_zeroed(&mut bad_space), Err(FrameError::Fault));
+        assert_eq!(alloc.free_pages(), 0);
+        assert_eq!(alloc.cached_pages(), 0);
+        assert_eq!(alloc.ref_count(pages[1].gpa()), Ok(1));
+        for page in pages.into_iter().rev() {
+            assert_eq!(alloc.dec_ref(page.gpa()), Ok(true));
+        }
 
         // dec_ref_and_scrub does not scrub when refcount > 1.
         let frame = alloc.alloc().unwrap();

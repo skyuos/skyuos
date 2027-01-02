@@ -176,6 +176,15 @@ def _evaluate_lx32_case(
     return status, result
 
 
+CASE_START_RE = re.compile(r"^--- QEMU COM1 output \(([^)]+)\) ---$")
+CASE_END_RE = re.compile(
+    r"^--- end QEMU COM1 output \(([^,]+),\s*exit=([0-9-]+)(?:,\s*elapsed=([^)]+))?\) ---$"
+)
+CASE_PASSED_RE = re.compile(
+    r"^==> LX32 case passed \(([^,]+),\s*exit=([0-9-]+),\s*elapsed=([^,]+),\s*marker=([^)]+)\)$"
+)
+
+
 def parse_lx32_cases(text: str) -> Tuple[str, List[Tuple[str, str, str, str, str]]]:
     """Parses acceleration mode and per-case (label, status, elapsed, exit, result)."""
     if "Running QEMU with KVM acceleration" in text:
@@ -190,17 +199,9 @@ def parse_lx32_cases(text: str) -> Tuple[str, List[Tuple[str, str, str, str, str
     case_label = ""
     case_lines: List[str] = []
 
-    start_re = re.compile(r"^--- QEMU COM1 output \(([^)]+)\) ---$")
-    end_re = re.compile(
-        r"^--- end QEMU COM1 output \(([^,]+),\s*exit=([0-9-]+)(?:,\s*elapsed=([^)]+))?\) ---$"
-    )
-    authoritative_pass_re = re.compile(
-        r"^==> LX32 case passed \(([^,]+),\s*exit=([0-9-]+),\s*elapsed=([^,]+),\s*marker=([^)]+)\)$"
-    )
-
     for raw_line in text.splitlines():
         line = raw_line.replace("\r", "").strip()
-        m_auth = authoritative_pass_re.match(line)
+        m_auth = CASE_PASSED_RE.match(line)
         if m_auth:
             auth_label, auth_exit, auth_elapsed, auth_marker = m_auth.groups()
             if auth_exit == "33" and rows and rows[-1][0] == auth_label and rows[-1][1] == "FAIL":
@@ -209,7 +210,7 @@ def parse_lx32_cases(text: str) -> Tuple[str, List[Tuple[str, str, str, str, str
                 if prev_exit == "33" and "agent-kernel panic" not in prev_result and "LX32_SUITE_FAIL" not in prev_result:
                     rows[-1] = (auth_label, "PASS", auth_elapsed, auth_exit, f"{auth_marker}; LX32_SUITE_OK")
             continue
-        m_start = start_re.match(line)
+        m_start = CASE_START_RE.match(line)
         if m_start:
             if in_case:
                 status, result = _evaluate_lx32_case(case_label, "n/a", case_lines, truncated=True)
@@ -218,7 +219,7 @@ def parse_lx32_cases(text: str) -> Tuple[str, List[Tuple[str, str, str, str, str
             case_label = m_start.group(1)
             case_lines = []
             continue
-        m_end = end_re.match(line)
+        m_end = CASE_END_RE.match(line)
         if m_end and in_case:
             label = m_end.group(1) or case_label
             exit_code = m_end.group(2)
@@ -285,15 +286,39 @@ def format_time_split(text: str) -> List[str]:
     return header + out + ["", "```text", *causes, "```"]
 
 
+def times_of_passed_cases(text: str) -> Dict[str, int]:
+    """Returns the time in us of each command in a log of `run-qemu-lx32.sh`.
+
+    Only the live output of cases that the script reports as passed counts. After a failure, the
+    script prints the whole output again.
+    """
+    times: Dict[str, int] = {}
+    case: Dict[str, int] = {}
+    in_case = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if CASE_START_RE.match(line):
+            case = {}
+            in_case = True
+        elif CASE_END_RE.match(line):
+            in_case = False
+        elif CASE_PASSED_RE.match(line):
+            times.update(case)
+            case = {}
+        elif in_case:
+            m = TIME_SPLIT_RE.search(line)
+            if m and m.group(1) != "boot":
+                user, run_user, kernel, mmu, _waiting, p0 = (int(t) for t in m.groups()[1:7])
+                case[m.group(1)] = user + run_user + kernel + mmu + p0
+    return times
+
+
 def command_times(logs: List[str]) -> Dict[str, Tuple[float, int]]:
     """Returns the median time in ms of each command in `logs`, and its number of runs."""
     times: Dict[str, List[int]] = {}
     for text in logs:
-        for m in TIME_SPLIT_RE.finditer(text):
-            label = m.group(1)
-            if label != "boot":
-                user, run_user, kernel, mmu, _waiting, p0 = (int(t) for t in m.groups()[1:7])
-                times.setdefault(label, []).append(user + run_user + kernel + mmu + p0)
+        for label, us in times_of_passed_cases(text).items():
+            times.setdefault(label, []).append(us)
     return {label: (statistics.median(t) / 1000, len(t)) for label, t in times.items()}
 
 
@@ -313,18 +338,31 @@ def format_comparison(compare_dir: str) -> Optional[str]:
     out = [
         f"### Comparison of the LX32 builds with {base.strip()}",
         "",
-        "Medians on the same machine. A number of runs below the others means that a build failed.",
+    ]
+    for version, name, times in (
+        ("base", base.strip(), before),
+        ("head", "this version", after),
+    ):
+        if not times:
+            out += [
+                f"**No times for {name}**, runs: {len(logs[version])}. Either no build passed,"
+                " or this version prints no `TIME_SPLIT` lines.",
+                "",
+            ]
+    if not before and not after:
+        return "\n".join(out)
+    out += [
+        "Medians on the same machine, of the builds that passed. `–` means that none did.",
         "",
         "| Command | Before (ms) | After (ms) | Change | Runs |",
         "| :--- | ---: | ---: | ---: | ---: |",
     ]
-    for label, (old, old_runs) in before.items():
-        if label in after:
-            new, new_runs = after[label]
-            change = f"{(new / old - 1) * 100:+.1f}%" if old else "n/a"
-            out.append(
-                f"| `{label}` | {old:.0f} | {new:.0f} | {change} | {old_runs} + {new_runs} |"
-            )
+    for label in [*before, *(label for label in after if label not in before)]:
+        old, old_runs = before.get(label, (None, 0))
+        new, new_runs = after.get(label, (None, 0))
+        change = f"{(new / old - 1) * 100:+.1f}%" if old and new is not None else "–"
+        cells = ["–" if t is None else f"{t:.0f}" for t in (old, new)]
+        out.append(f"| `{label}` | {' | '.join(cells)} | {change} | {old_runs} + {new_runs} |")
     return "\n".join(out)
 
 
