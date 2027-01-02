@@ -12432,7 +12432,7 @@ mod tests {
     };
     use crate::misc_syscalls::{DeterministicEntropySource, O_NOFOLLOW, S_IFCHR, UTSNAME_SIZE};
     use crate::proc_files::{render_maps, MapsPosition};
-    use crate::process::{wexitstatus, wifexited};
+    use crate::process::{wexitstatus, wifexited, CLONE_FILES, CLONE_SIGHAND, CLONE_THREAD};
     use crate::pty::{
         MAX_PTYS, TCFLSH, TCGETS, TCSETS, TCXONC, TIOCEXCL, TIOCGDEV, TIOCGETD, TIOCGEXCL,
         TIOCGPGRP, TIOCGPKT, TIOCGPTLCK, TIOCGPTN, TIOCGSID, TIOCGWINSZ, TIOCINQ, TIOCNOTTY,
@@ -12440,7 +12440,9 @@ mod tests {
         TIOCSWINSZ,
     };
     use crate::scheduler::CLOCK_MONOTONIC;
-    use crate::signals::{SA_RESTART, SA_RESTORER, SIGINT, SIGTTIN, SIGTTOU, SIGUSR1, SIGWINCH};
+    use crate::signals::{
+        SA_RESTART, SA_RESTORER, SIGINT, SIGSTOP, SIGTTIN, SIGTTOU, SIGUSR1, SIGWINCH,
+    };
     use crate::unix_socket::{SOCK_SEQPACKET, SO_PASSCRED, SO_PEERCRED, SO_RCVTIMEO};
 
     const TEST_LOG_BLOCKS: u64 = 8;
@@ -12620,6 +12622,9 @@ mod tests {
         /// How far the clock moves on each time that the kernel reads it.
         ns_per_look: u64,
         looked_ns: std::sync::atomic::AtomicU64,
+        vcpus: usize,
+        /// The vCPUs that the kernel has interrupted.
+        interrupted: Vec<usize>,
     }
 
     impl TestFrame {
@@ -12647,6 +12652,8 @@ mod tests {
                 computing: Arc::default(),
                 ns_per_look: 0,
                 looked_ns: Default::default(),
+                vcpus: 1,
+                interrupted: Vec::new(),
             }
         }
     }
@@ -12696,6 +12703,14 @@ mod tests {
 
         fn dma_notify(&mut self, dev_queue_mask: u32) {
             self.inner.dma_notify(dev_queue_mask);
+        }
+
+        fn vcpu_count(&self) -> usize {
+            self.vcpus
+        }
+
+        fn interrupt_vcpu(&mut self, vcpu: usize) {
+            self.interrupted.push(vcpu);
         }
 
         fn arm_timer(&mut self, deadline_ns: u64) {
@@ -15863,6 +15878,284 @@ mod tests {
             assert_eq!(p.contents("/data").len(), size, "{args:?}");
         }
         assert_eq!(p.contents("/data")[..5], *b"abc\0\0");
+    }
+
+    /// A kernel with several CPUs, which a test lets into the kernel one after the other.
+    struct Cpus {
+        kernel: TestKernel,
+        /// What each of them does now.
+        work: Vec<CpuWork>,
+    }
+
+    impl Cpus {
+        /// Boots `count` CPUs. The first one runs `init`, which has one page of memory at
+        /// [`TEST_SCRATCH_VA`], and the others wait for an event.
+        fn boot(count: usize) -> Self {
+            let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"x", 0);
+            let (disk, _) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+            let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+            let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+            frame.vcpus = count;
+            let config = test_config(TEST_LOG_BLOCKS, false);
+            let rng = DeterministicEntropySource::from_u64(7);
+            let mut this = Self {
+                kernel: AgentKernel::boot(frame, blk, config, rng).unwrap(),
+                work: Vec::new(),
+            };
+            for cpu in 0..count {
+                let work = this.kernel.visit(cpu, |_| Ok(())).unwrap();
+                this.work.push(work);
+                assert_eq!(this.thread(cpu), (cpu == 0).then_some(1));
+            }
+            let map = [TEST_SCRATCH_VA, PAGE_SIZE, 3, MAP_PRIVATE_ANON_FIXED];
+            assert_eq!(this.call(0, SYS_MMAP, &map), Ok(TEST_SCRATCH_VA));
+            this.write(0, TEST_SCRATCH_VA, b"/made\0");
+            this
+        }
+
+        /// The ID of the thread that `cpu` runs.
+        fn thread(&self, cpu: usize) -> Option<u32> {
+            match &self.work[cpu] {
+                CpuWork::Run(thread) => Some(thread.tid.get()),
+                CpuWork::Halt => None,
+                work => panic!("CPU {cpu}: {work:?}"),
+            }
+        }
+
+        fn running(&self, cpu: usize) -> &RunningThread {
+            match &self.work[cpu] {
+                CpuWork::Run(thread) => thread,
+                work => panic!("CPU {cpu}: {work:?}"),
+            }
+        }
+
+        /// The thread that `cpu` runs makes a call. Then `cpu` may run another one.
+        fn start_call(&mut self, cpu: usize, nr: u64, args: &[u64]) {
+            let mut a = [0; 5];
+            a[..args.len()].copy_from_slice(args);
+            let CpuWork::Run(mut thread) = core::mem::replace(&mut self.work[cpu], CpuWork::Again)
+            else {
+                panic!("CPU {cpu} runs no thread");
+            };
+            let exit = syscall_exit(nr, a[0], a[1], a[2], a[3], a[4], &mut thread.regs);
+            let finish = |kernel: &mut TestKernel| kernel.finish_run(thread, Ok(exit));
+            self.work[cpu] = self.kernel.visit(cpu, finish).unwrap();
+        }
+
+        /// The thread that `cpu` runs makes a call that returns at once.
+        fn call(&mut self, cpu: usize, nr: u64, args: &[u64]) -> Result<u64, i64> {
+            let caller = self.thread(cpu);
+            self.start_call(cpu, nr, args);
+            assert_eq!(self.thread(cpu), caller);
+            match self.running(cpu).regs.rax as i64 {
+                err @ -4095..=-1 => Err(-err),
+                ret => Ok(ret as u64),
+            }
+        }
+
+        /// The CPUs that were interrupted since the last call of this function come into the
+        /// kernel. Returns them.
+        fn interrupt(&mut self) -> Vec<usize> {
+            let cpus = core::mem::take(&mut self.kernel.frame.interrupted);
+            for &cpu in &cpus {
+                let work = core::mem::replace(&mut self.work[cpu], CpuWork::Again);
+                let finish = |kernel: &mut TestKernel| {
+                    match work {
+                        CpuWork::Run(thread) => {
+                            let exit = UserExitInfo {
+                                reason: UserExitReason::PendingEvent as u32,
+                                ..UserExitInfo::default()
+                            };
+                            kernel.finish_run(thread, Ok(exit))?;
+                        }
+                        CpuWork::Halt => kernel.finish_halt(EventMask::VCPU),
+                        CpuWork::Again | CpuWork::Exit(_) => {}
+                    }
+                    Ok(())
+                };
+                self.work[cpu] = self.kernel.visit(cpu, finish).unwrap();
+            }
+            cpus
+        }
+
+        /// Starts a thread of the process that `cpu` runs, or a child of it.
+        fn start(&mut self, cpu: usize, is_thread: bool) -> u32 {
+            let tid = if is_thread {
+                let flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+                self.call(cpu, SYS_CLONE, &[flags, TEST_SCRATCH_VA + PAGE_SIZE])
+            } else {
+                self.call(cpu, SYS_FORK, &[])
+            };
+            tid.unwrap() as u32
+        }
+
+        fn write(&mut self, cpu: usize, va: u64, bytes: &[u8]) {
+            let asid = self.running(cpu).run.asid;
+            let fill = [va, bytes.len() as u64, 0];
+            assert_eq!(self.call(cpu, SYS_GETRANDOM, &fill), Ok(fill[1]));
+            let space = self.kernel.frame.user_space_mut();
+            space.copy_to_user(asid, va, bytes).unwrap();
+        }
+
+        fn read_u32(&self, cpu: usize, va: u64) -> u32 {
+            let mut bytes = [0; 4];
+            let space = self.kernel.frame.user_space();
+            space
+                .copy_from_user(self.running(cpu).run.asid, va, &mut bytes)
+                .unwrap();
+            u32::from_le_bytes(bytes)
+        }
+
+        fn made_dir(&mut self) -> bool {
+            self.kernel.fs.stat_path(b"/made").is_ok()
+        }
+    }
+
+    const MKDIR_ARGS: [u64; 2] = [TEST_SCRATCH_VA, 0o755];
+
+    #[test]
+    fn threads_and_processes_run_on_all_cpus() {
+        let mut p = Cpus::boot(3);
+        let thread = p.start(0, true);
+        assert_eq!(p.interrupt(), [1]);
+        assert_eq!(p.thread(1), Some(thread));
+        let child = p.start(0, false);
+        assert_eq!(p.interrupt(), [2]);
+        assert_eq!(p.thread(2), Some(child));
+        for cpu in 0..3 {
+            let out = TEST_SCRATCH_VA + 64;
+            assert_eq!(p.call(cpu, SYS_GETCPU, &[out, 0, 0]), Ok(0));
+            assert_eq!(p.read_u32(cpu, out), cpu as u32);
+            assert_eq!(p.call(cpu, SYS_SCHED_GETAFFINITY, &[0, 8, out]), Ok(8));
+            assert_eq!(p.read_u32(cpu, out), 0b111);
+        }
+
+        // There is no CPU for a fourth one before another one waits.
+        let other = p.start(2, true);
+        assert_eq!(p.interrupt(), []);
+        p.start_call(1, SYS_PAUSE, &[]);
+        assert_eq!(p.thread(1), Some(other));
+        assert_eq!(p.call(1, SYS_GETPID, &[]), Ok(child.into()));
+
+        // All stop when `init` ends.
+        p.start_call(0, SYS_EXIT_GROUP, &[3]);
+        assert_eq!(p.interrupt(), [1, 2]);
+        for work in &p.work {
+            assert!(matches!(work, CpuWork::Exit(3)), "{work:?}");
+        }
+    }
+
+    #[test]
+    fn a_thread_does_nothing_after_its_process_has_ended_on_another_cpu() {
+        let mut p = Cpus::boot(3);
+        let child = p.start(0, false);
+        p.interrupt();
+        let thread = p.start(1, true);
+        p.interrupt();
+        assert_eq!([p.thread(1), p.thread(2)], [Some(child), Some(thread)]);
+        p.start_call(1, SYS_EXIT_GROUP, &[5]);
+        assert_eq!(p.thread(1), None);
+
+        // This call was on its way when the process ended.
+        p.start_call(2, SYS_MKDIR, &MKDIR_ARGS);
+        assert_eq!(p.thread(2), None);
+        assert!(!p.made_dir());
+        let status = TEST_SCRATCH_VA + 64;
+        let ended = Ok(u64::from(child));
+        assert_eq!(p.call(0, SYS_WAIT4, &[child.into(), status, 0, 0]), ended);
+        assert_eq!(p.read_u32(0, status), 5 << 8);
+    }
+
+    #[test]
+    fn a_thread_makes_its_call_after_its_process_goes_on() {
+        let mut p = Cpus::boot(3);
+        let child = p.start(0, false);
+        p.interrupt();
+        let thread = p.start(1, true);
+        p.interrupt();
+        let kill = |p: &mut Cpus, sig: u32| {
+            let args = [child.into(), sig.into()];
+            assert_eq!(p.call(0, SYS_KILL, &args), Ok(0));
+        };
+        kill(&mut p, SIGSTOP);
+        // One of its CPUs is the first to come into the kernel and stops both threads.
+        let first = p.kernel.frame.interrupted[0];
+        p.kernel.frame.interrupted = vec![first];
+        assert_eq!(p.interrupt(), [first]);
+        assert_eq!(p.thread(first), None);
+        let second = 3 - first;
+        let rip = p.running(second).regs.rip;
+        let caller = p.thread(second).unwrap();
+        p.start_call(second, SYS_MKDIR, &MKDIR_ARGS);
+        assert_eq!(p.thread(second), None);
+        assert!(!p.made_dir());
+        p.interrupt();
+        assert_eq!([p.thread(1), p.thread(2)], [None, None]);
+
+        kill(&mut p, SIGCONT);
+        p.interrupt();
+        let mut cpus = [1, 2].into_iter();
+        let cpu = cpus.find(|&cpu| p.thread(cpu) == Some(caller)).unwrap();
+        let other = p.thread(3 - cpu).unwrap();
+        assert_eq!(child + thread, caller + other);
+        let regs = p.running(cpu).regs;
+        assert_eq!((regs.rax, regs.rip), (SYS_MKDIR, rip - 2));
+        assert_eq!([regs.rdi, regs.rsi], MKDIR_ARGS);
+        assert_eq!(p.call(cpu, SYS_MKDIR, &MKDIR_ARGS), Ok(0));
+        assert!(p.made_dir());
+    }
+
+    #[test]
+    fn a_signal_ends_a_call_that_was_on_its_way() {
+        for (nr, args) in [
+            (SYS_PAUSE, [0; 2]),
+            (SYS_PPOLL, [0; 2]),
+            (SYS_GETPID, [0; 2]),
+        ] {
+            let mut p = Cpus::boot(2);
+            let child = p.start(0, false);
+            p.interrupt();
+            assert_eq!(p.call(0, SYS_KILL, &[child.into(), 15]), Ok(0));
+            assert_eq!(p.kernel.frame.interrupted, [1]);
+            p.start_call(1, nr, &args);
+            assert_eq!(p.thread(1), None);
+            let status = TEST_SCRATCH_VA + 64;
+            let ended = Ok(u64::from(child));
+            assert_eq!(p.call(0, SYS_WAIT4, &[child.into(), status, 0, 0]), ended);
+            assert_eq!(p.read_u32(0, status), 15);
+        }
+    }
+
+    #[test]
+    fn a_thread_moves_to_the_cpus_that_it_asks_for() {
+        let mut p = Cpus::boot(2);
+        let rseq = TEST_SCRATCH_VA + 128;
+        p.write(0, rseq, &[0; 32]);
+        assert_eq!(p.call(0, SYS_RSEQ, &[rseq, 32, 0, 0x5305_3053]), Ok(0));
+        assert_eq!([p.read_u32(0, rseq), p.read_u32(0, rseq + 4)], [0, 0]);
+
+        let mask = TEST_SCRATCH_VA + 64;
+        let set_affinity = [0, 8, mask];
+        p.write(0, mask, &8u64.to_le_bytes());
+        let einval = Err(Errno::EINVAL as i64);
+        assert_eq!(p.call(0, SYS_SCHED_SETAFFINITY, &set_affinity), einval);
+        p.write(0, mask, &0b1110u64.to_le_bytes());
+        p.start_call(0, SYS_SCHED_SETAFFINITY, &set_affinity);
+        assert_eq!(p.thread(0), None);
+        assert_eq!(p.interrupt(), [1]);
+        assert_eq!(p.thread(1), Some(1));
+        assert_eq!(p.running(1).regs.rax, 0);
+        assert_eq!([p.read_u32(1, rseq), p.read_u32(1, rseq + 4)], [1, 1]);
+        assert_eq!(p.call(1, SYS_SCHED_GETAFFINITY, &set_affinity), Ok(8));
+        assert_eq!(p.read_u32(1, mask), 0b10);
+
+        // Its children stay on the same CPU, so they take turns.
+        let child = p.start(1, false);
+        assert_eq!(p.interrupt(), []);
+        p.start_call(1, SYS_SCHED_YIELD, &[]);
+        assert_eq!(p.thread(1), Some(child));
+        assert_eq!(p.call(1, SYS_SCHED_GETAFFINITY, &set_affinity), Ok(8));
+        assert_eq!(p.read_u32(1, mask), 0b10);
     }
 
     #[test]

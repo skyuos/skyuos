@@ -1232,6 +1232,139 @@ mod tests {
         assert_eq!(sched.runnable_count(), 3);
     }
 
+    fn tid(id: u32) -> TaskId {
+        TaskId::new(id).unwrap()
+    }
+
+    /// A scheduler with `cpus` CPUs and the tasks 1 to `tasks`.
+    fn with_cpus(cpus: usize, tasks: u32) -> (Scheduler, MockFrame) {
+        let mut sched = Scheduler::new(1_000);
+        sched.set_cpu_count(cpus);
+        for id in 1..=tasks {
+            sched.spawn(make_task(id)).unwrap();
+        }
+        (sched, MockFrame::new(MockConfig::default()))
+    }
+
+    fn pick_on(sched: &mut Scheduler, frame: &mut MockFrame, cpu: usize) -> Option<u32> {
+        sched.enter_cpu(cpu);
+        sched.pick_next(frame).map(TaskId::get)
+    }
+
+    #[test]
+    fn each_cpu_runs_another_task_of_the_queue() {
+        let (mut sched, mut frame) = with_cpus(2, 3);
+        assert_eq!(pick_on(&mut sched, &mut frame, 0), Some(1));
+        assert_eq!(pick_on(&mut sched, &mut frame, 1), Some(2));
+        let elsewhere: Vec<_> = sched.running_elsewhere().collect();
+        assert_eq!(elsewhere, [tid(1)]);
+
+        // A task that runs elsewhere doesn't get into the queue.
+        sched.enqueue(tid(1)).unwrap();
+        assert_eq!(sched.yield_current(), Some(tid(2)));
+        assert_eq!(pick_on(&mut sched, &mut frame, 1), Some(3));
+        assert_eq!(pick_on(&mut sched, &mut frame, 0), Some(1));
+        sched.block_current();
+        assert_eq!(pick_on(&mut sched, &mut frame, 0), Some(2));
+        sched.block_current();
+        assert_eq!(pick_on(&mut sched, &mut frame, 0), None);
+        sched.enter_cpu(1);
+        assert_eq!(sched.current_id(), Some(tid(3)));
+    }
+
+    #[test]
+    fn a_waiting_task_wakes_one_idle_cpu_that_may_run_it() {
+        let (mut sched, mut frame) = with_cpus(4, 1);
+        for cpu in 1..4 {
+            sched.enter_cpu(cpu);
+            sched.set_affinity(tid(1), 1).unwrap();
+            assert_eq!(sched.start_idle(&mut frame), None);
+        }
+        assert_eq!(pick_on(&mut sched, &mut frame, 0), Some(1));
+        assert_eq!(sched.take_interrupts(), 0);
+
+        sched.spawn_child(tid(1), make_task(2)).unwrap();
+        assert_eq!(sched.take_interrupts(), 0, "only CPU 0 may run it");
+        sched.set_affinity(tid(2), 0b1100).unwrap();
+        assert_eq!(sched.take_interrupts(), 0b0100);
+        assert_eq!(sched.idle_cpu(), Some(1));
+        sched.spawn(make_task(3)).unwrap();
+        assert_eq!(pick_on(&mut sched, &mut frame, 2), Some(2));
+        assert_eq!(sched.take_interrupts(), 0b0010);
+        assert_eq!(sched.idle_cpu(), Some(3));
+        assert_eq!(pick_on(&mut sched, &mut frame, 1), Some(3));
+        assert_eq!(sched.take_interrupts(), 0);
+    }
+
+    #[test]
+    fn a_cpu_notices_that_another_one_took_its_task() {
+        let (mut sched, mut frame) = with_cpus(2, 4);
+        assert_eq!(pick_on(&mut sched, &mut frame, 1), Some(1));
+        assert_eq!(pick_on(&mut sched, &mut frame, 0), Some(2));
+        sched.block_task(tid(1)).unwrap();
+        assert_eq!(sched.take_interrupts(), 0b10);
+        assert_eq!(sched.take_interrupts(), 0);
+        // It can become runnable before its CPU has come into the kernel, and stays there then.
+        sched.enqueue(tid(1)).unwrap();
+        assert_eq!(pick_on(&mut sched, &mut frame, 1), Some(1));
+        sched.enter_cpu(0);
+        sched.block_task(tid(1)).unwrap();
+        assert_eq!(pick_on(&mut sched, &mut frame, 1), Some(3));
+
+        sched.enter_cpu(0);
+        assert!(sched.remove_task(tid(3)).is_some());
+        assert_eq!(sched.take_interrupts(), 0b10);
+        sched.enter_cpu(1);
+        assert_eq!(sched.current_id(), None);
+        assert_eq!(pick_on(&mut sched, &mut frame, 1), Some(4));
+    }
+
+    #[test]
+    fn a_task_leaves_a_cpu_that_may_no_longer_run_it() {
+        let (mut sched, mut frame) = with_cpus(2, 1);
+        assert_eq!(sched.affinity(tid(1)), 0b11);
+        assert_eq!(sched.set_affinity(tid(1), 0b100), Err(Errno::EINVAL));
+        assert_eq!(pick_on(&mut sched, &mut frame, 0), Some(1));
+        sched.enter_cpu(1);
+        assert_eq!(sched.start_idle(&mut frame), None);
+
+        sched.enter_cpu(0);
+        assert!(!sched.current_must_move());
+        sched.set_affinity(tid(1), 0b1110).unwrap();
+        assert_eq!(sched.affinity(tid(1)), 0b10);
+        assert!(sched.current_must_move());
+        assert!(sched.current_quantum_expired(0));
+        sched.preempt_current();
+        assert_eq!(sched.runnable_count(), 0);
+        assert_eq!(pick_on(&mut sched, &mut frame, 0), None);
+        assert_eq!(sched.take_interrupts(), 0b10);
+        assert_eq!(pick_on(&mut sched, &mut frame, 1), Some(1));
+
+        // Another CPU can move it, too.
+        sched.enter_cpu(0);
+        sched.set_affinity(tid(1), 0b01).unwrap();
+        assert_eq!(sched.take_interrupts(), 0b10);
+        sched.enter_cpu(1);
+        assert!(sched.current_must_move());
+    }
+
+    #[test]
+    fn one_idle_cpu_waits_for_the_next_deadline() {
+        let (mut sched, mut frame) = with_cpus(3, 0);
+        sched.set_extra_timer_deadline(Some(1_000));
+        for cpu in 0..2 {
+            sched.enter_cpu(cpu);
+            assert_eq!(sched.start_idle(&mut frame), None);
+        }
+        assert_eq!(sched.cpus[0].timer_armed_ns, Some(1_000));
+        assert_eq!(sched.cpus[1].timer_armed_ns, None);
+        // An earlier deadline needs a timer of its own.
+        sched.enter_cpu(2);
+        sched.set_extra_timer_deadline(Some(500));
+        assert_eq!(sched.start_idle(&mut frame), None);
+        assert_eq!(sched.timer_armed_ns(), Some(500));
+    }
+
     #[test]
     fn yield_block_exit_and_empty_queue_edge_cases() {
         let mut frame = MockFrame::default();
