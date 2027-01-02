@@ -2531,6 +2531,8 @@ mod tests {
     fn events_go_to_one_vcpu() {
         let mut map = test_map_two_agents();
         map.partitions[1].as_mut().unwrap().vcpu_count = 2;
+        map.partitions[2].as_mut().unwrap().core_id = 4;
+        map.total_cores = 5;
         map.validate().unwrap();
         let states = [const { AtomicVcpuSharedState::new() }; 2];
         let shared = states.each_ref();
@@ -2582,7 +2584,7 @@ mod tests {
         // Partition 0 has just one vCPU, and agent 2 can't reach those of agent 1.
         let status = handle_interrupt_vcpu(&map, 0, 0, 0, &shared, &active, &mut ipi);
         assert_eq!(status, Err(HvStatus::Eperm));
-        let status = handle_interrupt_vcpu(&map, 2, 3, 1, &shared, &active, &mut ipi);
+        let status = handle_interrupt_vcpu(&map, 2, 4, 1, &shared, &active, &mut ipi);
         assert_eq!(status, Err(HvStatus::Einval));
     }
 

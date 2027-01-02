@@ -203,8 +203,6 @@ pub struct VcpuStateView<'a> {
     _marker: PhantomData<&'a VcpuSharedState>,
 }
 
-impl<'a> VcpuStateView<'a> {}
-
 impl VcpuStateView<'static> {
     /// Constructs a [`VcpuStateView<'static>`] from a raw pointer to
     /// [`VcpuSharedState`].

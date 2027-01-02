@@ -496,11 +496,7 @@ impl It02PtMem {
     /// that, no TLB has anything that they removed.
     fn flush_other_cores(&mut self, machine: &Machine, core: usize, partition: u16, asid: u16) {
         if core::mem::take(&mut self.lost_mapping) {
-            IT02_USER_CORES.stop_others(core, partition, asid, |core| {
-                machine
-                    .send_ipi(core as u16, EVENT_INJECT_IPI_VECTOR)
-                    .expect("IT02: interrupt a core that is online");
-            });
+            IT02_USER_CORES.stop_others(core, partition, asid, |core| machine.interrupt(core));
         }
         self.frames.reuse_freed();
     }
@@ -949,6 +945,17 @@ impl Machine {
             .ok_or(DmaNotifyError::InvalidTargetCore { core_id: core })?;
         let apic_id = u8::try_from(core.apic_id).expect("IT02: xAPIC ID");
         send_fixed_ipi_with(&local_apic(), apic_id, vector, DEFAULT_IPI_IDLE_SPINS)
+    }
+
+    /// Interrupts `core`, which is online, however long the local APIC is busy.
+    fn interrupt(&self, core: usize) {
+        loop {
+            match self.send_ipi(core as u16, EVENT_INJECT_IPI_VECTOR) {
+                Ok(()) => return,
+                Err(DmaNotifyError::Lapic(LapicError::IcrDeliveryTimeout)) => {}
+                Err(err) => panic!("IT02: interrupt core {core}: {err:?}"),
+            }
+        }
     }
 }
 
@@ -2099,9 +2106,7 @@ fn start_vcpu(machine: &Machine, index: u16, entry: u64, stack: u64, arg: u64) -
     if !IT02_VCPUS[core].start(|| unsafe { Vcpu::new_agent(machine, index, gprs) }) {
         return HvStatus::Ebusy;
     }
-    machine
-        .send_ipi(core as u16, EVENT_INJECT_IPI_VECTOR)
-        .expect("IT02: interrupt a core that is online");
+    machine.interrupt(core);
     HvStatus::Ok
 }
 
