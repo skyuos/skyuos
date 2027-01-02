@@ -16,7 +16,7 @@ Every TSC cycle counts for exactly one of these:
 | `mmu` | `cvm-hv`, for the other calls of the agent kernel, mostly page-table updates |
 | `p0` | Partition 0, or nothing while a device works |
 
-`waiting` is the part of `kernel` and `mmu` between two halts without user code in between. That includes the kernel's own work for a file read that takes several steps, which needs the lock too. `serial` leaves it out and is therefore a lower limit:
+`waiting` is the part of `kernel` and `mmu` between two halts without user code in between. That includes the kernel's own work for a file read that takes several steps, which needs the lock too. `serial` leaves it out:
 
 > `serial` = (`kernel` + `mmu` − `waiting`) / (`kernel` + `mmu` − `waiting` + `user` + `run_user`)
 
@@ -37,7 +37,7 @@ What follows from this:
 - **Most of the time is storage, not the kernel.** These small builds mostly wait for Partition 0 to read and decrypt programs and libraries. The agent kernel drops all unmapped file pages whenever a process exits, so each `rustc` or `cc1` is read again.
 - **Page faults are the largest cost in the kernel** for `gcc`, `npm` and `cargo`: 85% of its time in the `cargo` build.
 
-Every cycle is counted, but two things limit what the numbers say. `user` includes the switches, so user code itself takes less than that, and `serial` would be higher without them. And the times in the report can be off. Where the processor doesn't report its TSC frequency, as on this runner, `cvm-hv` assumed 2 GHz when this was measured. Here the real one is about 2.4 GHz, so the report shows 37 s for a `cargo` guest that ran for 31 s.
+Every cycle is counted, but two things limit what the numbers say. The switches into and out of user code count as `user`, and those into and out of the kernel as `kernel`, so both are less than that and `serial` can be wrong in either direction. And the times in the report can be off. Where the processor doesn't report its TSC frequency, as on this runner, `cvm-hv` assumed 2 GHz when this was measured. Here the real one is about 2.4 GHz, so the report shows 37 s for a `cargo` guest that ran for 31 s.
 
 GitHub gives the runs different processors, so compare only runs with the same one. The log of each run names it. With the input `compare_ref`, the *Benchmarks (KVM)* workflow runs the builds of two versions on the same machine, in turns, three times each.
 
