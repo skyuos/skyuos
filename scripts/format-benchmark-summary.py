@@ -2,8 +2,10 @@
 """Formats SkyuOS benchmark logs into GitHub-Flavored Markdown for $GITHUB_STEP_SUMMARY."""
 
 import argparse
+import glob
 import os
 import re
+import statistics
 import sys
 from typing import Dict, List, Optional, Tuple
 
@@ -174,6 +176,15 @@ def _evaluate_lx32_case(
     return status, result
 
 
+CASE_START_RE = re.compile(r"^--- QEMU COM1 output \(([^)]+)\) ---$")
+CASE_END_RE = re.compile(
+    r"^--- end QEMU COM1 output \(([^,]+),\s*exit=([0-9-]+)(?:,\s*elapsed=([^)]+))?\) ---$"
+)
+CASE_PASSED_RE = re.compile(
+    r"^==> LX32 case passed \(([^,]+),\s*exit=([0-9-]+),\s*elapsed=([^,]+),\s*marker=([^)]+)\)$"
+)
+
+
 def parse_lx32_cases(text: str) -> Tuple[str, List[Tuple[str, str, str, str, str]]]:
     """Parses acceleration mode and per-case (label, status, elapsed, exit, result)."""
     if "Running QEMU with KVM acceleration" in text:
@@ -188,17 +199,9 @@ def parse_lx32_cases(text: str) -> Tuple[str, List[Tuple[str, str, str, str, str
     case_label = ""
     case_lines: List[str] = []
 
-    start_re = re.compile(r"^--- QEMU COM1 output \(([^)]+)\) ---$")
-    end_re = re.compile(
-        r"^--- end QEMU COM1 output \(([^,]+),\s*exit=([0-9-]+)(?:,\s*elapsed=([^)]+))?\) ---$"
-    )
-    authoritative_pass_re = re.compile(
-        r"^==> LX32 case passed \(([^,]+),\s*exit=([0-9-]+),\s*elapsed=([^,]+),\s*marker=([^)]+)\)$"
-    )
-
     for raw_line in text.splitlines():
         line = raw_line.replace("\r", "").strip()
-        m_auth = authoritative_pass_re.match(line)
+        m_auth = CASE_PASSED_RE.match(line)
         if m_auth:
             auth_label, auth_exit, auth_elapsed, auth_marker = m_auth.groups()
             if auth_exit == "33" and rows and rows[-1][0] == auth_label and rows[-1][1] == "FAIL":
@@ -207,7 +210,7 @@ def parse_lx32_cases(text: str) -> Tuple[str, List[Tuple[str, str, str, str, str
                 if prev_exit == "33" and "agent-kernel panic" not in prev_result and "LX32_SUITE_FAIL" not in prev_result:
                     rows[-1] = (auth_label, "PASS", auth_elapsed, auth_exit, f"{auth_marker}; LX32_SUITE_OK")
             continue
-        m_start = start_re.match(line)
+        m_start = CASE_START_RE.match(line)
         if m_start:
             if in_case:
                 status, result = _evaluate_lx32_case(case_label, "n/a", case_lines, truncated=True)
@@ -216,7 +219,7 @@ def parse_lx32_cases(text: str) -> Tuple[str, List[Tuple[str, str, str, str, str
             case_label = m_start.group(1)
             case_lines = []
             continue
-        m_end = end_re.match(line)
+        m_end = CASE_END_RE.match(line)
         if m_end and in_case:
             label = m_end.group(1) or case_label
             exit_code = m_end.group(2)
@@ -246,17 +249,19 @@ def lx32_log_passed(text: str) -> bool:
     return "LX32-runtime-builds QEMU checks passed" in text
 
 
+TIME_SPLIT_RE = re.compile(
+    r"TIME_SPLIT (\S+) user=(\d+) run_user=(\d+) kernel=(\d+) mmu=(\d+) waiting=(\d+)"
+    r" p0=(\d+) us exits=(\d+) serial=(\S+)%"
+)
+
+
 def format_time_split(text: str) -> List[str]:
     """Formats the TIME_SPLIT lines of cvm-hv: one row per command of a build."""
-    split_re = re.compile(
-        r"TIME_SPLIT (\S+) user=(\d+) run_user=(\d+) kernel=(\d+) mmu=(\d+) waiting=(\d+)"
-        r" p0=(\d+) us exits=(\d+) serial=(\S+)%"
-    )
     cause_re = re.compile(r"TIME_SPLIT (\S+) (\S+) us=(\d+) count=(\d+)")
     out: List[str] = []
     causes: List[str] = []
     for line in text.splitlines():
-        m = split_re.search(line)
+        m = TIME_SPLIT_RE.search(line)
         if m:
             label, *times, exits, serial = m.groups()
             cells = [f"{int(t) / 1000:.1f}" for t in times]
@@ -279,6 +284,86 @@ def format_time_split(text: str) -> List[str]:
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     return header + out + ["", "```text", *causes, "```"]
+
+
+def times_of_passed_cases(text: str) -> Dict[str, int]:
+    """Returns the time in us of each command in a log of `run-qemu-lx32.sh`.
+
+    Only the live output of cases that the script reports as passed counts. After a failure, the
+    script prints the whole output again.
+    """
+    times: Dict[str, int] = {}
+    case: Dict[str, int] = {}
+    in_case = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if CASE_START_RE.match(line):
+            case = {}
+            in_case = True
+        elif CASE_END_RE.match(line):
+            in_case = False
+        elif CASE_PASSED_RE.match(line):
+            times.update(case)
+            case = {}
+        elif in_case:
+            m = TIME_SPLIT_RE.search(line)
+            if m and m.group(1) != "boot":
+                user, run_user, kernel, mmu, _waiting, p0 = (int(t) for t in m.groups()[1:7])
+                case[m.group(1)] = user + run_user + kernel + mmu + p0
+    return times
+
+
+def command_times(logs: List[str]) -> Dict[str, Tuple[float, int]]:
+    """Returns the median time in ms of each command in `logs`, and its number of runs."""
+    times: Dict[str, List[int]] = {}
+    for text in logs:
+        for label, us in times_of_passed_cases(text).items():
+            times.setdefault(label, []).append(us)
+    return {label: (statistics.median(t) / 1000, len(t)) for label, t in times.items()}
+
+
+def format_comparison(compare_dir: str) -> Optional[str]:
+    """Compares the commands of the LX32 builds in two versions that ran on the same machine."""
+    base = read_text(os.path.join(compare_dir, "base.txt"))
+    if base is None:
+        return None
+    logs = {
+        version: [
+            read_text(path) or ""
+            for path in sorted(glob.glob(os.path.join(compare_dir, f"{version}-*.log")))
+        ]
+        for version in ("base", "head")
+    }
+    before, after = command_times(logs["base"]), command_times(logs["head"])
+    out = [
+        f"### Comparison of the LX32 builds with {base.strip()}",
+        "",
+    ]
+    for version, name, times in (
+        ("base", base.strip(), before),
+        ("head", "this version", after),
+    ):
+        if not times:
+            out += [
+                f"**No times for {name}**, runs: {len(logs[version])}. Either no build passed,"
+                " or this version prints no `TIME_SPLIT` lines.",
+                "",
+            ]
+    if not before and not after:
+        return "\n".join(out)
+    out += [
+        "Medians on the same machine, of the builds that passed. `–` means that none did.",
+        "",
+        "| Command | Before (ms) | After (ms) | Change | Runs |",
+        "| :--- | ---: | ---: | ---: | ---: |",
+    ]
+    for label in [*before, *(label for label in after if label not in before)]:
+        old, old_runs = before.get(label, (None, 0))
+        new, new_runs = after.get(label, (None, 0))
+        change = f"{(new / old - 1) * 100:+.1f}%" if old and new is not None else "–"
+        cells = ["–" if t is None else f"{t:.0f}" for t in (old, new)]
+        out.append(f"| `{label}` | {' | '.join(cells)} | {change} | {old_runs} + {new_runs} |")
+    return "\n".join(out)
 
 
 def format_lx32(text: str, status_override: Optional[str] = None) -> str:
@@ -423,6 +508,10 @@ def build_summary(
 
     if texts["lx32"] is not None:
         parts.append(format_lx32(texts["lx32"], statuses.get("lx32")))
+
+    comparison = format_comparison(os.path.join(bench_dir, "compare"))
+    if comparison is not None:
+        parts.append(comparison)
 
     for key, platform in (("gvisor_systrap", "systrap"), ("gvisor_kvm", "kvm")):
         if texts[key] is not None:
