@@ -618,7 +618,7 @@ fn load_page<S: VmSpaceOps, F: FsOps>(
     }
     loaded.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
     read_file_page_zero_filled(fs, key.handle, key.page_index * PAGE_SIZE, scratch)?;
-    let frame = cache.alloc_frame_with_reclaim(space, alloc)?;
+    let frame = alloc.alloc().map_err(Errno::from)?;
     if let Err(err) = space.write_untyped(frame.gpa(), scratch) {
         let _ = alloc.dec_ref_and_scrub(frame.gpa(), space);
         return Err(Errno::from(err));

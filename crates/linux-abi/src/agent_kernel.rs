@@ -62,7 +62,7 @@ use crate::file_locks::{
     SetLockError,
 };
 use crate::file_mmap::{
-    mmap_file, munmap_file, resolve_file_page_fault, FileFaultOutcome, FilePageCache, MmapArgs,
+    mmap_file, resolve_file_page_fault, FileFaultOutcome, FilePageCache, MmapArgs,
     DEFAULT_FILE_PAGE_CACHE_CAPACITY,
 };
 use crate::file_syscalls::{
@@ -3869,9 +3869,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 }
             }
         }
-        let _ = self
-            .file_cache
-            .evict_unreferenced(self.frame.user_space_mut(), &mut self.frame_alloc);
         self.release_unused_files();
     }
 
@@ -9456,11 +9453,9 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             }
             SYS_MUNMAP => {
                 let (_, vmas, _) = self.procs.addr_space_mut(as_id).ok_or(Errno::EINVAL)?;
-                munmap_file(
+                vmas.munmap(
                     frame.user_space_mut(),
                     self.frame_alloc,
-                    vmas,
-                    self.file_cache,
                     asid,
                     args.args[0],
                     args.args[1],

@@ -330,6 +330,8 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         SystemView {
             total_mem_bytes: self.frame_alloc.total_pages() as u64 * PAGE_SIZE,
             free_mem_bytes: self.frame_alloc.free_pages() as u64 * PAGE_SIZE,
+            available_mem_bytes: self.frame_alloc.available_pages() as u64 * PAGE_SIZE,
+            cached_mem_bytes: self.frame_alloc.cached_pages() as u64 * PAGE_SIZE,
             monotonic_ns,
             busy_ns: self.busy_ns,
             boot_ns: frame.wall_clock_ns().saturating_sub(monotonic_ns),

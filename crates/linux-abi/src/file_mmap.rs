@@ -8,13 +8,13 @@
 //! - **Close independence:** [`FileMmapBacking`] snapshots the generation-tagged SnapFS
 //!   [`ObjHandle`], file offset, and mapping flags so closing `fd` after `mmap` leaves the
 //!   mapping valid.
-//! - **Single-source-of-truth refcounts & no idle double-caching:** Every entry in [`FilePageCache`]
-//!   owns exactly one [`FrameAllocator`] reference to its 4 KiB frame, and each [`PageSlot::Present`]
-//!   entry in a [`crate::VmMapping`] owns one reference. Therefore:
+//! - **Single-source-of-truth refcounts:** Every entry in [`FilePageCache`] owns exactly one
+//!   [`FrameAllocator`] reference to its 4 KiB frame, and each [`PageSlot::Present`] entry in a
+//!   [`crate::VmMapping`] owns one reference. Therefore:
 //!   - `alloc.ref_count(gpa) == 1` means the cached page is unreferenced by any VMA and can be
-//!     evicted and scrubbed safely. [`munmap_file`] evicts unreferenced entries immediately so
-//!     clean frames are retained only while actively mapped (`ref_count >= 2`), honoring design §5
-//!     and preventing idle file pages from starving anonymous allocations.
+//!     evicted. It stays in memory, because programs such as compilers run again and again. But
+//!     [`FrameAllocator::alloc`] takes it back when no page is free, so idle file pages never
+//!     starve other allocations.
 //!   - `alloc.ref_count(gpa) >= 2` means at least one VMA maps the cached page, guaranteeing
 //!     [`crate::page_fault::resolve_page_fault`] always takes the `CowCopied` path and never
 //!     mutates the shared cache frame in place via `CowUpgraded`.
@@ -35,7 +35,6 @@
 //!   Callers should deliver `SIGBUS` for both [`FileFaultOutcome::Sigbus`] and fault-time
 //!   `ENOENT`/`EIO`.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use frame_api::{FrameError, VmSpaceOps};
@@ -163,7 +162,7 @@ pub struct FilePageCacheStats {
 }
 
 /// Metadata snapshot used to detect file writes or truncations affecting cached pages.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FileStamp {
     size: u64,
     mtime_ns: u64,
@@ -180,23 +179,18 @@ impl FileStamp {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct CacheEntry {
-    frame: PageFrame,
-    last_used: u64,
-    stamp: FileStamp,
-}
-
-/// Bounded, reference-counted LRU cache of clean 4 KiB file pages backed by [`FrameAllocator`].
+/// Bounded, reference-counted cache of clean 4 KiB file pages backed by [`FrameAllocator`].
 ///
 /// Each cached entry holds exactly one [`FrameAllocator`] reference. Entries with
 /// `alloc.ref_count == 1` are unreferenced by any VMA and may be evicted and scrubbed cleanly;
 /// entries with `alloc.ref_count >= 2` are actively mapped read-only in one or more VMAs.
+///
+/// The pages themselves are in [`FrameAllocator::file_pages`], so that an allocation can take one
+/// back when no other page is free. This cache decides which pages get in, and checks that they
+/// are fresh.
 #[derive(Debug)]
 pub struct FilePageCache {
     capacity: usize,
-    clock: u64,
-    entries: BTreeMap<FileCacheKey, CacheEntry>,
     stats: FilePageCacheStats,
     evict_skip_remaining: u32,
     /// Pages of files with `MAP_SHARED` mappings. They don't count towards `capacity`.
@@ -216,8 +210,6 @@ impl FilePageCache {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            clock: 0,
-            entries: BTreeMap::new(),
             stats: FilePageCacheStats::default(),
             evict_skip_remaining: 0,
             shared: SharedFilePages::default(),
@@ -229,105 +221,43 @@ impl FilePageCache {
         self.capacity
     }
 
-    /// Returns the number of cached 4 KiB frames currently resident.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns `true` if no file pages are currently cached.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     /// Returns cumulative hit/miss/eviction/read counters.
     pub const fn stats(&self) -> FilePageCacheStats {
         self.stats
     }
 
-    /// Returns `true` if `key` is currently resident in the cache.
-    pub fn contains(&self, key: FileCacheKey) -> bool {
-        self.entries.contains_key(&key)
-    }
-
-    /// Returns the cached [`PageFrame`] without updating LRU order.
-    pub fn peek(&self, key: FileCacheKey) -> Option<PageFrame> {
-        self.entries.get(&key).map(|entry| entry.frame)
-    }
-
-    /// Returns the [`FrameAllocator`] reference count of the cached frame for `key`, if resident.
-    pub fn frame_ref_count(&self, key: FileCacheKey, alloc: &FrameAllocator) -> Option<u32> {
-        let frame = self.peek(key)?;
-        alloc.ref_count(frame.gpa()).ok()
-    }
-
-    /// Returns `true` if `key` is cached and currently mapped by at least one VMA (`ref_count > 1`).
-    pub fn is_referenced_by_vma(&self, key: FileCacheKey, alloc: &FrameAllocator) -> bool {
-        self.frame_ref_count(key, alloc).is_some_and(|rc| rc > 1)
-    }
-
-    /// Looks up `key`, bumping its LRU timestamp and hit counter on hit.
-    pub fn lookup(&mut self, key: FileCacheKey) -> Option<PageFrame> {
-        let next_tick = self.next_tick();
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.last_used = next_tick;
-            self.stats.hits = self.stats.hits.saturating_add(1);
-            Some(entry.frame)
-        } else {
-            None
-        }
-    }
-
-    /// Evicts and scrubs the least-recently-used unreferenced entry (`alloc.ref_count == 1`).
+    /// Evicts and scrubs an entry that no VMA has mapped (`alloc.ref_count == 1`) and that was not
+    /// used lately.
     ///
-    /// Returns `Ok(None)` if no unreferenced entry exists. If scrubbing fails, the entry remains
-    /// owned by the cache (fail-closed) and the error is returned.
+    /// Returns `Ok(None)` if there is no such entry. If scrubbing fails, the frame is lost, so that
+    /// nobody can read its data.
     pub fn evict_one_unreferenced<S: VmSpaceOps>(
         &mut self,
         space: &mut S,
         alloc: &mut FrameAllocator,
     ) -> Result<Option<FileCacheKey>, Errno> {
-        let victim = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| alloc.ref_count(entry.frame.gpa()) == Ok(1))
-            .min_by_key(|(_, entry)| entry.last_used)
-            .map(|(&key, entry)| (key, entry.frame));
-
-        let Some((key, frame)) = victim else {
+        let Some((key, frame)) = alloc.take_unmapped_file_page() else {
             return Ok(None);
         };
         alloc
             .dec_ref_and_scrub(frame.gpa(), space)
             .map_err(Errno::from)?;
-        self.entries.remove(&key);
         self.stats.evictions = self.stats.evictions.saturating_add(1);
         Ok(Some(key))
     }
 
     /// Evicts and scrubs every cached entry not currently referenced by any VMA (`ref_count == 1`).
-    pub fn evict_unreferenced<S: VmSpaceOps>(
+    #[cfg(test)]
+    pub(crate) fn evict_unreferenced<S: VmSpaceOps>(
         &mut self,
         space: &mut S,
         alloc: &mut FrameAllocator,
     ) -> Result<usize, Errno> {
-        let victims: Vec<(FileCacheKey, PageFrame)> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| alloc.ref_count(entry.frame.gpa()) == Ok(1))
-            .map(|(&key, entry)| (key, entry.frame))
-            .collect();
-
-        let mut evicted = 0usize;
-        for (key, frame) in victims {
-            alloc
-                .dec_ref_and_scrub(frame.gpa(), space)
-                .map_err(Errno::from)?;
-            self.entries.remove(&key);
-            self.stats.evictions = self.stats.evictions.saturating_add(1);
-            evicted += 1;
-        }
+        let unmapped = |(_, frame): &(_, PageFrame)| alloc.ref_count(frame.gpa()) == Ok(1);
+        let pages = alloc.file_pages.iter().filter(unmapped);
+        let keys: Vec<FileCacheKey> = pages.map(|(key, _)| key).collect();
         self.evict_skip_remaining = 0;
-        Ok(evicted)
+        self.release_keys(&keys, space, alloc)
     }
 
     /// Releases the cache's reference on every resident entry.
@@ -340,7 +270,7 @@ impl FilePageCache {
         space: &mut S,
         alloc: &mut FrameAllocator,
     ) -> Result<usize, Errno> {
-        let keys: Vec<FileCacheKey> = self.entries.keys().copied().collect();
+        let keys: Vec<FileCacheKey> = alloc.file_pages.iter().map(|(key, _)| key).collect();
         self.release_keys(&keys, space, alloc)
     }
 
@@ -365,12 +295,9 @@ impl FilePageCache {
         space: &mut S,
         alloc: &mut FrameAllocator,
     ) -> Result<usize, Errno> {
-        let keys: Vec<FileCacheKey> = self
-            .entries
-            .keys()
-            .copied()
-            .filter(|k| k.handle == handle && k.page_index >= first_page)
-            .collect();
+        let [first, last] =
+            [first_page, u64::MAX].map(|page_index| FileCacheKey { handle, page_index });
+        let keys = alloc.file_pages.keys_between(first, last);
         self.release_keys(&keys, space, alloc)
     }
 
@@ -393,14 +320,9 @@ impl FilePageCache {
         let first_page = offset / PAGE_SIZE;
         let last_byte = offset.saturating_add(len - 1);
         let last_page = last_byte / PAGE_SIZE;
-        let keys: Vec<FileCacheKey> = self
-            .entries
-            .keys()
-            .copied()
-            .filter(|k| {
-                k.handle == handle && k.page_index >= first_page && k.page_index <= last_page
-            })
-            .collect();
+        let [first, last] =
+            [first_page, last_page].map(|page_index| FileCacheKey { handle, page_index });
+        let keys = alloc.file_pages.keys_between(first, last);
         self.release_keys(&keys, space, alloc)
     }
 
@@ -412,22 +334,17 @@ impl FilePageCache {
     ) -> Result<usize, Errno> {
         let mut released = 0usize;
         for &key in keys {
-            let Some(entry) = self.entries.get(&key).copied() else {
+            let Some(page) = alloc.file_pages.get(key) else {
                 continue;
             };
             alloc
-                .dec_ref_and_scrub(entry.frame.gpa(), space)
+                .dec_ref_and_scrub(page.frame.gpa(), space)
                 .map_err(Errno::from)?;
-            self.entries.remove(&key);
+            alloc.file_pages.remove(key);
             self.stats.evictions = self.stats.evictions.saturating_add(1);
             released += 1;
         }
         Ok(released)
-    }
-
-    fn next_tick(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        self.clock
     }
 
     /// Reads a page of a file as processes see it, zero-filled behind the end of the file.
@@ -447,27 +364,9 @@ impl FilePageCache {
         Ok(read)
     }
 
-    pub(crate) fn alloc_frame_with_reclaim<S: VmSpaceOps>(
-        &mut self,
-        space: &mut S,
-        alloc: &mut FrameAllocator,
-    ) -> Result<PageFrame, Errno> {
-        match alloc.alloc() {
-            Ok(frame) => Ok(frame),
-            Err(FrameError::NoMemory) => {
-                if self.evict_one_unreferenced(space, alloc)?.is_some() {
-                    alloc.alloc().map_err(Errno::from)
-                } else {
-                    Err(Errno::ENOMEM)
-                }
-            }
-            Err(err) => Err(Errno::from(err)),
-        }
-    }
-
     /// Looks up `key` and validates its metadata stamp against `stamp`.
     ///
-    /// - If present and fresh: bumps LRU and returns `Ok(Some(frame))`.
+    /// - If present and fresh: keeps it for longer and returns `Ok(Some(frame))`.
     /// - If present and stale with `ref_count == 1`: evicts & scrubs it immediately and returns
     ///   `Ok(None)` so the caller reloads fresh bytes from SnapFS.
     /// - If present and stale with `ref_count >= 2`: leaves the old entry intact for existing
@@ -479,14 +378,10 @@ impl FilePageCache {
         space: &mut S,
         alloc: &mut FrameAllocator,
     ) -> Result<Option<(PageFrame, bool)>, Errno> {
-        let Some(entry) = self.entries.get(&key).copied() else {
+        let Some(entry) = alloc.file_pages.touch(key) else {
             return Ok(None);
         };
         if entry.stamp == stamp {
-            let tick = self.next_tick();
-            if let Some(slot) = self.entries.get_mut(&key) {
-                slot.last_used = tick;
-            }
             self.stats.hits = self.stats.hits.saturating_add(1);
             return Ok(Some((entry.frame, false)));
         }
@@ -495,7 +390,7 @@ impl FilePageCache {
             alloc
                 .dec_ref_and_scrub(entry.frame.gpa(), space)
                 .map_err(Errno::from)?;
-            self.entries.remove(&key);
+            alloc.file_pages.remove(key);
             self.stats.evictions = self.stats.evictions.saturating_add(1);
             Ok(None)
         } else {
@@ -548,7 +443,7 @@ impl FilePageCache {
         self.stats.bytes_read = self.stats.bytes_read.saturating_add(bytes_read as u64);
 
         let mut bypass_cache = self.capacity == 0 || stale_referenced || is_shared;
-        if !bypass_cache && self.entries.len() >= self.capacity {
+        if !bypass_cache && alloc.cached_pages() >= self.capacity {
             if self.evict_skip_remaining > 0 {
                 self.evict_skip_remaining -= 1;
                 bypass_cache = true;
@@ -560,30 +455,18 @@ impl FilePageCache {
             } else {
                 self.evict_skip_remaining = 0;
             }
-        } else if self.entries.len() < self.capacity {
+        } else if alloc.cached_pages() < self.capacity {
             self.evict_skip_remaining = 0;
         }
 
-        let frame = self.alloc_frame_with_reclaim(space, alloc)?;
+        let frame = alloc.alloc().map_err(Errno::from)?;
         if let Err(err) = space.write_untyped(frame.gpa(), scratch) {
             let _ = alloc.dec_ref_and_scrub(frame.gpa(), space);
             return Err(Errno::from(err));
         }
 
-        let newly_cached = if !bypass_cache {
-            let tick = self.next_tick();
-            self.entries.insert(
-                key,
-                CacheEntry {
-                    frame,
-                    last_used: tick,
-                    stamp,
-                },
-            );
-            true
-        } else {
-            false
-        };
+        let newly_cached = !bypass_cache && alloc.file_pages.insert(key, frame, stamp);
+        bypass_cache = !newly_cached;
 
         Ok(Some(LoadedPage {
             frame,
@@ -599,13 +482,13 @@ impl FilePageCache {
         space: &mut S,
         alloc: &mut FrameAllocator,
     ) {
-        let Some(entry) = self.entries.get(&key).copied() else {
+        let Some(page) = alloc.file_pages.get(key) else {
             return;
         };
-        if alloc.ref_count(entry.frame.gpa()) == Ok(1)
-            && alloc.dec_ref_and_scrub(entry.frame.gpa(), space).is_ok()
+        if alloc.ref_count(page.frame.gpa()) == Ok(1)
+            && alloc.dec_ref_and_scrub(page.frame.gpa(), space).is_ok()
         {
-            self.entries.remove(&key);
+            alloc.file_pages.remove(key);
         }
     }
 }
@@ -883,26 +766,6 @@ pub fn mmap_file<S: VmSpaceOps>(
     )
 }
 
-/// Unmaps `[addr, align_up(addr + len))` in user `asid`, releasing VMA frame references and
-/// immediately evicting any clean page-cache entries that are no longer mapped by any VMA.
-///
-/// This ensures clean frames are retained only while actively shared (`ref_count >= 2`), honoring
-/// design §5 ("Single Direct Block Cache — No Double Caching") and preventing idle file pages
-/// from starving anonymous allocations or serving stale data after subsequent writes.
-pub fn munmap_file<S: VmSpaceOps>(
-    space: &mut S,
-    alloc: &mut FrameAllocator,
-    vmas: &mut VmMapSet,
-    cache: &mut FilePageCache,
-    asid: u16,
-    addr: u64,
-    len: u64,
-) -> Result<(), Errno> {
-    vmas.munmap(space, alloc, asid, addr, len)?;
-    let _ = cache.evict_unreferenced(space, alloc)?;
-    Ok(())
-}
-
 /// Resolves a page fault in `asid`, handling `MAP_PRIVATE` file mappings (with 16-page
 /// fault-around and CoW) and delegating anonymous faults to `LX04` [`resolve_page_fault`].
 #[allow(clippy::too_many_arguments)]
@@ -1014,7 +877,7 @@ pub fn resolve_file_page_fault<S: VmSpaceOps, F: FsOps>(
         handle: backing.handle,
         page_index: fault_file_offset / PAGE_SIZE,
     };
-    if !cache.contains(fault_key) {
+    if alloc.file_pages.get(fault_key).is_none() {
         // Most neighbors are missing too then, so read the whole window at once.
         let from = (backing.offset).saturating_add(window_start - vma_start);
         fs.will_read(backing.handle, from, window_end - window_start);
@@ -1256,7 +1119,7 @@ fn handle_file_write_fault<S: VmSpaceOps, F: FsOps>(
                 page_index: page_file_offset / PAGE_SIZE,
             };
 
-            let priv_frame = cache.alloc_frame_with_reclaim(space, alloc)?;
+            let priv_frame = alloc.alloc().map_err(Errno::from)?;
             let is_shared = cache.shared.frame(key).is_some();
             let cached_fresh = match cache.lookup_matching(key, stamp, space, alloc) {
                 Ok(Some((frame, false))) if !is_shared => Some(frame),
@@ -1635,6 +1498,21 @@ mod tests {
         }
     }
 
+    /// Unmaps a range and drops all pages that no mapping uses, so that tests can count frames.
+    fn munmap_and_evict<S: VmSpaceOps>(
+        space: &mut S,
+        alloc: &mut FrameAllocator,
+        vmas: &mut VmMapSet,
+        cache: &mut FilePageCache,
+        asid: u16,
+        addr: u64,
+        len: u64,
+    ) -> Result<(), Errno> {
+        vmas.munmap(space, alloc, asid, addr, len)?;
+        cache.evict_unreferenced(space, alloc)?;
+        Ok(())
+    }
+
     fn patterned_bytes(len: usize) -> Vec<u8> {
         (0..len)
             .map(|i| (((i / PAGE_SIZE as usize) * 31) ^ (i % 251)) as u8)
@@ -1744,6 +1622,84 @@ mod tests {
             .unwrap();
         assert_eq!(env.alloc.used_pages(), 0);
         assert_eq!(env.vm.pt_frames_used(), 0);
+    }
+
+    #[test]
+    fn unmapped_pages_stay_until_an_allocation_needs_them() {
+        let mut env = Env::new(40, 64, 64);
+        let data = patterned_bytes(32 * PAGE_SIZE as usize);
+        let handle = env.create_file(b"lib.so", &data);
+        let fd = env.open_path(b"lib.so", O_RDONLY);
+        let base = 0x4000_0000u64;
+        let args = MmapArgs {
+            addr: base,
+            len: 32 * PAGE_SIZE,
+            prot: ProtFlags::READ,
+            flags: MmapFlags::PRIVATE | MmapFlags::FIXED,
+            fd,
+            offset: 0,
+        };
+        let mut vmas = VmMapSet::new();
+        let map_and_read = |env: &mut Env, vmas: &mut VmMapSet, pages: &[u64]| {
+            mmap_file(&mut env.vm, &mut env.alloc, vmas, &env.fds, ASID_A, &args).unwrap();
+            for page in pages {
+                resolve_file_page_fault(
+                    &mut env.vm,
+                    &mut env.alloc,
+                    vmas,
+                    &mut env.cache,
+                    &mut env.fs,
+                    ASID_A,
+                    base + page * PAGE_SIZE,
+                    ERR_READ_NP,
+                )
+                .unwrap();
+            }
+        };
+
+        // One process reads the whole file and unmaps it. The next one finds all pages.
+        map_and_read(&mut env, &mut vmas, &[0, 16]);
+        vmas.munmap(&mut env.vm, &mut env.alloc, ASID_A, base, args.len)
+            .unwrap();
+        assert_eq!(env.alloc.cached_pages(), 32);
+        assert_eq!(env.alloc.free_pages(), 8);
+        assert_eq!(env.alloc.available_pages(), 40);
+        let misses = env.cache.stats().misses;
+        map_and_read(&mut env, &mut vmas, &[0]);
+        assert_eq!(env.cache.stats().misses, misses);
+        assert_eq!(env.alloc.available_pages(), 8 + 16);
+
+        // Allocations get the 8 free pages, and then the 16 that nobody has mapped.
+        let mut frames = Vec::new();
+        while let Ok(frame) = env.alloc.alloc_zeroed(&mut env.vm) {
+            env.vm
+                .write_untyped(frame.gpa(), &[0xEE; PAGE_SIZE as usize])
+                .unwrap();
+            frames.push(frame);
+        }
+        assert_eq!(frames.len(), 24);
+        assert_eq!(env.alloc.cached_pages(), 16);
+        let mut page = vec![0u8; PAGE_SIZE as usize];
+        for i in 0..16 {
+            env.vm
+                .copy_from_user(ASID_A, base + i * PAGE_SIZE, &mut page)
+                .unwrap();
+            assert_eq!(page, data[(i * PAGE_SIZE) as usize..][..page.len()]);
+        }
+
+        // A write makes the pages of the file stale, mapped or not.
+        for frame in frames {
+            env.alloc
+                .dec_ref_and_scrub(frame.gpa(), &mut env.vm)
+                .unwrap();
+        }
+        vmas.munmap(&mut env.vm, &mut env.alloc, ASID_A, base, args.len)
+            .unwrap();
+        env.fs.write(handle, 0, b"new", 5_000_000).unwrap();
+        map_and_read(&mut env, &mut vmas, &[0]);
+        let mut start = [0; 4];
+        env.vm.copy_from_user(ASID_A, base, &mut start).unwrap();
+        assert_eq!(start, [b'n', b'e', b'w', data[3]]);
     }
 
     #[test]
@@ -1891,7 +1847,7 @@ mod tests {
 
         // Unmap pages 1 and 4, leaving 0, 2, 3, 5 resident.
         env.vm.max_partial_ops = None;
-        munmap_file(
+        munmap_and_evict(
             &mut env.vm,
             &mut env.alloc,
             &mut vmas,
@@ -1901,7 +1857,7 @@ mod tests {
             PAGE_SIZE,
         )
         .unwrap();
-        munmap_file(
+        munmap_and_evict(
             &mut env.vm,
             &mut env.alloc,
             &mut vmas,
@@ -1968,7 +1924,7 @@ mod tests {
                 window_end: vma_start + 4 * PAGE_SIZE,
                 mapped_pages: 1,
                 skipped_resident: 3,
-                cache_hits: 0, // munmap_file evicted unreferenced page 1 immediately (no double caching)
+                cache_hits: 0, // munmap evicted unreferenced page 1 immediately (no double caching)
                 cache_misses: 1,
                 batch_calls: 1,
             }
@@ -2247,8 +2203,8 @@ mod tests {
         assert_eq!(&fs_bytes, &original[..7]);
 
         // Unmapping immediately frees and scrubs the private frame (no cache entry was created).
-        assert!(env.cache.is_empty());
-        munmap_file(
+        assert!(env.alloc.cached_pages() == 0);
+        munmap_and_evict(
             &mut env.vm,
             &mut env.alloc,
             &mut vmas,
@@ -2690,7 +2646,7 @@ mod tests {
             ),
             Err(Errno::ENOMEM)
         );
-        assert_eq!(env.cache.len(), 0);
+        assert_eq!(env.alloc.cached_pages(), 0);
         assert_eq!(vmas.allocated_pages(), 0);
 
         for f in drained {
@@ -2721,9 +2677,9 @@ mod tests {
                 ..
             } if page_va == base + 2 * PAGE_SIZE
         ));
-        assert_eq!(env.cache.len(), 1);
+        assert_eq!(env.alloc.cached_pages(), 1);
         assert_eq!(vmas.allocated_pages(), 1);
-        munmap_file(
+        munmap_and_evict(
             &mut env.vm,
             &mut env.alloc,
             &mut vmas,
@@ -2734,7 +2690,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(env.alloc.used_pages(), 0);
-        assert_eq!(env.cache.len(), 0);
+        assert_eq!(env.alloc.cached_pages(), 0);
         assert_eq!(vmas.allocated_pages(), 0);
         assert_eq!(env.vm.pt_frames_used(), 0);
 
@@ -2829,7 +2785,7 @@ mod tests {
             ERR_READ_NP,
         )
         .unwrap();
-        assert_eq!(env.cache.len(), 6);
+        assert_eq!(env.alloc.cached_pages(), 6);
 
         // CoW-write page 2 -> private frame (ref_count == 1), cache frame drops to 1.
         let cow = resolve_file_page_fault(
@@ -2857,14 +2813,15 @@ mod tests {
             handle,
             page_index: 3,
         };
-        assert_eq!(env.cache.frame_ref_count(key2, &env.alloc), Some(1));
+        let page2 = env.alloc.file_pages.get(key2).unwrap();
+        assert_eq!(env.alloc.ref_count(page2.frame.gpa()), Ok(1));
         assert_eq!(env.alloc.ref_count(priv_frame.gpa()), Ok(1));
 
-        // Middle-split munmap_file of pages [2, 4):
+        // Middle-split munmap of pages [2, 4):
         // - private frame on page 2 is immediately freed & scrubbed (`ref_count == 0`)
         // - unreferenced clean cache frames on pages 2 and 3 are immediately evicted & scrubbed
         // - right split VMA at `base + 4 * PAGE_SIZE` has file offset `4 * PAGE_SIZE`!
-        munmap_file(
+        munmap_and_evict(
             &mut env.vm,
             &mut env.alloc,
             &mut vmas,
@@ -2875,9 +2832,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(env.alloc.ref_count(priv_frame.gpa()), Ok(0));
-        assert!(!env.cache.contains(key2));
-        assert!(!env.cache.contains(key3));
-        assert_eq!(env.cache.len(), 4);
+        assert!(env.alloc.file_pages.get(key2).is_none());
+        assert!(env.alloc.file_pages.get(key3).is_none());
+        assert_eq!(env.alloc.cached_pages(), 4);
         let right_vma = vmas.find(base + 4 * PAGE_SIZE).unwrap();
         assert_eq!(right_vma.file_backing.unwrap().offset, 4 * PAGE_SIZE);
 
@@ -2908,7 +2865,7 @@ mod tests {
                 .unwrap(),
             4
         );
-        assert!(env.cache.is_empty());
+        assert!(env.alloc.cached_pages() == 0);
         assert_eq!(env.alloc.used_pages(), 0);
         assert_eq!(env.vm.pt_frames_used(), 0);
     }
@@ -2949,7 +2906,7 @@ mod tests {
             ERR_READ_NP,
         )
         .unwrap();
-        munmap_file(
+        munmap_and_evict(
             &mut env.vm,
             &mut env.alloc,
             &mut vmas,
@@ -2959,7 +2916,7 @@ mod tests {
             2 * PAGE_SIZE,
         )
         .unwrap();
-        assert!(env.cache.is_empty());
+        assert!(env.alloc.cached_pages() == 0);
         assert_eq!(env.alloc.used_pages(), 0);
 
         // Overwrite with two full pages of 0xBB at the exact same timestamp (repro from review).
@@ -3130,7 +3087,7 @@ mod tests {
         env.vm.copy_from_user(ASID_A, base, &mut got).unwrap();
         assert_eq!(&got[..], &data[..PAGE_SIZE as usize]);
         assert_eq!(vmas.allocated_pages(), 1);
-        assert_eq!(env.cache.len(), 1);
+        assert_eq!(env.alloc.cached_pages(), 1);
 
         // Faulting page 8 (across the 2 MiB boundary) fails cleanly with ENOMEM and zero leaks.
         assert_eq!(
@@ -3147,9 +3104,9 @@ mod tests {
             Err(Errno::ENOMEM)
         );
         assert_eq!(vmas.allocated_pages(), 1);
-        assert_eq!(env.cache.len(), 1);
+        assert_eq!(env.alloc.cached_pages(), 1);
 
-        munmap_file(
+        munmap_and_evict(
             &mut env.vm,
             &mut env.alloc,
             &mut vmas,
@@ -3160,7 +3117,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(env.alloc.used_pages(), 0);
-        assert_eq!(env.cache.len(), 0);
+        assert_eq!(env.alloc.cached_pages(), 0);
         assert_eq!(env.vm.pt_frames_used(), 0);
     }
 
@@ -3227,7 +3184,7 @@ mod tests {
             Err(Errno::ENOENT)
         );
 
-        munmap_file(
+        munmap_and_evict(
             &mut env.vm,
             &mut env.alloc,
             &mut vmas,
@@ -3238,7 +3195,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(env.alloc.used_pages(), 0);
-        assert!(env.cache.is_empty());
+        assert!(env.alloc.cached_pages() == 0);
     }
 
     #[test]
@@ -3315,7 +3272,7 @@ mod tests {
             ERR_READ_NP,
         )
         .unwrap();
-        assert_eq!(env.cache.len(), 1);
+        assert_eq!(env.alloc.cached_pages(), 1);
         assert_eq!(vmas_a.allocated_pages(), 2);
 
         // mprotect R -> RW keeps CoW intact.
@@ -3355,6 +3312,7 @@ mod tests {
         assert_eq!(&child_bytes, &data[..6]);
 
         // capacity == 0 pass-through works cleanly.
+        env.cache.evict_all(&mut env.vm, &mut env.alloc).unwrap();
         let mut zero_cache = FilePageCache::new(0);
         let mut vmas_z = VmMapSet::new();
         let base_z = 0x4400_0000u64;
@@ -3385,9 +3343,9 @@ mod tests {
             ERR_READ_NP,
         )
         .unwrap();
-        assert!(zero_cache.is_empty());
+        assert_eq!(env.alloc.cached_pages(), 0);
 
-        munmap_file(
+        munmap_and_evict(
             &mut env.vm,
             &mut env.alloc,
             &mut vmas_z,
@@ -3397,7 +3355,7 @@ mod tests {
             PAGE_SIZE,
         )
         .unwrap();
-        munmap_file(
+        munmap_and_evict(
             &mut env.vm,
             &mut env.alloc,
             &mut vmas_a,
@@ -3407,7 +3365,7 @@ mod tests {
             2 * PAGE_SIZE,
         )
         .unwrap();
-        munmap_file(
+        munmap_and_evict(
             &mut env.vm,
             &mut env.alloc,
             &mut vmas_b,
@@ -3418,7 +3376,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(env.alloc.used_pages(), 0);
-        assert!(env.cache.is_empty());
+        assert!(env.alloc.cached_pages() == 0);
         assert_eq!(env.vm.pt_frames_used(), 0);
     }
 
@@ -3506,7 +3464,7 @@ mod tests {
         ));
 
         // Truncate file to 1 byte, unmap/remap, verify page 0 still maps while page 1 now yields Sigbus.
-        munmap_file(
+        munmap_and_evict(
             &mut env.vm,
             &mut env.alloc,
             &mut vmas,
@@ -3568,7 +3526,7 @@ mod tests {
             .unwrap(),
             FileFaultOutcome::Sigbus { .. }
         ));
-        munmap_file(
+        munmap_and_evict(
             &mut env.vm,
             &mut env.alloc,
             &mut vmas,

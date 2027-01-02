@@ -1895,6 +1895,10 @@ pub fn resolve_pseudo_path(path: &[u8], reader: ProcTask) -> Result<PseudoPathMa
 pub struct SystemView<'a> {
     pub total_mem_bytes: u64,
     pub free_mem_bytes: u64,
+    /// What allocations can get: free memory, and clean file pages that no process has mapped.
+    pub available_mem_bytes: u64,
+    /// Clean file pages in memory.
+    pub cached_mem_bytes: u64,
     /// Time since the kernel started, and how much of it programs have run.
     pub monotonic_ns: u64,
     pub busy_ns: u64,
@@ -1953,13 +1957,12 @@ pub fn render_proc_node(
 ) -> Result<(), Errno> {
     match node {
         PseudoNode::ProcMeminfo => {
-            let total_kb = system.total_mem_bytes / 1024;
-            let free_kb = system.free_mem_bytes / 1024;
-            let _ = writeln!(out, "MemTotal:       {total_kb} kB");
-            let _ = writeln!(out, "MemFree:        {free_kb} kB");
-            let _ = writeln!(out, "MemAvailable:   {free_kb} kB");
+            let kb = |bytes| bytes / 1024;
+            let _ = writeln!(out, "MemTotal:       {} kB", kb(system.total_mem_bytes));
+            let _ = writeln!(out, "MemFree:        {} kB", kb(system.free_mem_bytes));
+            let _ = writeln!(out, "MemAvailable:   {} kB", kb(system.available_mem_bytes));
             let _ = writeln!(out, "Buffers:        0 kB");
-            let _ = writeln!(out, "Cached:         0 kB");
+            let _ = writeln!(out, "Cached:         {} kB", kb(system.cached_mem_bytes));
             let _ = writeln!(out, "SwapTotal:      0 kB");
             let _ = writeln!(out, "SwapFree:       0 kB");
         }
@@ -3838,6 +3841,8 @@ mod tests {
         SystemView {
             total_mem_bytes: 512 * 1024 * 1024,
             free_mem_bytes: 256 * 1024 * 1024,
+            available_mem_bytes: 300 * 1024 * 1024,
+            cached_mem_bytes: 64 * 1024 * 1024,
             monotonic_ns: 42 * NSEC_PER_SEC + 70_000_000,
             busy_ns: 2 * NSEC_PER_SEC + 50_000_000,
             boot_ns: 1_700_000_000 * NSEC_PER_SEC,
@@ -3861,6 +3866,8 @@ mod tests {
         let meminfo = text(PseudoNode::ProcMeminfo);
         assert!(meminfo.contains("MemTotal:       524288 kB\n"));
         assert!(meminfo.contains("MemFree:        262144 kB\n"));
+        assert!(meminfo.contains("MemAvailable:   307200 kB\n"));
+        assert!(meminfo.contains("\nCached:         65536 kB\n"));
 
         let cpuinfo = text(PseudoNode::ProcCpuinfo);
         assert!(cpuinfo.contains("processor\t: 0\n"));
