@@ -255,11 +255,11 @@ A page fault or a `read` whose blocks weren't in memory kept the kernel until th
 - **Errors:** SnapFS checks these blocks like all others. If one is corrupt or can't be read, the thread finds that out when it goes on, and gets the error.
 - **Limit:** after 8 waits in a row, a thread reads in the kernel. So it gets further even if others always push its blocks out of memory.
 
-Times of the parallel build on KVM, AMD EPYC 9V74 with 4 CPUs, medians of three ([run 53272348600](https://github.com/skyuos/skyuos/actions/runs/53272348600)). They include the writes that don't wait:
+Times of the parallel build on KVM, AMD EPYC 9V74 with 4 CPUs, medians of three ([run 53302548740](https://github.com/skyuos/skyuos/actions/runs/53302548740)). They include the writes that don't wait:
 
 | vCPUs | First build | Speed | Second build | Speed |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 13.5 s | 1.00x | 10.8 s | 1.00x |
-| 2 | 11.4 s | 1.18x | 8.3 s | 1.29x |
-| 3 | 11.4 s | 1.19x | 8.2 s | 1.33x |
-| 4 | 11.6 s | 1.17x | 7.7 s | 1.41x |
+| 1 | 12.7 s | 1.00x | 9.7 s | 1.00x |
+| 2 | 10.9 s | 1.17x | 7.7 s | 1.26x |
+| 3 | 10.9 s | 1.16x | 7.4 s | 1.30x |
+| 4 | 11.3 s | 1.13x | 7.3 s | 1.32x |
