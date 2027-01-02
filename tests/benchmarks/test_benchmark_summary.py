@@ -247,7 +247,8 @@ class FormatBenchmarkSummaryTests(unittest.TestCase):
                         "LX32_RUN gcc-run",
                         "TIME_SPLIT gcc-compile user=151144 run_user=6132 kernel=770157 mmu=6186"
                         " waiting=488298 p0=3403565 us exits=6492 serial=64.6%\r",
-                        "TIME_SPLIT gcc-compile page_fault us=548439 count=1730\r",
+                        "TIME_SPLIT gcc-compile page_fault us=548439 waiting=3210 p0=98700 count=1730\r",
+                        "TIME_SPLIT gcc-compile syscall_61 us=0 waiting=10000 count=1\r",
                         "TIME_SPLIT gcc-compile syscall_89 us=42350 count=1235\r",
                         "LX32_GCC_PASS",
                         "LX32_SUITE_OK",
@@ -266,8 +267,11 @@ class FormatBenchmarkSummaryTests(unittest.TestCase):
             self.assertIn(
                 "| `gcc-compile` | 151.1 | 6.1 | 770.2 | 6.2 | 488.3 | 3403.6 | 6492 | 64.6% |", md
             )
-            self.assertRegex(md, r"gcc-compile +page_fault +548\.4 ms +1730")
-            self.assertRegex(md, r"gcc-compile +syscall_89 +42\.[34] ms +1235")
+            self.assertRegex(md, r"gcc-compile +page_fault +548\.4 ms +3\.2 ms +98\.7 ms +1730")
+            # Reports of older versions have fewer times.
+            self.assertRegex(md, r"gcc-compile +syscall_61 +0\.0 ms +10\.0 ms +\? +1\n")
+            self.assertRegex(md, r"gcc-compile +syscall_89 +42\.[34] ms\* +\? +\? +1235\n")
+            self.assertIn("* includes the time in which the kernel waited\n", md)
 
     def compare(self, base: list[str], head: list[str]) -> str:
         with tempfile.TemporaryDirectory() as td:
