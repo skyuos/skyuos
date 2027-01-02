@@ -97,6 +97,10 @@ Times on KVM, Intel Xeon 6975P-C, medians of three ([run 53233958613](https://gi
 | `cargo build` | 11.8 s | 6.7 s | −43% |
 | `pip install` | 3.0 s | 2.7 s | −11% |
 
+## The TSC frequency without CPUID
+
+`cvm-hv` reads the frequency of the TSC from CPUID leaves `0x15` and `0x16`. AMD processors don't have them, so there it assumed 2 GHz, and the clock of every guest ran up to 1.3 times too fast. Now it measures the TSC for about 10 ms with channel 2 of the PIT, and repeats that if the host stopped it for longer than the PIT counts. It assumes 2 GHz only if that fails too, for example in a machine without a PIT. The boot log of the IT02 guests shows the frequency.
+
 ## File pages that outlive their last mapping
 
 When a program exited, the agent kernel dropped the file pages that no other program had mapped. The next program read them again from the disk, for example the C library or the compiler. Now `file_pages.rs` keeps them until an allocation finds no free page. Then the kernel takes back the pages that nobody has used for the longest time. `/proc/meminfo` counts them as `Cached` and as part of `MemAvailable`.
@@ -124,10 +128,6 @@ Times on KVM, AMD EPYC 7763, medians of three ([run 53236204924](https://github.
 | `npm install` | 3.7 s | 3.4 s | −10% |
 | `cargo build` | 5.3 s | 4.5 s | −15% |
 | `pip install` | 3.2 s | 3.1 s | −2% |
-
-## The TSC frequency without CPUID
-
-`cvm-hv` reads the frequency of the TSC from CPUID leaves `0x15` and `0x16`. AMD processors don't have them, so there it assumed 2 GHz, and the clock of every guest ran up to 1.3 times too fast. Now it measures the TSC for about 10 ms with channel 2 of the PIT, and repeats that if the host stopped it for longer than the PIT counts. It assumes 2 GHz only if that fails too, for example in a machine without a PIT. The boot log of the IT02 guests shows the frequency.
 
 ## Partition 0 on its own core
 
