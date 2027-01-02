@@ -38,3 +38,18 @@ What follows from this:
 - **Page faults are the largest cost in the kernel** for `gcc`, `npm` and `cargo`: 85% of its time in the `cargo` build.
 
 Every cycle is counted, but two things limit what the numbers say. `user` includes the switches, so user code itself takes less than that, and `serial` would be higher without them. And the times in the report can be off. Where the processor doesn't report its TSC frequency, as on this runner, `cvm-hv` assumes 2 GHz. Here the real one is about 2.4 GHz, so the report shows 37 s for a `cargo` guest that ran for 31 s.
+
+GitHub gives the runs different processors, so compare only runs with the same one. The log of each run names it.
+
+## No VM exit per partition switch
+
+While a guest waits for a block, `cvm-hv` switches between Partition 0 and the agent all the time, and each system call and page fault of user code switches too. Profiles on KVM showed 33–49% of all samples at one instruction of the switch: reading `CR4`, to find out whether PCIDs are on. KVM intercepts every read of `CR4`, so each switch cost a VM exit. Now a core reads `CR4` at its first switch and remembers the answer.
+
+Both runs are on a GitHub runner with an AMD EPYC 9V74 ([before](https://github.com/skyuos/skyuos/actions/runs/53229883735), [after](https://github.com/skyuos/skyuos/actions/runs/53232942331)). Times are as reported, about 1.3 times too long:
+
+| Command | Before | After | `user` per exit, before | After |
+| :--- | ---: | ---: | ---: | ---: |
+| `gcc` compile | 4.3 s | 3.3 s | 23 µs | 12 µs |
+| `npm install` | 8.6 s | 6.4 s | 29 µs | 17 µs |
+| `cargo build` | 31.0 s | 24.0 s | 17 µs | 7 µs |
+| `pip install` | 5.2 s | 4.0 s | 103 µs | 82 µs |
