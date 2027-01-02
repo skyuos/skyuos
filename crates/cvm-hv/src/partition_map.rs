@@ -264,6 +264,8 @@ pub enum PartitionMapError {
     InvalidCoreId { partition_id: u16, core_id: u16 },
     /// An agent is pinned to a physical core dedicated to Partition 0.
     AgentOnP0WorkerCore { partition_id: u16, core_id: u16 },
+    /// Two agents would share a core, and one of them has several vCPUs.
+    SharedVcpuCore { partition_id: u16, core_id: u16 },
     /// A partition's `p0_worker_id` is `>= p0_worker_count` (or, for Partition 0,
     /// does not map to `core_id`).
     InvalidP0WorkerId { partition_id: u16, worker_id: u16 },
@@ -570,6 +572,18 @@ impl StaticPartitionMap {
                             core_id,
                         });
                     }
+                    let others = self.partitions[1..slot].iter().flatten();
+                    for other in others.filter(|other| part.vcpu_count.max(other.vcpu_count) > 1) {
+                        let core_id = part.core_id.max(other.core_id);
+                        if core_id < part.core_id + part.vcpu_count
+                            && core_id < other.core_id + other.vcpu_count
+                        {
+                            return Err(PartitionMapError::SharedVcpuCore {
+                                partition_id: part.partition_id,
+                                core_id,
+                            });
+                        }
+                    }
                     if (part.p0_worker_id as usize) >= self.p0_worker_count {
                         return Err(PartitionMapError::InvalidP0WorkerId {
                             partition_id: part.partition_id,
@@ -757,6 +771,8 @@ mod tests {
         let check = |partition: u16, core_id, vcpu_count| {
             let mut map = small_valid_map();
             map.total_cores = 8;
+            map.partitions[2] = None;
+            map.partition_count = 2;
             let part = map.partitions[usize::from(partition)].as_mut().unwrap();
             part.core_id = core_id;
             part.vcpu_count = vcpu_count;
@@ -787,6 +803,31 @@ mod tests {
             core_id: 1,
         });
         assert_eq!(check(1, 1, 1), shares_core);
+    }
+
+    #[test]
+    fn agents_with_several_vcpus_share_no_core() {
+        // The first core and the number of vCPUs of both agents.
+        let check = |cores: [(u16, u16); 2]| {
+            let mut map = small_valid_map();
+            map.total_cores = 8;
+            for (part, cores) in map.partitions.iter_mut().flatten().skip(1).zip(cores) {
+                (part.core_id, part.vcpu_count) = cores;
+            }
+            map.validate()
+        };
+        let shared = |core_id| {
+            Err(PartitionMapError::SharedVcpuCore {
+                partition_id: 2,
+                core_id,
+            })
+        };
+        assert_eq!(check([(2, 1), (2, 1)]), Ok(()));
+        assert_eq!(check([(2, 2), (4, 4)]), Ok(()));
+        assert_eq!(check([(6, 2), (2, 4)]), Ok(()));
+        assert_eq!(check([(2, 2), (3, 1)]), shared(3));
+        assert_eq!(check([(3, 1), (2, 2)]), shared(3));
+        assert_eq!(check([(4, 2), (2, 4)]), shared(4));
     }
 
     #[test]

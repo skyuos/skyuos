@@ -1203,7 +1203,7 @@ pub open spec fn check_p0_caller(caller_id: u16) -> bool {
 }
 
 pub open spec fn is_known_agent_call(call_nr: u64) -> bool {
-    call_nr <= 4 || call_nr == 7
+    call_nr <= 4 || (call_nr >= 7 && call_nr <= 9)
 }
 
 pub open spec fn is_known_p0_call(call_nr: u64, test_console_enabled: bool) -> bool {
@@ -2226,7 +2226,7 @@ pub proof fn theorem_p0_unknown_call_enosys(
         }) == HV_ENOSYS,
 {}
 
-/// Theorem 1e: Partition 0 is rejected with `HV_EPERM` on agent-only calls `0..=4, 7`.
+/// Theorem 1e: Partition 0 is rejected with `HV_EPERM` on agent-only calls `0..=4, 7..=9`.
 pub proof fn theorem_p0_rejected_on_agent_only_calls(
     s: HvState,
     call_nr: u64,

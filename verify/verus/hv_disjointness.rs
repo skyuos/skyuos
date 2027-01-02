@@ -49,6 +49,9 @@ pub const KERNEL_ASID: u16 = 0;
 /// Maximum concurrent user-process ASID (`1..=MAX_USER_ASIDS`).
 pub const MAX_USER_ASIDS: u16 = 63;
 
+/// Most vCPUs of an agent (`hv_abi::MAX_AGENT_VCPUS`).
+pub const MAX_AGENT_VCPUS: usize = 4;
+
 // ---------------------------------------------------------------------------
 // Half-open host physical address range (`HpaRange`)
 // ---------------------------------------------------------------------------
@@ -353,6 +356,7 @@ pub struct PartitionSlice {
     pub dma_offset: u64,
     pub kernel_typed_len: u64,
     pub core_id: u16,
+    pub vcpu_count: u16,
     pub p0_worker_id: u16,
     pub pt_quota_frames: u32,
 }
@@ -395,20 +399,28 @@ impl PartitionSlice {
         self.kind == PartitionKind::Agent && self.dma_arena_range().contains_huge_2m(base)
     }
 
+    /// vCPU `n` runs on core `core_id + n`.
+    pub open spec fn runs_on(self, core: int) -> bool {
+        self.core_id <= core < self.core_id + self.vcpu_count
+    }
+
     /// True iff `self` satisfies all single-partition invariants checked by
     /// `StaticPartitionMap::validate()`.
     pub open spec fn wf(self) -> bool {
         self.hpa.wf()
             && self.hpa.len <= USER_VA_LIMIT
             && self.pt_quota_frames > 0
+            && self.vcpu_count >= 1
             && match self.kind {
                 PartitionKind::Partition0 =>
                     self.partition_id == 0
+                        && self.vcpu_count == 1
                         && self.dma_offset == 0
                         && self.kernel_typed_len == 0,
                 PartitionKind::Agent =>
                     self.partition_id >= 1
                         && (self.partition_id as usize) <= MAX_AGENTS
+                        && (self.vcpu_count as usize) <= MAX_AGENT_VCPUS
                         && self.kernel_typed_len > 0
                         && self.kernel_typed_len % LARGE_PAGE_SIZE == 0
                         && (self.kernel_typed_len as nat) + (AGENT_DMA_ARENA_SIZE as nat)
@@ -582,6 +594,12 @@ impl StaticPartitionMap {
                 0 <= k1 < k2 < self.partitions.len() ==>
                     self.partitions[k1].partition_id < self.partitions[k2].partition_id)
             && sum_quotas(self.partitions) <= self.pt_pool.total_frames()
+            && (forall|k1: int, k2: int, core: int|
+                0 <= k1 < k2 < self.partitions.len()
+                    && (k1 == 0 || self.partitions[k1].vcpu_count > 1
+                        || self.partitions[k2].vcpu_count > 1)
+                ==> !(#[trigger] self.partitions[k1].runs_on(core)
+                    && #[trigger] self.partitions[k2].runs_on(core)))
             && (forall|i: int, j: int|
                 0 <= i < self.region_count()
                     && 0 <= j < self.region_count()
@@ -593,6 +611,23 @@ impl StaticPartitionMap {
 // ---------------------------------------------------------------------------
 // Core spatial disjointness proofs (Invariant 1, §3.3)
 // ---------------------------------------------------------------------------
+
+/// Nothing else runs on the cores of an agent with several vCPUs, and each of its cores runs one
+/// of them. Neither does an agent run on the core of Partition 0.
+pub proof fn lemma_vcpus_have_cores_of_their_own(map: StaticPartitionMap, k: int, j: int, core: int)
+    requires
+        map.wf(),
+        1 <= k < map.partitions.len(),
+        0 <= j < map.partitions.len(),
+        map.partitions[k].runs_on(core),
+        map.partitions[j].runs_on(core),
+    ensures
+        j != 0,
+        map.partitions[k].vcpu_count > 1 ==> j == k,
+        0 <= core - map.partitions[k].core_id < MAX_AGENT_VCPUS,
+{
+    assert(map.partitions[k].wf());
+}
 
 /// Every pair of distinct static regions among `{hv_reserved, swiotlb, pt_pool, partition[0..N]}`
 /// has zero overlapping 4 KiB physical frames.
@@ -1321,6 +1356,7 @@ pub open spec fn two_agent_witness_map() -> StaticPartitionMap {
         dma_offset: 0,
         kernel_typed_len: 0,
         core_id: 0,
+        vcpu_count: 1,
         p0_worker_id: 0,
         pt_quota_frames: 512,
     };
@@ -1332,6 +1368,7 @@ pub open spec fn two_agent_witness_map() -> StaticPartitionMap {
         dma_offset: AGENT_FIXED_KERNEL_MEM,                                 // [0x0700_0000, 0x0800_0000)
         kernel_typed_len: AGENT_FIXED_KERNEL_MEM,                           // [0x0600_0000, 0x0700_0000)
         core_id: 2,
+        vcpu_count: 1,
         p0_worker_id: 0,
         pt_quota_frames: 512,
     };
@@ -1343,6 +1380,7 @@ pub open spec fn two_agent_witness_map() -> StaticPartitionMap {
         dma_offset: AGENT_FIXED_KERNEL_MEM,
         kernel_typed_len: AGENT_FIXED_KERNEL_MEM,
         core_id: 3,
+        vcpu_count: 4,
         p0_worker_id: 1,
         pt_quota_frames: 512,
     };

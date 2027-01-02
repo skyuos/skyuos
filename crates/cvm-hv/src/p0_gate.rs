@@ -9,7 +9,7 @@
 //!    (`0x0100`) is rejected uniformly with [`HvStatus::Eperm`] (`rdx = rsi = rdi = 0`)
 //!    **before** argument decoding or feature-gated dispatch of `0x0106`, so an
 //!    agent cannot probe whether `test-console` is enabled. Conversely, Partition 0
-//!    attempting agent-only calls (`0..=4`, `7`) is rejected with [`HvStatus::Eperm`].
+//!    attempting agent-only calls (`0..=4`, `7..=9`) is rejected with [`HvStatus::Eperm`].
 //! 2. **Copy-then-validate for DMA / Partition 0 inputs (§3.2):** `SnapCommitAck`
 //!    copies the full 128-byte `SnapAck` wire record from the caller's
 //!    `SNAP_CTRL_G2P_DATA` slot into a private stack buffer before decoding via
@@ -128,7 +128,7 @@ const _: () = {
 pub enum P0GateError {
     /// Non-Partition-0 caller invoked a privileged Partition 0 call (`>= 0x0100`).
     NotPartition0 { caller_partition_id: u16 },
-    /// Partition 0 invoked an agent-only call (`0..=4`, `7`).
+    /// Partition 0 invoked an agent-only call (`0..=4`, `7..=9`).
     Partition0NotAllowed,
     /// Target or agent partition ID is outside `1..=MAX_AGENTS` or unmapped.
     InvalidAgentPartition { partition_id: u16 },
