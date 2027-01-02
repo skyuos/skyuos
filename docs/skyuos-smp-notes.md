@@ -35,9 +35,20 @@ What follows from this:
 
 - **The kernel has to get faster first.** For three of the four builds, `serial` is far above the 40% that #247 names as the limit. With 65%, four vCPUs would be at most 1.4 times as fast as one, even if storage took no time.
 - **Most of the time is storage, not the kernel.** These small builds mostly wait for Partition 0 to read and decrypt programs and libraries. The agent kernel drops all unmapped file pages whenever a process exits, so each `rustc` or `cc1` is read again.
-- **Page faults are the largest cost in the kernel** for `gcc`, `npm` and `cargo`: 85% of its time in the `cargo` build.
+- **Page faults are the largest cost in the kernel** for `gcc` and `cargo`, and `statx` is for `npm`.
+
+The `TIME_SPLIT` lines also name the system calls and faults that took the most time, each with its own `waiting`. These are the kernel's working times, without it, for 5b98ec9 on an AMD EPYC 9V45 ([run 53262676872](https://github.com/skyuos/skyuos/actions/runs/53262676872)):
+
+| Command | All | Largest | Second |
+| :--- | ---: | ---: | ---: |
+| `gcc` compile | 145 ms | page faults, 87 ms | `readlink`, 16 ms |
+| `npm install` | 718 ms | `statx`, 312 ms | page faults, 148 ms |
+| `cargo build` | 1,065 ms | page faults, 777 ms | `exit_group`, 92 ms |
+| `pip install` | 282 ms | `newfstatat`, 94 ms | `openat`, 54 ms |
 
 Every cycle is counted, but two things limit what the numbers say. The switches into and out of user code count as `user`, and those into and out of the kernel as `kernel`, so both are less than that and `serial` can be wrong in either direction. And the times in the report can be off. Where the processor doesn't report its TSC frequency, as on this runner, `cvm-hv` assumed 2 GHz when this was measured. Here the real one is about 2.4 GHz, so the report shows 37 s for a `cargo` guest that ran for 31 s.
+
+A report comes when the next command starts or the guest ends. So the last one of each guest includes the end of the launcher and the shutdown, and a command that fails or runs out of time has none.
 
 GitHub gives the runs different processors, so compare only runs with the same one. The log of each run names it. With the input `compare_ref`, the *Benchmarks (KVM)* workflow runs the builds of two versions on the same machine, in turns, three times each.
 
