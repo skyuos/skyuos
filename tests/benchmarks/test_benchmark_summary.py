@@ -269,23 +269,14 @@ class FormatBenchmarkSummaryTests(unittest.TestCase):
             self.assertRegex(md, r"gcc-compile +page_fault +548\.4 ms +1730")
             self.assertRegex(md, r"gcc-compile +syscall_89 +42\.[34] ms +1235")
 
-    def test_comparison_shows_the_median_of_each_command(self) -> None:
-        def log(kernel: int) -> str:
-            return (
-                "TIME_SPLIT boot user=1 run_user=1 kernel=1 mmu=1 waiting=1 p0=1 us exits=1"
-                " serial=0.0%\r\n"
-                f"TIME_SPLIT cargo-build user=1000 run_user=100 kernel={kernel} mmu=400 waiting=9"
-                " p0=500 us exits=1 serial=64.6%\r\n"
-            )
-
+    def compare(self, base: list[str], head: list[str]) -> str:
         with tempfile.TemporaryDirectory() as td:
             compare = os.path.join(td, "compare")
             os.mkdir(compare)
             write(os.path.join(compare, "base.txt"), "main (0123abc)\n")
-            for i, kernel in enumerate((8000, 90000, 7000)):
-                write(os.path.join(compare, f"base-{i}.log"), log(kernel))
-            for i, kernel in enumerate((3000, 1000)):
-                write(os.path.join(compare, f"head-{i}.log"), log(kernel))
+            for version, logs in (("base", base), ("head", head)):
+                for i, log in enumerate(logs):
+                    write(os.path.join(compare, f"{version}-{i}.log"), log)
             proc = subprocess.run(
                 [sys.executable, self.script, "--bench-dir", td],
                 capture_output=True,
@@ -293,8 +284,61 @@ class FormatBenchmarkSummaryTests(unittest.TestCase):
                 check=True,
             )
         self.assertIn("### Comparison of the LX32 builds with main (0123abc)", proc.stdout)
-        self.assertIn("| `cargo-build` | 10 | 4 | -60.0% | 3 + 2 |", proc.stdout)
-        self.assertNotIn("`boot`", proc.stdout)
+        return proc.stdout
+
+    @staticmethod
+    def time_split(label: str, kernel: int) -> str:
+        return (
+            f"TIME_SPLIT {label} user=1000 run_user=100 kernel={kernel} mmu=400 waiting=9"
+            " p0=500 us exits=1 serial=64.6%\r\n"
+        )
+
+    @staticmethod
+    def passed_case(label: str, output: str) -> str:
+        return (
+            f"--- QEMU COM1 output ({label}) ---\n{output}\n"
+            f"--- end QEMU COM1 output ({label}, exit=33, elapsed=5s) ---\n"
+            f"==> LX32 case passed ({label}, exit=33, elapsed=5s, marker=LX32_PASS)\n"
+        )
+
+    def test_comparison_shows_the_median_of_each_command(self) -> None:
+        def log(kernel: int) -> str:
+            return self.passed_case(
+                "cargo", self.time_split("boot", 1) + self.time_split("cargo-build", kernel)
+            )
+
+        md = self.compare([log(8000), log(90000), log(7000)], [log(3000), log(1000)])
+        self.assertIn("| `cargo-build` | 10 | 4 | -60.0% | 3 + 2 |", md)
+        self.assertNotIn("`boot`", md)
+        self.assertNotIn("No times", md)
+
+    def test_comparison_leaves_out_failed_builds(self) -> None:
+        gcc = self.passed_case("gcc", self.time_split("gcc-compile", 8000))
+        # The command was fast because it failed. The script then prints the output again.
+        output = self.time_split("cargo-build", 0)
+        failed = (
+            f"{gcc}--- QEMU COM1 output (cargo) ---\n{output}\n"
+            "--- end QEMU COM1 output (cargo, exit=35, elapsed=1s) ---\n"
+            f"--- full QEMU COM1 log (cargo) ---\n{output}\n"
+            "--- end full QEMU COM1 log (cargo) ---\n"
+        )
+        # Here QEMU exited as expected, but the script missed a line in the output.
+        unconfirmed = gcc + self.passed_case("cargo", output).split("==>")[0]
+        good = gcc + self.passed_case("cargo", self.time_split("cargo-build", 8000))
+        md = self.compare([good, failed, unconfirmed], [failed, unconfirmed])
+        self.assertIn("| `gcc-compile` | 10 | 10 | +0.0% | 3 + 2 |", md)
+        self.assertIn("| `cargo-build` | 10 | – | – | 1 + 0 |", md)
+
+    def test_comparison_with_a_version_that_measures_nothing(self) -> None:
+        old = self.passed_case("gcc", "LX32_GCC_PASS")
+        new = self.passed_case("gcc", self.time_split("gcc-compile", 8000))
+        md = self.compare([old, old], [new])
+        self.assertIn("**No times for main (0123abc)**, runs: 2.", md)
+        self.assertIn("| `gcc-compile` | – | 10 | – | 0 + 1 |", md)
+        md = self.compare([old], [old])
+        self.assertIn("**No times for main (0123abc)**, runs: 1.", md)
+        self.assertIn("**No times for this version**, runs: 1.", md)
+        self.assertNotIn("| Command |", md)
 
     def test_partial_bench_dir_exits_zero(self) -> None:
         with tempfile.TemporaryDirectory() as td:
