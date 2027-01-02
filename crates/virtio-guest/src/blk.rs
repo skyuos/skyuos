@@ -874,6 +874,9 @@ impl<D: UntypedSliceOps, T: BlkTransport> BlockIo for VirtioBlk<D, T> {
     }
 
     fn read_batch(&mut self, reqs: &mut [ReadRequest<'_>]) -> Result<(), BlockIoError> {
+        if reqs.is_empty() {
+            return Ok(());
+        }
         for req in reqs.iter() {
             validate_block_range(self.num_blocks, req.start, req.buf.len())?;
         }
@@ -894,6 +897,9 @@ impl<D: UntypedSliceOps, T: BlkTransport> BlockIo for VirtioBlk<D, T> {
     /// Hands all writes to the device, but doesn't wait for them. So an error of the device comes
     /// with a later write or flush. Nothing is written once an error is known.
     fn write_batch(&mut self, reqs: &[WriteRequest<'_>]) -> Result<(), BlockIoError> {
+        if reqs.is_empty() {
+            return Ok(());
+        }
         for req in reqs {
             validate_block_range(self.num_blocks, req.start, req.buf.len())?;
         }
@@ -1960,6 +1966,19 @@ mod tests {
             Err(BlockIoError::IoError)
         );
         assert_eq!(blk.flush(), Err(BlockIoError::IoError));
+        assert_eq!(blk.in_flight_count(), 1);
+        assert_eq!(blk.read_batch(&mut []), Ok(()));
+        assert_eq!(blk.write_batch(&[]), Ok(()));
+    }
+
+    #[test]
+    fn empty_batches_do_nothing() {
+        let (mut blk, _dev) = make_blk(8);
+        // The device has done this write, but the driver hasn't looked at that yet.
+        blk.write_blocks(BlockId::new(0), &[1; BLOCK_SIZE]).unwrap();
+        assert_eq!(blk.in_flight_count(), 1);
+        assert_eq!(blk.read_batch(&mut []), Ok(()));
+        assert_eq!(blk.write_batch(&[]), Ok(()));
         assert_eq!(blk.in_flight_count(), 1);
     }
 
