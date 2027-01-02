@@ -2163,6 +2163,7 @@ fn validate_boot_info_for_slot(
         || boot_info.kernel_typed_len != slice.kernel_typed_len
         || boot_info.dma_arena_base != slice.dma_offset
         || boot_info.dma_arena_len != AGENT_DMA_ARENA_SIZE
+        || boot_info.vcpu_count() != usize::from(slice.vcpu_count)
     {
         return Err(LifecycleError::BootInfoMismatch {
             partition_id: slice.partition_id,
@@ -3639,37 +3640,40 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, LifecycleError::ElfTooLarge { .. }));
 
-        // 4. BootInfo partition_id mismatch rejected.
-        let bi_wrong = make_boot_info(2);
-        stage_load_in_p0(
-            &mut p0_mem,
-            &good_elf,
-            &bi_wrong,
-            0x10_0000,
-            0x11_0000,
-            0x12_0000,
-        );
-        let err = table
-            .handle_load_elf(
-                &map,
-                test_p0_prot(),
-                0,
-                1,
-                0x10_0000,
-                &mut address_spaces,
-                &mut pt_mem,
-                &mut tlb,
-                &mut slot_mem,
+        // 4. BootInfo with the partition ID or the number of vCPUs of another agent rejected.
+        let mut more_vcpus = make_boot_info(1);
+        more_vcpus.extra_vcpus = 1;
+        for bi_wrong in [make_boot_info(2), more_vcpus] {
+            stage_load_in_p0(
                 &mut p0_mem,
-                &mut contexts,
-                &sched,
-                &active,
-                &bounce,
-                &xsave_cfg,
-                &mut scratch,
-            )
-            .unwrap_err();
-        assert_eq!(err, LifecycleError::BootInfoMismatch { partition_id: 1 });
+                &good_elf,
+                &bi_wrong,
+                0x10_0000,
+                0x11_0000,
+                0x12_0000,
+            );
+            let err = table
+                .handle_load_elf(
+                    &map,
+                    test_p0_prot(),
+                    0,
+                    1,
+                    0x10_0000,
+                    &mut address_spaces,
+                    &mut pt_mem,
+                    &mut tlb,
+                    &mut slot_mem,
+                    &mut p0_mem,
+                    &mut contexts,
+                    &sched,
+                    &active,
+                    &bounce,
+                    &xsave_cfg,
+                    &mut scratch,
+                )
+                .unwrap_err();
+            assert_eq!(err, LifecycleError::BootInfoMismatch { partition_id: 1 });
+        }
 
         // 5. Malformed ELF magic rejected.
         let mut bad_elf = good_elf.clone();

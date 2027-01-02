@@ -744,11 +744,13 @@ fn validate_placement(
     }
 
     let state_start = boot_info.vcpu_shared_state_gpa;
-    let state_end = state_start
-        .checked_add(core::mem::size_of::<VcpuSharedState>() as u64)
-        .ok_or(ElfError::InvalidBootInfo(
-            BootInfoError::InvalidSharedStateGpa,
-        ))?;
+    let states_size = core::mem::size_of::<VcpuSharedState>() * boot_info.vcpu_count();
+    let state_end =
+        state_start
+            .checked_add(states_size as u64)
+            .ok_or(ElfError::InvalidBootInfo(
+                BootInfoError::InvalidSharedStateGpa,
+            ))?;
     let state_page_start = state_start & !(PAGE_SIZE - 1);
     let state_page_end = align_up_page_checked(state_end).ok_or(ElfError::InvalidBootInfo(
         BootInfoError::InvalidSharedStateGpa,
@@ -1978,6 +1980,15 @@ mod tests {
         // BootInfo overlapping VcpuSharedState rejected.
         assert_eq!(
             stage_elf_into_ram(&elf, &bi, 0x1000, 0x20_0000, &mut ram).err(),
+            Some(ElfError::BootInfoOverlapsSharedState)
+        );
+
+        // The states of all vCPUs count, not just that of the first one.
+        let mut last_state = bi;
+        last_state.vcpu_shared_state_gpa = 0x1000 - 64;
+        last_state.extra_vcpus = 1;
+        assert_eq!(
+            stage_elf_into_ram(&elf, &last_state, 0x1000, 0x20_0000, &mut ram).err(),
             Some(ElfError::BootInfoOverlapsSharedState)
         );
 

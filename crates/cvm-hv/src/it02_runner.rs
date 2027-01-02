@@ -1231,11 +1231,7 @@ impl DoorbellIpiSender for Ipi<'_> {
 impl EventIpiSender for Ipi<'_> {
     fn send_event_ipi(&mut self, target_core_id: u16) -> Result<(), P0GateError> {
         if self.0.parallel {
-            self.0
-                .send_ipi(target_core_id, EVENT_INJECT_IPI_VECTOR)
-                .map_err(|_| P0GateError::InvalidTargetCore {
-                    core_id: target_core_id,
-                })?;
+            self.0.send_ipi(target_core_id, EVENT_INJECT_IPI_VECTOR)?;
         }
         Ok(())
     }
