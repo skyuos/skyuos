@@ -52,6 +52,7 @@ use hv_abi::{BounceIoComp, BounceIoDesc, BounceIoOp, HvStatus, P0Call, PAGE_SIZE
 
 use crate::p0_gate::{P0ExtensionHandler, P0MemIo};
 use crate::partition_map::{HpaRange, PartitionMapError, StaticPartitionMap, MAX_PARTITIONS};
+use crate::shared_copy::zero_shared;
 use crate::syscall::HypercallResult;
 
 /// Granularity of `L0_SWIOTLB` allocation frames (4 KiB).
@@ -302,12 +303,8 @@ impl ZeroizingChunk {
 
 impl Drop for ZeroizingChunk {
     fn drop(&mut self) {
-        for b in &mut self.0 {
-            // Safety: valid writable stack slot owned exclusively by `self`.
-            unsafe {
-                write_volatile(b, 0);
-            }
-        }
+        // Safety: `self` owns the bytes, and the slice makes the pointer valid for its length.
+        unsafe { zero_shared(self.0.as_mut_ptr(), self.0.len()) };
     }
 }
 
@@ -4407,9 +4404,9 @@ pub mod arch {
     use hv_abi::HvStatus;
 
     use super::{BounceMem, MmioBus};
+    use crate::shared_copy::{read_shared, write_shared, zero_shared};
 
-    /// Volatile byte-by-byte [`BounceMem`] over an identity-mapped `L0_SWIOTLB`
-    /// region, with single-instruction same-width atomic `u16`/`u32` ring
+    /// [`BounceMem`] over an identity-mapped `L0_SWIOTLB` region that devices change too, with single-instruction same-width atomic `u16`/`u32` ring
     /// accessors so concurrent device updates on multi-threaded KVM never tear.
     pub struct VolatileBounceMem {
         base_va: *mut u8,
@@ -4459,10 +4456,8 @@ pub mod arch {
             if end > self.len {
                 return Err(HvStatus::Einval);
             }
-            for (i, byte) in dst.iter_mut().enumerate() {
-                // Safety: bounds checked above against `[base_va, base_va + len)`.
-                *byte = unsafe { read_volatile(self.base_va.add(swiotlb_offset + i)) };
-            }
+            // Safety: bounds checked above against `[base_va, base_va + len)`.
+            unsafe { read_shared(self.base_va.add(swiotlb_offset), dst) };
             Ok(())
         }
 
@@ -4473,10 +4468,8 @@ pub mod arch {
             if end > self.len {
                 return Err(HvStatus::Einval);
             }
-            for (i, &byte) in src.iter().enumerate() {
-                // Safety: bounds checked above against `[base_va, base_va + len)`.
-                unsafe { write_volatile(self.base_va.add(swiotlb_offset + i), byte) };
-            }
+            // Safety: bounds checked above against `[base_va, base_va + len)`.
+            unsafe { write_shared(self.base_va.add(swiotlb_offset), src) };
             Ok(())
         }
 
@@ -4485,10 +4478,8 @@ pub mod arch {
             if end > self.len {
                 return Err(HvStatus::Einval);
             }
-            for i in 0..len {
-                // Safety: bounds checked above against `[base_va, base_va + len)`.
-                unsafe { write_volatile(self.base_va.add(swiotlb_offset + i), 0) };
-            }
+            // Safety: bounds checked above against `[base_va, base_va + len)`.
+            unsafe { zero_shared(self.base_va.add(swiotlb_offset), len) };
             Ok(())
         }
 

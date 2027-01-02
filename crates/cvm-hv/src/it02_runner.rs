@@ -5,7 +5,7 @@
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicU32, Ordering};
 
 use cvm_hv::address_space::{AddressSpaceSet, AsidRoot, P0ProtLayout};
 use cvm_hv::bounce_io::arch::{VolatileBounceMem, VolatileMmioBus};
@@ -42,6 +42,7 @@ use cvm_hv::run_user::{
 };
 use cvm_hv::scheduler::{CoreScheduler, QuantumTimerBackend};
 use cvm_hv::serial::SerialPort;
+use cvm_hv::shared_copy::read_shared;
 use cvm_hv::syscall::{sanitize_sysret_rflags, HypercallRegs, RFLAGS_ALWAYS_1, RFLAGS_IF};
 use hv_abi::{
     BootInfo, HvCallNumber, HvStatus, MmuOp, P0BootInfo, UserExitReason, BOOT_INFO_MAGIC,
@@ -582,13 +583,9 @@ impl DmaArenaReader for DirectDmaOps {
         if end > AGENT_DMA_ARENA_SIZE as usize {
             return Err(HvStatus::Einval);
         }
-        for (i, byte) in dst.iter_mut().enumerate() {
-            // SAFETY: `arena_offset + i` is strictly inside `STATIC_DMA_ARENA`.
-            *byte = unsafe {
-                AtomicU8::from_ptr(self.dma_base.add(arena_offset + i) as *mut u8)
-                    .load(Ordering::Acquire)
-            };
-        }
+        // SAFETY: `[arena_offset, arena_offset + dst.len())` lies inside `STATIC_DMA_ARENA`.
+        unsafe { read_shared(self.dma_base.add(arena_offset), dst) };
+        fence(Ordering::Acquire);
         Ok(())
     }
 }

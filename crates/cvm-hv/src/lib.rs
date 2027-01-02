@@ -24,6 +24,8 @@ pub mod partition_map;
 pub mod run_user;
 pub mod scheduler;
 pub mod serial;
+#[path = "../../ostd-hv/src/shared_copy.rs"]
+pub mod shared_copy;
 pub mod smp;
 #[cfg(feature = "tee")]
 pub mod snp;
