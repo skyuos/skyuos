@@ -110,9 +110,9 @@ Times on KVM, Intel Xeon 6975P-C, medians of three ([run 53234931280](https://gi
 | `cargo build` | 6.8 s | 4.5 s | −34% |
 | `pip install` | 2.7 s | 2.7 s | −2% |
 
-## A heap with constant-time calls
+## A heap with short searches
 
-The heap of the agent kernel kept its free blocks in one list in the order of their addresses, and searched it for each allocation and each free. In a `cargo` build that took about a fifth of the whole time. Now `allocator.rs` has lists by size, and bitmaps that show which lists have blocks and where free blocks begin and end. So each call takes the same few steps, and a freed block still joins its free neighbors. The bitmaps take 1/64 of the heap.
+The heap of the agent kernel kept its free blocks in one list in the order of their addresses, and searched it for each allocation and each free. In a `cargo` build that took about a fifth of the whole time. Now `allocator.rs` has lists by size, and bitmaps that show which lists have blocks and where free blocks begin and end. So each call takes the same few steps, and a freed block still joins its free neighbors. Only when the heap is almost full, an allocation looks at all blocks that could be large enough before it fails. The bitmaps take 1/64 of the heap.
 
 A vCPU now waits while another one is in the heap. Before, its allocation failed, or its freed block was lost.
 
@@ -137,8 +137,11 @@ With two cores, core 0 runs Partition 0 and core 1 runs the agent at the same ti
 - **Events:** a doorbell or a device event interrupts the other core if that one halts or runs user code.
 - **Timer:** the LAPIC timer ends user code and halts at the time that the guest has set. So a thread in a busy loop without system calls can't keep the others from running any more, with one core too.
 - **Locks:** the calls of the two partitions don't wait for each other. Only the console and the memory state have a lock.
+- **Console:** Partition 0 sends an event when it makes room in a full ring, because the agent halts until then.
+- **Lost interrupts:** the LAPIC can fail to take an interrupt for another core. So a halted core looks for events at least every 100 ms.
+- **Flags:** user code can set `AC`, `NT` and `TF` in `RFLAGS`, which `RunUserAsid` rejects. So every exit clears them. Before, such a program was ended at its next exit, and now the timer can cause one anywhere.
 
-In the `TIME_SPLIT` lines, `p0` is now the time in which the agent halts, and `waiting` includes the loop before a halt.
+With two cores, `p0` in the `TIME_SPLIT` lines is the whole time of the agent's `PollOrHalt` calls, also the part in which they look for an event in a loop. With one core it is the time in which Partition 0 runs.
 
 It makes these builds no faster, because one process at a time waits for one read at a time. But it is needed for guests with several vCPUs, which otherwise would all stop while Partition 0 works.
 

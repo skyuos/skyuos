@@ -1774,6 +1774,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 .step_teardown(self.frame.user_space_mut(), &mut self.frame_alloc);
             if self.procs.pending_teardown_count() == 0 {
                 self.release_unused_files();
+                self.file_cache.pages_were_unmapped();
             }
         }
 

@@ -24,8 +24,9 @@ use cvm_hv::dma_notify::{
 };
 use cvm_hv::elf_loader::{stage_elf_into_ram, validate_elf64, ElfError, PartitionRam};
 use cvm_hv::events_timer::{
-    arch::rdtsc, dispatch_timer_or_halt_call, handle_set_timer, valid_event_mask_for_partition,
-    AtomicVcpuSharedState, HaltCpuBackend, PvClockParams, SharedStateOps, TscScale,
+    arch::rdtsc, dispatch_timer_or_halt_call, halt_until, handle_set_timer,
+    valid_event_mask_for_partition, AtomicVcpuSharedState, HaltCpuBackend, PvClockParams,
+    SharedStateOps, TscScale,
 };
 use cvm_hv::exceptions::{ExceptionFrame, SavedExceptionGprs};
 use cvm_hv::gdt_idt;
@@ -1016,7 +1017,8 @@ impl Core {
             return;
         }
         let wait_ns = at_ns.saturating_sub(now_ns).clamp(1, MAX_TIMER_NS);
-        let ticks = ns_to_lapic_ticks(wait_ns, machine.apic_timer_hz).expect("IT02: timer ticks");
+        // If the time is too long for the timer, it goes off too early, as with `MAX_TIMER_NS`.
+        let ticks = ns_to_lapic_ticks(wait_ns, machine.apic_timer_hz).unwrap_or(u32::MAX);
         local_apic()
             .configure_timer(
                 DCR_DIV_BY_16,
@@ -1261,11 +1263,8 @@ struct Wait<'a> {
     spins: bool,
 }
 
-impl Wait<'_> {
-    fn has_event(&self) -> bool {
-        let valid = valid_event_mask_for_partition(self.partition);
-        (self.shared.load_pending_events(Ordering::Acquire) & valid) != 0
-    }
+fn has_event(partition: u16, shared: &AtomicVcpuSharedState) -> bool {
+    (shared.load_pending_events(Ordering::Acquire) & valid_event_mask_for_partition(partition)) != 0
 }
 
 impl HaltCpuBackend for Wait<'_> {
@@ -1278,7 +1277,9 @@ impl HaltCpuBackend for Wait<'_> {
         let start_ns = self.machine.now_ns();
         let mut now_ns = start_ns;
         loop {
-            if self.has_event() || self.until_ns.is_some_and(|until| until <= now_ns) {
+            if has_event(self.partition, self.shared)
+                || self.until_ns.is_some_and(|until| until <= now_ns)
+            {
                 return;
             }
             if !self.spins || now_ns.saturating_sub(start_ns) >= SPIN_NS {
@@ -1287,18 +1288,24 @@ impl HaltCpuBackend for Wait<'_> {
             core::hint::spin_loop();
             now_ns = self.machine.now_ns();
         }
-        if let Some(until_ns) = self.until_ns {
-            self.core.arm_timer(self.machine, now_ns, until_ns);
-        }
-        // Whoever sends an event first publishes it and then looks for the mark. With a fence on
-        // both sides, either the sender sees the mark, or this core sees the event.
-        IT02_ACTIVE_USERS.mark_halted(self.partition, self.vcpu);
-        fence(Ordering::SeqCst);
-        if !self.has_event() {
-            // SAFETY: interrupts are off, and nothing here holds a lock.
-            unsafe { halt_until_interrupt() };
-        }
-        IT02_ACTIVE_USERS.clear_halted(self.partition, self.vcpu);
+        halt_until(
+            self.until_ns,
+            || self.machine.now_ns(),
+            || has_event(self.partition, self.shared),
+            |now_ns, at_ns| {
+                self.core.arm_timer(self.machine, now_ns, at_ns);
+                // Whoever sends an event first publishes it and then looks for the mark. With a
+                // fence on both sides, either the sender sees the mark, or this core sees the
+                // event.
+                IT02_ACTIVE_USERS.mark_halted(self.partition, self.vcpu);
+                fence(Ordering::SeqCst);
+                if !has_event(self.partition, self.shared) {
+                    // SAFETY: interrupts are off, and nothing here holds a lock.
+                    unsafe { halt_until_interrupt() };
+                }
+                IT02_ACTIVE_USERS.clear_halted(self.partition, self.vcpu);
+            },
+        );
     }
 }
 
@@ -1766,12 +1773,7 @@ pub fn run_first_boot(cores: &[&'static PerCoreState], boot_pdpt_hpa: u64, tsc_k
 
     let apic_timer_hz = local_apic()
         .measure_timer_hz(DCR_DIV_BY_16, LAPIC_TIMER_VECTOR, || {
-            let elapsed_ns = || pv_clock.monotonic_ns_from_tsc(rdtsc()).unwrap_or(0) - 1_000_000;
-            let start_ns = elapsed_ns();
-            while elapsed_ns() - start_ns < 1_000_000 {
-                core::hint::spin_loop();
-            }
-            elapsed_ns() - start_ns
+            pv_clock.monotonic_ns_from_tsc(rdtsc()).unwrap_or(0)
         })
         .expect("IT02: LAPIC timer frequency");
     register_event_irq_handler(on_interrupt);

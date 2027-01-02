@@ -51,11 +51,7 @@ impl FilePages {
     /// Adds a page that is not there yet. Returns `false` if the kernel has no memory for that.
     #[must_use]
     pub(crate) fn insert(&mut self, key: FileCacheKey, frame: PageFrame, stamp: FileStamp) -> bool {
-        if self.queue.len() >= 64 + 2 * self.pages.len() {
-            let pages = &self.pages;
-            (self.queue).retain(|(key, id)| pages.get(key).is_some_and(|page| page.id == *id));
-        }
-        if self.queue.try_reserve(1).is_err() {
+        if !self.reserve_in_queue() {
             return false;
         }
         let id = self.next_id;
@@ -70,6 +66,22 @@ impl FilePages {
         debug_assert!(old.is_none());
         self.queue.push_back((key, id));
         true
+    }
+
+    /// Makes space for one more page in the queue, which never has space for more than about 1.6
+    /// times the pages. Returns `false` if the kernel has no memory for that.
+    fn reserve_in_queue(&mut self) -> bool {
+        let len = self.queue.len();
+        if len < self.queue.capacity() {
+            return true;
+        }
+        let gone = len - self.pages.len();
+        if gone > len / 5 {
+            let pages = &self.pages;
+            (self.queue).retain(|(key, id)| pages.get(key).is_some_and(|page| page.id == *id));
+            return true;
+        }
+        self.queue.try_reserve_exact(64 + len / 4).is_ok()
     }
 
     /// Removes a page. The caller then owns its reference to the frame.
@@ -185,6 +197,22 @@ mod tests {
         }
         assert!(pages.queue.len() < 100);
         assert_eq!(pages.take_unmapped(|_| true), Some((key(2, 0), frame(0))));
+    }
+
+    #[test]
+    fn the_queue_takes_little_more_memory_than_its_pages_need() {
+        const PAGES: u64 = 32_768;
+        let mut pages = FilePages::default();
+        for i in 0..4 * PAGES {
+            if pages.len() as u64 == PAGES {
+                pages.remove(key(2, i - PAGES / 2)).unwrap();
+                pages.take_unmapped(|_| true).unwrap();
+            }
+            insert(&mut pages, key(2, i), i);
+            let max = 64 + pages.len() * 8 / 5;
+            assert!(pages.queue.capacity() <= max.max(128), "page {i}");
+        }
+        assert!(pages.queue.capacity() > PAGES as usize);
     }
 
     #[test]

@@ -1208,6 +1208,30 @@ pub trait HaltCpuBackend {
     fn sti_hlt_cli(&mut self);
 }
 
+/// The longest time for which [`halt_until`] halts a core without looking for events.
+pub const MAX_HALT_NS: u64 = 100_000_000;
+
+/// Halts a core until `has_event` or until the time `until_ns`.
+///
+/// `halt(now_ns, at_ns)` halts until an interrupt arrives, and at `at_ns` at the
+/// latest. A sender of events interrupts a halted core, but the LAPIC can fail to
+/// take that interrupt. So this also looks for events from time to time.
+pub fn halt_until(
+    until_ns: Option<u64>,
+    mut now_ns: impl FnMut() -> u64,
+    has_event: impl Fn() -> bool,
+    mut halt: impl FnMut(u64, u64),
+) {
+    loop {
+        let now = now_ns();
+        if has_event() || until_ns.is_some_and(|until| until <= now) {
+            return;
+        }
+        let at = now.saturating_add(MAX_HALT_NS);
+        halt(now, until_ns.map_or(at, |until| until.min(at)));
+    }
+}
+
 /// Returns `true` iff `partition_id`'s shared state has `evt_masked == 0` and at
 /// least one valid pending event bit set.
 #[must_use]

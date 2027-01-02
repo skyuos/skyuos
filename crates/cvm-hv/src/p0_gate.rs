@@ -2236,7 +2236,7 @@ pub mod arch {
 mod tests {
     extern crate std;
 
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
     use std::rc::Rc;
     use std::vec;
@@ -2251,7 +2251,7 @@ mod tests {
     use super::*;
     use crate::address_space::{split_code_data_prot, P0ProtLayout};
     use crate::entry_area::{build_entry_area_pdpt, EntryAreaFrames};
-    use crate::events_timer::{AtomicVcpuSharedState, PollOrHaltOutcome};
+    use crate::events_timer::{halt_until, AtomicVcpuSharedState, PollOrHaltOutcome, MAX_HALT_NS};
     use crate::lapic::{ICR_DELIVERY_FIXED, ICR_LEVEL_ASSERT, ICR_TRIGGER_EDGE};
     use crate::mmu_map::InvpcidDescriptor;
     use crate::mmu_map::InvpcidKind;
@@ -3094,6 +3094,56 @@ mod tests {
         fn send_doorbell_ipi(&mut self, _target_core_id: u16) -> Result<(), DmaNotifyError> {
             Err(DmaNotifyError::Lapic(LapicError::IcrDeliveryTimeout))
         }
+    }
+
+    #[test]
+    fn a_halted_agent_gets_an_event_without_an_interrupt() {
+        let map = test_map_two_agents();
+        let (a1, active) = (AtomicVcpuSharedState::new(), ActiveUserTracker::new());
+        let (now_ns, halts) = (Cell::new(5_000), Cell::new(0));
+        let has_event = || a1.load_pending_events(Ordering::Acquire) != 0;
+        halt_until(
+            None,
+            || now_ns.get(),
+            has_event,
+            |now, at| {
+                assert_eq!(now, now_ns.get());
+                halts.set(halts.get() + 1);
+                active.mark_halted(1, 0);
+                // The event comes after the last look for one. The first interrupt fails, so
+                // only the timer wakes the core.
+                if halts.get() == 2 {
+                    let out = handle_inject_agent_event(
+                        &map,
+                        0,
+                        0,
+                        1,
+                        EV_VIRTIO_BLK,
+                        &[&a1],
+                        None,
+                        &active,
+                        &mut FailingEventIpi,
+                    )
+                    .unwrap();
+                    assert!(out.woke_halted && !out.ipi_sent);
+                }
+                now_ns.set(at);
+                active.clear_halted(1, 0);
+            },
+        );
+        assert_eq!(halts.get(), 2);
+        assert_eq!(now_ns.get(), 5_000 + 2 * MAX_HALT_NS);
+
+        // A guest's own timer ends the halt at its time.
+        a1.swap_pending_events(0, Ordering::AcqRel);
+        let until_ns = now_ns.get() + MAX_HALT_NS + 7;
+        halt_until(
+            Some(until_ns),
+            || now_ns.get(),
+            has_event,
+            |_, at| now_ns.set(at),
+        );
+        assert_eq!(now_ns.get(), until_ns);
     }
 
     #[test]

@@ -8,7 +8,7 @@
 > (`crates/linux-abi/tests/lx31_runtime_smoke.rs`), and this bare-metal QEMU smoke suite
 > (`tests/lx31-runtime/runtime_smoke.c` via `scripts/run-qemu-lx31.sh`).
 
-## QEMU Bare-Metal Cases (7 cases)
+## QEMU Bare-Metal Cases (9 cases)
 
 | Case | Syscalls / Mechanism Exercised | Runtime Domain |
 | :--- | :--- | :--- |
@@ -19,6 +19,8 @@
 | `proc_threads_futex_rseq` | `rseq` register (`cpu_id == 0`), `fork` + `rseq` inherit + child unregister, `wait4`, `clone3` thread + `CLONE_CHILD_SETTID`/`CLONE_CHILD_CLEARTID` + `FUTEX_WAIT` | Processes / Threads |
 | `sig_altstack_and_timers` | `sigaltstack` (query, `ENOMEM` tiny stack, install, disable), `clock_gettime(CLOCK_MONOTONIC)`, `nanosleep(2 ms)` | Signals / Timers |
 | `ipc_poll_and_ppoll` | `poll` (`POLLNVAL`, negative fd skip, ready pipe + `eventfd2`), `ppoll` timeout `0`, blocking `poll` woken by forked child after `nanosleep` | IPC / Timers |
+| `user_flags` | `popf` with `AC` or `NT`, then a loop that the timer interrupts, a page fault and a system call | Processes / Threads |
+| `console_output_larger_than_its_ring` | `write` of 128 KiB to the console, which waits for room in the 32 KiB ring | Files |
 
 ## Host Integration Suite (`crates/linux-abi/tests/lx31_runtime_smoke.rs`)
 

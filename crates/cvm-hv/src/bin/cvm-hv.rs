@@ -234,8 +234,10 @@ mod boot {
             or eax, (1 << 8) | (1 << 11)
             wrmsr
 
-            // Enable paging (CR0.PG = bit 31).
+            // Enable paging (CR0.PG = bit 31) and the caches, which INIT leaves off
+            // (CR0.CD = bit 30, CR0.NW = bit 29).
             mov eax, cr0
+            and eax, 0x9fffffff
             or eax, 0x80000001
             mov cr0, eax
 
