@@ -3851,11 +3851,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             self.publish_init_exit_once(masked);
         }
 
-        if is_group {
-            // They must not take a robust mutex that the kernel already marks as free.
-            self.procs
-                .stop_thread_group(self.frame.user_space_mut(), tid);
-        }
         // Perform bounded robust-futex wake while the exiting task's address space is still live.
         walk_robust_lists_for_exit(
             &mut self.procs,
@@ -4264,8 +4259,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             Some(r) => (Some(r.ppid), r.task.tgid),
             None => (None, tid),
         };
-        self.procs
-            .stop_thread_group(self.frame.user_space_mut(), tid);
         walk_robust_lists_for_exit(
             &mut self.procs,
             &mut self.futexes,
@@ -6141,6 +6134,10 @@ fn walk_robust_lists_for_exit<F: VerifiedFrame, B: BlockIo>(
     is_group: bool,
 ) {
     let group_tgid = procs.process(tid).map_or(tid, |r| r.task.tgid);
+    if is_group {
+        // They must not take a robust mutex after its list was walked.
+        procs.stop_thread_group(frame.user_space_mut(), tid);
+    }
     let robust_tids: Vec<(TaskId, AddrSpaceId)> = if is_group {
         procs
             .thread_group(group_tgid)
@@ -16150,6 +16147,48 @@ mod tests {
             let ended = Ok(u64::from(child));
             assert_eq!(p.call(0, SYS_WAIT4, &[child.into(), status, 0, 0]), ended);
             assert_eq!(p.read_u32(0, status), 15);
+        }
+    }
+
+    #[test]
+    fn a_mutex_that_a_thread_takes_as_its_process_ends_is_released() {
+        const MAP_SHARED_ANON_FIXED: u64 = 0x31;
+        let ends: [fn(&mut Cpus, u32); 3] = [
+            |p, _| p.start_call(1, SYS_EXIT_GROUP, &[5]),
+            |p, _| p.start_call(1, SYS_RT_SIGRETURN, &[]),
+            |p, child| {
+                assert_eq!(p.call(0, SYS_KILL, &[child.into(), 15]), Ok(0));
+                p.interrupt();
+            },
+        ];
+        for end in ends {
+            let mut p = Cpus::boot(3);
+            let shared = TEST_SCRATCH_VA + PAGE_SIZE;
+            let map = [shared, PAGE_SIZE, 3, MAP_SHARED_ANON_FIXED];
+            assert_eq!(p.call(0, SYS_MMAP, &map), Ok(shared));
+            p.write(0, shared, &[0; 64]);
+            let child = p.start(0, false);
+            p.interrupt();
+            let thread = p.start(1, true);
+            p.interrupt();
+            assert_eq!([p.thread(1), p.thread(2)], [Some(child), Some(thread)]);
+
+            // The list of the thread has one mutex, whose futex is 8 bytes behind its list entry.
+            let (head, futex) = (TEST_SCRATCH_VA + 128, shared + 8);
+            for (va, word) in [
+                (head, shared),
+                (head + 8, 8),
+                (head + 16, 0),
+                (shared, head),
+            ] {
+                p.write(2, va, &word.to_le_bytes());
+            }
+            assert_eq!(p.call(2, SYS_SET_ROBUST_LIST, &[head, 24]), Ok(0));
+            let store = (p.running(2).run.asid, futex, thread.to_le_bytes().to_vec());
+            p.kernel.frame.user_space_mut().stores_before_stop = vec![store];
+            end(&mut p, child);
+            let owner_died = 0x4000_0000;
+            assert_eq!(p.read_u32(0, futex), owner_died);
         }
     }
 
