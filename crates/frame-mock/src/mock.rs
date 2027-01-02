@@ -332,6 +332,9 @@ pub struct MockUserSpace {
     events: Arc<EventState>,
     run_user_cb: Option<RunUserCallback>,
     xsave_slots: BTreeMap<u64, Vec<u8>>,
+    /// What user code on other vCPUs stores just before the kernel stops it: ASID, address and
+    /// bytes.
+    pub stores_before_stop: Vec<(u16, u64, Vec<u8>)>,
 }
 
 /// Default AVX-sized XSAVE area used by [`MockUserSpace`] in-memory task slots (832 bytes).
@@ -376,6 +379,7 @@ impl MockUserSpace {
             events,
             run_user_cb: None,
             xsave_slots: BTreeMap::new(),
+            stores_before_stop: Vec::new(),
         }
     }
 
@@ -814,6 +818,18 @@ impl VmSpaceOps for MockUserSpace {
             dst_pos += chunk;
         }
         Ok(())
+    }
+
+    fn stop_user_code(&mut self, asid: u16) {
+        let stores = core::mem::take(&mut self.stores_before_stop);
+        for store in stores {
+            let (of, va, bytes) = &store;
+            if *of == asid {
+                let _ = self.copy_to_user(asid, *va, bytes);
+            } else {
+                self.stores_before_stop.push(store);
+            }
+        }
     }
 
     fn copy_to_user(&mut self, asid: u16, user_vaddr: u64, src: &[u8]) -> Result<(), FrameError> {

@@ -1,6 +1,6 @@
 # Linux calls in the agent kernel
 
-What programs inside an agent can use, and what they can't. The agent kernel implements 185 of the
+What programs inside an agent can use, and what they can't. The agent kernel implements 186 of the
 system calls of x86-64 Linux. All others fail with `ENOSYS`.
 
 `crates/linux-abi/tests/linux_calls_doc.rs` checks that the tables below name exactly the calls that
@@ -49,7 +49,7 @@ The last column says where a call does less than on Linux.
 | `getrlimit`, `setrlimit`, `prlimit64`, `getrusage` | Limits are stored but have no effect. All CPU time counts as user time |
 | `prctl`, `arch_prctl` | `prctl` knows names, `PR_SET_DUMPABLE`, `PR_SET_NO_NEW_PRIVS` and the names of memory areas |
 | `futex`, `set_robust_list`, `get_robust_list`, `set_tid_address`, `rseq` | No priority inheritance |
-| `sched_yield`, `sched_getaffinity`, `getcpu` | There is one CPU |
+| `sched_yield`, `sched_getaffinity`, `sched_setaffinity`, `getcpu` | There is one CPU by default and there are at most 4 |
 
 ### Signals and timers
 
@@ -103,7 +103,7 @@ These fail with `ENOSYS`. Many programs use something else then, as the last col
 | `utime`, `utimes`, `futimesat`, `getdents` | glibc uses the newer calls |
 | `mlock`, `munlock`, `mlockall`, `munlockall`, `mlock2`, `mincore` | |
 | `getpriority`, `setpriority`, `ioprio_get`, `ioprio_set` | `nice` fails |
-| `sched_setaffinity`, `sched_setparam`, `sched_getparam`, `sched_setscheduler`, `sched_getscheduler`, `sched_get_priority_max`, `sched_get_priority_min`, `sched_rr_get_interval`, `sched_setattr`, `sched_getattr`, `membarrier` | |
+| `sched_setparam`, `sched_getparam`, `sched_setscheduler`, `sched_getscheduler`, `sched_get_priority_max`, `sched_get_priority_min`, `sched_rr_get_interval`, `sched_setattr`, `sched_getattr`, `membarrier` | |
 | `times`, `capset`, `setfsuid`, `setfsgid`, `personality`, `vhangup`, `restart_syscall` | |
 | `rt_sigqueueinfo`, `rt_tgsigqueueinfo` | `sigqueue` fails |
 | `ptrace`, `process_vm_readv`, `process_vm_writev`, `kcmp`, `seccomp`, `perf_event_open`, `bpf` | `gdb` and `strace` |

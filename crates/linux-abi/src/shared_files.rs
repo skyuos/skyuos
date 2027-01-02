@@ -1,8 +1,8 @@
 //! Pages of files that processes map with `MAP_SHARED`.
 //!
 //! All these mappings of a file use the same frames, so each process sees at once what another
-//! one writes. SnapFS has its own copy of the contents, which `read` and `write` use. The kernel
-//! runs on one vCPU and doesn't switch tasks inside a system call, so the two agree if it
+//! one writes. SnapFS has its own copy of the contents, which `read` and `write` use. So that a
+//! call never uses an old copy, the kernel
 //!
 //! - saves the changed pages before a call that reads or changes the file
 //!   ([`SharedFilePages::save`]), and
@@ -10,10 +10,13 @@
 //!   [`SharedFilePages::resize`]). If that fails, it unmaps them, and the next access loads them.
 //!
 //! A page is mapped without write access until a process writes to it. The fault marks the page as
-//! changed, and saving it takes the write access away again. Pages stay in memory while they are
-//! mapped, unless there are too many ([`SharedFilePages::unload`]). Those that no process maps any
-//! more are saved and freed after the call that unmapped them
-//! ([`SharedFilePages::release_unmapped`]).
+//! changed, and saving it takes the write access away again. One vCPU at a time runs the kernel, so
+//! if user code on another one writes to the page after that, its fault waits for the end of the
+//! call, and the change isn't lost. Until the page is loaded again, it can read the old contents.
+//!
+//! Pages stay in memory while they are mapped, unless there are too many
+//! ([`SharedFilePages::unload`]). Those that no process maps any more are saved and freed after the
+//! call that unmapped them ([`SharedFilePages::release_unmapped`]).
 //!
 //! So a page that a process has used before may be gone when the kernel accesses it for the process.
 //! Everything in [`crate::agent_kernel`] that does so loads it first.

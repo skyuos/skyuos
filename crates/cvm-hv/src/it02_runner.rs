@@ -132,7 +132,7 @@ const IT02_P0_SHARED_GPA: u64 = 0x0128_1000;
 const IT02_P0_DMA_WINDOW_VA: u64 = IT02_P0_RAM_LEN as u64; // 0x0200_0000
 
 #[cfg(not(feature = "lx31b-large-guest"))]
-const IT02_AGENT_KERNEL_LEN: u64 = 16 * 1024 * 1024; // 16 MiB
+const IT02_AGENT_KERNEL_LEN: u64 = 24 * 1024 * 1024; // 24 MiB
 #[cfg(all(feature = "lx31b-large-guest", not(feature = "lx32-build-guest")))]
 const IT02_AGENT_KERNEL_LEN: u64 = 24 * 1024 * 1024; // 24 MiB (8 MiB large-heap + code + stack)
 #[cfg(feature = "lx32-build-guest")]
@@ -144,7 +144,7 @@ const IT02_AGENT_USER_UNTYPED_LEN: u64 = 216 * 1024 * 1024; // 216 MiB for Pytho
 #[cfg(feature = "lx32-build-guest")]
 const IT02_AGENT_USER_UNTYPED_LEN: u64 = 768 * 1024 * 1024; // 768 MiB for gcc / rustc / cargo / pip / npm
 const IT02_AGENT_RAM_LEN: usize =
-    (IT02_AGENT_KERNEL_LEN + AGENT_DMA_ARENA_SIZE + IT02_AGENT_USER_UNTYPED_LEN) as usize; // 48 MiB default, 256 MiB large, 832 MiB build
+    (IT02_AGENT_KERNEL_LEN + AGENT_DMA_ARENA_SIZE + IT02_AGENT_USER_UNTYPED_LEN) as usize; // 56 MiB default, 256 MiB large, 832 MiB build
 const IT02_AGENT_BOOT_INFO_GPA: u64 = 0x0000_2000;
 const IT02_AGENT_SHARED_GPA: u64 = 0x0000_1000;
 const IT02_AGENT_INITIAL_RSP: u64 = IT02_AGENT_KERNEL_LEN; // top of [KERNEL_TYPED_MEM]

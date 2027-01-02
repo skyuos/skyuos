@@ -11,6 +11,7 @@ mod unix_calls;
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -20,7 +21,9 @@ use core::mem::offset_of;
 use path_calls::Caller;
 use unix_calls::{IoBuffers, UnixIo, UserMemory};
 
-use frame_api::{EventMask, FrameError, UntypedSliceOps, VerifiedFrame, VmSpaceOps};
+use frame_api::{
+    EventMask, FrameError, KernelLock, UntypedSliceOps, UserRun, Vcpu, VerifiedFrame, VmSpaceOps,
+};
 use hv_abi::arena::{
     snap_ctrl_g2p_slot_offset, SnapCtrlRingHeader, SNAP_CTRL_G2P_RING, SNAP_CTRL_G2P_SLOTS,
     SNAP_CTRL_G2P_SLOT_SIZE, SNAP_CTRL_P2G_DATA, SNAP_CTRL_P2G_DATA_LEN, SNAP_CTRL_P2G_RING,
@@ -28,8 +31,8 @@ use hv_abi::arena::{
 };
 use hv_abi::snap_ctrl::{SnapAck, SnapAckStatus, SNAP_LINEAGE_ID_LEN};
 use hv_abi::{
-    ArenaRegion, BootInfo, BootInfoError, ProtFlags, UserRegs, INIT_CMDLINE_MAX, PAGE_SIZE,
-    USER_VA_LIMIT,
+    ArenaRegion, BootInfo, BootInfoError, ProtFlags, UserExitInfo, UserExitReason, UserRegs,
+    INIT_CMDLINE_MAX, MAX_USER_THREADS, PAGE_SIZE, USER_VA_LIMIT,
 };
 use net_core::{AF_INET, SOCK_STREAM};
 use snapfs_core::{
@@ -73,7 +76,7 @@ use crate::file_syscalls::{
 };
 use crate::frame_alloc::FrameAllocator;
 use crate::futex_rseq::{
-    read_user_timespec, read_user_u64, rseq_preempt_abort_if_in_cs_with_cow,
+    read_user_timespec, read_user_u64, rseq_preempt_abort_if_in_cs_with_cow, set_rseq_cpu_with_cow,
     sys_arch_prctl_with_cow, sys_futex_with_key_resolver, sys_get_robust_list_with_cow,
     sys_rseq_with_cow, sys_set_robust_list, sys_set_tid_address,
     wake_cleared_child_tids_with_key_resolver, walk_robust_list_on_exit_with_cow_key_resolver,
@@ -88,13 +91,15 @@ use crate::inotify::{
 use crate::line_discipline::TERMIOS2_SIZE;
 use crate::local_socket::NoNicSocketOps;
 use crate::misc_syscalls::{
-    generate_boot_id, sys_getcpu, sys_getegid, sys_geteuid, sys_getgid, sys_getpgid, sys_getpgrp,
-    sys_getpid, sys_getppid, sys_getrandom, sys_getresgid, sys_getresuid, sys_getrlimit,
-    sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_setpgid, sys_setrlimit, sys_setsid,
-    sys_sysinfo, sys_umask, sys_uname, EntropyError, EntropyIoOutcome, EntropyMode, EntropySource,
-    MiscProcessState, PseudoFs, PseudoNode, UtsName, RLIMIT_SIZE,
+    generate_boot_id, sys_getcpu_with_id, sys_getegid, sys_geteuid, sys_getgid, sys_getpgid,
+    sys_getpgrp, sys_getpid, sys_getppid, sys_getrandom, sys_getresgid, sys_getresuid,
+    sys_getrlimit, sys_getsid, sys_gettid, sys_getuid, sys_prlimit64, sys_setpgid, sys_setrlimit,
+    sys_setsid, sys_sysinfo, sys_umask, sys_uname, EntropyError, EntropyIoOutcome, EntropyMode,
+    EntropySource, MiscProcessState, PseudoFs, PseudoNode, UtsName, RLIMIT_SIZE,
 };
-use crate::page_fault::{resolve_page_fault, resolve_page_fault_with_rip, PageFaultOutcome};
+use crate::page_fault::{
+    current_error_code, resolve_page_fault, resolve_page_fault_with_rip, PageFaultOutcome,
+};
 use crate::pipe::{PipeTable, MAX_TOTAL_PIPE_BYTES};
 use crate::proc_files::FdPlace;
 use crate::process::{
@@ -113,11 +118,12 @@ use crate::pty::{
 use crate::run_loop::{EventDisposition, EventHandler, KernelLoop, PageFaultHandler, StepOutcome};
 use crate::runtime_syscalls::{
     classify_madvise, decode_sigstack, disabled_sigstack, encode_sigstack, on_alt_stack,
-    sys_capget, sys_getrusage, sys_ioctl, sys_sched_getaffinity, validate_new_sigstack, FsInfoId,
-    FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState, ThreadGroupRusage, FIOCLEX, FIONBIO,
-    FIONCLEX, FIONREAD, MAX_POLL_FDS, POLLFD_SIZE, PR_GET_DUMPABLE, PR_GET_NAME,
-    PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA,
-    PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK, TASK_COMM_LEN,
+    read_affinity, sys_capget, sys_getrusage, sys_ioctl, sys_sched_getaffinity,
+    validate_new_sigstack, FsInfoId, FsInfoTable, PollFd, ResolvedPathKind, TaskRuntimeState,
+    ThreadGroupRusage, FIOCLEX, FIONBIO, FIONCLEX, FIONREAD, MAX_POLL_FDS, POLLFD_SIZE,
+    PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_SET_DUMPABLE, PR_SET_NAME,
+    PR_SET_NO_NEW_PRIVS, PR_SET_VMA, PR_SET_VMA_ANON_NAME, SIGSTACK_SIZE, SS_ONSTACK,
+    TASK_COMM_LEN,
 };
 use crate::scheduler::{
     clock_gettime, IdleResult, Scheduler, SleepOutcome, TimeSpec, CLOCK_MONOTONIC,
@@ -160,17 +166,17 @@ use crate::syscall::{
     SYS_READLINK, SYS_READLINKAT, SYS_READV, SYS_RECVFROM, SYS_RECVMMSG, SYS_RECVMSG,
     SYS_REMOVEXATTR, SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ,
     SYS_RT_SIGACTION, SYS_RT_SIGPENDING, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_RT_SIGSUSPEND,
-    SYS_RT_SIGTIMEDWAIT, SYS_SCHED_GETAFFINITY, SYS_SCHED_YIELD, SYS_SELECT, SYS_SENDMMSG,
-    SYS_SENDMSG, SYS_SENDTO, SYS_SETGID, SYS_SETGROUPS, SYS_SETITIMER, SYS_SETPGID, SYS_SETREGID,
-    SYS_SETRESGID, SYS_SETRESUID, SYS_SETREUID, SYS_SETRLIMIT, SYS_SETSID, SYS_SETSOCKOPT,
-    SYS_SETUID, SYS_SETXATTR, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SIGALTSTACK, SYS_SOCKET,
-    SYS_SOCKETPAIR, SYS_STAT, SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT, SYS_SYSINFO, SYS_TGKILL,
-    SYS_TIME, SYS_TIMERFD_CREATE, SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TIMER_CREATE,
-    SYS_TIMER_DELETE, SYS_TIMER_GETOVERRUN, SYS_TIMER_GETTIME, SYS_TIMER_SETTIME, SYS_TKILL,
-    SYS_TRUNCATE, SYS_UMASK, SYS_UNAME, SYS_UNLINK, SYS_UNLINKAT, SYS_UTIMENSAT, SYS_VFORK,
-    SYS_WAIT4, SYS_WRITE, SYS_WRITEV,
+    SYS_RT_SIGTIMEDWAIT, SYS_SCHED_GETAFFINITY, SYS_SCHED_SETAFFINITY, SYS_SCHED_YIELD, SYS_SELECT,
+    SYS_SENDMMSG, SYS_SENDMSG, SYS_SENDTO, SYS_SETGID, SYS_SETGROUPS, SYS_SETITIMER, SYS_SETPGID,
+    SYS_SETREGID, SYS_SETRESGID, SYS_SETRESUID, SYS_SETREUID, SYS_SETRLIMIT, SYS_SETSID,
+    SYS_SETSOCKOPT, SYS_SETUID, SYS_SETXATTR, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SIGALTSTACK,
+    SYS_SOCKET, SYS_SOCKETPAIR, SYS_STAT, SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT, SYS_SYSINFO,
+    SYS_TGKILL, SYS_TIME, SYS_TIMERFD_CREATE, SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME,
+    SYS_TIMER_CREATE, SYS_TIMER_DELETE, SYS_TIMER_GETOVERRUN, SYS_TIMER_GETTIME, SYS_TIMER_SETTIME,
+    SYS_TKILL, SYS_TRUNCATE, SYS_UMASK, SYS_UNAME, SYS_UNLINK, SYS_UNLINKAT, SYS_UTIMENSAT,
+    SYS_VFORK, SYS_WAIT4, SYS_WRITE, SYS_WRITEV,
 };
-use crate::task::{Task, TaskId, TaskState};
+use crate::task::{is_valid_user_asid, Task, TaskId, TaskState};
 use crate::timerfd::{ITimerSpec, TimerFdTable, ITIMERSPEC_SIZE};
 use crate::unix_socket::AF_UNIX;
 use crate::user_copy::{copy_from_user_chunked, copy_to_user_chunked, validate_user_range};
@@ -835,8 +841,8 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     misc: MiscProcessState,
     task_runtime: BTreeMap<TaskId, TaskRuntimeState>,
     tg_rusage: BTreeMap<TaskId, ThreadGroupRusage>,
-    /// How long programs have run, all together.
-    busy_ns: u64,
+    /// How long each CPU has run programs.
+    busy_ns: Vec<u64>,
     fs_infos: FsInfoTable,
     entropy: E,
     console: ConsoleRingWriter,
@@ -855,7 +861,66 @@ pub struct AgentKernel<F: VerifiedFrame, B: BlockIo, E: EntropySource = Unseeded
     max_steps: Option<usize>,
     init_exit_code: Option<i32>,
     init_exit_published: bool,
+    /// Why all CPUs have to end.
+    error: Option<AgentKernelError>,
     next_xsave_ctx_id: u64,
+}
+
+/// What a CPU does after it has left the kernel.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // There is one per CPU, on its stack.
+enum CpuWork {
+    /// It runs a thread, and then comes [`AgentKernel::finish_run`].
+    Run(RunningThread),
+    /// It waits for an event, and then comes [`AgentKernel::finish_halt`].
+    Halt,
+    /// Nothing. It has to ask again.
+    Again,
+    /// `init` has ended with this status.
+    Exit(i32),
+}
+
+/// A thread that runs user code.
+#[derive(Debug)]
+struct RunningThread {
+    tid: TaskId,
+    run: UserRun,
+    regs: UserRegs,
+    start_ns: u64,
+}
+
+/// Runs the CPU `vcpu` until `init` (PID 1) exits, like [`AgentKernel::run`].
+///
+/// Each CPU of the guest has to call this with the same `kernel`, which is free while the CPU
+/// runs user code or waits. If one of them fails, all return its error.
+pub fn run_cpu<F: VerifiedFrame, B: BlockIo, E: EntropySource>(
+    kernel: &impl KernelLock<AgentKernel<F, B, E>>,
+    vcpu: &mut impl Vcpu,
+) -> Result<i32, AgentKernelError> {
+    let cpu = vcpu.index();
+    let mut work = kernel.with(vcpu, |kernel| kernel.visit(cpu, |_| Ok(())))?;
+    loop {
+        work = match work {
+            CpuWork::Run(mut thread) => {
+                let exit = vcpu.run_user(&thread.run, &mut thread.regs);
+                kernel.with(vcpu, |kernel| {
+                    kernel.visit(cpu, |kernel| kernel.finish_run(thread, exit))
+                })
+            }
+            CpuWork::Halt => {
+                vcpu.halt_until_event();
+                kernel.with(vcpu, |kernel| {
+                    kernel.visit(cpu, |kernel| {
+                        let events = kernel.frame.take_pending_events();
+                        kernel.finish_halt(events);
+                        Ok(())
+                    })
+                })
+            }
+            CpuWork::Again => kernel.with(vcpu, |kernel| kernel.visit(cpu, |_| Ok(()))),
+            CpuWork::Exit(code) => return Ok(code),
+        }?;
+    }
 }
 
 impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
@@ -1005,6 +1070,8 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             .map_err(AgentKernelError::InitLoad)?;
 
         let mut sched = Scheduler::new(DEFAULT_QUANTUM_NS);
+        sched.set_cpu_count(frame.vcpu_count());
+        let cpu_count = sched.cpu_count();
         if let Some(rec) = procs.process(init_tid) {
             sched
                 .spawn(rec.task.clone())
@@ -1046,7 +1113,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             misc: MiscProcessState::with_config(config.uts, boot_id),
             task_runtime,
             tg_rusage: BTreeMap::new(),
-            busy_ns: 0,
+            busy_ns: vec![0; cpu_count],
             fs_infos,
             entropy,
             console,
@@ -1065,6 +1132,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             max_steps: config.max_steps,
             init_exit_code: None,
             init_exit_published: false,
+            error: None,
             next_xsave_ctx_id: 2,
         })
     }
@@ -1360,6 +1428,22 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let _ = self.console.write_to_frame(&mut self.frame, msg);
     }
 
+    /// Prints which exception ends `init`, as nobody else can tell.
+    fn report_fault_of_init(&mut self, task: &Task, vector: u32, address: u64, error_code: u64) {
+        if task.tgid != init_pid() {
+            return;
+        }
+        let UserRegs { rip, rsp, .. } = task.regs;
+        let mut code = [0; 8];
+        let space = self.frame.user_space();
+        let _ = space.copy_from_user(task.asid(), rip, &mut code);
+        let msg = format!(
+            "agent-kernel: exception {vector} ends init: rip {rip:#x}, rsp {rsp:#x}, \
+             address {address:#x}, error code {error_code:#x}, code {code:02x?}\n"
+        );
+        let _ = self.console.write_to_frame(&mut self.frame, msg.as_bytes());
+    }
+
     fn load_p2g_tail_shadow(&mut self) -> Result<u32, FrameError> {
         if let Some(tail) = self.p2g_tail_shadow {
             return Ok(tail);
@@ -1628,502 +1712,656 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         }
     }
 
-    /// Runs the cooperative single-vCPU scheduling and syscall loop until
+    /// Runs the cooperative scheduling and syscall loop on the only CPU until
     /// `init` (PID 1) exits or faults fatally, publishing its exit status once
-    /// to `CONSOLE_RING` before returning.
+    /// to `CONSOLE_RING` before returning. [`run_cpu`] is for several CPUs.
     pub fn run(&mut self) -> Result<i32, AgentKernelError> {
         let mut steps = 0usize;
-
-        while self.init_exit_code.is_none() {
-            if let Some(limit) = self.max_steps {
-                if steps >= limit {
-                    return Err(AgentKernelError::StepLimitExceeded { steps });
-                }
+        loop {
+            let is_over = self.max_steps.is_some_and(|limit| steps >= limit);
+            if is_over && self.init_exit_code.is_none() {
+                return Err(AgentKernelError::StepLimitExceeded { steps });
             }
-
-            if self.procs.pending_teardown_count() > 0 {
-                let _ = self
-                    .procs
-                    .step_teardown(self.frame.user_space_mut(), &mut self.frame_alloc);
-                if self.procs.pending_teardown_count() == 0 {
-                    self.release_unused_files();
-                    self.file_cache.pages_were_unmapped();
+            match self.next_work()? {
+                CpuWork::Run(mut thread) => {
+                    self.frame.set_events_masked(false);
+                    let space = self.frame.user_space_mut();
+                    let exit = space.run_user(thread.run.asid, &mut thread.regs);
+                    self.frame.set_events_masked(true);
+                    self.finish_run(thread, exit)?;
                 }
+                CpuWork::Halt => {
+                    let events = Scheduler::halt(&mut self.frame);
+                    self.finish_halt(events);
+                }
+                CpuWork::Again => {}
+                CpuWork::Exit(code) => return Ok(code),
             }
-
-            let now_ns = self.frame.monotonic_ns();
-            let _ = self.futexes.expire_timeouts(now_ns, &mut self.sched);
-            let _ = self.sched.wake_expired(now_ns);
-            self.expire_timers(now_ns);
-            if self.deferred_events.contains(EventMask::TIMER) {
-                // A system call took the event of the armed timer. Without a new one, nothing
-                // would interrupt a program that makes no more calls.
-                self.deferred_events.remove(EventMask::TIMER);
-                if self.sched.current_id().is_some() {
-                    self.sched.reprogram_timer(&mut self.frame);
-                }
-            }
-            let net_active = self
-                .sockets
-                .as_ref()
-                .is_some_and(SocketTable::has_active_sockets);
-            if net_active || self.deferred_events.contains(EventMask::VIRTIO_NET) {
-                self.deferred_events.remove(EventMask::VIRTIO_NET);
-                let _ = self.poll_network();
-            } else if self.net_poll_deadline_ns.is_some() {
-                self.net_poll_deadline_ns = None;
-                self.sync_extra_timer_deadline();
-            }
-
-            let tid = if let Some(current) = self.sched.current_id() {
-                current
-            } else {
-                let picked = self.sched.pick_next(&mut self.frame);
-                match picked {
-                    Some(tid) => tid,
-                    None => {
-                        let init_alive = self.procs.thread_group(init_pid()).is_some_and(|g| {
-                            !g.zombie
-                                && g.threads.iter().any(|&t| {
-                                    self.procs.process(t).is_some_and(|r| !r.task.is_terminal())
-                                })
-                        });
-                        if !init_alive {
-                            let code = self.init_exit_code.unwrap_or(0);
-                            self.publish_init_exit_once(code);
-                            return Ok(code);
-                        }
-                        // §7.1: Arm `avail.used_event` on both virtio-net RX/TX rings and re-check
-                        // `used.idx` after the SeqCst fence before halting so subsequent packets
-                        // always raise `EV_VIRTIO_NET`. Drain pending events so snapshot doorbells
-                        // are serviced exactly once and never starved. Re-loop (up to a bounded
-                        // cap) so consuming a dropped frame (e.g., oversized non-GSO datagram)
-                        // re-arms `used_event` before `idle_step`, while a stuck/corrupt ring
-                        // still halts instead of busy-spinning.
-                        const MAX_IDLE_NET_RECHECK_ITERS: u32 = 128;
-                        let mut rechecks = 0u32;
-                        let mut woke_task = false;
-                        while rechecks < MAX_IDLE_NET_RECHECK_ITERS
-                            && self
-                                .sockets
-                                .as_ref()
-                                .is_some_and(SocketTable::recheck_before_halt)
-                        {
-                            let pending = self.frame.take_pending_events();
-                            if pending.contains(EventMask::SNAP_DOORBELL) {
-                                let _ = self.service_snap_doorbell();
-                            }
-                            if pending.contains(EventMask::TIMER) {
-                                let t_now = self.frame.monotonic_ns();
-                                let _ = self.sched.wake_expired(t_now);
-                                self.expire_timers(t_now);
-                            }
-                            let _ = self.poll_network();
-                            if self.sched.runnable_count() > 0 {
-                                woke_task = true;
-                                break;
-                            }
-                            rechecks += 1;
-                        }
-                        if woke_task {
-                            steps += 1;
-                            continue;
-                        }
-                        if rechecks >= MAX_IDLE_NET_RECHECK_ITERS {
-                            let dl = self
-                                .frame
-                                .monotonic_ns()
-                                .saturating_add(MIN_NET_POLL_DELAY_NS);
-                            let dl = self.net_poll_deadline_ns.map_or(dl, |d| d.min(dl));
-                            self.net_poll_deadline_ns = Some(dl);
-                            self.sync_extra_timer_deadline();
-                        }
-                        if let IdleResult::Woken { events, .. } =
-                            self.sched.idle_step(&mut self.frame)
-                        {
-                            if events.contains(EventMask::SNAP_DOORBELL) {
-                                let _ = self.service_snap_doorbell();
-                            }
-                            if events.contains(EventMask::TIMER) {
-                                self.expire_timers(self.frame.monotonic_ns());
-                            }
-                            if events.contains(EventMask::VIRTIO_NET)
-                                || (events.contains(EventMask::TIMER)
-                                    && self
-                                        .net_poll_deadline_ns
-                                        .is_some_and(|d| self.frame.monotonic_ns() >= d))
-                            {
-                                let _ = self.poll_network();
-                            }
-                        }
-                        steps += 1;
-                        continue;
-                    }
-                }
-            };
-
-            let (parent_tgid, group_tgid) = match self.procs.process(tid) {
-                Some(r) => (Some(r.ppid), r.task.tgid),
-                None => (None, tid),
-            };
-            let Some(mut task) = self.procs.process(tid).map(|r| r.task.clone()) else {
-                let _ = self.sched.remove_task(tid);
-                self.pending_syscall.remove(&tid);
-                steps += 1;
-                continue;
-            };
-
-            if task.state == TaskState::Blocked {
-                let has_pending_syscall = self.pending_syscall.contains_key(&tid);
-                let sched_wake_rax = self.sched.task(tid).and_then(|t| {
-                    if t.state == TaskState::Runnable {
-                        Some(t.regs.rax)
-                    } else {
-                        None
-                    }
-                });
-                if has_pending_syscall || sched_wake_rax.is_some() {
-                    // Scheduler selected this task because its timer, futex, wait queue,
-                    // child exit, or signal woke it.
-                    task.state = TaskState::Runnable;
-                    if !has_pending_syscall {
-                        if let Some(wake_rax) = sched_wake_rax {
-                            // Preserve completed FUTEX_WAIT (-ETIMEDOUT / 0) or nanosleep (0)
-                            // return value written directly onto Scheduler's task copy.
-                            task.regs.rax = wake_rax;
-                        }
-                    }
-                    if let Some(rec) = self.procs.process_mut(tid) {
-                        rec.task.state = TaskState::Runnable;
-                        if !has_pending_syscall {
-                            rec.task.regs.rax = task.regs.rax;
-                        }
-                    }
-                }
-            }
-
-            if !task.is_runnable() {
-                if self.sched.current_id() == Some(tid) {
-                    let _ = self.sched.block_current();
-                }
-                steps += 1;
-                continue;
-            }
-
-            // Complete any pending blocked syscall (`epoll_wait`, `read`/`write(pipe)`,
-            // `read(eventfd)`, `wait4`) BEFORE delivering a pending signal handler frame so
-            // the handler frame's `rax` is never overwritten by a resumed syscall return value.
-            let mut interrupted = None;
-            let mut pending = self.pending_syscall.remove(&tid);
-            if let Some(PendingSyscall::Interrupted { wait, sigmask }) = pending {
-                interrupted = Some((*wait, sigmask));
-                pending = None;
-            }
-            if let Some(pending) = pending {
-                let sigmask = self.procs.sigmask(tid).unwrap_or(0);
-                let signals = self.signals.pending_mask(tid, group_tgid).bits();
-                let wait = match &pending {
-                    // It checks again if the caller is in the foreground.
-                    PendingSyscall::TerminalIo(_) => Some(PendingSyscall::Retry),
-                    _ => ((signals & !sigmask) != 0).then(|| pending.clone()),
-                };
-                let resume_res = self.resume_pending_syscall(&mut task, pending);
-                // Only `handle_syscall` can start over at a link out of SnapFS.
-                debug_assert!(!matches!(resume_res, Err(Errno::LeavesFs)));
-                self.settle_terminals();
-                if self.settle_unix_sockets() {
-                    self.release_unused_files();
-                }
-                self.service_deferred_snap_doorbell();
-                self.collect_and_flush_snap_revokes(0);
-                match resume_res {
-                    Ok(Some(ret)) => {
-                        task.regs.rax = match self.finish_message(&task, ret) {
-                            Ok(ret) => ret,
-                            Err(errno) => errno.to_linux_ret(),
-                        };
-                        if let Some(rec) = self.procs.process_mut(tid) {
-                            rec.task = task.clone();
-                        }
-                        if let Some(st) = self.sched.task_mut(tid) {
-                            *st = task.clone();
-                        }
-                    }
-                    Ok(None) => {
-                        self.suspend_unfinished(&task);
-                        steps += 1;
-                        continue;
-                    }
-                    Err(errno) => {
-                        // Cancel any wait registration left behind by the non-ready probe
-                        // inside `resume_pending_syscall` so future readiness/exit events
-                        // cannot spuriously wake `tid` while it sleeps elsewhere.
-                        self.pipes.remove_waiter(tid);
-                        self.events.remove_waiter(tid);
-                        self.epolls.remove_waiter(tid);
-                        if let Some(sockets) = self.sockets.as_mut() {
-                            sockets.remove_waiter(tid);
-                        }
-                        self.procs.cancel_waiter(tid);
-                        task.regs.rax = errno.to_linux_ret();
-                        task.state = TaskState::Runnable;
-                        if let Some(rec) = self.procs.process_mut(tid) {
-                            rec.task = task.clone();
-                        }
-                        if let Some(st) = self.sched.task_mut(tid) {
-                            *st = task.clone();
-                        }
-                        if errno == Errno::EINTR {
-                            interrupted = wait.map(|wait| (wait, sigmask));
-                        }
-                        if errno == Errno::EPIPE {
-                            let runtime = self.task_runtime.get(&tid);
-                            if let Some(nr) = runtime.and_then(|rt| rt.blocked_syscall) {
-                                self.signal_broken_pipe(&task, nr);
-                            }
-                        }
-                        // N1: If `resume_pending_syscall` re-parked `tid` inside `sched`
-                        // before returning `EINTR`, re-enqueue it and let the next iteration
-                        // pick `tid` cleanly (never fall through with `current_id != Some(tid)`).
-                        if self.sched.current_id() != Some(tid) {
-                            if let Some((wait, sigmask)) = interrupted {
-                                let wait = Box::new(wait);
-                                self.pending_syscall
-                                    .insert(tid, PendingSyscall::Interrupted { wait, sigmask });
-                            }
-                            let _ = self.sched.enqueue(tid);
-                            steps += 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-
-            let pre_ctid_keys = if !self.signals.pending_mask(tid, group_tgid).is_empty() {
-                snapshot_clear_child_tid_keys(&self.procs, tid, true)
-            } else {
-                BTreeMap::new()
-            };
-            // The call that the thread is blocked in, if a signal has just ended it.
-            let interrupted_nr = self
-                .task_runtime
-                .get_mut(&tid)
-                .and_then(|rt| rt.blocked_syscall.take())
-                .filter(|_| task.regs.rax == Errno::EINTR.to_linux_ret());
-            let restart_nr = interrupted_nr.filter(|&nr| match &interrupted {
-                Some((PendingSyscall::UnixIo(io), _)) => io.restarts_after_handler(),
-                _ => restarts_after_handler(nr, &task.regs),
-            });
-            self.signals.set_restart_nr(restart_nr);
-            let delivery = self.try_deliver_pending_signal(tid);
-            self.signals.set_restart_nr(None);
-            let is_handled = matches!(
-                delivery,
-                Some(
-                    SignalDelivery::HandlerInvoked { .. }
-                        | SignalDelivery::Terminated { .. }
-                        | SignalDelivery::Faulted { .. }
-                )
-            );
-            let mut resumes_wait = false;
-            if !is_handled {
-                if let Some((wait, sigmask)) = interrupted {
-                    let _ = self.procs.set_sigmask(tid, sigmask);
-                    self.pending_syscall.insert(tid, wait);
-                    if let Some(rt) = self.task_runtime.get_mut(&tid) {
-                        rt.blocked_syscall = interrupted_nr;
-                    }
-                    resumes_wait = true;
-                } else if let Some(nr) =
-                    interrupted_nr.filter(|&nr| restarts_without_handler(nr, &task.regs))
-                {
-                    let tasks = [
-                        self.procs.process_mut(tid).map(|rec| &mut rec.task),
-                        self.sched.task_mut(tid),
-                    ];
-                    for task in tasks.into_iter().flatten() {
-                        rewind_to_syscall(&mut task.regs, nr);
-                    }
-                }
-            } else {
-                // The call is over, and with it the hold on the files that it was to send.
-                drop(interrupted);
-                if self.settle_unix_sockets() {
-                    self.release_unused_files();
-                }
-            }
-            if let Some(delivery) = delivery {
-                match delivery {
-                    SignalDelivery::Terminated { exit_outcome, .. }
-                    | SignalDelivery::Faulted { exit_outcome, .. } => {
-                        self.handle_exit_outcome(
-                            exit_outcome,
-                            parent_tgid,
-                            group_tgid,
-                            &pre_ctid_keys,
-                        );
-                        steps += 1;
-                        continue;
-                    }
-                    SignalDelivery::Stopped {
-                        stopped_tids,
-                        parent_notify,
-                        woken_waiters,
-                        ..
-                    } => {
-                        for stid in stopped_tids {
-                            if stid == tid && self.sched.current_id() == Some(stid) {
-                                let _ = self.sched.block_current();
-                            } else {
-                                let _ = self.sched.block_task(stid);
-                            }
-                            if let Some(st) = self.sched.task_mut(stid) {
-                                if !st.is_terminal() {
-                                    st.state = TaskState::Blocked;
-                                }
-                            }
-                        }
-                        wake_tasks(&mut self.procs, &mut self.sched, woken_waiters);
-                        if let Some((notify_ppid, _sig)) = parent_notify {
-                            wake_task_for_deliverable_signal(
-                                &mut self.procs,
-                                &self.signals,
-                                &mut self.futexes,
-                                &mut self.sched,
-                                &self.pending_syscall,
-                                notify_ppid,
-                            );
-                        }
-                        steps += 1;
-                        continue;
-                    }
-                    SignalDelivery::Continued {
-                        woken_tids,
-                        parent_notify,
-                        woken_waiters,
-                        ..
-                    } => {
-                        let woken = woken_tids.into_iter().chain(woken_waiters);
-                        wake_tasks(&mut self.procs, &mut self.sched, woken);
-                        if let Some((notify_ppid, _sig)) = parent_notify {
-                            wake_task_for_deliverable_signal(
-                                &mut self.procs,
-                                &self.signals,
-                                &mut self.futexes,
-                                &mut self.sched,
-                                &self.pending_syscall,
-                                notify_ppid,
-                            );
-                        }
-                    }
-                    SignalDelivery::HandlerInvoked { .. } | SignalDelivery::None => {}
-                }
-                if let Some(updated) = self.procs.process(tid).map(|r| r.task.clone()) {
-                    task = updated;
-                }
-            }
-            if resumes_wait {
-                steps += 1;
-                continue;
-            }
-
-            let (step_outcome, rt_sigreturn_exit) = self.step_task(&mut task)?;
             steps += 1;
+        }
+    }
 
-            if let Some((exit_outcome, exit_ppid, exit_tgid, exit_ctid_keys)) = rt_sigreturn_exit {
-                self.handle_exit_outcome(exit_outcome, exit_ppid, exit_tgid, &exit_ctid_keys);
-                continue;
+    /// Everything that `cpu` does in the kernel from one entry to the next exit. `finish` ends
+    /// what it did before. Returns what comes next.
+    fn visit(
+        &mut self,
+        cpu: usize,
+        finish: impl FnOnce(&mut Self) -> Result<(), AgentKernelError>,
+    ) -> Result<CpuWork, AgentKernelError> {
+        self.frame.enter_vcpu(cpu);
+        self.sched.enter_cpu(cpu);
+        let mut work = match self.error {
+            Some(err) => Err(err),
+            None => finish(self).map(|()| CpuWork::Again),
+        };
+        while let Ok(CpuWork::Again) = work {
+            work = self.next_work();
+        }
+        if let Err(err) = work {
+            self.error = Some(err);
+            self.sched.interrupt_all();
+        }
+
+        if self.signals.take_has_new() {
+            let running: Vec<_> = self.sched.running_elsewhere().collect();
+            for tid in running {
+                if has_signal_to_take(&self.procs, &self.signals, tid) {
+                    self.sched.interrupt_task(tid);
+                }
             }
-            // Rebind `tid` after `step_task` so non-leader `execve` promotion (`old_tid -> tgid`)
-            // applies to every subsequent lookup and writeback in this iteration.
-            let tid = task.tid;
+        }
+        let mut interrupts = self.sched.take_interrupts();
+        while interrupts != 0 {
+            self.frame
+                .interrupt_vcpu(interrupts.trailing_zeros() as usize);
+            interrupts &= interrupts - 1;
+        }
+        if let Some(cpu) = self.sched.idle_cpu() {
+            self.frame.send_device_events_to(cpu);
+        }
+        work
+    }
 
-            self.save_stepped(&mut task);
-            let was_syscall = matches!(
-                step_outcome,
-                StepOutcome::Syscall { .. } | StepOutcome::Yield
-            );
-            if was_syscall && task.state == TaskState::Blocked {
-                if let Some(rt) = self.task_runtime.get_mut(&tid) {
-                    rt.blocked_syscall = Some(self.last_syscall_nr);
-                }
-            }
+    /// Does what this CPU has to do in the kernel before it goes on, and returns what comes next.
+    fn next_work(&mut self) -> Result<CpuWork, AgentKernelError> {
+        if self.init_exit_code.is_some() {
+            return Ok(self.exit_all_cpus());
+        }
 
-            match step_outcome {
-                StepOutcome::Syscall { .. } => {
-                    if let TaskState::Exited(code) = task.state {
-                        self.handle_task_exit(tid, code, false);
-                    } else if self.sched.current_id() == Some(tid)
-                        && self.sched.runnable_count() > 1
-                        && self
-                            .sched
-                            .current_quantum_expired(self.frame.monotonic_ns())
-                    {
-                        if self.check_rseq_abort(tid).is_err() {
-                            self.terminate_task_by_signal(tid, SIGSEGV);
-                        } else {
-                            let _ = self.sched.preempt_current();
-                        }
-                    }
-                }
-                StepOutcome::PageFaultHandled { .. } => {
-                    if let TaskState::Exited(code) = task.state {
-                        self.handle_task_exit(tid, code, false);
-                    } else if self.sched.current_id() == Some(tid)
-                        && self.sched.runnable_count() > 1
-                        && self
-                            .sched
-                            .current_quantum_expired(self.frame.monotonic_ns())
-                    {
-                        if self.check_rseq_abort(tid).is_err() {
-                            self.terminate_task_by_signal(tid, SIGSEGV);
-                        } else {
-                            let _ = self.sched.preempt_current();
-                        }
-                    }
-                }
-                StepOutcome::ExitGroup(code) => {
-                    self.handle_task_exit(tid, code, true);
-                }
-                StepOutcome::Yield => {
-                    self.deselect(&task);
-                }
-                StepOutcome::EventsHandled { disposition, .. } => {
-                    if disposition == EventDisposition::Preempt {
-                        if self.check_rseq_abort(tid).is_err() {
-                            self.terminate_task_by_signal(tid, SIGSEGV);
-                        } else {
-                            let _ = self.sched.preempt_current();
-                        }
-                    }
-                }
-                StepOutcome::PageFaultFatal { errno, .. } => {
-                    let sig = if errno == Errno::EIO || errno == Errno::ENOENT {
-                        SIGBUS
-                    } else {
-                        SIGSEGV
-                    };
-                    self.terminate_task_by_signal(tid, sig);
-                }
-                StepOutcome::Exception { .. } => {
-                    self.terminate_task_by_signal(tid, SIGSEGV);
-                }
-                StepOutcome::Stopped(state) => match state {
-                    TaskState::Exited(code) => self.handle_task_exit(tid, code, false),
-                    TaskState::Faulted { .. } => self.terminate_task_by_signal(tid, SIGSEGV),
-                    TaskState::Blocked => {
-                        if self.sched.current_id() == Some(tid) {
-                            let _ = self.sched.block_current();
-                        }
-                    }
-                    TaskState::Runnable => {}
-                },
+        if self.procs.pending_teardown_count() > 0 {
+            let _ = self
+                .procs
+                .step_teardown(self.frame.user_space_mut(), &mut self.frame_alloc);
+            if self.procs.pending_teardown_count() == 0 {
+                self.release_unused_files();
+                self.file_cache.pages_were_unmapped();
             }
         }
 
+        let now_ns = self.frame.monotonic_ns();
+        let _ = self.futexes.expire_timeouts(now_ns, &mut self.sched);
+        let _ = self.sched.wake_expired(now_ns);
+        self.expire_timers(now_ns);
+        if self.deferred_events.contains(EventMask::TIMER) {
+            // A system call took the event of the armed timer. Without a new one, nothing
+            // would interrupt a program that makes no more calls.
+            self.deferred_events.remove(EventMask::TIMER);
+            if self.sched.current_id().is_some() {
+                self.sched.reprogram_timer(&mut self.frame);
+            }
+        }
+        let net_active = self
+            .sockets
+            .as_ref()
+            .is_some_and(SocketTable::has_active_sockets);
+        if net_active || self.deferred_events.contains(EventMask::VIRTIO_NET) {
+            self.deferred_events.remove(EventMask::VIRTIO_NET);
+            let _ = self.poll_network();
+        } else if self.net_poll_deadline_ns.is_some() {
+            self.net_poll_deadline_ns = None;
+            self.sync_extra_timer_deadline();
+        }
+
+        if let Some(tid) = (self.sched.current_id()).filter(|_| self.sched.current_must_move()) {
+            if self.check_rseq_abort(tid).is_err() {
+                self.terminate_task_by_signal(tid, SIGSEGV);
+            } else {
+                let _ = self.sched.preempt_current();
+            }
+        }
+        let tid = if let Some(current) = self.sched.current_id() {
+            current
+        } else {
+            let picked = self.sched.pick_next(&mut self.frame);
+            match picked {
+                Some(tid) => tid,
+                None => {
+                    let init_alive = self.procs.thread_group(init_pid()).is_some_and(|g| {
+                        !g.zombie
+                            && g.threads.iter().any(|&t| {
+                                self.procs.process(t).is_some_and(|r| !r.task.is_terminal())
+                            })
+                    });
+                    if !init_alive {
+                        return Ok(self.exit_all_cpus());
+                    }
+                    // §7.1: Arm `avail.used_event` on both virtio-net RX/TX rings and re-check
+                    // `used.idx` after the SeqCst fence before halting so subsequent packets
+                    // always raise `EV_VIRTIO_NET`. Drain pending events so snapshot doorbells
+                    // are serviced exactly once and never starved. Re-loop (up to a bounded
+                    // cap) so consuming a dropped frame (e.g., oversized non-GSO datagram)
+                    // re-arms `used_event` before `idle_step`, while a stuck/corrupt ring
+                    // still halts instead of busy-spinning.
+                    const MAX_IDLE_NET_RECHECK_ITERS: u32 = 128;
+                    let mut rechecks = 0u32;
+                    let mut woke_task = false;
+                    while rechecks < MAX_IDLE_NET_RECHECK_ITERS
+                        && self
+                            .sockets
+                            .as_ref()
+                            .is_some_and(SocketTable::recheck_before_halt)
+                    {
+                        let pending = self.frame.take_pending_events();
+                        if pending.contains(EventMask::SNAP_DOORBELL) {
+                            let _ = self.service_snap_doorbell();
+                        }
+                        if pending.contains(EventMask::TIMER) {
+                            let t_now = self.frame.monotonic_ns();
+                            let _ = self.sched.wake_expired(t_now);
+                            self.expire_timers(t_now);
+                        }
+                        let _ = self.poll_network();
+                        if self.sched.runnable_count() > 0 {
+                            woke_task = true;
+                            break;
+                        }
+                        rechecks += 1;
+                    }
+                    if woke_task {
+                        return Ok(CpuWork::Again);
+                    }
+                    if rechecks >= MAX_IDLE_NET_RECHECK_ITERS {
+                        let dl = self
+                            .frame
+                            .monotonic_ns()
+                            .saturating_add(MIN_NET_POLL_DELAY_NS);
+                        let dl = self.net_poll_deadline_ns.map_or(dl, |d| d.min(dl));
+                        self.net_poll_deadline_ns = Some(dl);
+                        self.sync_extra_timer_deadline();
+                    }
+                    return Ok(match self.sched.start_idle(&mut self.frame) {
+                        None => CpuWork::Halt,
+                        Some(result) => {
+                            self.handle_idle_events(result);
+                            CpuWork::Again
+                        }
+                    });
+                }
+            }
+        };
+
+        let (parent_tgid, group_tgid) = match self.procs.process(tid) {
+            Some(r) => (Some(r.ppid), r.task.tgid),
+            None => (None, tid),
+        };
+        let Some(mut task) = self.procs.process(tid).map(|r| r.task.clone()) else {
+            let _ = self.sched.remove_task(tid);
+            self.pending_syscall.remove(&tid);
+            return Ok(CpuWork::Again);
+        };
+
+        if task.state == TaskState::Blocked {
+            let has_pending_syscall = self.pending_syscall.contains_key(&tid);
+            let sched_wake_rax = self.sched.task(tid).and_then(|t| {
+                if t.state == TaskState::Runnable {
+                    Some(t.regs.rax)
+                } else {
+                    None
+                }
+            });
+            if has_pending_syscall || sched_wake_rax.is_some() {
+                // Scheduler selected this task because its timer, futex, wait queue,
+                // child exit, or signal woke it.
+                task.state = TaskState::Runnable;
+                if !has_pending_syscall {
+                    if let Some(wake_rax) = sched_wake_rax {
+                        // Preserve completed FUTEX_WAIT (-ETIMEDOUT / 0) or nanosleep (0)
+                        // return value written directly onto Scheduler's task copy.
+                        task.regs.rax = wake_rax;
+                    }
+                }
+                if let Some(rec) = self.procs.process_mut(tid) {
+                    rec.task.state = TaskState::Runnable;
+                    if !has_pending_syscall {
+                        rec.task.regs.rax = task.regs.rax;
+                    }
+                }
+            }
+        }
+
+        if !task.is_runnable() {
+            if self.sched.current_id() == Some(tid) {
+                let _ = self.sched.block_current();
+            }
+            return Ok(CpuWork::Again);
+        }
+
+        // Complete any pending blocked syscall (`epoll_wait`, `read`/`write(pipe)`,
+        // `read(eventfd)`, `wait4`) BEFORE delivering a pending signal handler frame so
+        // the handler frame's `rax` is never overwritten by a resumed syscall return value.
+        let mut interrupted = None;
+        let mut pending = self.pending_syscall.remove(&tid);
+        if let Some(PendingSyscall::Interrupted { wait, sigmask }) = pending {
+            interrupted = Some((*wait, sigmask));
+            pending = None;
+        }
+        if let Some(pending) = pending {
+            let sigmask = self.procs.sigmask(tid).unwrap_or(0);
+            let signals = self.signals.pending_mask(tid, group_tgid).bits();
+            let wait = match &pending {
+                // It checks again if the caller is in the foreground.
+                PendingSyscall::TerminalIo(_) => Some(PendingSyscall::Retry),
+                _ => ((signals & !sigmask) != 0).then(|| pending.clone()),
+            };
+            let resume_res = self.resume_pending_syscall(&mut task, pending);
+            // Only `handle_syscall` can start over at a link out of SnapFS.
+            debug_assert!(!matches!(resume_res, Err(Errno::LeavesFs)));
+            self.settle_terminals();
+            if self.settle_unix_sockets() {
+                self.release_unused_files();
+            }
+            self.service_deferred_snap_doorbell();
+            self.collect_and_flush_snap_revokes(0);
+            match resume_res {
+                Ok(Some(ret)) => {
+                    task.regs.rax = match self.finish_message(&task, ret) {
+                        Ok(ret) => ret,
+                        Err(errno) => errno.to_linux_ret(),
+                    };
+                    if let Some(rec) = self.procs.process_mut(tid) {
+                        rec.task = task.clone();
+                    }
+                    if let Some(st) = self.sched.task_mut(tid) {
+                        *st = task.clone();
+                    }
+                }
+                Ok(None) => {
+                    self.suspend_unfinished(&task);
+                    return Ok(CpuWork::Again);
+                }
+                Err(errno) => {
+                    // Cancel any wait registration left behind by the non-ready probe
+                    // inside `resume_pending_syscall` so future readiness/exit events
+                    // cannot spuriously wake `tid` while it sleeps elsewhere.
+                    self.pipes.remove_waiter(tid);
+                    self.events.remove_waiter(tid);
+                    self.epolls.remove_waiter(tid);
+                    if let Some(sockets) = self.sockets.as_mut() {
+                        sockets.remove_waiter(tid);
+                    }
+                    self.procs.cancel_waiter(tid);
+                    task.regs.rax = errno.to_linux_ret();
+                    task.state = TaskState::Runnable;
+                    if let Some(rec) = self.procs.process_mut(tid) {
+                        rec.task = task.clone();
+                    }
+                    if let Some(st) = self.sched.task_mut(tid) {
+                        *st = task.clone();
+                    }
+                    if errno == Errno::EINTR {
+                        interrupted = wait.map(|wait| (wait, sigmask));
+                    }
+                    if errno == Errno::EPIPE {
+                        let runtime = self.task_runtime.get(&tid);
+                        if let Some(nr) = runtime.and_then(|rt| rt.blocked_syscall) {
+                            self.signal_broken_pipe(&task, nr);
+                        }
+                    }
+                    // N1: If `resume_pending_syscall` re-parked `tid` inside `sched`
+                    // before returning `EINTR`, re-enqueue it and let the next iteration
+                    // pick `tid` cleanly (never fall through with `current_id != Some(tid)`).
+                    if self.sched.current_id() != Some(tid) {
+                        if let Some((wait, sigmask)) = interrupted {
+                            let wait = Box::new(wait);
+                            self.pending_syscall
+                                .insert(tid, PendingSyscall::Interrupted { wait, sigmask });
+                        }
+                        let _ = self.sched.enqueue(tid);
+                        return Ok(CpuWork::Again);
+                    }
+                }
+            }
+        }
+
+        let pre_ctid_keys = if !self.signals.pending_mask(tid, group_tgid).is_empty() {
+            snapshot_clear_child_tid_keys(&self.procs, tid, true)
+        } else {
+            BTreeMap::new()
+        };
+        // The call that the thread is blocked in, if a signal has just ended it.
+        let interrupted_nr = self
+            .task_runtime
+            .get_mut(&tid)
+            .and_then(|rt| rt.blocked_syscall.take())
+            .filter(|_| task.regs.rax == Errno::EINTR.to_linux_ret());
+        let restart_nr = interrupted_nr.filter(|&nr| match &interrupted {
+            Some((PendingSyscall::UnixIo(io), _)) => io.restarts_after_handler(),
+            _ => restarts_after_handler(nr, &task.regs),
+        });
+        self.signals.set_restart_nr(restart_nr);
+        let delivery = self.try_deliver_pending_signal(tid);
+        self.signals.set_restart_nr(None);
+        let is_handled = matches!(
+            delivery,
+            Some(
+                SignalDelivery::HandlerInvoked { .. }
+                    | SignalDelivery::Terminated { .. }
+                    | SignalDelivery::Faulted { .. }
+            )
+        );
+        let mut resumes_wait = false;
+        if !is_handled {
+            if let Some((wait, sigmask)) = interrupted {
+                let _ = self.procs.set_sigmask(tid, sigmask);
+                self.pending_syscall.insert(tid, wait);
+                if let Some(rt) = self.task_runtime.get_mut(&tid) {
+                    rt.blocked_syscall = interrupted_nr;
+                }
+                resumes_wait = true;
+            } else if let Some(nr) =
+                interrupted_nr.filter(|&nr| restarts_without_handler(nr, &task.regs))
+            {
+                let tasks = [
+                    self.procs.process_mut(tid).map(|rec| &mut rec.task),
+                    self.sched.task_mut(tid),
+                ];
+                for task in tasks.into_iter().flatten() {
+                    rewind_to_syscall(&mut task.regs, nr);
+                }
+            }
+        } else {
+            // The call is over, and with it the hold on the files that it was to send.
+            drop(interrupted);
+            if self.settle_unix_sockets() {
+                self.release_unused_files();
+            }
+        }
+        if let Some(delivery) = delivery {
+            match delivery {
+                SignalDelivery::Terminated { exit_outcome, .. }
+                | SignalDelivery::Faulted { exit_outcome, .. } => {
+                    self.handle_exit_outcome(exit_outcome, parent_tgid, group_tgid, &pre_ctid_keys);
+                    return Ok(CpuWork::Again);
+                }
+                SignalDelivery::Stopped {
+                    stopped_tids,
+                    parent_notify,
+                    woken_waiters,
+                    ..
+                } => {
+                    for stid in stopped_tids {
+                        if stid == tid && self.sched.current_id() == Some(stid) {
+                            let _ = self.sched.block_current();
+                        } else {
+                            let _ = self.sched.block_task(stid);
+                        }
+                        if let Some(st) = self.sched.task_mut(stid) {
+                            if !st.is_terminal() {
+                                st.state = TaskState::Blocked;
+                            }
+                        }
+                    }
+                    wake_tasks(&mut self.procs, &mut self.sched, woken_waiters);
+                    if let Some((notify_ppid, _sig)) = parent_notify {
+                        wake_task_for_deliverable_signal(
+                            &mut self.procs,
+                            &self.signals,
+                            &mut self.futexes,
+                            &mut self.sched,
+                            &self.pending_syscall,
+                            notify_ppid,
+                        );
+                    }
+                    return Ok(CpuWork::Again);
+                }
+                SignalDelivery::Continued {
+                    woken_tids,
+                    parent_notify,
+                    woken_waiters,
+                    ..
+                } => {
+                    let woken = woken_tids.into_iter().chain(woken_waiters);
+                    wake_tasks(&mut self.procs, &mut self.sched, woken);
+                    if let Some((notify_ppid, _sig)) = parent_notify {
+                        wake_task_for_deliverable_signal(
+                            &mut self.procs,
+                            &self.signals,
+                            &mut self.futexes,
+                            &mut self.sched,
+                            &self.pending_syscall,
+                            notify_ppid,
+                        );
+                    }
+                }
+                SignalDelivery::HandlerInvoked { .. } | SignalDelivery::None => {}
+            }
+            if let Some(updated) = self.procs.process(tid).map(|r| r.task.clone()) {
+                task = updated;
+            }
+        }
+        if resumes_wait {
+            return Ok(CpuWork::Again);
+        }
+
+        if !is_valid_user_asid(task.asid()) {
+            return Err(AgentKernelError::Frame(FrameError::InvalidAsid));
+        }
+        if self.update_rseq_cpu(&task).is_err() {
+            self.terminate_task_by_signal(tid, SIGSEGV);
+            return Ok(CpuWork::Again);
+        }
+        let ctx_id = self.task_runtime.get(&tid).map_or(0, |rt| rt.xsave_ctx_id);
+        let space = self.frame.user_space_mut();
+        space.set_current_task_ctx(ctx_id);
+        let run = space.prepare_user_run(task.asid());
+        Ok(CpuWork::Run(RunningThread {
+            tid,
+            run: run.map_err(AgentKernelError::Frame)?,
+            regs: task.regs,
+            start_ns: self.frame.monotonic_ns(),
+        }))
+    }
+
+    /// Ends the work of all CPUs after `init` has ended, and returns its exit status.
+    fn exit_all_cpus(&mut self) -> CpuWork {
         let code = self.init_exit_code.unwrap_or(0);
         self.publish_init_exit_once(code);
-        Ok(code)
+        self.sched.interrupt_all();
+        CpuWork::Exit(code)
+    }
+
+    /// Goes on after [`CpuWork::Halt`]. `events` are those of this CPU.
+    fn finish_halt(&mut self, events: EventMask) {
+        let result = self.sched.end_idle(&mut self.frame, events);
+        self.handle_idle_events(result);
+    }
+
+    fn handle_idle_events(&mut self, result: IdleResult) {
+        let IdleResult::Woken { events, .. } = result else {
+            return;
+        };
+        if events.contains(EventMask::SNAP_DOORBELL) {
+            let _ = self.service_snap_doorbell();
+        }
+        if events.contains(EventMask::TIMER) {
+            self.expire_timers(self.frame.monotonic_ns());
+        }
+        if events.contains(EventMask::VIRTIO_NET)
+            || (events.contains(EventMask::TIMER)
+                && self
+                    .net_poll_deadline_ns
+                    .is_some_and(|d| self.frame.monotonic_ns() >= d))
+        {
+            let _ = self.poll_network();
+        }
+    }
+
+    /// Goes on after [`CpuWork::Run`] with what `run_user` has returned.
+    fn finish_run(
+        &mut self,
+        run: RunningThread,
+        exit: Result<UserExitInfo, FrameError>,
+    ) -> Result<(), AgentKernelError> {
+        let tid = run.tid;
+        let record = self.procs.process(tid).map(|rec| rec.task.clone());
+        let Some(mut task) = record.filter(|_| self.sched.current_id() == Some(tid)) else {
+            // Another CPU has ended the thread.
+            self.keep_events(&exit);
+            return Ok(());
+        };
+        task.regs = run.regs;
+        if !task.is_runnable() || !self.sched.current().is_some_and(Task::is_runnable) {
+            // Another CPU has stopped the process. So the thread hasn't made its call yet. Any
+            // other exit but that for an event comes again.
+            self.keep_events(&exit);
+            if exit.is_ok_and(|exit| exit.exit_reason() == Ok(UserExitReason::Syscall)) {
+                let nr = task.regs.rax;
+                rewind_to_syscall(&mut task.regs, nr);
+            }
+            if let Some(rec) = self.procs.process_mut(tid) {
+                rec.task.regs = task.regs;
+            }
+            if let Some(st) = self.sched.task_mut(tid) {
+                st.regs = task.regs;
+            }
+            let _ = self.sched.block_current();
+            return Ok(());
+        }
+
+        let (step_outcome, rt_sigreturn_exit) = self.handle_exit(&mut task, run.start_ns, exit)?;
+
+        if let Some((exit_outcome, exit_ppid, exit_tgid, exit_ctid_keys)) = rt_sigreturn_exit {
+            self.handle_exit_outcome(exit_outcome, exit_ppid, exit_tgid, &exit_ctid_keys);
+            return Ok(());
+        }
+        // Rebind `tid` after `handle_exit` so non-leader `execve` promotion (`old_tid -> tgid`)
+        // applies to every subsequent lookup and writeback in this iteration.
+        let tid = task.tid;
+
+        self.save_stepped(&mut task);
+        let was_syscall = matches!(
+            step_outcome,
+            StepOutcome::Syscall { .. } | StepOutcome::Yield
+        );
+        if was_syscall && task.state == TaskState::Blocked {
+            if let Some(rt) = self.task_runtime.get_mut(&tid) {
+                rt.blocked_syscall = Some(self.last_syscall_nr);
+            }
+        }
+
+        match step_outcome {
+            StepOutcome::Syscall { .. } => {
+                if let TaskState::Exited(code) = task.state {
+                    self.handle_task_exit(tid, code, false);
+                } else if self.sched.current_id() == Some(tid)
+                    && self.sched.runnable_count() > 1
+                    && self
+                        .sched
+                        .current_quantum_expired(self.frame.monotonic_ns())
+                {
+                    if self.check_rseq_abort(tid).is_err() {
+                        self.terminate_task_by_signal(tid, SIGSEGV);
+                    } else {
+                        let _ = self.sched.preempt_current();
+                    }
+                }
+            }
+            StepOutcome::PageFaultHandled { .. } => {
+                if let TaskState::Exited(code) = task.state {
+                    self.handle_task_exit(tid, code, false);
+                } else if self.sched.current_id() == Some(tid)
+                    && self.sched.runnable_count() > 1
+                    && self
+                        .sched
+                        .current_quantum_expired(self.frame.monotonic_ns())
+                {
+                    if self.check_rseq_abort(tid).is_err() {
+                        self.terminate_task_by_signal(tid, SIGSEGV);
+                    } else {
+                        let _ = self.sched.preempt_current();
+                    }
+                }
+            }
+            StepOutcome::ExitGroup(code) => {
+                self.handle_task_exit(tid, code, true);
+            }
+            StepOutcome::Yield => {
+                self.deselect(&task);
+            }
+            StepOutcome::EventsHandled { disposition, .. } => {
+                if disposition == EventDisposition::Preempt {
+                    if self.check_rseq_abort(tid).is_err() {
+                        self.terminate_task_by_signal(tid, SIGSEGV);
+                    } else {
+                        let _ = self.sched.preempt_current();
+                    }
+                }
+            }
+            StepOutcome::PageFaultFatal {
+                fault_addr,
+                error_code,
+                errno,
+            } => {
+                let sig = if errno == Errno::EIO || errno == Errno::ENOENT {
+                    SIGBUS
+                } else {
+                    SIGSEGV
+                };
+                self.report_fault_of_init(&task, 14, fault_addr, error_code);
+                self.terminate_task_by_signal(tid, sig);
+            }
+            StepOutcome::Exception {
+                vector,
+                fault_addr,
+                error_code,
+            } => {
+                self.report_fault_of_init(&task, vector, fault_addr, error_code);
+                self.terminate_task_by_signal(tid, SIGSEGV);
+            }
+            StepOutcome::Stopped(state) => match state {
+                TaskState::Exited(code) => self.handle_task_exit(tid, code, false),
+                TaskState::Faulted { .. } => self.terminate_task_by_signal(tid, SIGSEGV),
+                TaskState::Blocked => {
+                    if self.sched.current_id() == Some(tid) {
+                        let _ = self.sched.block_current();
+                    }
+                }
+                TaskState::Runnable => {}
+            },
+        }
+
+        let is_blocked = |task: &Task| task.state == TaskState::Blocked;
+        if self.sched.task(tid).is_some_and(is_blocked) {
+            // Another CPU may have sent it a signal before it made the call. The sender has not
+            // seen that it waits.
+            wake_task_for_deliverable_signal(
+                &mut self.procs,
+                &self.signals,
+                &mut self.futexes,
+                &mut self.sched,
+                &self.pending_syscall,
+                tid,
+            );
+        }
+        Ok(())
+    }
+
+    /// Keeps the events that have ended a run of user code for later.
+    fn keep_events(&mut self, exit: &Result<UserExitInfo, FrameError>) {
+        if exit.is_ok_and(|exit| exit.exit_reason() == Ok(UserExitReason::PendingEvent)) {
+            let events = self.frame.take_pending_events();
+            self.deferred_events.insert(events);
+        }
     }
 
     /// Stores `task` after one step of it.
@@ -4373,6 +4611,25 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         }
     }
 
+    /// Writes the number of this CPU to the `rseq` area of `task` if it has run on another one.
+    fn update_rseq_cpu(&mut self, task: &Task) -> Result<(), Errno> {
+        let cpu = self.sched.cpu() as u32;
+        if (self.rseqs.get(task.tid)).is_none_or(|registration| registration.cpu == cpu) {
+            return Ok(());
+        }
+        self.load_pages_for_rseq(task.tid);
+        let as_id = self.procs.process(task.tid).ok_or(Errno::ESRCH)?.addr_space;
+        let (_, vmas, _) = self.procs.addr_space_mut(as_id).ok_or(Errno::EFAULT)?;
+        set_rseq_cpu_with_cow(
+            &mut self.rseqs,
+            self.frame.user_space_mut(),
+            &mut self.frame_alloc,
+            vmas,
+            task,
+            cpu,
+        )
+    }
+
     fn check_rseq_abort(&mut self, tid: TaskId) -> Result<(), Errno> {
         self.load_pages_for_rseq(tid);
         let (as_id, mut task_copy) = match self.procs.process(tid) {
@@ -4517,10 +4774,13 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         delivered
     }
 
+    /// Handles what `run_user` has returned for `task`, which started at `start_ns`.
     #[allow(clippy::type_complexity)]
-    fn step_task(
+    fn handle_exit(
         &mut self,
         task: &mut Task,
+        start_ns: u64,
+        exit: Result<UserExitInfo, FrameError>,
     ) -> Result<
         (
             StepOutcome,
@@ -4541,13 +4801,6 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             TaskId,
             BTreeMap<(u16, u64), FutexKey>,
         )> = None;
-        let step_start_ns = self.frame.monotonic_ns();
-        let step_tid = task.tid;
-        let ctx_id = self
-            .task_runtime
-            .get(&step_tid)
-            .map_or(0, |rt| rt.xsave_ctx_id);
-        self.frame.user_space_mut().set_current_task_ctx(ctx_id);
 
         let raw_outcome = {
             let mut kloop = KernelLoop::new(
@@ -4573,7 +4826,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     misc: &mut self.misc,
                     task_runtime: &mut self.task_runtime,
                     tg_rusage: &mut self.tg_rusage,
-                    busy_ns: self.busy_ns,
+                    busy_ns: &self.busy_ns,
                     fs_infos: &mut self.fs_infos,
                     entropy: &mut self.entropy,
                     console: &self.console,
@@ -4591,12 +4844,14 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                 deferred_events: &mut self.deferred_events,
             };
             kloop
-                .step_once(&mut latch, task)
+                .handle_exit(&mut latch, task, exit)
                 .map_err(AgentKernelError::Frame)?
         };
-        let step_elapsed = self.frame.monotonic_ns().saturating_sub(step_start_ns);
+        let step_elapsed = self.frame.monotonic_ns().saturating_sub(start_ns);
         if step_elapsed > 0 {
-            self.busy_ns = self.busy_ns.saturating_add(step_elapsed);
+            if let Some(busy_ns) = self.busy_ns.get_mut(self.sched.cpu()) {
+                *busy_ns = busy_ns.saturating_add(step_elapsed);
+            }
             if let Some(rt) = self.task_runtime.get_mut(&task.tid) {
                 rt.user_cpu_ns = rt.user_cpu_ns.saturating_add(step_elapsed);
             }
@@ -4606,6 +4861,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
             (raw_outcome, pending_exit)
         } else if let Some((fault_addr, error_code)) = captured_fault.get() {
             let res = resolve_fault_with_state(
+                self.sched.cpu_count() > 1,
                 &mut self.procs,
                 &mut self.frame_alloc,
                 &mut self.file_cache,
@@ -4684,7 +4940,7 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
 
         // Always service any EV_SNAP_DOORBELL latched during PendingEvent or in-syscall
         // preempt points (copy_*_user_chunked, file_syscalls, getrandom, console wait),
-        // and flush non-doorbell SnapRevoke notices across all step_task outcomes.
+        // and flush non-doorbell SnapRevoke notices across all outcomes.
         self.service_deferred_snap_doorbell();
         self.collect_and_flush_snap_revokes(0);
         Ok(result)
@@ -4772,6 +5028,22 @@ impl<F: VerifiedFrame> VerifiedFrame for EventLatchingFrame<'_, F> {
         self.inner.halt_until_event();
     }
 
+    fn vcpu_count(&self) -> usize {
+        self.inner.vcpu_count()
+    }
+
+    fn enter_vcpu(&mut self, vcpu: usize) {
+        self.inner.enter_vcpu(vcpu);
+    }
+
+    fn send_device_events_to(&mut self, vcpu: usize) {
+        self.inner.send_device_events_to(vcpu);
+    }
+
+    fn interrupt_vcpu(&mut self, vcpu: usize) {
+        self.inner.interrupt_vcpu(vcpu);
+    }
+
     fn ack_snapshot_commit(&mut self, ack: &SnapAck) -> Result<(), FrameError> {
         self.inner.ack_snapshot_commit(ack)
     }
@@ -4811,8 +5083,10 @@ fn resolve_file_fault_with_commit<F: VerifiedFrame, B: BlockIo>(
     }
 }
 
+/// Resolves the page fault of `task`. With `has_other_cpus`, one of them may already have done that.
 #[allow(clippy::too_many_arguments)]
 fn resolve_fault_with_state<F: VerifiedFrame, B: BlockIo>(
+    has_other_cpus: bool,
     procs: &mut ProcessTable,
     frame_alloc: &mut FrameAllocator,
     file_cache: &mut FilePageCache,
@@ -4827,6 +5101,14 @@ fn resolve_fault_with_state<F: VerifiedFrame, B: BlockIo>(
     };
     let as_id = rec.addr_space;
     let (asid, vmas, _) = procs.addr_space_mut(as_id).ok_or(Errno::EFAULT)?;
+    let error_code = if has_other_cpus {
+        match current_error_code(vmas, fault_addr, error_code) {
+            Some(error_code) => error_code,
+            None => return Ok(()),
+        }
+    } else {
+        error_code
+    };
     let is_file_backed = vmas
         .find(fault_addr)
         .is_some_and(|v| v.file_backing.is_some());
@@ -5855,6 +6137,10 @@ fn walk_robust_lists_for_exit<F: VerifiedFrame, B: BlockIo>(
     is_group: bool,
 ) {
     let group_tgid = procs.process(tid).map_or(tid, |r| r.task.tgid);
+    if is_group {
+        // They must not take a robust mutex after its list was walked.
+        procs.stop_thread_group(frame.user_space_mut(), tid);
+    }
     let robust_tids: Vec<(TaskId, AddrSpaceId)> = if is_group {
         procs
             .thread_group(group_tgid)
@@ -6311,7 +6597,7 @@ struct KernelSyscallDispatch<'a, B: BlockIo, E: EntropySource> {
     misc: &'a mut MiscProcessState,
     task_runtime: &'a mut BTreeMap<TaskId, TaskRuntimeState>,
     tg_rusage: &'a mut BTreeMap<TaskId, ThreadGroupRusage>,
-    busy_ns: u64,
+    busy_ns: &'a [u64],
     fs_infos: &'a mut FsInfoTable,
     entropy: &'a mut E,
     console: &'a ConsoleRingWriter,
@@ -6418,6 +6704,16 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
             user_va,
             len,
         )
+    }
+
+    /// Returns the thread that a call means with `id`, which is `caller` for 0.
+    fn thread_with_id(&self, caller: TaskId, id: u64) -> Result<TaskId, Errno> {
+        let tid = match id as i32 {
+            0 => Some(caller),
+            id => u32::try_from(id).ok().and_then(TaskId::new),
+        };
+        let tid = tid.ok_or(Errno::ESRCH)?;
+        self.procs.process(tid).map(|_| tid).ok_or(Errno::ESRCH)
     }
 
     /// Reads the `struct sockaddr_in` at `va`.
@@ -10017,7 +10313,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
 
             // --- Process lifecycle: fork / vfork / clone / clone3 / execve / wait4 ---
             SYS_FORK | SYS_VFORK => {
-                if self.task_runtime.len() >= 64 {
+                if self.task_runtime.len() >= MAX_USER_THREADS {
                     return Err(Errno::EAGAIN);
                 }
                 let is_vfork = args.nr == SYS_VFORK;
@@ -10077,7 +10373,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                         .user_space_mut()
                         .clone_task_xsave(parent_ctx_id, rt.xsave_ctx_id);
                     self.record_start(frame.monotonic_ns(), child_tid, rt);
-                    self.sched.spawn(child_task)?;
+                    self.sched.spawn_child(tid, child_task)?;
                 }
                 if is_vfork {
                     self.pending_syscall
@@ -10089,7 +10385,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 }
             }
             SYS_CLONE => {
-                if self.task_runtime.len() >= 64 {
+                if self.task_runtime.len() >= MAX_USER_THREADS {
                     return Err(Errno::EAGAIN);
                 }
                 let raw_flags = args.args[0];
@@ -10171,7 +10467,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             self.signals.reset_on_exec(child_sighand);
                         }
                     }
-                    self.sched.spawn(child_task)?;
+                    self.sched.spawn_child(tid, child_task)?;
                 }
                 if is_vfork {
                     self.pending_syscall
@@ -10183,7 +10479,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 }
             }
             SYS_CLONE3 => {
-                if self.task_runtime.len() >= 64 {
+                if self.task_runtime.len() >= MAX_USER_THREADS {
                     return Err(Errno::EAGAIN);
                 }
                 let clone_args =
@@ -10252,7 +10548,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                             self.signals.reset_on_exec(child_sighand);
                         }
                     }
-                    self.sched.spawn(child_task)?;
+                    self.sched.spawn_child(tid, child_task)?;
                 }
                 if is_vfork {
                     self.pending_syscall
@@ -11386,12 +11682,14 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 args.args[2],
                 args.args[3],
             )?)),
-            SYS_GETCPU => Ok(SyscallOutcome::Return(sys_getcpu(
+            SYS_GETCPU => Ok(SyscallOutcome::Return(sys_getcpu_with_id(
                 frame,
                 asid,
                 args.args[0],
                 args.args[1],
                 args.args[2],
+                self.sched.cpu() as u32,
+                0,
             )?)),
             SYS_GETRANDOM => {
                 let len = usize::try_from(args.args[1]).map_err(|_| Errno::EINVAL)?;
@@ -11527,16 +11825,23 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 Ok(SyscallOutcome::Return(0))
             }
             SYS_SCHED_YIELD => Ok(SyscallOutcome::Yield(0)),
+            SYS_SCHED_SETAFFINITY => {
+                let target = self.thread_with_id(tid, args.args[0])?;
+                let (len, mask_va) = (args.args[1], args.args[2]);
+                let read_len = usize::try_from(len.min(4)).map_err(|_| Errno::EINVAL)?;
+                self.ensure_readable(frame, as_id, asid, mask_va, read_len)?;
+                let cpus = read_affinity(frame.user_space(), asid, len, mask_va)?;
+                self.sched.set_affinity(target, cpus)?;
+                Ok(SyscallOutcome::Return(0))
+            }
             SYS_SCHED_GETAFFINITY => {
-                let pid = args.args[0] as i32;
+                let target = self.thread_with_id(tid, args.args[0])?;
                 let cpusetsize = args.args[1];
                 let mask_va = args.args[2];
                 let ret = sys_sched_getaffinity(
                     frame,
                     asid,
-                    tid,
-                    task.tgid,
-                    pid,
+                    self.sched.affinity(target),
                     cpusetsize,
                     mask_va,
                     |f, va, len| {
@@ -12152,7 +12457,7 @@ mod tests {
     };
     use crate::misc_syscalls::{DeterministicEntropySource, O_NOFOLLOW, S_IFCHR, UTSNAME_SIZE};
     use crate::proc_files::{render_maps, MapsPosition};
-    use crate::process::{wexitstatus, wifexited};
+    use crate::process::{wexitstatus, wifexited, CLONE_FILES, CLONE_SIGHAND, CLONE_THREAD};
     use crate::pty::{
         MAX_PTYS, TCFLSH, TCGETS, TCSETS, TCXONC, TIOCEXCL, TIOCGDEV, TIOCGETD, TIOCGEXCL,
         TIOCGPGRP, TIOCGPKT, TIOCGPTLCK, TIOCGPTN, TIOCGSID, TIOCGWINSZ, TIOCINQ, TIOCNOTTY,
@@ -12160,7 +12465,9 @@ mod tests {
         TIOCSWINSZ,
     };
     use crate::scheduler::CLOCK_MONOTONIC;
-    use crate::signals::{SA_RESTART, SA_RESTORER, SIGINT, SIGTTIN, SIGTTOU, SIGUSR1, SIGWINCH};
+    use crate::signals::{
+        SA_RESTART, SA_RESTORER, SIGINT, SIGSTOP, SIGTTIN, SIGTTOU, SIGUSR1, SIGWINCH,
+    };
     use crate::unix_socket::{SOCK_SEQPACKET, SO_PASSCRED, SO_PEERCRED, SO_RCVTIMEO};
 
     const TEST_LOG_BLOCKS: u64 = 8;
@@ -12173,6 +12480,26 @@ mod tests {
         CONSOLE_RING.offset + offset_of!(ConsoleRingHeader, exit_status_valid);
     const CONSOLE_EXIT_STATUS_OFF: usize =
         CONSOLE_RING.offset + offset_of!(ConsoleRingHeader, exit_status);
+
+    type StepResult = (
+        StepOutcome,
+        Option<(
+            ExitOutcome,
+            Option<TaskId>,
+            TaskId,
+            BTreeMap<(u16, u64), FutexKey>,
+        )>,
+    );
+
+    impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
+        /// Runs `task` until its next exit, and handles that.
+        fn step_task(&mut self, task: &mut Task) -> Result<StepResult, AgentKernelError> {
+            let start_ns = self.frame.monotonic_ns();
+            let space = self.frame.user_space_mut();
+            let exit = space.run_user(task.asid(), &mut task.regs);
+            self.handle_exit(task, start_ns, exit)
+        }
+    }
 
     struct MemBlockIo {
         disk: Rc<RefCell<Vec<u8>>>,
@@ -12320,6 +12647,9 @@ mod tests {
         /// How far the clock moves on each time that the kernel reads it.
         ns_per_look: u64,
         looked_ns: std::sync::atomic::AtomicU64,
+        vcpus: usize,
+        /// The vCPUs that the kernel has interrupted.
+        interrupted: Vec<usize>,
     }
 
     impl TestFrame {
@@ -12347,6 +12677,8 @@ mod tests {
                 computing: Arc::default(),
                 ns_per_look: 0,
                 looked_ns: Default::default(),
+                vcpus: 1,
+                interrupted: Vec::new(),
             }
         }
     }
@@ -12396,6 +12728,14 @@ mod tests {
 
         fn dma_notify(&mut self, dev_queue_mask: u32) {
             self.inner.dma_notify(dev_queue_mask);
+        }
+
+        fn vcpu_count(&self) -> usize {
+            self.vcpus
+        }
+
+        fn interrupt_vcpu(&mut self, vcpu: usize) {
+            self.interrupted.push(vcpu);
         }
 
         fn arm_timer(&mut self, deadline_ns: u64) {
@@ -13260,6 +13600,7 @@ mod tests {
         fn fault(&mut self, va: u64, error_code: u64) -> Result<(), Errno> {
             let k = &mut self.kernel;
             resolve_fault_with_state(
+                false,
                 &mut k.procs,
                 &mut k.frame_alloc,
                 &mut k.file_cache,
@@ -15587,6 +15928,331 @@ mod tests {
             assert_eq!(p.contents("/data").len(), size, "{args:?}");
         }
         assert_eq!(p.contents("/data")[..5], *b"abc\0\0");
+    }
+
+    /// A kernel with several CPUs, which a test lets into the kernel one after the other.
+    struct Cpus {
+        kernel: TestKernel,
+        /// What each of them does now.
+        work: Vec<CpuWork>,
+    }
+
+    impl Cpus {
+        /// Boots `count` CPUs. The first one runs `init`, which has one page of memory at
+        /// [`TEST_SCRATCH_VA`], and the others wait for an event.
+        fn boot(count: usize) -> Self {
+            let init_elf = make_static_elf64(b"\x0f\x05\xc3", b"x", 0);
+            let (disk, _) = build_root_snapfs_image(&[("/bin/init", &init_elf)]);
+            let (blk, _) = make_blk(disk, REQUIRED_BLK_FEATURES, false, false);
+            let mut frame = TestFrame::new(b"/bin/init\0", TEST_TOTAL_BLOCKS);
+            frame.vcpus = count;
+            let config = test_config(TEST_LOG_BLOCKS, false);
+            let rng = DeterministicEntropySource::from_u64(7);
+            let mut this = Self {
+                kernel: AgentKernel::boot(frame, blk, config, rng).unwrap(),
+                work: Vec::new(),
+            };
+            for cpu in 0..count {
+                let work = this.kernel.visit(cpu, |_| Ok(())).unwrap();
+                this.work.push(work);
+                assert_eq!(this.thread(cpu), (cpu == 0).then_some(1));
+            }
+            let map = [TEST_SCRATCH_VA, PAGE_SIZE, 3, MAP_PRIVATE_ANON_FIXED];
+            assert_eq!(this.call(0, SYS_MMAP, &map), Ok(TEST_SCRATCH_VA));
+            this.write(0, TEST_SCRATCH_VA, b"/made\0");
+            this
+        }
+
+        /// The ID of the thread that `cpu` runs.
+        fn thread(&self, cpu: usize) -> Option<u32> {
+            match &self.work[cpu] {
+                CpuWork::Run(thread) => Some(thread.tid.get()),
+                CpuWork::Halt => None,
+                work => panic!("CPU {cpu}: {work:?}"),
+            }
+        }
+
+        fn running(&self, cpu: usize) -> &RunningThread {
+            match &self.work[cpu] {
+                CpuWork::Run(thread) => thread,
+                work => panic!("CPU {cpu}: {work:?}"),
+            }
+        }
+
+        /// The thread that `cpu` runs makes a call. Then `cpu` may run another one.
+        fn start_call(&mut self, cpu: usize, nr: u64, args: &[u64]) {
+            let mut a = [0; 5];
+            a[..args.len()].copy_from_slice(args);
+            let CpuWork::Run(mut thread) = core::mem::replace(&mut self.work[cpu], CpuWork::Again)
+            else {
+                panic!("CPU {cpu} runs no thread");
+            };
+            let exit = syscall_exit(nr, a[0], a[1], a[2], a[3], a[4], &mut thread.regs);
+            let finish = |kernel: &mut TestKernel| kernel.finish_run(thread, Ok(exit));
+            self.work[cpu] = self.kernel.visit(cpu, finish).unwrap();
+        }
+
+        /// The thread that `cpu` runs makes a call that returns at once.
+        fn call(&mut self, cpu: usize, nr: u64, args: &[u64]) -> Result<u64, i64> {
+            let caller = self.thread(cpu);
+            self.start_call(cpu, nr, args);
+            assert_eq!(self.thread(cpu), caller);
+            match self.running(cpu).regs.rax as i64 {
+                err @ -4095..=-1 => Err(-err),
+                ret => Ok(ret as u64),
+            }
+        }
+
+        /// The CPUs that were interrupted since the last call of this function come into the
+        /// kernel. Returns them.
+        fn interrupt(&mut self) -> Vec<usize> {
+            let cpus = core::mem::take(&mut self.kernel.frame.interrupted);
+            for &cpu in &cpus {
+                let work = core::mem::replace(&mut self.work[cpu], CpuWork::Again);
+                let finish = |kernel: &mut TestKernel| {
+                    match work {
+                        CpuWork::Run(thread) => {
+                            let exit = UserExitInfo {
+                                reason: UserExitReason::PendingEvent as u32,
+                                ..UserExitInfo::default()
+                            };
+                            kernel.finish_run(thread, Ok(exit))?;
+                        }
+                        CpuWork::Halt => kernel.finish_halt(EventMask::VCPU),
+                        CpuWork::Again | CpuWork::Exit(_) => {}
+                    }
+                    Ok(())
+                };
+                self.work[cpu] = self.kernel.visit(cpu, finish).unwrap();
+            }
+            cpus
+        }
+
+        /// Starts a thread of the process that `cpu` runs, or a child of it.
+        fn start(&mut self, cpu: usize, is_thread: bool) -> u32 {
+            let tid = if is_thread {
+                let flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+                self.call(cpu, SYS_CLONE, &[flags, TEST_SCRATCH_VA + PAGE_SIZE])
+            } else {
+                self.call(cpu, SYS_FORK, &[])
+            };
+            tid.unwrap() as u32
+        }
+
+        fn write(&mut self, cpu: usize, va: u64, bytes: &[u8]) {
+            let asid = self.running(cpu).run.asid;
+            let fill = [va, bytes.len() as u64, 0];
+            assert_eq!(self.call(cpu, SYS_GETRANDOM, &fill), Ok(fill[1]));
+            let space = self.kernel.frame.user_space_mut();
+            space.copy_to_user(asid, va, bytes).unwrap();
+        }
+
+        fn read_u32(&self, cpu: usize, va: u64) -> u32 {
+            let mut bytes = [0; 4];
+            let space = self.kernel.frame.user_space();
+            space
+                .copy_from_user(self.running(cpu).run.asid, va, &mut bytes)
+                .unwrap();
+            u32::from_le_bytes(bytes)
+        }
+
+        fn made_dir(&mut self) -> bool {
+            self.kernel.fs.stat_path(b"/made").is_ok()
+        }
+    }
+
+    const MKDIR_ARGS: [u64; 2] = [TEST_SCRATCH_VA, 0o755];
+
+    #[test]
+    fn threads_and_processes_run_on_all_cpus() {
+        let mut p = Cpus::boot(3);
+        let thread = p.start(0, true);
+        assert_eq!(p.interrupt(), [1]);
+        assert_eq!(p.thread(1), Some(thread));
+        let child = p.start(0, false);
+        assert_eq!(p.interrupt(), [2]);
+        assert_eq!(p.thread(2), Some(child));
+        for cpu in 0..3 {
+            let out = TEST_SCRATCH_VA + 64;
+            assert_eq!(p.call(cpu, SYS_GETCPU, &[out, 0, 0]), Ok(0));
+            assert_eq!(p.read_u32(cpu, out), cpu as u32);
+            assert_eq!(p.call(cpu, SYS_SCHED_GETAFFINITY, &[0, 8, out]), Ok(8));
+            assert_eq!(p.read_u32(cpu, out), 0b111);
+        }
+
+        // There is no CPU for a fourth one before another one waits.
+        let other = p.start(2, true);
+        assert_eq!(p.interrupt(), []);
+        p.start_call(1, SYS_PAUSE, &[]);
+        assert_eq!(p.thread(1), Some(other));
+        assert_eq!(p.call(1, SYS_GETPID, &[]), Ok(child.into()));
+
+        // All stop when `init` ends.
+        p.start_call(0, SYS_EXIT_GROUP, &[3]);
+        assert_eq!(p.interrupt(), [1, 2]);
+        for work in &p.work {
+            assert!(matches!(work, CpuWork::Exit(3)), "{work:?}");
+        }
+    }
+
+    #[test]
+    fn a_thread_does_nothing_after_its_process_has_ended_on_another_cpu() {
+        let mut p = Cpus::boot(3);
+        let child = p.start(0, false);
+        p.interrupt();
+        let thread = p.start(1, true);
+        p.interrupt();
+        assert_eq!([p.thread(1), p.thread(2)], [Some(child), Some(thread)]);
+        p.start_call(1, SYS_EXIT_GROUP, &[5]);
+        assert_eq!(p.thread(1), None);
+
+        // This call was on its way when the process ended.
+        p.start_call(2, SYS_MKDIR, &MKDIR_ARGS);
+        assert_eq!(p.thread(2), None);
+        assert!(!p.made_dir());
+        let status = TEST_SCRATCH_VA + 64;
+        let ended = Ok(u64::from(child));
+        assert_eq!(p.call(0, SYS_WAIT4, &[child.into(), status, 0, 0]), ended);
+        assert_eq!(p.read_u32(0, status), 5 << 8);
+    }
+
+    #[test]
+    fn a_thread_makes_its_call_after_its_process_goes_on() {
+        let mut p = Cpus::boot(3);
+        let child = p.start(0, false);
+        p.interrupt();
+        let thread = p.start(1, true);
+        p.interrupt();
+        let kill = |p: &mut Cpus, sig: u32| {
+            let args = [child.into(), sig.into()];
+            assert_eq!(p.call(0, SYS_KILL, &args), Ok(0));
+        };
+        kill(&mut p, SIGSTOP);
+        // One of its CPUs is the first to come into the kernel and stops both threads.
+        let first = p.kernel.frame.interrupted[0];
+        p.kernel.frame.interrupted = vec![first];
+        assert_eq!(p.interrupt(), [first]);
+        assert_eq!(p.thread(first), None);
+        let second = 3 - first;
+        let rip = p.running(second).regs.rip;
+        let caller = p.thread(second).unwrap();
+        p.start_call(second, SYS_MKDIR, &MKDIR_ARGS);
+        assert_eq!(p.thread(second), None);
+        assert!(!p.made_dir());
+        p.interrupt();
+        assert_eq!([p.thread(1), p.thread(2)], [None, None]);
+
+        kill(&mut p, SIGCONT);
+        p.interrupt();
+        let mut cpus = [1, 2].into_iter();
+        let cpu = cpus.find(|&cpu| p.thread(cpu) == Some(caller)).unwrap();
+        let other = p.thread(3 - cpu).unwrap();
+        assert_eq!(child + thread, caller + other);
+        let regs = p.running(cpu).regs;
+        assert_eq!((regs.rax, regs.rip), (SYS_MKDIR, rip - 2));
+        assert_eq!([regs.rdi, regs.rsi], MKDIR_ARGS);
+        assert_eq!(p.call(cpu, SYS_MKDIR, &MKDIR_ARGS), Ok(0));
+        assert!(p.made_dir());
+    }
+
+    #[test]
+    fn a_signal_ends_a_call_that_was_on_its_way() {
+        for (nr, args) in [
+            (SYS_PAUSE, [0; 2]),
+            (SYS_PPOLL, [0; 2]),
+            (SYS_GETPID, [0; 2]),
+        ] {
+            let mut p = Cpus::boot(2);
+            let child = p.start(0, false);
+            p.interrupt();
+            assert_eq!(p.call(0, SYS_KILL, &[child.into(), 15]), Ok(0));
+            assert_eq!(p.kernel.frame.interrupted, [1]);
+            p.start_call(1, nr, &args);
+            assert_eq!(p.thread(1), None);
+            let status = TEST_SCRATCH_VA + 64;
+            let ended = Ok(u64::from(child));
+            assert_eq!(p.call(0, SYS_WAIT4, &[child.into(), status, 0, 0]), ended);
+            assert_eq!(p.read_u32(0, status), 15);
+        }
+    }
+
+    #[test]
+    fn a_mutex_that_a_thread_takes_as_its_process_ends_is_released() {
+        const MAP_SHARED_ANON_FIXED: u64 = 0x31;
+        let ends: [fn(&mut Cpus, u32); 3] = [
+            |p, _| p.start_call(1, SYS_EXIT_GROUP, &[5]),
+            |p, _| p.start_call(1, SYS_RT_SIGRETURN, &[]),
+            |p, child| {
+                assert_eq!(p.call(0, SYS_KILL, &[child.into(), 15]), Ok(0));
+                p.interrupt();
+            },
+        ];
+        for end in ends {
+            let mut p = Cpus::boot(3);
+            let shared = TEST_SCRATCH_VA + PAGE_SIZE;
+            let map = [shared, PAGE_SIZE, 3, MAP_SHARED_ANON_FIXED];
+            assert_eq!(p.call(0, SYS_MMAP, &map), Ok(shared));
+            p.write(0, shared, &[0; 64]);
+            let child = p.start(0, false);
+            p.interrupt();
+            let thread = p.start(1, true);
+            p.interrupt();
+            assert_eq!([p.thread(1), p.thread(2)], [Some(child), Some(thread)]);
+
+            // The list of the thread has one mutex, whose futex is 8 bytes behind its list entry.
+            let (head, futex) = (TEST_SCRATCH_VA + 128, shared + 8);
+            for (va, word) in [
+                (head, shared),
+                (head + 8, 8),
+                (head + 16, 0),
+                (shared, head),
+            ] {
+                p.write(2, va, &word.to_le_bytes());
+            }
+            assert_eq!(p.call(2, SYS_SET_ROBUST_LIST, &[head, 24]), Ok(0));
+            let store = (p.running(2).run.asid, futex, thread.to_le_bytes().to_vec());
+            p.kernel.frame.user_space_mut().stores_before_stop = vec![store];
+            end(&mut p, child);
+            let owner_died = 0x4000_0000;
+            assert_eq!(p.read_u32(0, futex), owner_died);
+        }
+    }
+
+    #[test]
+    fn a_thread_moves_to_the_cpus_that_it_asks_for() {
+        let mut p = Cpus::boot(2);
+        let rseq = TEST_SCRATCH_VA + 128;
+        p.write(0, rseq, &[0; 32]);
+        assert_eq!(p.call(0, SYS_RSEQ, &[rseq, 32, 0, 0x5305_3053]), Ok(0));
+        assert_eq!([p.read_u32(0, rseq), p.read_u32(0, rseq + 4)], [0, 0]);
+
+        let mask = TEST_SCRATCH_VA + 64;
+        let set_affinity = [0, 8, mask];
+        p.write(0, mask, &8u64.to_le_bytes());
+        let einval = Err(Errno::EINVAL as i64);
+        assert_eq!(p.call(0, SYS_SCHED_SETAFFINITY, &set_affinity), einval);
+        let esrch = Err(Errno::ESRCH as i64);
+        for id in [99, u64::MAX] {
+            assert_eq!(p.call(0, SYS_SCHED_SETAFFINITY, &[id, 8, mask]), esrch);
+            assert_eq!(p.call(0, SYS_SCHED_GETAFFINITY, &[id, 8, mask]), esrch);
+        }
+        p.write(0, mask, &0b1110u64.to_le_bytes());
+        p.start_call(0, SYS_SCHED_SETAFFINITY, &set_affinity);
+        assert_eq!(p.thread(0), None);
+        assert_eq!(p.interrupt(), [1]);
+        assert_eq!(p.thread(1), Some(1));
+        assert_eq!(p.running(1).regs.rax, 0);
+        assert_eq!([p.read_u32(1, rseq), p.read_u32(1, rseq + 4)], [1, 1]);
+        assert_eq!(p.call(1, SYS_SCHED_GETAFFINITY, &set_affinity), Ok(8));
+        assert_eq!(p.read_u32(1, mask), 0b10);
+
+        // Its children stay on the same CPU, so they take turns.
+        let child = p.start(1, false);
+        assert_eq!(p.interrupt(), []);
+        p.start_call(1, SYS_SCHED_YIELD, &[]);
+        assert_eq!(p.thread(1), Some(child));
+        assert_eq!(p.call(1, SYS_SCHED_GETAFFINITY, &set_affinity), Ok(8));
+        assert_eq!(p.read_u32(1, mask), 0b10);
     }
 
     #[test]
@@ -27705,7 +28371,7 @@ mod tests {
     fn files_about_the_system_count_time_and_threads() {
         let mut p = Stepped::boot(&[]);
         p.kernel.frame.inner.advance_ns(100_000_000_000);
-        p.kernel.busy_ns = 40_000_000_000;
+        p.kernel.busy_ns = vec![40_000_000_000];
         let _child = p.fork();
         let _thread = p.thread();
         assert_eq!(p.text("/proc/uptime"), Ok("100.00 60.00\n".into()));

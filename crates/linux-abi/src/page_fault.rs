@@ -105,6 +105,35 @@ pub(crate) fn check_single_mmu_progress(
     }
 }
 
+/// Returns the error code that the access at `fault_addr` would get now. Another CPU may have
+/// changed the page since it got `error_code`.
+///
+/// Returns `None` if the page allows the access now. Then the program only has to try again.
+pub fn current_error_code(vmas: &VmMapSet, fault_addr: u64, error_code: u64) -> Option<u64> {
+    let ec = PageFaultErrorCode::from_raw(error_code);
+    let page_va = align_down_page(fault_addr);
+    let Some((vma_prot, _, slot)) = vmas.page_slot(page_va).filter(|_| !ec.is_reserved_bit())
+    else {
+        return Some(error_code);
+    };
+    let PageSlot::Present { cow, .. } = slot else {
+        return Some(error_code & !PF_ERR_PRESENT);
+    };
+    let prot = match vmas.rwx_mode(page_va) {
+        Some(RwxPageMode::Exec) if !cow => vma_prot.bits() & !ProtFlags::WRITE.bits(),
+        _ => effective_pte_prot(vma_prot, cow).bits(),
+    };
+    let needed = if ec.is_instr_fetch() {
+        ProtFlags::EXEC
+    } else if ec.is_write() {
+        ProtFlags::WRITE
+    } else {
+        // Every mapped page can be read.
+        return (vma_prot == ProtFlags::NONE).then_some(error_code);
+    };
+    (prot & needed.bits() == 0).then_some(error_code | PF_ERR_PRESENT)
+}
+
 /// Resolves a demand-zero or copy-on-write page fault in user `asid`.
 ///
 /// Faults with `PF_ERR_USER == 0` are still accepted when `fault_addr < USER_VA_LIMIT` so

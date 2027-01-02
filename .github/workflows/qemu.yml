@@ -75,6 +75,45 @@ jobs:
       - name: LX30 with large files under QEMU (release)
         run: ./scripts/run-qemu-lx30.sh --release
 
+  # Races between vCPUs need cores that really run at the same time, so this needs KVM.
+  several-vcpus:
+    # The libc of 26.04 needs AVX, which guests don't have.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86
+
+      - name: Enable /dev/kvm
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle --timeout=10
+          test -r /dev/kvm && test -w /dev/kvm
+
+      - name: Stress test with 1, 2 and 4 vCPUs
+        run: ./scripts/run-qemu-smp.sh --rounds 3 --timeout 120
+
+      - name: LX30 with 2 and 4 vCPUs
+        run: |
+          QEMU_CORES=3 ./scripts/run-qemu-lx30.sh --release --large-guest
+          QEMU_CORES=5 ./scripts/run-qemu-lx30.sh --release --large-guest
+
+      - name: LX31 with 2 and 4 vCPUs
+        run: |
+          QEMU_CORES=3 ./scripts/run-qemu-lx31.sh --release --large-guest
+          QEMU_CORES=5 ./scripts/run-qemu-lx31.sh --release --large-guest
+
   lx31-lx32-runtimes:
     if: github.event_name == 'workflow_dispatch'
     # Pin Ubuntu 24.04 LTS (glibc 2.39, Python 3.12, GCC 13) because LX31b/LX32 stage host glibc binaries.

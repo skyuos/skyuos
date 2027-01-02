@@ -16,15 +16,19 @@ mod kernel_entry {
     use hv_abi::arena::{
         ConsoleRingHeader, CONSOLE_RING, CONSOLE_RING_DATA, CONSOLE_RING_DATA_LEN,
     };
-    use hv_abi::BootInfo;
+    use hv_abi::{BootInfo, MAX_AGENT_VCPUS};
+    use linux_abi::agent_kernel::{
+        run_cpu, AgentKernel, AgentKernelConfig, AgentKernelError, VirtioBlkBlockIo,
+    };
     use linux_abi::{EntropyMode, EntropySource};
     use net_core::{
         instant_from_nanos, L3Config, L3Interface, NetDevice, SocketStack, VirtioNetAdapter,
     };
     use ostd_hv::allocator::{KernelHeap, DEFAULT_AGENT_HEAP_SIZE};
     use ostd_hv::{
-        boot_with_entry, hv_poll_or_halt, OstdFrame, OstdNetDmaRegion, OstdUserSpace, OstdVcpu,
-        RdseedRdrandEntropy, UserAsids, VcpuStates,
+        boot_with_entry, hv_poll_or_halt, KernelMutex, OstdBlkDmaRegion, OstdBlkTransport,
+        OstdFrame, OstdNetDmaRegion, OstdUserSpace, OstdVcpu, RdseedRdrandEntropy, UserAsids,
+        VcpuStack, VcpuStates,
     };
 
     // Track linker script as a build input so edits trigger a rebuild and relink.
@@ -137,6 +141,7 @@ mod kernel_entry {
     }
 
     extern crate alloc;
+    use alloc::boxed::Box;
     use alloc::collections::{BTreeMap, VecDeque};
     use alloc::vec::Vec;
     use frame_api::{EventMask, FrameError, VmSpaceOps};
@@ -152,6 +157,10 @@ mod kernel_entry {
 
     /// Which programs the vCPUs run.
     static USER_ASIDS: UserAsids = UserAsids::new();
+
+    /// The stacks of all vCPUs but the first one, which has that from `cvm-hv`.
+    static STACKS: [VcpuStack<{ 1536 * 1024 }>; MAX_AGENT_VCPUS - 1] =
+        [const { VcpuStack::new() }; MAX_AGENT_VCPUS - 1];
 
     struct FullShadowUserSpace {
         inner: OstdUserSpace<'static>,
@@ -602,6 +611,15 @@ mod kernel_entry {
         }
     }
 
+    type AgentBlkIo = VirtioBlkBlockIo<OstdBlkDmaRegion, OstdBlkTransport>;
+    type Kernel = KernelMutex<AgentKernel<FullShadowFrame, AgentBlkIo, RdseedRdrandEntropy>>;
+
+    /// What a vCPU gets when it starts.
+    struct VcpuStart {
+        kernel: &'static Kernel,
+        vcpu: OstdVcpu,
+    }
+
     fn agent_kernel_main(frame: OstdFrame) -> ! {
         let dma_base = frame.boot_info().dma_arena_base as usize;
         DMA_BASE.store(dma_base, Ordering::Release);
@@ -610,7 +628,7 @@ mod kernel_entry {
         let (user_frame, blk_dma, blk_transport, net_dma) = frame.into_blk_net_split();
         // Note: `BootInfo` does not yet carry device-offered virtio-blk feature bits,
         // so pass `REQUIRED_BLK_FEATURES` until `BootInfo` exposes them.
-        match linux_abi::agent_kernel::VirtioBlkBlockIo::new(
+        match VirtioBlkBlockIo::new(
             blk_dma,
             blk_transport,
             virtio_guest::REQUIRED_BLK_FEATURES,
@@ -638,18 +656,23 @@ mod kernel_entry {
                 let heap_bytes = 8 * 1024 * 1024;
                 #[cfg(feature = "xl-heap")]
                 let heap_bytes = 32 * 1024 * 1024;
-                let cfg = linux_abi::agent_kernel::AgentKernelConfig {
+                let cfg = AgentKernelConfig {
                     lineage_id: boot_info.lineage_id,
                     max_total_pipe_bytes: heap_bytes / 4,
                     #[cfg(feature = "xl-heap")]
                     snapfs_cache_capacity: 1024,
                     #[cfg(feature = "xl-heap")]
                     file_page_cache_capacity: 32768,
-                    ..linux_abi::agent_kernel::AgentKernelConfig::default()
+                    ..AgentKernelConfig::default()
                 };
-                if let Err(_err) = linux_abi::agent_kernel::run_agent_kernel_with_net(
-                    wrapped, blk, cfg, entropy, net_stack,
-                ) {
+                let kernel = AgentKernel::boot(wrapped, blk, cfg, entropy);
+                let result = kernel.map(|mut kernel| {
+                    if let Some(stack) = net_stack {
+                        kernel.attach_net(stack);
+                    }
+                    run_on_all_vcpus(kernel, &vcpus)
+                });
+                if !matches!(result, Ok(Ok(_))) {
                     write_diag(b"agent-kernel: fatal boot or run error\n", Some(127));
                 }
             }
@@ -657,6 +680,35 @@ mod kernel_entry {
                 write_diag(b"agent-kernel: virtio-blk init failed\n", Some(127));
             }
         }
+        halt_forever()
+    }
+
+    /// Starts the other vCPUs, and runs the kernel on all of them.
+    fn run_on_all_vcpus(
+        kernel: AgentKernel<FullShadowFrame, AgentBlkIo, RdseedRdrandEntropy>,
+        vcpus: &VcpuStates<'static>,
+    ) -> Result<i32, AgentKernelError> {
+        // SAFETY: the kernel has no data in common with the rest of this program except for memory
+        // that is mapped on all vCPUs.
+        let kernel: &Kernel = Box::leak(Box::new(unsafe { KernelMutex::new(kernel) }));
+        for (i, stack) in STACKS[..vcpus.count() - 1].iter().enumerate() {
+            let index = i + 1;
+            let vcpu = OstdVcpu::new(index, vcpus, &USER_ASIDS);
+            let start: *mut VcpuStart = Box::leak(Box::new(VcpuStart { kernel, vcpu }));
+            // SAFETY: this function runs once, so each vCPU has its own stack and `start`. What
+            // that points to is never freed.
+            let started =
+                unsafe { ostd_hv::start_vcpu(index, stack, vcpu_main, start as usize as u64) };
+            started.map_err(|status| AgentKernelError::Frame(FrameError::from(status)))?;
+        }
+        run_cpu(kernel, &mut OstdVcpu::new(0, vcpus, &USER_ASIDS))
+    }
+
+    extern "C" fn vcpu_main(start: u64) -> ! {
+        // SAFETY: `run_on_all_vcpus` passes the address of a `VcpuStart` that only this vCPU uses.
+        let start = unsafe { &mut *(start as usize as *mut VcpuStart) };
+        // If it fails, vCPU 0 reports that.
+        let _ = run_cpu(start.kernel, &mut start.vcpu);
         halt_forever()
     }
 

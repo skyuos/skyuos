@@ -178,3 +178,19 @@ The guest frame (`ostd-hv`) can now start vCPUs, and has the lock that lets one 
 - **Whose events:** `VcpuStates::current` is the state of the vCPU that holds the lock. The frame needs no number of its own for that: it is in `device_event_vcpu`, since the lock holder also gets the events of devices.
 - **`stop_user_code`** makes the other vCPUs leave an address space and waits for that. The kernel needs this before it reads memory that user code may still change, for example for the value of a futex.
 - **Waiting for the disk:** the block driver never cleared the event of a completed request. So after the first one, each wait returned at once, and the driver polled with one hypercall per round. It now clears the event before it looks at the ring, and other pending events don't end the wait either. This is the second part of [#259](https://github.com/skyuos/skyuos/issues/259).
+
+## Several CPUs in the agent kernel
+
+The agent kernel now runs on all vCPUs of its guest. One is still the default. `QEMU_CORES=3` gives the guests of the QEMU scripts 2 vCPUs, and `QEMU_CORES=5` gives them 4.
+
+- **One entry, one hold of the lock:** a vCPU that leaves user code takes the lock, finishes what the thread asked for, chooses its next thread, and gives the lock back (`AgentKernel::visit`). So no call ever sees another one half done, and no code inside the kernel had to change for that.
+- **Scheduler:** all CPUs take their threads from one queue. A thread that becomes runnable wakes an idle CPU that may run it. One idle CPU keeps the timer, and one gets the events of devices. `sched_setaffinity` works now.
+- **User memory can change during a call.** The kernel reads each value once and then uses its copy. Words that user code also changes in atomic steps, like robust mutexes, get a compare-and-exchange.
+- **Ending threads:** `execve`, `exit_group`, fatal signals and the end of an address space first make the other CPUs leave the threads in question, and wait for that. Otherwise a thread could take a robust mutex after the kernel has released those of its process, or write to memory that already belongs to somebody else.
+- **Signals:** a signal for a thread that runs on another CPU interrupts that CPU. If the thread has made a blocking call meanwhile, the end of that call looks for signals again.
+- **Page faults:** two CPUs can fault on the same page. The second one finds it mapped and just goes on. With one CPU, a fault on a page that allows the access still ends the program, because then something is wrong.
+- **CPU numbers** are in `getcpu`, the `rseq` area, `/proc/cpuinfo` and `/proc/stat`.
+- **Limits:** a guest can have 256 threads instead of 64. `membarrier` is still missing, as before.
+- **Memory:** the small guest has 8 MiB more for its kernel, because each additional vCPU has a stack of 1.5 MiB. Most of that is for debug builds.
+
+[`run-qemu-smp.sh`](../scripts/run-qemu-smp.sh) boots guests with 1, 2 and 4 vCPUs and runs [`stress.c`](../tests/smp-stress/stress.c) in them: programs that map, unmap, fork, signal, lock and exit on all CPUs at once. In CI, the job `several-vcpus` of `qemu.yml` does this on KVM, because without it races are rare. It also runs the LTP subset and LX31 with 2 and 4 vCPUs.

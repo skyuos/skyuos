@@ -135,6 +135,7 @@ pub const SYS_FREMOVEXATTR: u64 = 199;
 pub const SYS_TKILL: u64 = 200;
 pub const SYS_TIME: u64 = 201;
 pub const SYS_FUTEX: u64 = 202;
+pub const SYS_SCHED_SETAFFINITY: u64 = 203;
 pub const SYS_SCHED_GETAFFINITY: u64 = 204;
 pub const SYS_GETDENTS64: u64 = 217;
 pub const SYS_SET_TID_ADDRESS: u64 = 218;
