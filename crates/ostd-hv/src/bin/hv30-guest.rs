@@ -5,8 +5,9 @@
 //! `cvm-hv`, then explicitly exercises every remaining agent hypercall (`0..=9`),
 //! their error paths (including `RunUserAsid` `SYSCALL`/`#PF` user exits,
 //! `DmaNotify`, `SetTimer`, `PollOrHalt`, `SnapCommitAck` bad-offset/tag/
-//! reserved-byte rejections, and the two calls for other vCPUs), unknown call numbers, and uniform `Eperm`
-//! rejection of Partition 0 hypercalls (`0x0100..=0x0106`).
+//! reserved-byte rejections, and the two calls for other vCPUs), unknown call
+//! numbers, and uniform `Eperm` rejection of Partition 0 hypercalls
+//! (`0x0100..=0x0106`).
 //!
 //! Reports diagnostic output and exit status through `CONSOLE_RING` in
 //! `[STATIC_DMA_ARENA]` (`exit_status = 0` on pass, nonzero on fail), then

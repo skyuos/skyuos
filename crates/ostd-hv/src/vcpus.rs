@@ -373,13 +373,12 @@ mod tests {
     #[test]
     fn there_is_no_state_behind_the_last_vcpu() {
         static ONE: [VcpuStateBacking; 1] = [VcpuStateBacking::new()];
+        assert_eq!(states(&ONE, 0).count(), 1, "zero is no possible count");
         let states = states(&ONE, 1);
         states.set_current(3);
         states.current().set_evt_masked(true);
         assert!(states.get(0).evt_masked());
         assert!(states.get(3).evt_masked());
-        // Zero is no possible count.
-        assert_eq!(super::VcpuStates::count(&self::states(&ONE, 0)), 1);
     }
 
     #[test]
