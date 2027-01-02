@@ -21,6 +21,10 @@ pub const KERNEL_ASID: u16 = 0;
 /// Maximum number of concurrent user process ASIDs (`1..=MAX_USER_ASIDS`).
 pub const MAX_USER_ASIDS: u16 = 63;
 
+/// Maximum number of threads of all user processes together. `cvm-hv` keeps the `XSAVE` state of so
+/// many.
+pub const MAX_USER_THREADS: usize = 256;
+
 /// Bit mask for `ProtFlags` within [`MmuOp::flags`] (bits `0..3`).
 pub const MMU_OP_PROT_MASK: u32 = 0x7;
 
@@ -93,7 +97,7 @@ impl TryFrom<u64> for HvStatus {
 
 /// Numeric hypercall identifiers passed in `RAX`.
 ///
-/// Values `0..=7` belong to the agent partition ABI (Partitions `1..=N`).
+/// Values `0..=9` belong to the agent partition ABI (Partitions `1..=N`).
 /// Values `0x0100..` are reserved for the privileged Partition 0 interface (`WS06`).
 #[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -106,6 +110,8 @@ pub enum HvCallNumber {
     SetTimer = 5,
     PollOrHalt = 6,
     SnapCommitAck = 7,
+    StartVcpu = 8,
+    InterruptVcpu = 9,
 }
 
 impl HvCallNumber {
@@ -128,6 +134,8 @@ impl TryFrom<u64> for HvCallNumber {
             5 => Ok(Self::SetTimer),
             6 => Ok(Self::PollOrHalt),
             7 => Ok(Self::SnapCommitAck),
+            8 => Ok(Self::StartVcpu),
+            9 => Ok(Self::InterruptVcpu),
             other => Err(other),
         }
     }
@@ -393,6 +401,19 @@ pub enum HvCall {
 
     /// Signal Partition 0 that a snapshot TXG is durable and held at `ack_dma_off`.
     SnapCommitAck { ack_dma_off: u32 } = 7,
+
+    /// Start vCPU `vcpu` of this partition at `entry` in `asid = 0`, with `stack` in `rsp` and
+    /// `arg` in `rdi`. Each vCPU starts once; vCPU 0 runs from the beginning.
+    StartVcpu {
+        vcpu: u16,
+        entry: u64,
+        stack: u64,
+        arg: u64,
+    } = 8,
+
+    /// Send [`EV_VCPU`](crate::EV_VCPU) to vCPU `vcpu` of this partition, which wakes it or stops
+    /// its user code.
+    InterruptVcpu { vcpu: u16 } = 9,
 }
 
 impl HvCall {
@@ -407,6 +428,8 @@ impl HvCall {
             Self::SetTimer { .. } => HvCallNumber::SetTimer,
             Self::PollOrHalt => HvCallNumber::PollOrHalt,
             Self::SnapCommitAck { .. } => HvCallNumber::SnapCommitAck,
+            Self::StartVcpu { .. } => HvCallNumber::StartVcpu,
+            Self::InterruptVcpu { .. } => HvCallNumber::InterruptVcpu,
         }
     }
 
@@ -462,6 +485,21 @@ impl HvCall {
                 0,
                 0,
             ],
+            Self::StartVcpu {
+                vcpu,
+                entry,
+                stack,
+                arg,
+            } => [
+                HvCallNumber::StartVcpu as u64,
+                vcpu as u64,
+                entry,
+                stack,
+                arg,
+            ],
+            Self::InterruptVcpu { vcpu } => {
+                [HvCallNumber::InterruptVcpu as u64, vcpu as u64, 0, 0, 0]
+            }
         }
     }
 
@@ -545,6 +583,19 @@ impl HvCall {
                 expect_zero(rdx)?;
                 expect_zero(r10)?;
                 Ok(Self::SnapCommitAck { ack_dma_off })
+            }
+            HvCallNumber::StartVcpu => Ok(Self::StartVcpu {
+                vcpu: narrow_u16(rdi)?,
+                entry: rsi,
+                stack: rdx,
+                arg: r10,
+            }),
+            HvCallNumber::InterruptVcpu => {
+                let vcpu = narrow_u16(rdi)?;
+                expect_zero(rsi)?;
+                expect_zero(rdx)?;
+                expect_zero(r10)?;
+                Ok(Self::InterruptVcpu { vcpu })
             }
         }
     }
@@ -750,6 +801,36 @@ impl RunUserXsaveTag {
             clone_child_id,
         })
     }
+
+    /// The value of `R10` that frees and clones state (`r8` and `r9`) without running user code.
+    ///
+    /// With several vCPUs, the guest kernel has to do that before it lets another vCPU run the
+    /// threads.
+    pub const UPDATE_R10: u64 = RUN_USER_XSAVE_SYNC_MASK;
+
+    /// Decodes a call with [`Self::UPDATE_R10`], `RDI = KERNEL_ASID (0)` and `RSI = RDX = 0`.
+    ///
+    /// Returns `Ok(None)` if this is another call.
+    pub const fn decode_update(
+        rax: u64,
+        rdi: u64,
+        rsi: u64,
+        rdx: u64,
+        r10: u64,
+        r8: u64,
+        r9: u64,
+    ) -> Result<Option<Self>, HvStatus> {
+        if rax != HvCallNumber::RunUserAsid as u64 || r10 != Self::UPDATE_R10 {
+            return Ok(None);
+        }
+        if rdi != KERNEL_ASID as u64 || rsi != 0 || rdx != 0 {
+            return Err(HvStatus::Einval);
+        }
+        match Self::decode_r10_r8_r9(0, r8, r9) {
+            Ok(tag) => Ok(Some(tag)),
+            Err(status) => Err(status),
+        }
+    }
 }
 
 /// Synchronous kernel-to-hypervisor XSAVE buffer transfer invoked via
@@ -941,12 +1022,14 @@ mod tests {
             (HvCallNumber::SetTimer, 5),
             (HvCallNumber::PollOrHalt, 6),
             (HvCallNumber::SnapCommitAck, 7),
+            (HvCallNumber::StartVcpu, 8),
+            (HvCallNumber::InterruptVcpu, 9),
         ];
         for (nr, raw) in all {
             assert_eq!(nr.as_u64(), raw);
             assert_eq!(HvCallNumber::try_from(raw), Ok(nr));
         }
-        assert_eq!(HvCallNumber::try_from(8), Err(8));
+        assert_eq!(HvCallNumber::try_from(10), Err(10));
         assert_eq!(HvCallNumber::try_from(0x0100), Err(0x0100));
         assert_eq!(HvCallNumber::try_from(u64::MAX), Err(u64::MAX));
     }
@@ -1083,6 +1166,13 @@ mod tests {
             HvCall::SnapCommitAck {
                 ack_dma_off: 0x0020_4000,
             },
+            HvCall::StartVcpu {
+                vcpu: 3,
+                entry: 0x0010_0000,
+                stack: 0x0080_0000,
+                arg: u64::MAX,
+            },
+            HvCall::InterruptVcpu { vcpu: 2 },
         ];
 
         for call in calls {
@@ -1117,7 +1207,7 @@ mod tests {
     fn hv_call_rejects_invalid_raw_regs() {
         // Unknown call numbers (including Partition 0 reserved range 0x0100..).
         assert_eq!(
-            HvCall::from_raw_regs([8, 0, 0, 0, 0]),
+            HvCall::from_raw_regs([10, 0, 0, 0, 0]),
             Err(HvStatus::Enosys)
         );
         assert_eq!(
@@ -1194,6 +1284,15 @@ mod tests {
             HvCall::from_raw_regs([7, 0x40, 0, 1, 0]),
             Err(HvStatus::Einval)
         );
+        for regs in [
+            [8, 1 << 16, 0, 0, 0],
+            [9, 1 << 16, 0, 0, 0],
+            [9, 1, 1, 0, 0],
+            [9, 1, 0, 1, 0],
+            [9, 1, 0, 0, 1],
+        ] {
+            assert_eq!(HvCall::from_raw_regs(regs), Err(HvStatus::Einval));
+        }
     }
 
     #[test]
@@ -1364,6 +1463,33 @@ mod tests {
             [0x0000_0000_0000_0006, 0x0000_7fff_dead_beef, 14u64 << 32]
         );
         assert_eq!(UserExitInfo::decode_regs(regs), Ok(info));
+    }
+
+    #[test]
+    fn an_xsave_update_runs_no_user_code() {
+        let tag = RunUserXsaveTag {
+            free_ctx_id: 7,
+            clone_parent_id: 3,
+            clone_child_id: 9,
+            ..RunUserXsaveTag::default()
+        };
+        let (_, r8, r9) = tag.encode_r10_r8_r9();
+        let call = HvCallNumber::RunUserAsid as u64;
+        let r10 = RunUserXsaveTag::UPDATE_R10;
+        let decode = RunUserXsaveTag::decode_update;
+        assert_eq!(decode(call, 0, 0, 0, r10, r8, r9), Ok(Some(tag)));
+        // Anything else that the call could mean is an error, and other calls are not for this.
+        for [rdi, rsi, rdx] in [[1, 0, 0], [0, 0x1000, 0], [0, 0, 1]] {
+            assert_eq!(
+                decode(call, rdi, rsi, rdx, r10, r8, r9),
+                Err(HvStatus::Einval)
+            );
+        }
+        assert_eq!(decode(call, 5, 0x1000, 0, 42, r8, r9), Ok(None));
+        assert_eq!(decode(call + 1, 0, 0, 0, r10, r8, r9), Ok(None));
+        for bit in [RUN_USER_XSAVE_SYNC_READ_BIT, RUN_USER_XSAVE_SYNC_WRITE_BIT] {
+            assert_eq!(decode(call, 0, 0x1000, 0, 42 | bit, 0, 0), Ok(None));
+        }
     }
 
     #[test]

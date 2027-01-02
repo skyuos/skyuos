@@ -1503,10 +1503,9 @@ impl<const N: usize> UserXsaveSlotTable<N> {
     }
 
     /// Applies packed hypercall XSAVE tags in strict order:
-    /// 1. Eager clone snapshot (`clone_pair = (parent << 32) | child`) **before** any release
-    ///    or resuming the parent/caller.
-    /// 2. Reclaim dead slot (`free_ctx_id`).
-    /// 3. Select/allocate caller's slot (`ctx_id`, `reset`).
+    /// 1. [`Self::clone_and_free`], which snapshots the parent before any release and before the
+    ///    parent or the caller runs.
+    /// 2. Select/allocate caller's slot (`ctx_id`, `reset`).
     ///
     /// Returns `(caller_slot_idx, needs_clean_init)` or `None` if all `N` slots are occupied.
     pub fn apply_run_user_tags(
@@ -1515,27 +1514,36 @@ impl<const N: usize> UserXsaveSlotTable<N> {
         reset: bool,
         free_ctx_id: u64,
         clone_pair: u64,
-        mut copy_slot: impl FnMut(usize, usize),
+        copy_slot: impl FnMut(usize, usize),
     ) -> Option<(usize, bool)> {
-        if clone_pair != 0 {
-            let parent_id = clone_pair >> 32;
-            let child_id = clone_pair & 0xFFFF_FFFF;
-            if parent_id != 0 && child_id != 0 && parent_id != child_id {
-                if let Some(pidx) = self.slot_of(parent_id) {
-                    if self.slot_of(child_id).is_none() {
-                        if let Some((cidx, _)) = self.select_or_alloc(child_id, false) {
-                            if cidx != pidx {
-                                copy_slot(pidx, cidx);
-                            }
-                        }
-                    }
+        let _ = self.clone_and_free(free_ctx_id, clone_pair, copy_slot);
+        self.select_or_alloc(ctx_id, reset)
+    }
+
+    /// Gives the child of `clone_pair = (parent << 32) | child` a copy of the slot of its parent,
+    /// if it has none yet, and then releases the slot of `free_ctx_id`.
+    ///
+    /// Returns `false` if there was no slot for the child.
+    #[must_use]
+    pub fn clone_and_free(
+        &mut self,
+        free_ctx_id: u64,
+        clone_pair: u64,
+        mut copy_slot: impl FnMut(usize, usize),
+    ) -> bool {
+        let parent_id = clone_pair >> 32;
+        let child_id = clone_pair & 0xFFFF_FFFF;
+        let mut has_slot = true;
+        if child_id != 0 && parent_id != child_id && self.slot_of(child_id).is_none() {
+            if let Some(parent) = self.slot_of(parent_id) {
+                match self.select_or_alloc(child_id, false) {
+                    Some((child, _)) => copy_slot(parent, child),
+                    None => has_slot = false,
                 }
             }
         }
-        if free_ctx_id != 0 {
-            let _ = self.release(free_ctx_id);
-        }
-        self.select_or_alloc(ctx_id, reset)
+        let _ = self.release(free_ctx_id);
+        has_slot
     }
 
     /// Looks up or allocates a slot for `ctx_id`, returning `(slot_index, needs_clean_init)`.

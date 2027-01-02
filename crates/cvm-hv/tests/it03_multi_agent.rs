@@ -1821,7 +1821,7 @@ fn single_agent_restart_isolates_all_63_siblings_on_5_and_4_agent_cores() {
         c.resume_stopped_agent(target)
             .expect("resume stopped target");
         assert_eq!(c.lifecycle.state(target), Some(LifecycleSlotState::Running));
-        assert!(!c.active_users.is_halted(target));
+        assert!(!c.active_users.is_halted(target, 0));
         assert_eq!(
             c.shared_storage[usize::from(target)].load_pending_events(Ordering::Acquire),
             target_ev
@@ -1874,8 +1874,8 @@ fn single_agent_restart_isolates_all_63_siblings_on_5_and_4_agent_cores() {
         );
 
         // Clear halted right before scrub to ensure `handle_scrub` itself calls `mark_halted`.
-        c.active_users.clear_halted(target);
-        assert!(!c.active_users.is_halted(target));
+        c.active_users.clear_halted(target, 0);
+        assert!(!c.active_users.is_halted(target, 0));
 
         // Attach sequence counter to verify synchronous TLB shootdown completes before free.
         c.slot_mem.reset_audit();
@@ -1890,7 +1890,7 @@ fn single_agent_restart_isolates_all_63_siblings_on_5_and_4_agent_cores() {
         assert_ne!(scrub_out.cleared_doorbells, 0);
         assert_eq!(scrub_out.cleared_snap_acks, 1);
         assert!(
-            c.active_users.is_halted(target),
+            c.active_users.is_halted(target, 0),
             "handle_scrub must mark target halted"
         );
         // Same-core sibling stays active in its user ASID!
@@ -1981,7 +1981,7 @@ fn single_agent_restart_isolates_all_63_siblings_on_5_and_4_agent_cores() {
         let elf_v2 = make_static_elf(ELF_TEXT_VADDR_V2, 0xCC, 0xDD);
         c.load_and_start_agent(target, &elf_v2);
         assert_eq!(c.lifecycle.state(target), Some(LifecycleSlotState::Running));
-        assert!(!c.active_users.is_halted(target));
+        assert!(!c.active_users.is_halted(target, 0));
         assert_eq!(c.lifecycle.slot(target).unwrap().reload_count(), 2);
         assert!(!c.lifecycle.slot(target).unwrap().scrub_required());
         assert_eq!(
@@ -2395,7 +2395,7 @@ fn partition_control_wire_dispatch_and_direct_check_p0_caller_under_64_agents() 
             0,
             0x10_0000,
             &q_regs,
-            &shared_refs,
+            &[] as &[&[&AtomicVcpuSharedState]],
             None,
             &c.active_users,
             &c.ack_queues,
@@ -2426,7 +2426,7 @@ fn partition_control_wire_dispatch_and_direct_check_p0_caller_under_64_agents() 
                 0,
                 0x10_0000,
                 &regs,
-                &shared_refs,
+                &[] as &[&[&AtomicVcpuSharedState]],
                 None,
                 &c.active_users,
                 &c.ack_queues,
@@ -2445,7 +2445,7 @@ fn partition_control_wire_dispatch_and_direct_check_p0_caller_under_64_agents() 
             0,
             0x10_0000,
             &q_regs,
-            &shared_refs,
+            &[] as &[&[&AtomicVcpuSharedState]],
             None,
             &c.active_users,
             &c.ack_queues,

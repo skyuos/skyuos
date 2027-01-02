@@ -111,7 +111,7 @@ pub const HOST_QUANTUM_NS: u64 = 2_000_000;
 pub const EV_TIMER: u32 = 1 << 0;
 
 /// Bitmask of all valid guest event bits (`crates/hv-abi/src/shared.rs`).
-pub const EV_ALL_VALID: u32 = 0x0F;
+pub const EV_ALL_VALID: u32 = 0x1F;
 
 /// `RFLAGS` bit constants (`crates/cvm-hv/src/syscall.rs`).
 pub const RFLAGS_ALWAYS_1: u64 = 1 << 1;

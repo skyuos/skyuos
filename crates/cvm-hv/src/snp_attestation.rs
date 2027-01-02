@@ -2747,7 +2747,7 @@ mod tests {
         let active = ActiveUserTracker::new();
         let ack_queues = SnapAckQueueTable::new();
         let mut ipi = NoopEventIpi;
-        let agent_shared: [Option<&AtomicVcpuSharedState>; 2] = [None, None];
+        let agent_shared: [&[&AtomicVcpuSharedState]; 2] = [&[], &[]];
         #[cfg(feature = "test-console")]
         let mut console_sink = {
             struct Sink;
