@@ -194,3 +194,13 @@ The agent kernel now runs on all vCPUs of its guest. One is still the default. `
 - **Memory:** the small guest has 8 MiB more for its kernel, because each additional vCPU has a stack of 1.5 MiB. Most of that is for debug builds.
 
 [`run-qemu-smp.sh`](../scripts/run-qemu-smp.sh) boots guests with 1, 2 and 4 vCPUs and runs [`stress.c`](../tests/smp-stress/stress.c) in them: programs that map, unmap, fork, signal, lock and exit on all CPUs at once. In CI, the job `several-vcpus` of `qemu.yml` does this on KVM, because without it races are rare. It also runs the LTP subset and LX31 with 2 and 4 vCPUs.
+
+## Writes that don't wait for the disk
+
+Each `write` of a file waited until Partition 0 had encrypted the blocks and written them, one block after the other. With several vCPUs, this also kept all others out of the kernel.
+
+Now the block driver returns as soon as the device has the requests. They hold copies of the data, so the caller can reuse its buffer. There are 61 slots for requests, and the driver waits only if all are taken.
+
+- **Order:** the device may run requests in any order. So reads and writes of the same blocks wait for earlier writes, and a flush first waits for all writes.
+- **Crashes:** nothing changes for SnapFS. A write was never safe before the next flush, and the crash tests of `snapfs-sim` already keep only some of these writes, in any order.
+- **Errors:** a write that fails is reported by the next write or flush. After that, all writes and flushes fail, so the volume stops at its last complete transaction. Before, only the one write failed.
