@@ -6,24 +6,25 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # shellcheck source=scripts/verify-versions.env
 source "${SCRIPT_DIR}/verify-versions.env"
 
+# The slowest ones come first, so that the last ones to end are short.
 VERUS_FILES=(
+    "verify/verus/snapfs_crash_atomicity.rs"
+    "verify/verus/hv_p0_gate_lifecycle.rs"
+    "verify/verus/snapfs_send_recv.rs"
+    "verify/verus/hv_mmu_bounds.rs"
+    "verify/verus/linux_abi_fd_task.rs"
+    "verify/verus/hv_context_quantum.rs"
+    "verify/verus/snapfs_block_conservation.rs"
+    "verify/verus/hv_pte_confinement.rs"
     "verify/verus/smoke.rs"
     "verify/verus/hv_disjointness.rs"
-    "verify/verus/hv_pte_confinement.rs"
-    "verify/verus/hv_mmu_bounds.rs"
-    "verify/verus/hv_context_quantum.rs"
     "verify/verus/hv_entry_return.rs"
     "verify/verus/hv_tlb_shootdown.rs"
     "verify/verus/hv_swiotlb_confinement.rs"
-    "verify/verus/hv_p0_gate_lifecycle.rs"
     "verify/verus/snapfs_pool_model.rs"
-    "verify/verus/snapfs_block_conservation.rs"
-    "verify/verus/snapfs_crash_atomicity.rs"
-    "verify/verus/snapfs_send_recv.rs"
     "verify/verus/virtio_ring_progress.rs"
     "verify/verus/ostd_hv_frame.rs"
     "verify/verus/io_dual_check_flush.rs"
-    "verify/verus/linux_abi_fd_task.rs"
 )
 
 resolve_abs_path() {
@@ -71,10 +72,30 @@ fi
 echo "Using Verus: ${VERUS}"
 printf '%s\n' "${version_output}"
 
-for file in "${VERUS_FILES[@]}"; do
-    echo "Verifying ${file}..."
-    (cd "${REPO_ROOT}" && "${VERUS}" "${file}")
-done
+# Verifies one file, and then prints all of its output at once.
+verify_file() {
+    local file="$1" log="${LOG_DIR}/${1##*/}.log" status=0 start="${SECONDS}"
+    (cd "${REPO_ROOT}" && "${VERUS}" "${file}") > "${log}" 2>&1 || status=1
+    if (( status == 0 )); then
+        echo "Verified ${file} in $(( SECONDS - start )) s" >> "${log}"
+    else
+        echo "error: ${file} failed" >> "${log}"
+    fi
+    flock "${LOG_DIR}/lock" cat "${log}"
+    return "${status}"
+}
+
+# One file per CPU at a time. All of them run, even if one fails.
+JOBS="${VERIFY_JOBS:-$(nproc)}"
+LOG_DIR="$(mktemp -d)"
+trap 'rm -rf "${LOG_DIR}"' EXIT
+export VERUS REPO_ROOT LOG_DIR
+export -f verify_file
+echo "Verifying ${#VERUS_FILES[@]} files, up to ${JOBS} at a time..."
+if ! printf '%s\0' "${VERUS_FILES[@]}" | xargs -0 -n 1 -P "${JOBS}" bash -c 'verify_file "$1"' _; then
+    echo "error: not all Verus files were verified, see above" >&2
+    exit 1
+fi
 
 echo "Checking HV44 mirrored constants against cvm-hv and hv-abi..."
 python3 - "${REPO_ROOT}" <<'PY'
