@@ -34,6 +34,8 @@ pub mod tdx;
 pub mod tdx_report;
 #[cfg(any(kani, test))]
 mod tee_kani;
+#[cfg(any(feature = "lx32-build-guest", test))]
+pub mod time_split;
 pub mod uefi_acpi;
 
 pub use address_space::{

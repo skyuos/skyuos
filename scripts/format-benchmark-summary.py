@@ -246,6 +246,41 @@ def lx32_log_passed(text: str) -> bool:
     return "LX32-runtime-builds QEMU checks passed" in text
 
 
+def format_time_split(text: str) -> List[str]:
+    """Formats the TIME_SPLIT lines of cvm-hv: one row per command of a build."""
+    split_re = re.compile(
+        r"TIME_SPLIT (\S+) user=(\d+) run_user=(\d+) kernel=(\d+) mmu=(\d+) waiting=(\d+)"
+        r" p0=(\d+) us exits=(\d+) serial=(\S+)%"
+    )
+    cause_re = re.compile(r"TIME_SPLIT (\S+) (\S+) us=(\d+) count=(\d+)")
+    out: List[str] = []
+    causes: List[str] = []
+    for line in text.splitlines():
+        m = split_re.search(line)
+        if m:
+            label, *times, exits, serial = m.groups()
+            cells = [f"{int(t) / 1000:.1f}" for t in times]
+            out.append(f"| `{label}` | {' | '.join(cells)} | {exits} | {serial}% |")
+            continue
+        m = cause_re.search(line)
+        if m:
+            label, cause, us, count = m.groups()
+            causes.append(f"{label:<12} {cause:<12} {int(us) / 1000:>9.1f} ms {count:>8}")
+    if not out:
+        return []
+    header = [
+        "",
+        "#### Where the time goes (ms)",
+        "",
+        "`kernel` and `mmu` need the kernel lock, less the part that is `waiting`."
+        " `serial` is that share of the agent's busy time.",
+        "",
+        "| Command | user | run_user | kernel | mmu | waiting | p0 | exits | serial |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    return header + out + ["", "```text", *causes, "```"]
+
+
 def format_lx32(text: str, status_override: Optional[str] = None) -> str:
     accel, rows = parse_lx32_cases(text)
     passed = lx32_log_passed(text)
@@ -276,6 +311,7 @@ def format_lx32(text: str, status_override: Optional[str] = None) -> str:
                 out.append(
                     f"| `{workload}` | `{accel}` | **`NOT RUN`** | `n/a` | `n/a` | `skipped after earlier failure` |"
                 )
+    out.extend(format_time_split(text))
     return "\n".join(out)
 
 
