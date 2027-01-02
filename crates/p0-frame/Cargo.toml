@@ -28,3 +28,6 @@ path = "src/bin/p0-kernel.rs"
 test = false
 bench = false
 required-features = ["p0-kernel"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

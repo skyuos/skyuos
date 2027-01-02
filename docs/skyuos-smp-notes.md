@@ -68,3 +68,18 @@ Times on KVM, AMD EPYC 9V45, medians of three ([run 53233952027](https://github.
 | `npm install` | 5.3 s | 3.5 s | −34% |
 | `cargo build` | 20.4 s | 11.1 s | −46% |
 | `pip install` | 3.4 s | 2.6 s | −23% |
+
+## Copies of shared memory in words
+
+The kernels copied and cleared memory that others can change at the same time byte by byte, with one volatile access each. `shared_copy.rs` in `ostd-hv` now does this for all of them, with the string instructions of the processor (`rep movs` and `rep stos`) from 32 bytes on.
+
+Aligned values of 2, 4 and 8 bytes are one load and one store. This matters for several vCPUs: a futex check must not see half of a value that another thread is writing. These accesses are `mov` instructions in `asm!` and not atomic types, because Rust doesn't allow overlapping atomic accesses of different widths, and one side can write a byte of a word that the other reads.
+
+Times on KVM, AMD EPYC 9V45, medians of three ([run 53233956600](https://github.com/skyuos/skyuos/actions/runs/53233956600)):
+
+| Command | Before | After | Change |
+| :--- | ---: | ---: | ---: |
+| `gcc` compile | 1.6 s | 1.4 s | −8% |
+| `npm install` | 3.5 s | 3.3 s | −7% |
+| `cargo build` | 11.1 s | 10.1 s | −9% |
+| `pip install` | 2.4 s | 2.3 s | −4% |

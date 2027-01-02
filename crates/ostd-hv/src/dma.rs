@@ -29,6 +29,7 @@ use hv_abi::{
 };
 
 use crate::layout::GpaSplit;
+use crate::shared_copy::{read_shared, write_shared};
 
 /// Byte offset of `SnapCtrlRingHeader::head` inside `[STATIC_DMA_ARENA]`.
 pub const G2P_HEAD_OFF: usize = SNAP_CTRL_G2P_RING.offset + offset_of!(SnapCtrlRingHeader, head);
@@ -328,22 +329,14 @@ const fn overlaps_net_regions(start: usize, end: usize) -> bool {
 /// atomic rules.
 #[inline]
 unsafe fn read_bytes_raw(base: *mut u8, off: usize, dst: &mut [u8]) {
-    for (i, slot) in dst.iter_mut().enumerate() {
-        // SAFETY: Caller guarantees `base` is valid and `off + i < len`.
-        let ptr = unsafe { base.add(off + i) };
-        // SAFETY: Backing memory is valid for same-width relaxed atomic byte reads.
-        *slot = unsafe { AtomicU8::from_ptr(ptr) }.load(Ordering::Relaxed);
-    }
+    // SAFETY: Caller guarantees `base` is valid and `[off, off + dst.len())` is in bounds.
+    unsafe { read_shared(base.add(off), dst) };
 }
 
 #[inline]
 unsafe fn write_bytes_raw(base: *mut u8, off: usize, src: &[u8]) {
-    for (i, &byte) in src.iter().enumerate() {
-        // SAFETY: Caller guarantees `base` is valid and `off + i < len`.
-        let ptr = unsafe { base.add(off + i) };
-        // SAFETY: Backing memory is valid for same-width relaxed atomic byte writes.
-        unsafe { AtomicU8::from_ptr(ptr) }.store(byte, Ordering::Relaxed);
-    }
+    // SAFETY: Caller guarantees `base` is valid and `[off, off + src.len())` is in bounds.
+    unsafe { write_shared(base.add(off), src) };
 }
 
 #[inline]

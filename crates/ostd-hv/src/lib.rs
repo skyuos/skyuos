@@ -9,6 +9,7 @@ pub mod entropy;
 pub mod events_time;
 pub mod hypercalls;
 pub mod layout;
+pub mod shared_copy;
 pub mod userspace;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
