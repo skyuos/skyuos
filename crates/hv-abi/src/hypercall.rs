@@ -21,6 +21,10 @@ pub const KERNEL_ASID: u16 = 0;
 /// Maximum number of concurrent user process ASIDs (`1..=MAX_USER_ASIDS`).
 pub const MAX_USER_ASIDS: u16 = 63;
 
+/// Maximum number of threads of all user processes together. `cvm-hv` keeps the `XSAVE` state of so
+/// many.
+pub const MAX_USER_THREADS: usize = 256;
+
 /// Bit mask for `ProtFlags` within [`MmuOp::flags`] (bits `0..3`).
 pub const MMU_OP_PROT_MASK: u32 = 0x7;
 

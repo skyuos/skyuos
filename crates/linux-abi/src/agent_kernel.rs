@@ -32,7 +32,7 @@ use hv_abi::arena::{
 use hv_abi::snap_ctrl::{SnapAck, SnapAckStatus, SNAP_LINEAGE_ID_LEN};
 use hv_abi::{
     ArenaRegion, BootInfo, BootInfoError, ProtFlags, UserExitInfo, UserExitReason, UserRegs,
-    INIT_CMDLINE_MAX, PAGE_SIZE, USER_VA_LIMIT,
+    INIT_CMDLINE_MAX, MAX_USER_THREADS, PAGE_SIZE, USER_VA_LIMIT,
 };
 use net_core::{AF_INET, SOCK_STREAM};
 use snapfs_core::{
@@ -10312,7 +10312,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
 
             // --- Process lifecycle: fork / vfork / clone / clone3 / execve / wait4 ---
             SYS_FORK | SYS_VFORK => {
-                if self.task_runtime.len() >= 64 {
+                if self.task_runtime.len() >= MAX_USER_THREADS {
                     return Err(Errno::EAGAIN);
                 }
                 let is_vfork = args.nr == SYS_VFORK;
@@ -10384,7 +10384,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 }
             }
             SYS_CLONE => {
-                if self.task_runtime.len() >= 64 {
+                if self.task_runtime.len() >= MAX_USER_THREADS {
                     return Err(Errno::EAGAIN);
                 }
                 let raw_flags = args.args[0];
@@ -10478,7 +10478,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
                 }
             }
             SYS_CLONE3 => {
-                if self.task_runtime.len() >= 64 {
+                if self.task_runtime.len() >= MAX_USER_THREADS {
                     return Err(Errno::EAGAIN);
                 }
                 let clone_args =

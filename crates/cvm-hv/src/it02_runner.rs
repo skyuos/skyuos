@@ -69,8 +69,8 @@ use cvm_hv::syscall::{
 use hv_abi::{
     BootInfo, HvCall, HvCallNumber, HvStatus, MmuOp, P0BootInfo, P0CallNumber, RunUserXsaveSyncOp,
     RunUserXsaveTag, UserExitInfo, UserExitReason, BOOT_INFO_MAGIC, BOOT_INFO_VERSION,
-    LARGE_PAGE_SIZE, MAX_AGENT_VCPUS, P0_BOOT_INFO_MAGIC, P0_BOOT_INFO_VERSION, PAGE_SIZE,
-    XSAVE_SYNC_BYTES,
+    LARGE_PAGE_SIZE, MAX_AGENT_VCPUS, MAX_USER_THREADS, P0_BOOT_INFO_MAGIC, P0_BOOT_INFO_VERSION,
+    PAGE_SIZE, XSAVE_SYNC_BYTES,
 };
 
 #[cfg(not(it02_has_images))]
@@ -164,7 +164,7 @@ const IT02_PT_QUOTA_FRAMES: u32 = 6144;
 #[cfg(feature = "lx32-build-guest")]
 const IT02_PT_QUOTA_FRAMES: u32 = 12288;
 
-const IT02_USER_XSAVE_SLOT_COUNT: usize = 64;
+const IT02_USER_XSAVE_SLOT_COUNT: usize = MAX_USER_THREADS;
 
 const PCI_CONFIG_ADDR: u16 = 0x0CF8;
 const PCI_CONFIG_DATA: u16 = 0x0CFC;
