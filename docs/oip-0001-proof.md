@@ -16,7 +16,7 @@ skyuOS has many tests and proofs, but some of them say less about the shipped co
 This proposal doesn't aim for more proof lines or higher line coverage. It aims for evidence that fails when the shipped code is wrong. It has six work items:
 
 1. Run all host tests in release mode too.
-2. Make room in the `verify` job, which is close to its time limit.
+2. Keep the proofs fast as their number grows, with a budget for each harness and a nightly run for the heavy ones.
 3. Add about 20 Kani harnesses for page tables, SnapFS decoders and pure Linux ABI logic.
 4. Test the real code against executable copies of the Verus models.
 5. Report when code changes under a model that mirrors it.
@@ -167,24 +167,15 @@ Sizes are those of the [task plan](skyuos-task-pr-plan.md): S is up to about 300
 
 **Done when:** both modes are required for all crates. For `partition0-io`, this already works: with the bug put back at `a9b961d`, four of its 378 unit tests fail in release mode.
 
-### 6.2 Room in the `verify` job (S)
+### 6.2 Budgets and a nightly run for proofs (S)
 
-The job has a limit of 45 minutes. Six recent runs on `main` took 27 to 39 minutes from start to end, including the wait for a runner. In the latest, Verus took 6¾ minutes and Kani 19¾. Kani checks one package after another:
+Until [#281](https://github.com/skyuos/skyuos/pull/281), `verify` was one job with a limit of 45 minutes, and took 27 to 39. Now Verus, the harnesses of `ostd-hv` and those of all other packages run in three parallel jobs. The first run on `main` after that took 9 minutes. So there is room for new harnesses, and this item makes sure that it lasts:
 
-| Package | Time |
-| :--- | ---: |
-| `net-core` | 8 min 20 s |
-| `ostd-hv` | 6 min 0 s |
-| `partition0-io` | 3 min 16 s |
-| `cvm-hv` | 1 min 4 s |
-| `virtio-guest` | 1 min 3 s |
-| `hv-abi` | 2 s |
+- **Time:** 60 seconds for each harness on a pull request. Six harnesses were above that at the baseline, and the slowest took 110 seconds. Slower ones get a smaller bound there, and run with the full bound at night.
+- **Memory:** 2 GiB for each new harness. Two harnesses of `ostd-hv` need 9.4 and 6.5 GiB, and the runner has 16 GB, so that package runs one harness at a time. Those of the other packages stay within 2 GiB, and run in parallel.
+- **Nightly workflow:** it runs the full bounds, and later the random tests of 6.4. It opens an issue when it fails.
 
-- Split the job, and run several proofs at a time. [#281](https://github.com/skyuos/skyuos/pull/281) is open and does this: Verus, `ostd-hv` and the other Kani packages each get a job, and `verify` collects the results. This item builds on it.
-- Limit memory as well as time. In #281, two harnesses of `ostd-hv` needed 9.4 and 6.5 GiB, and the runner has 16 GB. So a new harness should need at most 2 GiB, like those of the other packages. Otherwise it can't run beside others.
-- Give each harness a budget of 60 seconds on a pull request. Six harnesses are above that today, and the slowest takes 110 seconds. Slower ones get a smaller bound there, and run with the full bound at night.
-
-**Done when:** the slowest job takes at most 15 minutes, and a nightly workflow exists that opens an issue when it fails. This has to come before 6.3.
+**Done when:** `run-kani.sh` reports harnesses above the time budget, and the nightly workflow exists. Harnesses that fit the budgets don't have to wait for this.
 
 ### 6.3 Kani harnesses for real code (three pull requests, M each)
 
@@ -287,14 +278,15 @@ Verus can also verify the Rust function itself, which removes the gap between mo
 ```mermaid
 flowchart LR
     A["6.1 Release tests"] --> D["6.4 Conformance pilot"]
-    B["6.2 Split verify job"] --> C["6.3 Kani harnesses"]
-    B --> F["6.6 Interleavings"]
+    B["6.2 Budgets, nightly run"] --> C["6.3 Kani harnesses"]
+    B --> D2
     E["6.5 Drift report"] --> D2["6.4 More models"]
+    F["6.6 Interleavings"]
     D --> D2
     D --> G["6.7 Verus on code<br/>separate decision"]
 ```
 
-6.1, 6.2 and 6.5 are independent and can start at once.
+6.1, 6.2, 6.5 and 6.6 are independent and can start at once.
 
 | Measure | Today | Target |
 | :--- | :--- | :--- |
@@ -306,7 +298,7 @@ flowchart LR
 | Models with an entry in `verify/mirrors.toml` | 0 of 16 | 16 |
 | Model assumptions with a test, or marked as untestable | not listed | all |
 | Missed mutants in the critical files that nobody has explained | 8 in a sample of 74 | 0 |
-| Slowest verification job | 27 to 39 min | 15 min |
+| Time of `verify` on a pull request | about 9 min since #281 | at most 15 min, with the new harnesses |
 
 **How a property counts.** `docs/verification.md` gets an evidence table with one row per property:
 
@@ -340,7 +332,7 @@ A property has effective coverage only if one check meets all three criteria of 
 | Risk | Response |
 | :--- | :--- |
 | Kani doesn't finish on page-sized inputs | Trial first, with a fixed limit (6.3) |
-| CI gets slower or costs more | Split first, a budget for each harness, heavy runs at night |
+| CI gets slower or costs more | A budget for each harness, heavy runs at night |
 | Random tests make CI flaky | Fixed seeds on pull requests |
 | The executable model copies a mistake of the code | Write it from the Verus model, and check the property itself as well |
 | The drift report is ignored | Keep it short, and look at the list before each milestone |
