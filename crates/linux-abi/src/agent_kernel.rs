@@ -11,6 +11,7 @@ mod unix_calls;
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -1425,6 +1426,22 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
         let _ = self.console.write_to_frame(&mut self.frame, msg);
     }
 
+    /// Prints which exception ends `init`, as nobody else can tell.
+    fn report_fault_of_init(&mut self, task: &Task, vector: u32, address: u64, error_code: u64) {
+        if task.tgid != init_pid() {
+            return;
+        }
+        let UserRegs { rip, rsp, .. } = task.regs;
+        let mut code = [0; 8];
+        let space = self.frame.user_space();
+        let _ = space.copy_from_user(task.asid(), rip, &mut code);
+        let msg = format!(
+            "agent-kernel: exception {vector} ends init: rip {rip:#x}, rsp {rsp:#x}, \
+             address {address:#x}, error code {error_code:#x}, code {code:02x?}\n"
+        );
+        let _ = self.console.write_to_frame(&mut self.frame, msg.as_bytes());
+    }
+
     fn load_p2g_tail_shadow(&mut self) -> Result<u32, FrameError> {
         if let Some(tail) = self.p2g_tail_shadow {
             return Ok(tail);
@@ -2288,15 +2305,25 @@ impl<F: VerifiedFrame, B: BlockIo, E: EntropySource> AgentKernel<F, B, E> {
                     }
                 }
             }
-            StepOutcome::PageFaultFatal { errno, .. } => {
+            StepOutcome::PageFaultFatal {
+                fault_addr,
+                error_code,
+                errno,
+            } => {
                 let sig = if errno == Errno::EIO || errno == Errno::ENOENT {
                     SIGBUS
                 } else {
                     SIGSEGV
                 };
+                self.report_fault_of_init(&task, 14, fault_addr, error_code);
                 self.terminate_task_by_signal(tid, sig);
             }
-            StepOutcome::Exception { .. } => {
+            StepOutcome::Exception {
+                vector,
+                fault_addr,
+                error_code,
+            } => {
+                self.report_fault_of_init(&task, vector, fault_addr, error_code);
                 self.terminate_task_by_signal(tid, SIGSEGV);
             }
             StepOutcome::Stopped(state) => match state {

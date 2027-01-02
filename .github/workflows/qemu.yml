@@ -101,7 +101,7 @@ jobs:
           test -r /dev/kvm && test -w /dev/kvm
 
       - name: Stress test with 1, 2 and 4 vCPUs
-        run: ./scripts/run-qemu-smp.sh --rounds 3
+        run: ./scripts/run-qemu-smp.sh --rounds 3 --timeout 120
 
       - name: LX30 with 2 and 4 vCPUs
         run: |
