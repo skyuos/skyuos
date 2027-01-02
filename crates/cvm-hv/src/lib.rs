@@ -31,6 +31,7 @@ pub mod smp;
 pub mod snp;
 #[cfg(feature = "tee")]
 pub mod snp_attestation;
+pub mod spin_lock;
 pub mod syscall;
 pub mod tdx;
 pub mod tdx_report;

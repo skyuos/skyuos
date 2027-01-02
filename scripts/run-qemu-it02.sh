@@ -126,10 +126,10 @@ fi
 
 # 5. Select KVM when /dev/kvm is accessible, otherwise auto-fallback to TCG.
 ACCEL_ARGS=(-accel tcg)
-CPU_ARG=(-cpu max)
+CPU_ARG=(-cpu max,vendor=GenuineIntel)
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
   ACCEL_ARGS=(-accel kvm)
-  CPU_ARG=(-cpu host)
+  CPU_ARG=(-cpu host,topoext=on)
   echo "==> Running QEMU with KVM acceleration"
 else
   echo "==> /dev/kvm unavailable; falling back to TCG"
@@ -141,6 +141,7 @@ timeout 60 qemu-system-x86_64 \
   -machine q35 \
   "${CPU_ARG[@]}" \
   "${ACCEL_ARGS[@]}" \
+  -smp "${QEMU_CORES:-2},sockets=1,cores=${QEMU_CORES:-2},threads=1" \
   -m 256M \
   -nographic \
   -no-reboot \

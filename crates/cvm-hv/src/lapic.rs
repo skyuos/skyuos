@@ -456,6 +456,27 @@ impl Lapic {
         Ok(())
     }
 
+    /// Measures how many times per second the timer counts with the divider `dcr`.
+    ///
+    /// `wait_ns` must take a while, about a millisecond, and return how long in
+    /// nanoseconds. The timer stays off.
+    pub fn measure_timer_hz(
+        &self,
+        dcr: u32,
+        vector: u8,
+        wait_ns: impl FnOnce() -> u64,
+    ) -> Result<u64, LapicError> {
+        self.configure_timer(dcr, vector, TimerMode::OneShot, true, u32::MAX)?;
+        let waited_ns = wait_ns();
+        let ticks = u32::MAX - self.timer_current_count();
+        self.write_reg(LAPIC_REG_INITIAL_COUNT, 0);
+        let hz = u128::from(ticks) * NS_PER_SEC / u128::from(waited_ns.max(1));
+        match u64::try_from(hz) {
+            Ok(hz) if hz > 0 => Ok(hz),
+            _ => Err(LapicError::InvalidDivideConfig(dcr)),
+        }
+    }
+
     /// Reads the timer's current countdown value.
     #[must_use]
     pub fn timer_current_count(&self) -> u32 {

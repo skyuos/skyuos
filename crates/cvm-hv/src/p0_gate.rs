@@ -60,7 +60,9 @@ use crate::page_table::PageTableMemory;
 use crate::partition_map::{
     PartitionKind, StaticPartitionMap, MAX_AGENTS, MAX_CORES, MAX_P0_WORKERS, MAX_PARTITIONS,
 };
-use crate::run_user::{run_user_asid, run_user_result_to_hypercall, UserRunBackend};
+use crate::run_user::{
+    resolve_user_root, run_user_result_to_hypercall, run_user_root, UserRunBackend,
+};
 use crate::scheduler::{CoreScheduler, QuantumTimerBackend};
 use crate::smp::{PerCoreState, UNREPORTED_APIC_ID};
 use crate::syscall::{HypercallRegs, HypercallResult};
@@ -1459,6 +1461,119 @@ where
     pub console: &'a mut dyn ConsoleSink,
 }
 
+/// Handles the calls that change page tables: `MmuMap`, `MmuUnmap` and `MmuBatch`.
+///
+/// Returns `None` for any other call.
+pub fn dispatch_mmu_call<M, D, T>(
+    space_set: &mut AddressSpaceSet,
+    pt_mem: &mut M,
+    dma_ops: &mut D,
+    tlb: &mut T,
+    caller_partition_id: u16,
+    call: &HvCall,
+) -> Option<HypercallResult>
+where
+    M: PageTableMemory,
+    D: DmaOpReader,
+    T: TlbInvalidator,
+{
+    let (status, done, resume_vaddr) = match *call {
+        HvCall::MmuMap {
+            asid,
+            vaddr,
+            gpa,
+            prot,
+        } => {
+            let p = mmu_map_progress(
+                space_set,
+                pt_mem,
+                tlb,
+                caller_partition_id,
+                asid,
+                vaddr,
+                gpa,
+                prot.bits(),
+            );
+            (p.status, p.done, p.resume_vaddr)
+        }
+        HvCall::MmuUnmap { asid, vaddr, len } => {
+            let p = mmu_unmap_progress(
+                space_set,
+                pt_mem,
+                tlb,
+                caller_partition_id,
+                asid,
+                vaddr,
+                len,
+            );
+            (p.status, p.done, p.resume_vaddr)
+        }
+        HvCall::MmuBatch {
+            asid,
+            batch_dma_off,
+            count,
+        } => {
+            let p = mmu_batch_progress(
+                space_set,
+                pt_mem,
+                dma_ops,
+                tlb,
+                caller_partition_id,
+                asid,
+                batch_dma_off,
+                count,
+            );
+            (p.status, p.done, p.resume_vaddr)
+        }
+        _ => return None,
+    };
+    Some(HypercallResult::with_outputs(
+        HvStatus::try_from(status).unwrap_or(HvStatus::Einval),
+        u64::from(done),
+        resume_vaddr,
+        0,
+    ))
+}
+
+/// Calls `run` while `active_users` shows that `core_id` runs user code of `partition_id`, so
+/// that an event for the partition interrupts it.
+///
+/// Returns [`hv_abi::UserExitReason::PendingEvent`] without calling `run` if an unmasked event
+/// is already pending.
+pub fn run_unless_event_pending<S: SharedStateOps + ?Sized>(
+    active_users: &ActiveUserTracker,
+    core_id: u16,
+    partition_id: u16,
+    shared: &S,
+    run: impl FnOnce() -> Result<hv_abi::UserExitInfo, HvStatus>,
+) -> Result<hv_abi::UserExitInfo, HvStatus> {
+    struct ActiveUserGuard<'a> {
+        tracker: &'a ActiveUserTracker,
+        core_id: u16,
+        partition_id: u16,
+    }
+    impl Drop for ActiveUserGuard<'_> {
+        fn drop(&mut self) {
+            self.tracker.exit_user_asid(self.core_id, self.partition_id);
+        }
+    }
+
+    if !active_users.try_enter_user_asid(core_id, partition_id, shared)? {
+        return Ok(hv_abi::UserExitInfo {
+            reason: hv_abi::UserExitReason::PendingEvent as u32,
+            vector: 0,
+            fault_addr: 0,
+            error_code: 0,
+        });
+    }
+    let _guard = ActiveUserGuard {
+        tracker: active_users,
+        core_id,
+        partition_id,
+    };
+    run()
+}
+
 /// Unified hypercall dispatcher enforcing §3.2 caller separation across the
 /// full agent ABI (`0..=7`) and Partition 0 ABI (`0x0100..`).
 #[allow(clippy::type_complexity)]
@@ -1540,148 +1655,45 @@ where
         Err(status) => return HypercallResult::status(status),
     };
 
+    if let Some(res) = dispatch_mmu_call(
+        ctx.space_set,
+        ctx.pt_mem,
+        ctx.dma_ops,
+        ctx.tlb,
+        caller_partition_id,
+        &call,
+    ) {
+        return res;
+    }
+
     match (call_nr, call) {
-        (
-            _,
-            HvCall::MmuMap {
-                asid,
-                vaddr,
-                gpa,
-                prot,
-            },
-        ) => {
-            let p = mmu_map_progress(
-                ctx.space_set,
-                ctx.pt_mem,
-                ctx.tlb,
-                caller_partition_id,
-                asid,
-                vaddr,
-                gpa,
-                prot.bits(),
-            );
-            HypercallResult::with_outputs(
-                HvStatus::try_from(p.status).unwrap_or(HvStatus::Einval),
-                u64::from(p.done),
-                p.resume_vaddr,
-                0,
-            )
-        }
-        (_, HvCall::MmuUnmap { asid, vaddr, len }) => {
-            let p = mmu_unmap_progress(
-                ctx.space_set,
-                ctx.pt_mem,
-                ctx.tlb,
-                caller_partition_id,
-                asid,
-                vaddr,
-                len,
-            );
-            HypercallResult::with_outputs(
-                HvStatus::try_from(p.status).unwrap_or(HvStatus::Einval),
-                u64::from(p.done),
-                p.resume_vaddr,
-                0,
-            )
-        }
-        (
-            _,
-            HvCall::MmuBatch {
-                asid,
-                batch_dma_off,
-                count,
-            },
-        ) => {
-            let p = mmu_batch_progress(
-                ctx.space_set,
-                ctx.pt_mem,
-                ctx.dma_ops,
-                ctx.tlb,
-                caller_partition_id,
-                asid,
-                batch_dma_off,
-                count,
-            );
-            HypercallResult::with_outputs(
-                HvStatus::try_from(p.status).unwrap_or(HvStatus::Einval),
-                u64::from(p.done),
-                p.resume_vaddr,
-                0,
-            )
-        }
         (_, HvCall::RunUserAsid { asid, regs_gpa }) => {
-            // Pre-validate caller/ASID/regs_gpa before entering ActiveUserTracker so
-            // invalid calls always return their real error instead of PendingEvent.
-            if asid == hv_abi::KERNEL_ASID || asid > hv_abi::MAX_USER_ASIDS {
-                return run_user_result_to_hypercall(Err(HvStatus::Einval));
-            }
-            let Some(space) = ctx.space_set.get(caller_partition_id) else {
-                return run_user_result_to_hypercall(Err(HvStatus::Einval));
-            };
-            if space.kind() != PartitionKind::Agent {
-                return run_user_result_to_hypercall(Err(HvStatus::Eperm));
-            }
-            if space.user_root(asid).is_none() {
-                return run_user_result_to_hypercall(Err(HvStatus::Einval));
-            }
-            let Some(slice) = ctx
-                .map
-                .partition(caller_partition_id)
-                .filter(|p| p.kind == PartitionKind::Agent)
-            else {
-                return run_user_result_to_hypercall(Err(HvStatus::Einval));
-            };
-            if let Err(status) =
-                crate::run_user::validate_regs_gpa(regs_gpa, slice.kernel_typed_len)
-            {
-                return run_user_result_to_hypercall(Err(status));
-            }
-
-            let entered = match ctx.active_users.try_enter_user_asid(
-                caller_core_id,
-                caller_partition_id,
-                ctx.caller_shared,
-            ) {
-                Ok(entered) => entered,
-                Err(err) => return run_user_result_to_hypercall(Err(err.into())),
-            };
-            if !entered {
-                return run_user_result_to_hypercall(Ok(hv_abi::UserExitInfo {
-                    reason: hv_abi::UserExitReason::PendingEvent as u32,
-                    vector: 0,
-                    fault_addr: 0,
-                    error_code: 0,
-                }));
-            }
-
-            struct ActiveUserGuard<'a> {
-                tracker: &'a ActiveUserTracker,
-                core_id: u16,
-                partition_id: u16,
-            }
-            impl Drop for ActiveUserGuard<'_> {
-                fn drop(&mut self) {
-                    self.tracker.exit_user_asid(self.core_id, self.partition_id);
-                }
-            }
-            let _active_guard = ActiveUserGuard {
-                tracker: ctx.active_users,
-                core_id: caller_core_id,
-                partition_id: caller_partition_id,
-            };
-
-            let res = run_user_asid(
+            // Invalid calls return their error even if an event is pending.
+            let user_root = match resolve_user_root(
                 ctx.space_set,
                 ctx.map,
-                ctx.user_run,
                 caller_partition_id,
                 asid,
                 regs_gpa,
-                ctx.user_xsave,
-                ctx.xsave_config,
-            );
-            drop(_active_guard);
-            run_user_result_to_hypercall(res)
+            ) {
+                Ok(root) => root,
+                Err(status) => return run_user_result_to_hypercall(Err(status)),
+            };
+            run_user_result_to_hypercall(run_unless_event_pending(
+                ctx.active_users,
+                caller_core_id,
+                caller_partition_id,
+                ctx.caller_shared,
+                || {
+                    run_user_root(
+                        ctx.user_run,
+                        user_root,
+                        regs_gpa,
+                        ctx.user_xsave,
+                        ctx.xsave_config,
+                    )
+                },
+            ))
         }
         (_, HvCall::DmaNotify { .. }) => dispatch_dma_notify_call(
             ctx.map,

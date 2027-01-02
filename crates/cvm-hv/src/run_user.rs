@@ -458,6 +458,19 @@ pub fn run_user_asid<B: UserRunBackend>(
     user_xsave: &mut XsaveArea,
     xsave_config: &XsaveConfig,
 ) -> Result<UserExitInfo, HvStatus> {
+    let user_root = resolve_user_root(space_set, map, caller_partition_id, asid, regs_gpa)?;
+    run_user_root(backend, user_root, regs_gpa, user_xsave, xsave_config)
+}
+
+/// The first half of [`run_user_asid`]: checks the caller and its arguments, and returns the
+/// page tables to run on. Only this half reads `space_set`, which cores can share under a lock.
+pub fn resolve_user_root(
+    space_set: &AddressSpaceSet,
+    map: &StaticPartitionMap,
+    caller_partition_id: u16,
+    asid: u16,
+    regs_gpa: u64,
+) -> Result<AsidRoot, HvStatus> {
     if caller_partition_id == 0 {
         return Err(HvStatus::Eperm);
     }
@@ -480,7 +493,19 @@ pub fn run_user_asid<B: UserRunBackend>(
     let user_root = space.user_root(asid).ok_or(HvStatus::Einval)?;
 
     validate_regs_gpa(regs_gpa, slice.kernel_typed_len)?;
+    Ok(user_root)
+}
 
+/// The second half of [`run_user_asid`]: runs user code on `user_root` until it traps.
+///
+/// `regs_gpa` must have passed [`resolve_user_root`].
+pub fn run_user_root<B: UserRunBackend>(
+    backend: &mut B,
+    user_root: AsidRoot,
+    regs_gpa: u64,
+    user_xsave: &mut XsaveArea,
+    xsave_config: &XsaveConfig,
+) -> Result<UserExitInfo, HvStatus> {
     // Copy once into a private hypervisor stack slot before validating.
     let mut raw_buf = [0u8; USER_REGS_SIZE];
     backend.read_user_regs(regs_gpa, &mut raw_buf)?;
@@ -1166,8 +1191,13 @@ pub mod arch {
         cr4
     }
 
+    /// Returns the number of the core that runs this.
+    ///
+    /// # Safety
+    ///
+    /// The core must use its own `hv_cr3[c]`, with its entry area in place.
     #[inline]
-    unsafe fn current_core_id() -> Result<usize, HvStatus> {
+    pub unsafe fn current_core_id() -> Result<usize, HvStatus> {
         let ptr = (ENTRY_AREA_META_VA + META_OFF_CORE_ID as u64) as *const u64;
         let raw = core::ptr::read_volatile(ptr);
         let id = usize::try_from(raw).map_err(|_| HvStatus::Einval)?;
@@ -1175,6 +1205,26 @@ pub mod arch {
             return Err(HvStatus::Einval);
         }
         Ok(id)
+    }
+
+    /// Waits for an interrupt with `HLT`, and returns after its handler has run.
+    ///
+    /// # Safety
+    ///
+    /// Must run at CPL0 on `hv_cr3[c]`, with the entry area and its interrupt stubs in place and
+    /// with interrupts off. The caller must not hold anything that a handler needs.
+    pub unsafe fn halt_until_interrupt() {
+        // The stubs put their copy of the interrupted state below the current stack pointer only
+        // if that is close to the top of the stack. Otherwise they would start again from the top
+        // and overwrite what the callers keep there. So the top is here for now.
+        let saved_top = read_meta_hv_stack_top();
+        let rsp: u64;
+        core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));
+        write_meta_hv_stack_top(rsp & !0xF);
+        // `sti` takes effect only after the next instruction, so no interrupt can come between it
+        // and `hlt`.
+        core::arch::asm!("sti", "hlt", "cli");
+        write_meta_hv_stack_top(saved_top);
     }
 
     #[inline]
