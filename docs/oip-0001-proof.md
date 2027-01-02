@@ -150,6 +150,9 @@ The table lists the properties with the largest gaps, not all that are checked t
 | A crash leaves the last committed state | Verus model, crash tests with random operations | Release mode, then conformance tests |
 | A hostile ELF file can't cause a panic or bad mapping | Verus model of batch bounds, unit tests | Kani on header parsing and range arithmetic |
 | A closed descriptor can't be used | Verus model, unit tests | Conformance tests of `FDTable` |
+| A guest program can't stop its kernel by filling the heap | Unit tests. The fix for known cases is open ([#280](https://github.com/skyuos/skyuos/pull/280)) | Random calls with a small heap (6.4) |
+
+The confinement of shared pages to the SWIOTLB is not in the table, because its gap is smaller: it has a Verus model with a check of its constants, and Kani harnesses on the real functions. It gets an entry in the drift report like all models.
 
 ## 6. Work items
 
@@ -176,7 +179,8 @@ The job has a limit of 45 minutes. Six recent runs on `main` took 27 to 39 minut
 | `virtio-guest` | 1 min 3 s |
 | `hv-abi` | 2 s |
 
-- Split the job into one for Verus and one for each Kani package, in a matrix. One job at the end collects the results, so that branch protection needs one name only.
+- Split the job, and run several proofs at a time. [#281](https://github.com/skyuos/skyuos/pull/281) is open and does this: Verus, `ostd-hv` and the other Kani packages each get a job, and `verify` collects the results. This item builds on it.
+- Limit memory as well as time. In #281, two harnesses of `ostd-hv` needed 9.4 and 6.5 GiB, and the runner has 16 GB. So a new harness should need at most 2 GiB, like those of the other packages. Otherwise it can't run beside others.
 - Give each harness a budget of 60 seconds on a pull request. Six harnesses are above that today, and the slowest takes 110 seconds. Slower ones get a smaller bound there, and run with the full bound at night.
 
 **Done when:** the slowest job takes at most 15 minutes, and a nightly workflow exists that opens an issue when it fails. This has to come before 6.3.
@@ -223,7 +227,7 @@ sequenceDiagram
 
 Pull requests use fixed seeds, so they give the same result each time. The nightly run uses new seeds and prints the one that failed.
 
-If the pilot works, the next candidates are `FDTable` with epoll and futex, then SnapFS transactions and intent-log replay. These are the models with the most changes under them.
+If the pilot works, the next candidates are `FDTable` with epoll and futex, then SnapFS transactions and intent-log replay. These are the models with the most changes under them. The same generator can also send random calls to the agent kernel with a small heap. There is no model to compare with in that case. The check is that each call returns, with an error if need be, and that the kernel doesn't panic.
 
 The executable model is a third copy of the logic, and can itself differ from the Verus one. To limit that, both use the same names and order of cases, and live under one entry of the drift report.
 
@@ -284,7 +288,7 @@ flowchart LR
 | Measure | Today | Target |
 | :--- | :--- | :--- |
 | Crates whose host tests also run in release mode in CI | 1 | all |
-| Properties in section 5 with effective coverage | not assessed | all 9 |
+| Properties in section 5 with effective coverage | not assessed | all 10 |
 | Kani harnesses for page tables, SnapFS and Linux ABI | 0 | about 20 |
 | Models with an entry in `verify/mirrors.toml` | 0 of 16 | 16 |
 | Model assumptions with a test, or marked as untestable | not listed | all |
@@ -318,7 +322,7 @@ flowchart LR
 1. **May tests depend on `proptest`?** It would be used in `[dev-dependencies]` only, never in the product. It brings shrinking and saved failures. The alternative is to extend the existing hand-written generators, which means writing and maintaining the shrinking ourselves. *Recommendation: allow it for the pilot, in `partition0-io` only.*
 2. **May `cvm-hv` and `ostd-hv` get a `cfg(loom)` switch for their atomics?** It touches the import lines of `unsafe` code. *Recommendation: yes, for the three types in 6.6.*
 3. **Which checks block a merge?** *Recommendation: release tests, Verus, Kani within its budget, conformance tests with fixed seeds, and interleavings. Not blocking: drift report, nightly runs, mutation tests.*
-4. **Who compares the models with the changed code for the first entries of 6.5?** The SnapFS and Linux ABI models need the most work.
+4. **Who compares the models with the changed code for the first entries of 6.5?** *Recommendation: one pull request per subsystem. Start with `io_dual_check_flush` and `hv_pte_confinement`, which have few changes. `snapfs_crash_atomicity` and `linux_abi_fd_task` need the most work, and get one each.*
 5. **Is the list in section 5 right?** A missing property matters more than any detail of the tools.
 
 ## References
