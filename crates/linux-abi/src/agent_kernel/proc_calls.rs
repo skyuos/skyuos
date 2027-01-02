@@ -328,10 +328,7 @@ impl<B: BlockIo, E: EntropySource> KernelSyscallDispatch<'_, B, E> {
         let threads = self.task_runtime.keys();
         let running = threads.filter(|&&tid| self.may_run(tid)).count();
         SystemView {
-            total_mem_bytes: self.frame_alloc.total_pages() as u64 * PAGE_SIZE,
-            free_mem_bytes: self.frame_alloc.free_pages() as u64 * PAGE_SIZE,
-            available_mem_bytes: self.frame_alloc.available_pages() as u64 * PAGE_SIZE,
-            cached_mem_bytes: self.frame_alloc.cached_pages() as u64 * PAGE_SIZE,
+            memory: self.frame_alloc,
             monotonic_ns,
             busy_ns: self.busy_ns,
             boot_ns: frame.wall_clock_ns().saturating_sub(monotonic_ns),

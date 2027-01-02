@@ -23,6 +23,7 @@ use crate::file_syscalls::{
     encode_dirent64, FsContext, Statx, StatxTimestamp, DT_DIR, DT_LNK, DT_REG, SEEK_CUR, SEEK_END,
     SEEK_SET, STATX_BASIC_STATS, S_IFDIR, S_IFLNK, S_IFREG,
 };
+use crate::frame_alloc::FrameAllocator;
 use crate::proc_files::{MapsPosition, ProcTask, ProcessFile, TextWindow};
 use crate::process::{Credentials, ProcessTable, PID_MAX};
 use crate::pty::{PtyEnd, PtySide, PTS_MAJOR};
@@ -1893,12 +1894,8 @@ pub fn resolve_pseudo_path(path: &[u8], reader: ProcTask) -> Result<PseudoPathMa
 /// What the files of `/proc` show that aren't about one process.
 #[derive(Clone, Debug)]
 pub struct SystemView<'a> {
-    pub total_mem_bytes: u64,
-    pub free_mem_bytes: u64,
-    /// What allocations can get: free memory, and clean file pages that no process has mapped.
-    pub available_mem_bytes: u64,
-    /// Clean file pages in memory.
-    pub cached_mem_bytes: u64,
+    /// The memory for programs and file pages.
+    pub memory: &'a FrameAllocator,
     /// Time since the kernel started, and how much of it programs have run.
     pub monotonic_ns: u64,
     pub busy_ns: u64,
@@ -1957,12 +1954,13 @@ pub fn render_proc_node(
 ) -> Result<(), Errno> {
     match node {
         PseudoNode::ProcMeminfo => {
-            let kb = |bytes| bytes / 1024;
-            let _ = writeln!(out, "MemTotal:       {} kB", kb(system.total_mem_bytes));
-            let _ = writeln!(out, "MemFree:        {} kB", kb(system.free_mem_bytes));
-            let _ = writeln!(out, "MemAvailable:   {} kB", kb(system.available_mem_bytes));
+            let memory = system.memory;
+            let kb = |pages| pages as u64 * PAGE_SIZE / 1024;
+            let _ = writeln!(out, "MemTotal:       {} kB", kb(memory.total_pages()));
+            let _ = writeln!(out, "MemFree:        {} kB", kb(memory.free_pages()));
+            let _ = writeln!(out, "MemAvailable:   {} kB", kb(memory.available_pages()));
             let _ = writeln!(out, "Buffers:        0 kB");
-            let _ = writeln!(out, "Cached:         {} kB", kb(system.cached_mem_bytes));
+            let _ = writeln!(out, "Cached:         {} kB", kb(memory.cached_pages()));
             let _ = writeln!(out, "SwapTotal:      0 kB");
             let _ = writeln!(out, "SwapFree:       0 kB");
         }
@@ -2014,7 +2012,7 @@ pub fn render_proc_node(
             let _ = writeln!(out, "{sysname} version {release} (skyuos) {version}");
         }
         PseudoNode::ProcVmstat => {
-            let free_pages = system.free_mem_bytes / PAGE_SIZE;
+            let free_pages = system.memory.free_pages();
             let _ = writeln!(out, "nr_free_pages {free_pages}");
             let _ = writeln!(out, "pgpgin 0\npgpgout 0\npswpin 0\npswpout 0");
         }
@@ -2805,11 +2803,12 @@ mod tests {
 
     use frame_mock::MockFrame;
     use hv_abi::{ProtFlags, UserRegs, PAGE_SIZE};
+    use snapfs_core::{ObjHandle, ObjectId};
 
     use super::*;
     use crate::fd_table::{O_RDONLY, O_RDWR, O_WRONLY};
+    use crate::file_mmap::{FileCacheKey, FileStamp};
     use crate::file_syscalls::S_IFMT;
-    use crate::frame_alloc::FrameAllocator;
     use crate::process::{init_pid, CloneArgs};
     use crate::vm_mappings::VmMapSet;
 
@@ -3837,19 +3836,16 @@ mod tests {
         );
     }
 
-    fn system<'a>(uts: &'a UtsName, misc: &MiscProcessState) -> SystemView<'a> {
+    fn system<'a>(memory: &'a FrameAllocator, misc: &'a MiscProcessState) -> SystemView<'a> {
         SystemView {
-            total_mem_bytes: 512 * 1024 * 1024,
-            free_mem_bytes: 256 * 1024 * 1024,
-            available_mem_bytes: 300 * 1024 * 1024,
-            cached_mem_bytes: 64 * 1024 * 1024,
+            memory,
             monotonic_ns: 42 * NSEC_PER_SEC + 70_000_000,
             busy_ns: 2 * NSEC_PER_SEC + 50_000_000,
             boot_ns: 1_700_000_000 * NSEC_PER_SEC,
             threads: 5,
             running: 2,
             last_id: 31,
-            uts,
+            uts: misc.uts(),
             boot_id: misc.boot_id(),
         }
     }
@@ -3857,17 +3853,31 @@ mod tests {
     #[test]
     fn files_about_the_system() {
         let (_frame, _procs, misc, _pid, _asid, _va) = setup_proc_and_frame();
-        let system = system(misc.uts(), &misc);
+        let mut memory = FrameAllocator::new(0x10_0000, 32 * PAGE_SIZE).unwrap();
+        for page_index in 0..12 {
+            let frame = memory.alloc().unwrap();
+            let key = FileCacheKey {
+                handle: ObjHandle::new(ObjectId::new(2), 1),
+                page_index,
+            };
+            if page_index < 5 {
+                assert!(memory.file_pages.insert(key, frame, FileStamp::default()));
+            }
+            if page_index < 2 {
+                memory.inc_ref(frame.gpa()).unwrap();
+            }
+        }
+        let system = system(&memory, &misc);
         let text = |node| {
             let mut out = TextWindow::all();
             render_proc_node(node, &system, &mut out).unwrap();
             String::from_utf8(out.into_text()).unwrap()
         };
         let meminfo = text(PseudoNode::ProcMeminfo);
-        assert!(meminfo.contains("MemTotal:       524288 kB\n"));
-        assert!(meminfo.contains("MemFree:        262144 kB\n"));
-        assert!(meminfo.contains("MemAvailable:   307200 kB\n"));
-        assert!(meminfo.contains("\nCached:         65536 kB\n"));
+        assert!(meminfo.contains("MemTotal:       128 kB\n"));
+        assert!(meminfo.contains("MemFree:        80 kB\n"));
+        assert!(meminfo.contains("MemAvailable:   92 kB\n"));
+        assert!(meminfo.contains("\nCached:         20 kB\n"));
 
         let cpuinfo = text(PseudoNode::ProcCpuinfo);
         assert!(cpuinfo.contains("processor\t: 0\n"));
@@ -3885,7 +3895,7 @@ mod tests {
         assert_eq!(boot_id.as_bytes()[8], b'-');
         assert_eq!(boot_id.as_bytes()[13], b'-');
         assert_eq!(text(PseudoNode::ProcSysVmOvercommitMemory), "0\n");
-        assert!(text(PseudoNode::ProcVmstat).starts_with("nr_free_pages 65536\npgpgin 0\n"));
+        assert!(text(PseudoNode::ProcVmstat).starts_with("nr_free_pages 20\npgpgin 0\n"));
         for (parameter, expected) in [
             (KernelParameter::Osrelease, "6.12.0-skyuos\n"),
             (KernelParameter::Ostype, "Linux\n"),
