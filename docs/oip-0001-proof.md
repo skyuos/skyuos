@@ -97,7 +97,7 @@ These numbers include inline tests and comments, and they don't show that any mo
 
 **Goals**
 
-- Each property in the table of [section 5](#5-which-property-gets-which-evidence) has such a check.
+- Each property in the table of [section 5](#5-which-property-gets-which-evidence) has such a check, except the three about concurrency. Section 7 explains why those are reported separately.
 - Assumptions of a Verus model that the code must fulfil are tested.
 - A pull request that changes mirrored code shows which models it may affect.
 - The required checks on a pull request don't take longer than today.
@@ -144,7 +144,8 @@ The table lists the properties with the largest gaps, not all that are checked t
 | A user mapping can't reach memory outside the partition | Verus model, unit tests | Kani on `page_table.rs` and `mmu_batch.rs` |
 | One MMU call does a bounded amount of work | Verus model, unit tests | Kani on `unmap_range_bounded` |
 | No stale TLB entry after a change | Verus model, stress test | Interleaving check of `UserCores` |
-| One vCPU at a time is in the kernel, and none sleeps forever | Host tests with threads, stress test | Interleaving check of `KernelMutex` |
+| One vCPU at a time is in the kernel | Host tests with threads, stress test | Interleaving check of `KernelMutex` |
+| No vCPU that waits for the kernel sleeps forever | Host tests with threads, stress test | Separate wake-up check of `KernelMutex` |
 | A flush completes only after the writes before it | Verus model, unit tests in both modes | Conformance tests of the flush group **and** the harvester |
 | A corrupt or hostile disk block can't cause a panic | Unit tests, random tests | Kani on the decoders |
 | A crash leaves the last committed state | Verus model, crash tests with random operations | Release mode, then conformance tests |
@@ -190,8 +191,13 @@ The job has a limit of 45 minutes. Six recent runs on `main` took 27 to 39 minut
 **Page tables, about 8 harnesses.** The functions are generic over the trait `PageTableMemory`, so a harness can use a small array of tables instead of physical memory.
 
 - Encoding and decoding of entries: flags and address survive, and no address sets a flag bit.
-- `map_4k`, `protect_4k`, `unmap_4k`: bad input changes nothing. Success changes only the intended entry. User and supervisor bits are as required.
-- `unmap_range_bounded`: never more than the budget, and always progress.
+- `map_4k`, `protect_4k`, `unmap_4k`: bad input changes nothing. Success changes only the translation of the given address. The entries above it, and their live counts, may change: mapping the first page of a table links up to three parents, and unmapping the last one can unlink them. User and supervisor bits are as required.
+- `unmap_range_bounded`: never more work than the budget. Five cases are checked separately:
+  - Nonempty range, budget above 0, success: the cursor moves forward, and not past the end.
+  - Budget 0: `Ok`, the cursor stays, and nothing changes.
+  - Length 0: `Ok`, and the cursor is at the start, which is also the end.
+  - Invalid arguments: `Einval`, the cursor is 0, and nothing changes.
+  - A bad entry on the way: `Einval`, and the cursor is where the walk stopped. Pages before it may already be unmapped.
 - `PtQuota`: never above the limit.
 
 **SnapFS decoders, about 8 harnesses.** `BlkPtr`, `Dnode`, `ObjSetRoot`, `Uberblock`, snapshot slots, intent-log record headers, stream headers and directory entries. Each one shows that no input causes a panic, and that decoding an encoded value gives the same value. BLAKE3 is replaced by a stub, because a model checker can't handle it. So these harnesses say nothing about checksums.
@@ -235,37 +241,42 @@ The executable model is a third copy of the logic, and can itself differ from th
 
 ### 6.5 Drift report for mirrored code (S)
 
-A file `verify/mirrors.toml` lists, for each model, the mirrored files and the commit at which someone last compared them:
+A file `verify/mirrors.toml` lists, for each model, the files that it depends on and the commit at which someone last compared them. These are not only the mirrored files. The bug of section 2.1 was in `harvester.rs`, a caller that broke an assumption, and its fix didn't touch `flush_group.rs`. So callers that must fulfil an assumption are listed too, and so is the executable model of 6.4:
 
 ```toml
 [[mirror]]
 model = "verify/verus/io_dual_check_flush.rs"
 sources = ["crates/partition0-io/src/flush_group.rs"]
-reviewed = "b0ef45d"
-assumptions = [
-  { text = "each write is registered before submission", test = "harvester_flush_conformance" },
-]
+executable_model = "crates/partition0-io/tests/flush_model.rs"
+reviewed = "<commit of the last comparison>"
+
+[[mirror.assumption]]
+text = "each write is registered before submission"
+callers = ["crates/partition0-io/src/harvester.rs"]
+test = "harvester_flush_conformance"
 ```
 
-A script compares the files with that commit and lists the affected models in the summary of the pull request. Whoever checks the model updates `reviewed`, in the same pull request or a later one.
+The names of the executable model and the test are examples, as neither exists yet.
+
+A script compares all files of an entry with that commit and lists the affected models in the summary of the pull request. Whoever checks the model updates `reviewed`, in the same pull request or a later one.
 
 It reports, and doesn't block. SnapFS and the Linux ABI change daily, and a required check would be confirmed without reading. An assumption with no test is listed too. The script does fail if a model has no entry, or if a listed file or test doesn't exist.
 
-**Done when:** all 16 models have an entry. Setting the first `reviewed` commits needs an actual comparison for the models with many changes. That is the larger part of this item, and can take several pull requests.
+**Done when:** all 16 models have an entry, and the script has a test in which a change to `harvester.rs` alone flags `io_dual_check_flush`. Setting the first `reviewed` commits needs an actual comparison for the models with many changes. That is the larger part of this item, and can take several pull requests.
 
 ### 6.6 Interleavings of the multi-vCPU code (M)
 
 Three small pieces carry the protocol: `SpinLock` and `UserCores` in `cvm-hv`, and `KernelMutex` in `ostd-hv`.
 
-- Put their atomics behind a small module that uses `core` in normal builds and Loom under `cfg(loom)`. The release build must not change.
-- Check mutual exclusion, no lost wake-up in `KernelMutex`, and that `stop_others` returns only after each core has left.
+- Put their atomics behind a small module that uses `core` in normal builds. Test builds use an adapter for Loom (`SpinLock`, `UserCores`) or for Shuttle (`KernelMutex`). The release build must not change.
+- Check four things: mutual exclusion in `SpinLock`, mutual exclusion in `KernelMutex`, no lost wake-up in `KernelMutex`, and that `stop_others` returns only after each core has left. Exclusion and wake-up are separate tests, because a lock that nobody ever gets is also exclusive.
 - Use two or three threads. Loom explores all of their interleavings within its bounds, and includes the effects of weak memory ordering, with some limits.
 
 `KernelMutex` is the most interesting one. A vCPU announces that it will halt, looks at the lock again, and halts. The one that unlocks looks for halted vCPUs. This is correct only with the right ordering on both sides.
 
-Loom has two limits here. Spin loops need a `yield`. And it treats `SeqCst` loads and stores as `AcqRel`, so it would probably report a lost wake-up in `KernelMutex` that can't happen. So use Loom for `SpinLock` and `UserCores`, and Shuttle for `KernelMutex`. Shuttle assumes sequential consistency and samples schedules. It can find a missing step there, but not an ordering that is too weak.
+Loom has two limits here. Spin loops need a `yield`. And it treats `SeqCst` loads and stores as `AcqRel`, so it would probably report a lost wake-up in `KernelMutex` that can't happen. So use Loom for `SpinLock` and `UserCores`, and Shuttle for `KernelMutex`. Shuttle assumes sequential consistency and samples schedules. It can find a missing step there, but not an ordering that is too weak. Pull requests use fixed seeds, and a failure prints its schedule, so that it can be replayed.
 
-**Done when:** the three checks run on each pull request, the two Loom checks fail if an `Acquire`/`Release` pair is relaxed, and the Shuttle check fails if the second look at the lock is removed.
+**Done when:** the four checks run on each pull request. Both Loom checks fail if an `Acquire`/`Release` pair is relaxed. The wake-up check fails if the second look at the lock is removed, and the exclusion check of `KernelMutex` fails if `lock` doesn't wait.
 
 ### 6.7 Later: Verus on real functions
 
@@ -288,12 +299,30 @@ flowchart LR
 | Measure | Today | Target |
 | :--- | :--- | :--- |
 | Crates whose host tests also run in release mode in CI | 1 | all |
-| Properties in section 5 with effective coverage | not assessed | all 10 |
+| Properties in section 5 with an entry in the evidence table | 0 of 11 | 11 |
+| Of the 8 sequential properties, those with effective coverage | not assessed | 8 |
+| Of the 3 concurrency properties, those with a check that a seeded bug has shown to work, counted separately | not assessed | 3 |
 | Kani harnesses for page tables, SnapFS and Linux ABI | 0 | about 20 |
 | Models with an entry in `verify/mirrors.toml` | 0 of 16 | 16 |
 | Model assumptions with a test, or marked as untestable | not listed | all |
 | Missed mutants in the critical files that nobody has explained | 8 in a sample of 74 | 0 |
 | Slowest verification job | 27 to 39 min | 15 min |
+
+**How a property counts.** `docs/verification.md` gets an evidence table with one row per property:
+
+| Column | Content |
+| :--- | :--- |
+| Check | The test or harness, by name |
+| Semantics | What it runs: the release build, a debug build, Kani, or a build with replaced atomics |
+| Seeded bug | The change that makes this check fail |
+| Runs | On each pull request, or each night |
+| Remaining gap | What only a model shows, and what is only sampled |
+
+A property has effective coverage only if one check meets all three criteria of section 3. Some tools don't meet the first one alone:
+
+- **Kani** enables debug assertions by default, so it can miss code that release builds leave out. A property that relies on Kani also needs a release-mode test that fails for a seeded bug in the same property. If Kani can run with debug assertions off, a harness in that mode counts by itself. That still has to be tried.
+- **Loom and Shuttle** replace the atomics, and Shuttle doesn't model weak ordering. They don't count as release evidence. The stress test does run a real build, but can't be relied on to hit a given race. So the three concurrency properties are listed separately, with this gap named, and not added to the others.
+- **Conformance tests** in release mode can count, but they sample. The table says so.
 
 **Mutation tests** run each week, not on pull requests: the 85 mutants of the sample took 3 to 12 minutes per file, and `page_table.rs` alone has 388. The critical files are `page_table.rs`, `mmu_batch.rs`, `shootdown.rs`, `flush_group.rs`, `uberblock.rs`, `alloc_tree.rs` and `fd_table.rs`. Each missed mutant gets a test, or a line that explains why it doesn't matter. The number is for finding gaps. It should not become a gate.
 
@@ -320,9 +349,9 @@ flowchart LR
 ## 9. Questions for reviewers
 
 1. **May tests depend on `proptest`?** It would be used in `[dev-dependencies]` only, never in the product. It brings shrinking and saved failures. The alternative is to extend the existing hand-written generators, which means writing and maintaining the shrinking ourselves. *Recommendation: allow it for the pilot, in `partition0-io` only.*
-2. **May `cvm-hv` and `ostd-hv` get a `cfg(loom)` switch for their atomics?** It touches the import lines of `unsafe` code. *Recommendation: yes, for the three types in 6.6.*
-3. **Which checks block a merge?** *Recommendation: release tests, Verus, Kani within its budget, conformance tests with fixed seeds, and interleavings. Not blocking: drift report, nightly runs, mutation tests.*
-4. **Who compares the models with the changed code for the first entries of 6.5?** *Recommendation: one pull request per subsystem. Start with `io_dual_check_flush` and `hv_pte_confinement`, which have few changes. `snapfs_crash_atomicity` and `linux_abi_fd_task` need the most work, and get one each.*
+2. **May `cvm-hv` and `ostd-hv` get a test-only switch for their atomics, to Loom or Shuttle?** It touches the import lines of `unsafe` code. *Recommendation: yes, for the three types in 6.6.*
+3. **Which checks block a merge?** *Recommendation: release tests, Verus, Kani within its budget, conformance tests with fixed seeds, and interleaving checks that are exhaustive within their bounds or have fixed seeds. Not blocking: drift report, nightly runs, mutation tests.*
+4. **Who compares the models with the changed code for the first entries of 6.5?** *Recommendation: one pull request per subsystem. The owner of the subsystem and a reviewer of the model do it together. Start with `io_dual_check_flush` and `hv_pte_confinement`, which have few changes. `snapfs_crash_atomicity` and `linux_abi_fd_task` need the most work, and get one each.*
 5. **Is the list in section 5 right?** A missing property matters more than any detail of the tools.
 
 ## References
