@@ -8,14 +8,37 @@
 
 use core::fmt;
 
+/// Number of the system call with which a benchmark names its next phase, in
+/// the 24 bytes of its first three arguments.
+///
+/// Linux has no such call, so the agent kernel just fails it with `ENOSYS`.
+/// `cvm-hv` sees it at once, unlike a line on the console, which Partition 0
+/// prints later. `tests/lx32-builds/init_launcher.c` makes the call.
+pub const PHASE_SYSCALL: u64 = 0x4c58_3332;
+
+/// Returns the name of the phase that a system call starts, padded with zeros,
+/// or `None` if it starts none.
+#[must_use]
+pub fn phase_name(nr: u64, args: [u64; 3]) -> Option<[u8; 24]> {
+    if nr != PHASE_SYSCALL {
+        return None;
+    }
+    let mut name = [0; 24];
+    for (bytes, arg) in name.as_chunks_mut::<8>().0.iter_mut().zip(args) {
+        *bytes = arg.to_le_bytes();
+    }
+    Some(name)
+}
+
 /// Who the processor is working for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bucket {
-    /// Agent user code.
+    /// Agent user code, and the switch into and out of it: registers, `XSAVE`
+    /// state, segment bases and page tables.
     User,
     /// The agent kernel (`ASID 0` of the agent).
     Kernel,
-    /// `cvm-hv`, for the switches into and out of agent user code.
+    /// `cvm-hv`, for the rest of a call that runs agent user code.
     HvRunUser,
     /// `cvm-hv`, for any other call of the agent, such as page-table updates.
     HvAgent,
@@ -94,6 +117,13 @@ impl TimeSplit {
         }
     }
 
+    /// Charges the time up to `tsc` to the current bucket, which goes on.
+    ///
+    /// A report needs this, or the time since the last switch is missing.
+    pub fn charge_until(&mut self, tsc: u64) {
+        self.switch_to(self.bucket, tsc);
+    }
+
     /// Starts a new phase named `label` at `tsc`. The current bucket and cause
     /// stay, because a phase can begin in the middle of a system call.
     pub fn restart(&mut self, label: &[u8], tsc: u64) {
@@ -102,6 +132,7 @@ impl TimeSplit {
         self.since_halt = 0;
         self.waiting = 0;
         self.causes.fill(NO_CAUSE);
+        let label = label.split(|&b| b == 0).next().unwrap_or_default();
         self.label_len = label.len().min(self.label.len());
         self.label[..self.label_len].copy_from_slice(&label[..self.label_len]);
     }
@@ -165,7 +196,7 @@ impl TimeSplit {
     }
 
     /// The share of [`Self::serial`] in the agent's busy time, in tenths of a
-    /// percent. The switches into and out of user code don't need the lock.
+    /// percent. Switching into and out of user code doesn't need the lock.
     #[must_use]
     pub fn serial_permille(&self) -> u64 {
         let serial = self.serial();
@@ -322,6 +353,53 @@ mod tests {
              TIME_SPLIT gcc syscall_9 us=5000 count=2\n\
              TIME_SPLIT gcc other us=1000 count=1\n"
         );
+    }
+
+    #[test]
+    fn charging_until_a_report_completes_the_last_interval() {
+        let mut s = TimeSplit::new();
+        s.restart(b"run", 100);
+        s.switch_to(Bucket::Kernel, 110);
+        s.switch_to(Bucket::P0, 130);
+        // The last interval is Partition 0's, and it switches to nothing after it.
+        s.charge_until(190);
+        assert_eq!(s.total(Bucket::P0), 10 + 60);
+        assert_eq!(s.totals.iter().sum::<u64>(), 190 - 100);
+
+        // What the report itself takes counts for no phase.
+        s.restart(b"next", 500);
+        s.switch_to(Bucket::Kernel, 520);
+        assert_eq!(s.total(Bucket::P0), 20);
+        assert_eq!(s.totals.iter().sum::<u64>(), 20);
+    }
+
+    #[test]
+    fn a_phase_starts_before_the_console_shows_it() {
+        let word = |bytes: &[u8; 8]| u64::from_le_bytes(*bytes);
+        let args = [word(b"cargo-bu"), word(b"ild\0\0\0\0\0"), 0];
+        assert_eq!(phase_name(1, args), None);
+
+        let mut s = TimeSplit::new();
+        s.restart(b"boot", 0);
+        let mut now = 0;
+        // The launcher writes a line, names the phase and starts the command. Partition 0 prints
+        // the line only after that.
+        for nr in [1, PHASE_SYSCALL, 57, 59] {
+            s.switch_to(Bucket::HvRunUser, now + 1);
+            let nr_args = if nr == PHASE_SYSCALL { args } else { [0; 3] };
+            if let Some(name) = phase_name(nr, nr_args) {
+                assert_eq!(s.causes[1].count, 1);
+                s.restart(&name, now + 1);
+            }
+            s.user_exit(Cause::Syscall(nr));
+            s.switch_to(Bucket::Kernel, now + 2);
+            s.switch_to(Bucket::User, now + 5);
+            now += 5;
+        }
+        s.switch_to(Bucket::P0, now);
+        assert_eq!(s.label(), "cargo-build");
+        let counts = [1, 57, 59].map(|nr| s.causes[nr].count);
+        assert_eq!(counts, [0, 1, 1]);
     }
 
     #[test]
