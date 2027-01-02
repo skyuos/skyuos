@@ -303,8 +303,8 @@ impl ZeroizingChunk {
 
 impl Drop for ZeroizingChunk {
     fn drop(&mut self) {
-        // Safety: `self` owns the bytes, and the slice makes the pointer valid for its length.
-        unsafe { zero_shared(self.0.as_mut_ptr(), self.0.len()) };
+        // Safety: an exclusive reference is valid for a write of its own type.
+        unsafe { write_volatile(&mut self.0, [0u8; COPY_CHUNK_LEN]) };
     }
 }
 
@@ -4406,8 +4406,9 @@ pub mod arch {
     use super::{BounceMem, MmioBus};
     use crate::shared_copy::{read_shared, write_shared, zero_shared};
 
-    /// [`BounceMem`] over an identity-mapped `L0_SWIOTLB` region that devices change too, with single-instruction same-width atomic `u16`/`u32` ring
-    /// accessors so concurrent device updates on multi-threaded KVM never tear.
+    /// [`BounceMem`] over an identity-mapped `L0_SWIOTLB` region that devices change too, with
+    /// single-instruction same-width atomic `u16`/`u32` ring accessors so concurrent device
+    /// updates on multi-threaded KVM never tear.
     pub struct VolatileBounceMem {
         base_va: *mut u8,
         len: usize,

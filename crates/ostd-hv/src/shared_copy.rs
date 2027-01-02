@@ -37,7 +37,13 @@ pub unsafe fn read_shared(src: *const u8, dst: &mut [u8]) {
                 let word = AtomicU64::from_ptr(src.cast()).load(Ordering::Relaxed);
                 dst.copy_from_slice(&word.to_ne_bytes());
             }
-            len => copy_shared(src, dst.as_mut_ptr(), len),
+            len => {
+                if !copy_string(src, dst.as_mut_ptr(), len) {
+                    for (i, byte) in dst.iter_mut().enumerate() {
+                        *byte = AtomicU8::from_ptr(src.add(i)).load(Ordering::Relaxed);
+                    }
+                }
+            }
         }
     }
 }
@@ -65,18 +71,45 @@ pub unsafe fn write_shared(dst: *mut u8, src: &[u8]) {
                 let word = u64::from_ne_bytes([a, b, c, d, e, f, g, h]);
                 AtomicU64::from_ptr(dst.cast()).store(word, Ordering::Relaxed);
             }
-            _ => copy_shared(src.as_ptr(), dst, src.len()),
+            _ => {
+                if !copy_string(src.as_ptr(), dst, src.len()) {
+                    for (i, &byte) in src.iter().enumerate() {
+                        AtomicU8::from_ptr(dst.add(i)).store(byte, Ordering::Relaxed);
+                    }
+                }
+            }
         }
     }
 }
 
-/// Copies `len` bytes from `src` to `dst`, each of which can be shared memory.
+/// Copies `len` bytes of shared memory at `src` to other shared memory at `dst`.
 ///
 /// # Safety
 ///
 /// `[src, src + len)` must be mapped and readable and `[dst, dst + len)` mapped and writable. They
-/// must not overlap each other, or memory that this program has a conflicting reference to.
+/// must not overlap each other, or memory that this program has a reference to.
 pub unsafe fn copy_shared(src: *const u8, dst: *mut u8, len: usize) {
+    // SAFETY: the caller guarantees both ranges.
+    unsafe {
+        if copy_string(src, dst, len) {
+            return;
+        }
+        for i in 0..len {
+            let byte = AtomicU8::from_ptr(src.add(i).cast_mut()).load(Ordering::Relaxed);
+            AtomicU8::from_ptr(dst.add(i)).store(byte, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Copies `len` bytes with string instructions, or returns `false` if the caller has to copy them.
+///
+/// # Safety
+///
+/// `[src, src + len)` must be mapped and readable and `[dst, dst + len)` mapped and writable. They
+/// must not overlap. Each can be shared memory, or memory to which the caller has a reference that
+/// allows this.
+#[inline]
+unsafe fn copy_string(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(all(target_arch = "x86_64", not(any(kani, miri))))]
     if len >= MIN_STRING_LEN {
         // SAFETY: the caller guarantees both ranges. Rust code always runs with the direction flag
@@ -93,20 +126,16 @@ pub unsafe fn copy_shared(src: *const u8, dst: *mut u8, len: usize) {
                 options(nostack, preserves_flags)
             );
         }
-        return;
+        return true;
     }
-    for i in 0..len {
-        // SAFETY: the caller guarantees both ranges.
-        unsafe {
-            let byte = AtomicU8::from_ptr(src.add(i).cast_mut()).load(Ordering::Relaxed);
-            AtomicU8::from_ptr(dst.add(i)).store(byte, Ordering::Relaxed);
-        }
-    }
+    let _ = (src, dst, len);
+    false
 }
 
 /// Sets `len` bytes of shared memory at `dst` to 0.
 ///
-/// The compiler never removes this, so it can wipe secrets.
+/// For private memory with secrets, use volatile writes instead. The compiler can remove this if
+/// nothing reads the memory later.
 ///
 /// # Safety
 ///
@@ -152,9 +181,10 @@ mod tests {
         for len in 0..=LEN - 16 {
             for off in 0..8 {
                 let src = pattern();
+                let mut mem = src;
                 let mut out = [0u8; LEN];
                 // SAFETY: `off + len` is at most `LEN`.
-                unsafe { read_shared(src.as_ptr().add(off), &mut out[..len]) };
+                unsafe { read_shared(mem.as_mut_ptr().add(off), &mut out[..len]) };
                 assert_eq!(out[..len], src[off..off + len]);
                 assert!(out[len..].iter().all(|&b| b == 0));
 
