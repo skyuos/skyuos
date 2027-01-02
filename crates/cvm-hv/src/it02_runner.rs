@@ -1790,7 +1790,9 @@ fn run_vcpu(
     .expect("IT02: execute_user_asid_via_trampoline failed");
     let is_syscall = exit.reason == UserExitReason::Syscall;
     if vcpu.is_agent() {
-        let runs_user = is_syscall && exit.gprs.rax == HvCallNumber::RunUserAsid.as_u64();
+        // With ASID 0, the call only copies SIMD state for the kernel.
+        let runs_user =
+            is_syscall && exit.gprs.rax == HvCallNumber::RunUserAsid.as_u64() && exit.gprs.rdi != 0;
         timing::switch_to(if runs_user {
             timing::Bucket::HvRunUser
         } else {
