@@ -37,7 +37,7 @@ What follows from this:
 - **Most of the time is storage, not the kernel.** These small builds mostly wait for Partition 0 to read and decrypt programs and libraries. The agent kernel drops all unmapped file pages whenever a process exits, so each `rustc` or `cc1` is read again.
 - **Page faults are the largest cost in the kernel** for `gcc` and `cargo`, and `statx` is for `npm`.
 
-The `TIME_SPLIT` lines also name the system calls and faults that took the most time, each with its own `waiting`. These are the kernel's working times, without it, for 5b98ec9 on an AMD EPYC 9V45 ([run 53262676872](https://github.com/skyuos/skyuos/actions/runs/53262676872)):
+The `TIME_SPLIT` lines also name the system calls and faults that took the most time, each with its own `waiting` and `p0`. These are the kernel's working times, without them, for 5b98ec9 on an AMD EPYC 9V45 ([run 53262676872](https://github.com/skyuos/skyuos/actions/runs/53262676872)):
 
 | Command | All | Largest | Second |
 | :--- | ---: | ---: | ---: |

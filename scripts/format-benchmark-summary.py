@@ -258,7 +258,9 @@ TIME_SPLIT_RE = re.compile(
 def format_time_split(text: str) -> List[str]:
     """Formats the TIME_SPLIT lines of cvm-hv: one row per command of a build."""
     # Older versions don't print how long the kernel waited, but count it as work.
-    cause_re = re.compile(r"TIME_SPLIT (\S+) (\S+) us=(\d+)(?: waiting=(\d+))? count=(\d+)")
+    cause_re = re.compile(
+        r"TIME_SPLIT (\S+) (\S+) us=(\d+)(?: waiting=(\d+) p0=(\d+))? count=(\d+)"
+    )
     out: List[str] = []
     causes: List[str] = []
     for line in text.splitlines():
@@ -270,11 +272,9 @@ def format_time_split(text: str) -> List[str]:
             continue
         m = cause_re.search(line)
         if m:
-            label, cause, us, waiting, count = m.groups()
-            waiting = f"{int(waiting) / 1000:.1f} ms" if waiting else "?"
-            causes.append(
-                f"{label:<12} {cause:<12} {int(us) / 1000:>9.1f} ms {waiting:>12} {count:>8}"
-            )
+            label, cause, *times, count = m.groups()
+            cells = [f"{int(t) / 1000:.1f} ms" if t else "?" for t in times]
+            causes.append(f"{label:<12} {cause:<12} {''.join(f'{c:>13}' for c in cells)} {count:>8}")
     if not out:
         return []
     header = [
@@ -287,7 +287,8 @@ def format_time_split(text: str) -> List[str]:
         "| Command | user | run_user | kernel | mmu | waiting | p0 | exits | serial |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    title = f"{'Command':<12} {'Cause':<12} {'Work':>12} {'Waiting':>12} {'Count':>8}"
+    names = "".join(f"{name:>13}" for name in ("Work", "Waiting", "P0"))
+    title = f"{'Command':<12} {'Cause':<12} {names} {'Count':>8}"
     return header + out + ["", "```text", title, *causes, "```"]
 
 
