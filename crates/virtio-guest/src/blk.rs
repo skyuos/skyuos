@@ -17,6 +17,9 @@
 //!   error mapping to [`BlockIoError`].
 //! - In-flight descriptor chains and DMA slots are never reused until
 //!   [`SplitRing::pop_used`] retires them.
+//! - Writes return as soon as the device has the requests, which hold copies of the data.
+//!   Reads and writes of the same blocks wait for them, and so does [`BlockIo::flush`]. If a
+//!   write fails, all later writes and flushes fail too, so nothing becomes durable without it.
 
 use core::fmt;
 
@@ -301,6 +304,18 @@ struct SlotMeta {
     req_idx: usize,
     buf_off: usize,
     data_len: usize,
+    sector: u64,
+}
+
+impl SlotMeta {
+    /// Whether this is a write to one of the `len` bytes from `sector` on.
+    const fn writes_to(&self, sector: u64, len: usize) -> bool {
+        let sectors = (len / VIRTIO_BLK_SECTOR_SIZE) as u64;
+        let own_sectors = (self.data_len / VIRTIO_BLK_SECTOR_SIZE) as u64;
+        matches!(self.kind, ReqKind::Write)
+            && self.sector < sector + sectors
+            && sector < self.sector + own_sectors
+    }
 }
 
 /// Guest `virtio-blk` driver over a 256-slot [`SplitRing`] implementing
@@ -323,6 +338,10 @@ pub struct VirtioBlk<D, T> {
     slots: [Option<SlotMeta>; VIRTIO_BLK_MAX_SLOTS],
     head_to_slot: [u8; QUEUE_SIZE],
     in_flight_slots: usize,
+    /// The error of the first write that failed.
+    write_error: Option<BlockIoError>,
+    /// The ring is in a state that the protocol doesn't allow, so nothing can be trusted anymore.
+    ring_failed: bool,
 }
 
 impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlk<D, T> {
@@ -427,6 +446,8 @@ impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlk<D, T> {
             slots: [None; VIRTIO_BLK_MAX_SLOTS],
             head_to_slot: [NO_SLOT; QUEUE_SIZE],
             in_flight_slots: 0,
+            write_error: None,
+            ring_failed: false,
         })
     }
 
@@ -454,7 +475,8 @@ impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlk<D, T> {
         self.slot_data_len
     }
 
-    /// Returns the number of request slots currently in flight.
+    /// Returns the number of request slots currently in flight. Writes stay in flight until a
+    /// later call finds out that the device has ended them.
     #[inline]
     pub const fn in_flight_count(&self) -> usize {
         self.in_flight_slots
@@ -595,6 +617,7 @@ impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlk<D, T> {
             req_idx,
             buf_off,
             data_len,
+            sector,
         });
         self.head_to_slot[head as usize] = slot_idx as u8;
         self.in_flight_slots += 1;
@@ -652,57 +675,72 @@ impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlk<D, T> {
             req_idx: 0,
             buf_off: 0,
             data_len: 0,
+            sector: 0,
         });
         self.head_to_slot[head as usize] = slot_idx as u8;
         self.in_flight_slots += 1;
         Ok(())
     }
 
+    /// Marks the ring as unusable.
+    const fn ring_error(&mut self) -> BlockIoError {
+        self.ring_failed = true;
+        BlockIoError::IoError
+    }
+
+    const fn check_ring(&self) -> Result<(), BlockIoError> {
+        if self.ring_failed {
+            return Err(BlockIoError::IoError);
+        }
+        Ok(())
+    }
+
+    /// Returns the error of an earlier write, if one has failed.
+    const fn check_writes(&self) -> Result<(), BlockIoError> {
+        match self.write_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     fn publish_and_notify(&mut self) -> Result<(), BlockIoError> {
-        let should_notify = self
-            .ring
-            .publish_avail_and_should_notify(&self.dma)
-            .map_err(|_| BlockIoError::IoError)?;
-        if should_notify {
+        let should_notify = self.ring.publish_avail_and_should_notify(&self.dma);
+        if should_notify.map_err(|_| self.ring_error())? {
             self.transport.notify(self.queue_mask);
         }
         Ok(())
     }
 
     fn wait_pop_used(&mut self) -> Result<UsedElem, BlockIoError> {
+        self.check_ring()?;
         loop {
             match self.ring.pop_used(&self.dma) {
                 Ok(Some(elem)) => return Ok(elem),
                 Ok(None) => {}
-                Err(_) => return Err(BlockIoError::IoError),
+                Err(_) => return Err(self.ring_error()),
             }
             self.transport.clear_event();
             match self.ring.recheck_used_event_before_halt(&self.dma) {
                 Ok(HaltCheck::WorkPending { .. }) => {}
                 Ok(HaltCheck::SafeToHalt) => self.transport.wait(),
-                Err(_) => return Err(BlockIoError::IoError),
+                Err(_) => return Err(self.ring_error()),
             }
         }
     }
 
+    /// Frees the slot of a request that the device has ended. Returns the error of a read or
+    /// flush. That of a write goes to `write_error`, because the write may be one of an earlier
+    /// call.
     fn retire_used(
         &mut self,
         elem: UsedElem,
         read_reqs: Option<&mut [ReadRequest<'_>]>,
     ) -> Result<(), BlockIoError> {
-        let slot_byte = self.head_to_slot[elem.id as usize];
-        let slot_idx = usize::from(slot_byte);
-        if slot_byte == NO_SLOT || slot_idx >= self.slot_count {
-            return Err(BlockIoError::IoError);
-        }
-        let meta = match self.slots[slot_idx].take() {
-            Some(m) if m.head == elem.id => m,
-            Some(m) => {
-                // Restore inconsistent slot so it cannot be silently reused.
-                self.slots[slot_idx] = Some(m);
-                return Err(BlockIoError::IoError);
-            }
-            None => return Err(BlockIoError::IoError),
+        let slot_idx = usize::from(self.head_to_slot[elem.id as usize]);
+        // A slot with another chain stays taken, so that it can't be reused.
+        let slot = self.slots[..self.slot_count].get_mut(slot_idx);
+        let Some(meta) = slot.and_then(|s| s.take_if(|m| m.head == elem.id)) else {
+            return Err(self.ring_error());
         };
         self.head_to_slot[elem.id as usize] = NO_SLOT;
         self.in_flight_slots -= 1;
@@ -715,69 +753,95 @@ impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlk<D, T> {
             ReqKind::Read => meta.data_len,
             ReqKind::Write | ReqKind::Flush => 0,
         };
-        let status_res = match read_status_res {
+        let mut result = match read_status_res {
             Ok(()) => map_blk_status(status[0], elem.len, expected_data_len),
             Err(_) => Err(BlockIoError::IoError),
         };
-
-        let copy_res = if status_res.is_ok() && meta.kind == ReqKind::Read {
-            if let Some(reqs) = read_reqs {
-                let dst = reqs
-                    .get_mut(meta.req_idx)
-                    .and_then(|r| r.buf.get_mut(meta.buf_off..meta.buf_off + meta.data_len))
-                    .ok_or(BlockIoError::IoError)?;
-                self.dma
-                    .read_bytes(self.data_offset(slot_idx), dst)
-                    .map_err(|_| BlockIoError::IoError)
-            } else {
-                Err(BlockIoError::IoError)
+        match meta.kind {
+            ReqKind::Read if result.is_ok() => {
+                let range = meta.buf_off..meta.buf_off + meta.data_len;
+                let dst = read_reqs
+                    .and_then(|reqs| reqs.get_mut(meta.req_idx))
+                    .and_then(|req| req.buf.get_mut(range));
+                result = dst.ok_or(BlockIoError::IoError).and_then(|dst| {
+                    let copied = self.dma.read_bytes(self.data_offset(slot_idx), dst);
+                    copied.map_err(|_| BlockIoError::IoError)
+                });
             }
-        } else {
-            Ok(())
-        };
+            ReqKind::Write => {
+                self.write_error = self.write_error.or(result.err());
+                result = Ok(());
+            }
+            ReqKind::Read | ReqKind::Flush => {}
+        }
 
-        let free_res = self
-            .ring
-            .free_chain(elem.id)
-            .map_err(|_| BlockIoError::IoError);
+        let freed = self.ring.free_chain(elem.id);
+        result.and(freed.map(|_| ()).map_err(|_| self.ring_error()))
+    }
 
-        status_res?;
-        copy_res?;
-        free_res?;
+    /// Takes what the device has ended since the last look, without waiting.
+    fn retire_ended_writes(&mut self) -> Result<(), BlockIoError> {
+        while let Some(elem) = (self.ring.pop_used(&self.dma)).map_err(|_| self.ring_error())? {
+            self.retire_used(elem, None)?;
+        }
         Ok(())
     }
 
-    fn drain_one(&mut self, read_reqs: Option<&mut [ReadRequest<'_>]>) -> Result<(), BlockIoError> {
-        let elem = self.wait_pop_used()?;
-        self.retire_used(elem, read_reqs)
-    }
-
-    fn drain_all(
+    /// Waits until the device has ended all requests that `picks` picks, and returns the first
+    /// error.
+    fn drain(
         &mut self,
         mut read_reqs: Option<&mut [ReadRequest<'_>]>,
-        mut first_err: Option<BlockIoError>,
+        picks: impl Fn(&SlotMeta) -> bool,
     ) -> Result<(), BlockIoError> {
-        while self.in_flight_slots > 0 {
-            let elem = match self.wait_pop_used() {
-                Ok(elem) => elem,
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                    // Protocol error prevents safely polling further completions.
-                    break;
-                }
-            };
-            if let Err(err) = self.retire_used(elem, read_reqs.as_deref_mut()) {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
+        let mut result = Ok(());
+        while self.slots.iter().flatten().any(&picks) {
+            match self.wait_pop_used() {
+                Ok(elem) => result = result.and(self.retire_used(elem, read_reqs.as_deref_mut())),
+                // There may never be another one.
+                Err(err) => return result.and(Err(err)),
             }
         }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
+        result
+    }
+
+    /// Waits until there is a free slot, and no write in flight to one of the `len` bytes from
+    /// `sector` on. The device may run requests in any order.
+    fn wait_for_slot(
+        &mut self,
+        sector: u64,
+        len: usize,
+        mut read_reqs: Option<&mut [ReadRequest<'_>]>,
+    ) -> Result<(), BlockIoError> {
+        while self.alloc_slot().is_none()
+            || self
+                .slots
+                .iter()
+                .flatten()
+                .any(|m| m.writes_to(sector, len))
+        {
+            self.publish_and_notify()?;
+            let elem = self.wait_pop_used()?;
+            self.retire_used(elem, read_reqs.as_deref_mut())?;
         }
+        Ok(())
+    }
+
+    /// Splits the transfer of `len` bytes from block `start` on into requests of at most one slot,
+    /// and calls `submit` with the sector, the offset and the length of each.
+    fn for_each_chunk(
+        &mut self,
+        start: BlockId,
+        len: usize,
+        mut submit: impl FnMut(&mut Self, u64, usize, usize) -> Result<(), BlockIoError>,
+    ) -> Result<(), BlockIoError> {
+        let mut off = 0;
+        while off < len {
+            let chunk_len = (len - off).min(self.slot_data_len);
+            submit(self, Self::block_to_sector(start, off)?, off, chunk_len)?;
+            off += chunk_len;
+        }
+        Ok(())
     }
 
     fn block_to_sector(start: BlockId, byte_off: usize) -> Result<u64, BlockIoError> {
@@ -804,13 +868,14 @@ impl<D: UntypedSliceOps, T: BlkTransport> BlockIo for VirtioBlk<D, T> {
         self.write_batch(&reqs)
     }
 
+    /// Waits for all writes, and then asks the device to make them durable.
     fn flush(&mut self) -> Result<(), BlockIoError> {
-        if self.in_flight_slots > 0 {
-            return Err(BlockIoError::IoError);
-        }
+        self.check_ring()?;
+        self.drain(None, |m| m.kind == ReqKind::Write)?;
+        self.check_writes()?;
         self.submit_flush()?;
-        let notify_err = self.publish_and_notify().err();
-        self.drain_all(None, notify_err)
+        self.publish_and_notify()?;
+        self.drain(None, |m| m.kind == ReqKind::Flush)
     }
 
     fn read_batch(&mut self, reqs: &mut [ReadRequest<'_>]) -> Result<(), BlockIoError> {
@@ -820,58 +885,22 @@ impl<D: UntypedSliceOps, T: BlkTransport> BlockIo for VirtioBlk<D, T> {
         for req in reqs.iter() {
             validate_block_range(self.num_blocks, req.start, req.buf.len())?;
         }
-        if self.in_flight_slots > 0 {
-            return Err(BlockIoError::IoError);
-        }
-
-        let mut first_err: Option<BlockIoError> = None;
-
-        'outer: for req_idx in 0..reqs.len() {
-            let start = reqs[req_idx].start;
-            let total_len = reqs[req_idx].buf.len();
-            let mut off = 0usize;
-
-            while off < total_len {
-                if self.in_flight_slots == self.slot_count {
-                    if let Err(err) = self.publish_and_notify() {
-                        first_err = Some(err);
-                        break 'outer;
-                    }
-                    if let Err(err) = self.drain_one(Some(&mut *reqs)) {
-                        first_err = Some(err);
-                        break 'outer;
-                    }
-                }
-
-                let chunk_len = (total_len - off).min(self.slot_data_len);
-                let sector = match Self::block_to_sector(start, off) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        first_err = Some(err);
-                        break 'outer;
-                    }
-                };
-                if let Err(err) =
-                    self.submit_rw(ReqKind::Read, sector, req_idx, off, chunk_len, None)
-                {
-                    first_err = Some(err);
-                    break 'outer;
-                }
-                off += chunk_len;
-            }
-        }
-
-        if self.in_flight_slots > 0 {
-            if let Err(err) = self.publish_and_notify() {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
-        }
-
-        self.drain_all(Some(&mut *reqs), first_err)
+        self.check_ring()?;
+        let submitted = (0..reqs.len()).try_for_each(|req_idx| {
+            let (start, len) = (reqs[req_idx].start, reqs[req_idx].buf.len());
+            self.for_each_chunk(start, len, |blk, sector, off, len| {
+                blk.wait_for_slot(sector, len, Some(&mut *reqs))?;
+                blk.submit_rw(ReqKind::Read, sector, req_idx, off, len, None)
+            })
+        });
+        // Also after an error, no request may be left that refers to `reqs`.
+        let published = self.publish_and_notify();
+        let drained = self.drain(Some(reqs), |m| m.kind == ReqKind::Read);
+        submitted.and(published).and(drained)
     }
 
+    /// Hands all writes to the device, but doesn't wait for them. So an error of the device comes
+    /// with a later write or flush. Nothing is written once an error is known.
     fn write_batch(&mut self, reqs: &[WriteRequest<'_>]) -> Result<(), BlockIoError> {
         if reqs.is_empty() {
             return Ok(());
@@ -879,58 +908,17 @@ impl<D: UntypedSliceOps, T: BlkTransport> BlockIo for VirtioBlk<D, T> {
         for req in reqs {
             validate_block_range(self.num_blocks, req.start, req.buf.len())?;
         }
-        if self.in_flight_slots > 0 {
-            return Err(BlockIoError::IoError);
-        }
-
-        let mut first_err: Option<BlockIoError> = None;
-
-        'outer: for (req_idx, req) in reqs.iter().enumerate() {
-            let mut off = 0usize;
-            while off < req.buf.len() {
-                if self.in_flight_slots == self.slot_count {
-                    if let Err(err) = self.publish_and_notify() {
-                        first_err = Some(err);
-                        break 'outer;
-                    }
-                    if let Err(err) = self.drain_one(None) {
-                        first_err = Some(err);
-                        break 'outer;
-                    }
-                }
-
-                let chunk_len = (req.buf.len() - off).min(self.slot_data_len);
-                let sector = match Self::block_to_sector(req.start, off) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        first_err = Some(err);
-                        break 'outer;
-                    }
-                };
-                if let Err(err) = self.submit_rw(
-                    ReqKind::Write,
-                    sector,
-                    req_idx,
-                    off,
-                    chunk_len,
-                    Some(&req.buf[off..off + chunk_len]),
-                ) {
-                    first_err = Some(err);
-                    break 'outer;
-                }
-                off += chunk_len;
-            }
-        }
-
-        if self.in_flight_slots > 0 {
-            if let Err(err) = self.publish_and_notify() {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
-        }
-
-        self.drain_all(None, first_err)
+        self.check_ring()?;
+        self.retire_ended_writes()?;
+        let submitted = reqs.iter().enumerate().try_for_each(|(req_idx, req)| {
+            self.for_each_chunk(req.start, req.buf.len(), |blk, sector, off, len| {
+                blk.wait_for_slot(sector, len, None)?;
+                blk.check_writes()?;
+                let data = Some(&req.buf[off..off + len]);
+                blk.submit_rw(ReqKind::Write, sector, req_idx, off, len, data)
+            })
+        });
+        submitted.and(self.publish_and_notify())
     }
 }
 
@@ -1644,12 +1632,12 @@ mod tests {
         ];
         blk.write_batch(&writes).unwrap();
         assert!(dev.borrow().max_batch_depth >= 4);
-        assert_eq!(dev.borrow().processed_writes, 7);
-        assert_eq!(blk.in_flight_count(), 0);
-        assert_eq!(blk.ring().free_count(), QUEUE_SIZE);
 
         blk.flush().unwrap();
+        assert_eq!(dev.borrow().processed_writes, 7);
         assert_eq!(dev.borrow().flushes, 1);
+        assert_eq!(blk.in_flight_count(), 0);
+        assert_eq!(blk.ring().free_count(), QUEUE_SIZE);
 
         // Read all 6 back in one batch with reversed completion order.
         let mut r0 = vec![0u8; bufs[0].len()];
@@ -1774,10 +1762,10 @@ mod tests {
         assert_eq!(blk.in_flight_count(), 0);
         assert_eq!(blk.ring().free_count(), QUEUE_SIZE);
 
-        // 2. IOERR with full used.len on write and flush.
+        // 2. IOERR on flush, and with full used.len on read.
         dev.borrow_mut().next_fault = FaultMode::IoErrFullLen;
         assert_eq!(
-            blk.write_blocks(BlockId::new(0), &wbuf),
+            blk.read_blocks(BlockId::new(0), &mut rbuf),
             Err(BlockIoError::IoError)
         );
         dev.borrow_mut().next_fault = FaultMode::IoErrStatusOnly;
@@ -1789,10 +1777,7 @@ mod tests {
 
         // 4. Unknown status byte -> IoError.
         dev.borrow_mut().next_fault = FaultMode::UnknownStatus(0x55);
-        assert_eq!(
-            blk.write_blocks(BlockId::new(0), &wbuf),
-            Err(BlockIoError::IoError)
-        );
+        assert_eq!(blk.flush(), Err(BlockIoError::IoError));
 
         // 5. Truncated used.len == 0 -> IoError.
         dev.borrow_mut().next_fault = FaultMode::TruncatedZeroUsedLen;
@@ -1808,14 +1793,12 @@ mod tests {
 
         // 7. Oversized used.len -> IoError.
         dev.borrow_mut().next_fault = FaultMode::OversizedUsedLen;
-        assert_eq!(
-            blk.write_blocks(BlockId::new(0), &wbuf),
-            Err(BlockIoError::IoError)
-        );
+        assert_eq!(blk.flush(), Err(BlockIoError::IoError));
 
         // 8. Device skips writing status byte -> pre-poisoned 0xFF sentinel catches it!
         // First do a clean write so slot 0's status byte previously held 0 (OK).
         blk.write_blocks(BlockId::new(0), &wbuf).unwrap();
+        blk.flush().unwrap();
         dev.borrow_mut().next_fault = FaultMode::SkipStatusWrite;
         assert_eq!(
             blk.read_blocks(BlockId::new(0), &mut rbuf),
@@ -1832,31 +1815,148 @@ mod tests {
     #[test]
     fn batch_error_drains_all_in_flight_requests_without_leaking_slots() {
         let (mut blk, dev) = make_blk(16);
-        let b0 = [0xAAu8; BLOCK_SIZE];
-        let b1 = [0xBBu8; BLOCK_SIZE];
-        let b2 = [0xCCu8; BLOCK_SIZE];
+        let mut bufs = [[0xAA; BLOCK_SIZE], [0xBB; BLOCK_SIZE], [0xCC; BLOCK_SIZE]];
 
-        // First request in a 3-request batch fails with IOERR; requests 1 and 2 must
-        // still be drained cleanly before returning Err(IoError).
+        // The first of three reads fails. The others must still end before the call returns.
         dev.borrow_mut().next_fault = FaultMode::IoErrStatusOnly;
-        let writes = [
-            WriteRequest {
-                start: BlockId::new(0),
-                buf: &b0,
-            },
-            WriteRequest {
-                start: BlockId::new(1),
-                buf: &b1,
-            },
-            WriteRequest {
-                start: BlockId::new(2),
-                buf: &b2,
-            },
-        ];
-        assert_eq!(blk.write_batch(&writes), Err(BlockIoError::IoError));
+        let mut reads = Vec::new();
+        for (i, buf) in (0..).zip(&mut bufs) {
+            let start = BlockId::new(i);
+            reads.push(ReadRequest { start, buf });
+        }
+        assert_eq!(blk.read_batch(&mut reads), Err(BlockIoError::IoError));
+        assert_eq!(dev.borrow().processed_reads, 2);
         assert_eq!(blk.in_flight_count(), 0);
         assert_eq!(blk.ring().free_count(), QUEUE_SIZE);
         assert_eq!(blk.ring().num_in_flight(), 0);
+    }
+
+    #[test]
+    fn a_failed_write_fails_all_later_writes_and_flushes() {
+        let faults = [
+            (FaultMode::IoErrStatusOnly, BlockIoError::IoError),
+            (FaultMode::IoErrFullLen, BlockIoError::IoError),
+            (FaultMode::Unsupported, BlockIoError::NotSupported),
+            (FaultMode::UnknownStatus(0x55), BlockIoError::IoError),
+            (FaultMode::TruncatedZeroUsedLen, BlockIoError::IoError),
+            (FaultMode::OversizedUsedLen, BlockIoError::IoError),
+            (FaultMode::SkipStatusWrite, BlockIoError::IoError),
+        ];
+        for (fault, error) in faults {
+            let (mut blk, dev) = make_blk(16);
+            let data = [0xAA; BLOCK_SIZE];
+            dev.borrow_mut().next_fault = fault;
+            let writes = [0, 1, 2].map(|i| WriteRequest {
+                start: BlockId::new(i),
+                buf: &data,
+            });
+            // The device hasn't told the result yet.
+            assert_eq!(blk.write_batch(&writes), Ok(()));
+
+            for _ in 0..2 {
+                assert_eq!(blk.flush(), Err(error), "{fault:?}");
+                let again = blk.write_blocks(BlockId::new(0), &data);
+                assert_eq!(again, Err(error), "{fault:?}");
+            }
+            assert_eq!(dev.borrow().flushes, 0);
+            assert_eq!(dev.borrow().processed_writes, 2);
+            assert_eq!(blk.in_flight_count(), 0);
+            assert_eq!(blk.ring().free_count(), QUEUE_SIZE);
+
+            // What did reach the device can still be read.
+            let mut buf = [0; BLOCK_SIZE];
+            assert_eq!(blk.read_blocks(BlockId::new(1), &mut buf), Ok(()));
+            assert_eq!(buf, data);
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_after_a_known_error() {
+        // The device may have told the result before the next write, or only while that waits for
+        // the blocks or for a slot.
+        for (defers, next) in [(false, 0), (false, 63), (true, 0), (true, 63)] {
+            let (mut blk, dev) = make_blk(64);
+            let data = [0xAA; BLOCK_SIZE];
+            dev.borrow_mut().defer_until_wait = defers;
+            dev.borrow_mut().next_fault = FaultMode::IoErrStatusOnly;
+            blk.write_blocks(BlockId::new(0), &data).unwrap();
+            let mut writes = 0;
+            if (defers, next) == (true, 63) {
+                // These can't know it yet, and take all other slots.
+                for i in 1..blk.slot_count() as u64 {
+                    blk.write_blocks(BlockId::new(i), &data).unwrap();
+                    writes += 1;
+                }
+            }
+            for _ in 0..2 {
+                let again = blk.write_blocks(BlockId::new(next), &data);
+                assert_eq!(again, Err(BlockIoError::IoError), "{defers} {next}");
+            }
+            assert_eq!(blk.flush(), Err(BlockIoError::IoError));
+            assert_eq!(dev.borrow().processed_writes, writes);
+            assert_eq!(dev.borrow().flushes, 0);
+            assert_eq!(blk.in_flight_count(), 0);
+        }
+    }
+
+    #[test]
+    fn writes_return_before_the_device_has_ended_them() {
+        let (mut blk, dev) = make_blk(64);
+        dev.borrow_mut().defer_until_wait = true;
+        for i in 0..blk.slot_count() as u64 {
+            let data = [i as u8; BLOCK_SIZE];
+            blk.write_blocks(BlockId::new(i), &data).unwrap();
+        }
+        assert_eq!(blk.in_flight_count(), blk.slot_count());
+        assert_eq!(dev.borrow().processed_writes, 0);
+        assert_eq!(dev.borrow().wait_count, 0);
+
+        // All slots are taken, so now it has to wait.
+        blk.write_blocks(BlockId::new(63), &[63; BLOCK_SIZE])
+            .unwrap();
+        assert_eq!(dev.borrow().wait_count, 1);
+
+        blk.flush().unwrap();
+        assert_eq!(blk.in_flight_count(), 0);
+        for i in 0..blk.slot_count() {
+            assert_eq!(dev.borrow().disk[i * BLOCK_SIZE], i as u8);
+        }
+        assert_eq!(dev.borrow().disk[63 * BLOCK_SIZE], 63);
+    }
+
+    /// The device runs the requests that it finds together in reverse order.
+    #[test]
+    fn requests_wait_for_earlier_writes_of_the_same_blocks() {
+        let (mut blk, dev) = make_blk(16);
+        dev.borrow_mut().defer_until_wait = true;
+        dev.borrow_mut().reverse_completions = true;
+        let data = |value: u8, blocks: usize| vec![value; blocks * BLOCK_SIZE];
+
+        blk.write_blocks(BlockId::new(2), &data(1, 3)).unwrap();
+        blk.write_blocks(BlockId::new(5), &data(2, 1)).unwrap();
+        // Neighbours don't wait for each other.
+        assert_eq!(dev.borrow().wait_count, 0);
+
+        // A later write of block 4 wins, also within one batch.
+        let (third, fourth) = (data(3, 2), data(4, 1));
+        let writes = [(4, &third), (4, &fourth)].map(|(start, buf)| WriteRequest {
+            start: BlockId::new(start),
+            buf,
+        });
+        blk.write_batch(&writes).unwrap();
+        assert_eq!(dev.borrow().wait_count, 2);
+
+        // A read finds the last write, which may not have ended yet.
+        let mut buf = data(0, 4);
+        blk.read_blocks(BlockId::new(2), &mut buf).unwrap();
+        let expected = [data(1, 2), data(4, 1), data(3, 1)].concat();
+        assert!(buf == expected);
+
+        // A flush covers the writes before it.
+        blk.write_blocks(BlockId::new(8), &data(5, 1)).unwrap();
+        blk.flush().unwrap();
+        assert!(dev.borrow().disk[2 * BLOCK_SIZE..6 * BLOCK_SIZE] == expected);
+        assert!(dev.borrow().disk[8 * BLOCK_SIZE..9 * BLOCK_SIZE] == data(5, 1));
     }
 
     #[test]
@@ -1864,10 +1964,8 @@ mod tests {
         let (mut blk, dev) = make_blk(16);
         let wbuf = [0x99u8; BLOCK_SIZE];
         dev.borrow_mut().next_fault = FaultMode::HostileUsedIdxJump;
-        assert_eq!(
-            blk.write_blocks(BlockId::new(0), &wbuf),
-            Err(BlockIoError::IoError)
-        );
+        blk.write_blocks(BlockId::new(0), &wbuf).unwrap();
+        assert_eq!(blk.flush(), Err(BlockIoError::IoError));
         // The slot must NOT have been freed or made reusable while unretired!
         assert_eq!(blk.in_flight_count(), 1);
         assert_eq!(blk.ring().num_in_flight(), 1);
@@ -1876,7 +1974,26 @@ mod tests {
             blk.write_blocks(BlockId::new(1), &wbuf),
             Err(BlockIoError::IoError)
         );
+        let mut rbuf = [0; BLOCK_SIZE];
+        assert_eq!(
+            blk.read_blocks(BlockId::new(1), &mut rbuf),
+            Err(BlockIoError::IoError)
+        );
         assert_eq!(blk.flush(), Err(BlockIoError::IoError));
+        assert_eq!(blk.in_flight_count(), 1);
+        assert_eq!(blk.read_batch(&mut []), Ok(()));
+        assert_eq!(blk.write_batch(&[]), Ok(()));
+    }
+
+    #[test]
+    fn empty_batches_do_nothing() {
+        let (mut blk, _dev) = make_blk(8);
+        // The device has done this write, but the driver hasn't looked at that yet.
+        blk.write_blocks(BlockId::new(0), &[1; BLOCK_SIZE]).unwrap();
+        assert_eq!(blk.in_flight_count(), 1);
+        assert_eq!(blk.read_batch(&mut []), Ok(()));
+        assert_eq!(blk.write_batch(&[]), Ok(()));
+        assert_eq!(blk.in_flight_count(), 1);
     }
 
     #[test]
@@ -1961,11 +2078,11 @@ mod tests {
         dev.borrow_mut().inject_complete_on_fence = true;
         blk.dma().arm_on_used_event_store.set(true);
 
-        let wbuf = [0x4Eu8; BLOCK_SIZE];
-        blk.write_blocks(BlockId::new(0), &wbuf).unwrap();
+        let mut rbuf = [0x4Eu8; BLOCK_SIZE];
+        blk.read_blocks(BlockId::new(0), &mut rbuf).unwrap();
         assert_eq!(dev.borrow().notify_count, 0);
         assert_eq!(dev.borrow().wait_count, 0);
-        assert_eq!(dev.borrow().processed_writes, 1);
+        assert_eq!(dev.borrow().processed_reads, 1);
 
         // 2. When device defers completion until wait(), guest calls notify() once and wait() once.
         blk.dma().arm_on_used_event_store.set(false);

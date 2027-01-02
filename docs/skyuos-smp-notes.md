@@ -189,3 +189,22 @@ The guest frame (`ostd-hv`) can now start vCPUs, and has the lock that lets one 
 - **Whose events:** `VcpuStates::current` is the state of the vCPU that holds the lock. The frame needs no number of its own for that: it is in `device_event_vcpu`, since the lock holder also gets the events of devices.
 - **`stop_user_code`** makes the other vCPUs leave an address space and waits for that. The kernel needs this before it reads memory that user code may still change, for example for the value of a futex.
 - **Waiting for the disk:** the block driver never cleared the event of a completed request. So after the first one, each wait returned at once, and the driver polled with one hypercall per round. It now clears the event before it looks at the ring, and other pending events don't end the wait either. This is the second part of [#259](https://github.com/skyuos/skyuos/issues/259).
+
+## Writes that don't wait for the disk
+
+Each `write` of a file waited until Partition 0 had encrypted the blocks and written them, one block after the other. With several vCPUs, this also kept all others out of the kernel.
+
+Now the block driver returns as soon as the device has the requests. They hold copies of the data, so the caller can reuse its buffer. There are 61 slots for requests, and the driver waits only if all are taken.
+
+- **Order:** the device may run requests in any order. So reads and writes of the same blocks wait for earlier writes, and a flush first waits for all writes.
+- **Crashes:** nothing changes for SnapFS. A write was never safe before the next flush, and the crash tests of `snapfs-sim` already keep only some of these writes, in any order.
+- **Errors:** once the device has reported that a write failed, all later writes and flushes fail, so the volume stops at its last complete transaction. Before, only the one write failed.
+
+Times on KVM with one vCPU, AMD EPYC 9V74, medians of three ([run 53274389982](https://github.com/skyuos/skyuos/actions/runs/53274389982)):
+
+| Command | `main` | This change | Change |
+| :--- | ---: | ---: | ---: |
+| `gcc` compile | 749 ms | 740 ms | −1% |
+| `npm install` | 3061 ms | 2866 ms | −6% |
+| `cargo build` | 4825 ms | 4632 ms | −4% |
+| `pip install` | 2775 ms | 2868 ms | +3% |
