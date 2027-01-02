@@ -10,23 +10,22 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  verus:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
       - name: Install pinned Rust toolchain
         run: rustup toolchain install --no-self-update
 
-      - name: Load pinned verification tool versions
+      - name: Load pinned Verus version
         run: |
           set -euo pipefail
           source scripts/verify-versions.env
           {
             echo "VERUS_VERSION=${VERUS_VERSION}"
             echo "VERUS_SHA256=${VERUS_SHA256}"
-            echo "KANI_VERSION=${KANI_VERSION}"
           } >> "$GITHUB_ENV"
 
       - name: Cache Verus
@@ -34,6 +33,38 @@ jobs:
         with:
           path: ~/.local/verus-${{ env.VERUS_VERSION }}
           key: ${{ runner.os }}-verus-${{ env.VERUS_VERSION }}-${{ env.VERUS_SHA256 }}
+
+      - name: Install Verus
+        run: ./scripts/install-verus.sh
+
+      - name: Run Verus proofs
+        run: ./scripts/run-verus.sh
+
+  # The harnesses of `ostd-hv` need too much memory to run at the same time. So that package has a
+  # runner of its own.
+  kani:
+    name: kani (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ostd-hv
+            packages: ostd-hv
+          - name: others
+            packages: --except ostd-hv
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - name: Load pinned Kani version
+        run: |
+          set -euo pipefail
+          source scripts/verify-versions.env
+          echo "KANI_VERSION=${KANI_VERSION}" >> "$GITHUB_ENV"
 
       - name: Cache Kani
         uses: actions/cache@v6
@@ -44,14 +75,23 @@ jobs:
             ~/.cargo/bin/kani
           key: ${{ runner.os }}-kani-${{ env.KANI_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}
 
-      - name: Install Verus
-        run: ./scripts/install-verus.sh
-
       - name: Install Kani
         run: ./scripts/install-kani.sh
 
-      - name: Run Verus proofs
-        run: ./scripts/run-verus.sh
-
       - name: Run Kani harnesses
-        run: ./scripts/run-kani.sh
+        run: ./scripts/run-kani.sh ${{ matrix.packages }}
+
+  # The check that `main` requires. It always runs, because a skipped check counts as passed.
+  verify:
+    needs: [verus, kani]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check that all proofs passed
+        env:
+          VERUS: ${{ needs.verus.result }}
+          KANI: ${{ needs.kani.result }}
+        run: |
+          echo "verus: ${VERUS}, kani: ${KANI}"
+          [[ "${VERUS}" == success && "${KANI}" == success ]]
