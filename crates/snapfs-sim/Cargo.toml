@@ -11,7 +11,7 @@ snapfs-core = { path = "../snapfs-core" }
 # `tests/small_heap.rs` runs on the agent kernel's own heap allocator.
 ostd-hv = { path = "../ostd-hv" }
 
-# Runs without the test harness, whose threads the single-vCPU allocator rejects.
+# Runs without the test harness, so that only SnapFS uses the heap.
 [[test]]
 name = "small_heap"
 harness = false
