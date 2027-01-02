@@ -226,6 +226,12 @@ impl FilePageCache {
         self.stats
     }
 
+    /// Notes that many pages may have lost their last mapping. So a full cache looks for one to
+    /// evict again, also if it has just found none.
+    pub(crate) fn pages_were_unmapped(&mut self) {
+        self.evict_skip_remaining = 0;
+    }
+
     /// Evicts and scrubs an entry that no VMA has mapped (`alloc.ref_count == 1`) and that was not
     /// used lately.
     ///
@@ -2735,9 +2741,55 @@ mod tests {
     }
 
     #[test]
+    fn a_full_cache_evicts_again_after_an_unmap() {
+        const CACHED: u64 = 300;
+        let mut env = Env::new(700, 16, CACHED as usize);
+        env.create_file(b"full.bin", &patterned_bytes((CACHED * PAGE_SIZE) as usize));
+        env.create_file(b"next.bin", &patterned_bytes(PAGE_SIZE as usize));
+        let full = (env.open_path(b"full.bin", O_RDONLY), 0x4000_0000, CACHED);
+        let next = (env.open_path(b"next.bin", O_RDONLY), 0x5000_0000, 1);
+        let mut vmas = VmMapSet::new();
+        let map_and_read = |env: &mut Env,
+                            vmas: &mut VmMapSet,
+                            (fd, addr, pages): (i32, u64, u64)| {
+            let args = MmapArgs {
+                addr,
+                len: pages * PAGE_SIZE,
+                prot: ProtFlags::READ,
+                flags: MmapFlags::PRIVATE | MmapFlags::FIXED,
+                fd,
+                offset: 0,
+            };
+            let (vm, alloc) = (&mut env.vm, &mut env.alloc);
+            mmap_file(vm, alloc, vmas, &env.fds, ASID_A, &args).unwrap();
+            for page in 0..pages {
+                let va = addr + page * PAGE_SIZE;
+                if vmas.find(va).unwrap().page_frame(va).is_none() {
+                    let (cache, fs) = (&mut env.cache, &mut env.fs);
+                    resolve_file_page_fault(vm, alloc, vmas, cache, fs, ASID_A, va, ERR_READ_NP)
+                        .unwrap();
+                }
+            }
+        };
+
+        map_and_read(&mut env, &mut vmas, full);
+        assert_eq!(env.alloc.cached_pages(), CACHED as usize);
+        // All pages are mapped, so this one doesn't fit, and the cache stops looking for a while.
+        map_and_read(&mut env, &mut vmas, next);
+        assert_eq!(env.cache.stats().evictions, 0);
+        assert!(env.cache.evict_skip_remaining > 0);
+
+        vmas.teardown(&mut env.vm, &mut env.alloc, ASID_A).unwrap();
+        env.cache.pages_were_unmapped();
+        map_and_read(&mut env, &mut vmas, next);
+        assert_eq!(env.cache.stats().evictions, 1);
+        assert_eq!(env.alloc.cached_pages(), CACHED as usize);
+    }
+
+    #[test]
     fn a_write_fault_can_take_the_last_page_which_is_the_one_it_copies() {
         let mut env = Env::new(8, 16, 16);
-        let data = patterned_bytes(2 * PAGE_SIZE as usize);
+        let data = patterned_bytes(PAGE_SIZE as usize);
         env.create_file(b"last.bin", &data);
         let fd = env.open_path(b"last.bin", O_RDONLY);
 
@@ -2745,12 +2797,13 @@ mod tests {
         let base = 0x4000_0000u64;
         let args = MmapArgs {
             addr: base,
-            len: 2 * PAGE_SIZE,
+            len: PAGE_SIZE,
             prot: RW,
             flags: MmapFlags::PRIVATE | MmapFlags::FIXED,
             fd,
             offset: 0,
         };
+        let mut cached_gpa = None;
         for error_code in [ERR_READ_NP, ERR_WRITE_NP] {
             mmap_file(
                 &mut env.vm,
@@ -2773,13 +2826,15 @@ mod tests {
             )
             .unwrap();
             if error_code == ERR_READ_NP {
-                // Both pages are now in memory. Leave no others.
+                // The page is now in memory. Leave no other.
+                let pages: Vec<_> = env.alloc.file_pages.iter().collect();
+                cached_gpa = pages.first().map(|(_, frame)| frame.gpa());
                 vmas.munmap(&mut env.vm, &mut env.alloc, ASID_A, base, args.len)
                     .unwrap();
                 while env.alloc.free_pages() > 0 {
                     env.alloc.alloc().unwrap();
                 }
-                assert_eq!(env.alloc.available_pages(), 2);
+                assert_eq!(env.alloc.available_pages(), 1);
                 continue;
             }
             let FileFaultOutcome::FileWriteAllocated {
@@ -2790,10 +2845,11 @@ mod tests {
             };
             assert!(from_cache);
             assert_eq!(env.alloc.ref_count(frame.gpa()), Ok(1));
-            assert_eq!(env.alloc.cached_pages(), 1);
+            assert_eq!(Some(frame.gpa()), cached_gpa);
+            assert_eq!(env.alloc.cached_pages(), 0);
             let mut page = vec![0; PAGE_SIZE as usize];
             env.vm.read_untyped(frame.gpa(), &mut page).unwrap();
-            assert_eq!(page, data[..PAGE_SIZE as usize]);
+            assert_eq!(page, data);
         }
     }
 
