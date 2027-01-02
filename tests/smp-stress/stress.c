@@ -130,8 +130,8 @@ static void run_for_a_while(int count, void (*run)(int))
 
 static atomic_int ping;
 
-/* The threads pass a number around without any system call. With one vCPU, each step takes a whole
- * time slice. */
+/* The threads pass a number around without any system call. If they only take turns, each step takes
+ * a time slice of 2 ms. Otherwise there are millions in a second. */
 static void pass_number(int index)
 {
 	while (!atomic_load(&stop)) {
@@ -143,11 +143,16 @@ static void pass_number(int index)
 
 static void threads_run_in_parallel(void)
 {
-	atomic_store(&ping, 0);
-	run_for_a_while(cpus, pass_number);
-	int steps = atomic_load(&ping);
-	if (cpus > 1 && steps < 200 * seconds)
-		fail("only %d steps", steps);
+	int steps = 0;
+	/* On a busy machine, the vCPUs may not always run at the same time. */
+	for (int i = 0; i < 20; i++) {
+		atomic_store(&ping, 0);
+		run_for_a_while(cpus, pass_number);
+		steps = atomic_load(&ping);
+		if (cpus == 1 || steps >= 2000 * seconds)
+			return;
+	}
+	fail("only %d steps", steps);
 }
 
 /* ---- CPU numbers and affinity ---- */
