@@ -1,17 +1,16 @@
 //! Copies to and from memory that other CPUs, guests or devices can change at the same time.
 //!
 //! `cvm-hv`, `ostd-hv` and `p0-frame` all compile this file. Rust references and
-//! `ptr::copy` must not touch such memory, because a concurrent write would be a data race. String
-//! instructions have no such rule, and copy a page many times faster than one atomic access per
-//! byte.
+//! `ptr::copy` must not touch such memory, because a concurrent write would be a data race. Rust's
+//! atomic types need accesses of the same width on both sides, but one side can copy a byte of a
+//! word that the other side copies at once. The processor allows that, so on x86-64 each access
+//! here is an instruction that the compiler doesn't see.
 //!
-//! An aligned copy of 2, 4 or 8 bytes is a single load or store, so it never mixes an old and a
+//! An aligned copy of 2, 4 or 8 bytes is a single load and store, so it never mixes an old and a
 //! new value. A futex check depends on that. Longer copies can mix them.
 
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
-
-/// Copies shorter than this go byte by byte, because string instructions take a while to start.
-const MIN_STRING_LEN: usize = 32;
+#[cfg(any(not(target_arch = "x86_64"), kani, miri))]
+use core::sync::atomic::{AtomicU8, Ordering};
 
 /// Fills `dst` from shared memory at `src`.
 ///
@@ -20,31 +19,15 @@ const MIN_STRING_LEN: usize = 32;
 /// `[src, src + dst.len())` must be mapped and readable, and must not overlap `dst` or memory that
 /// this program has a mutable reference to.
 pub unsafe fn read_shared(src: *const u8, dst: &mut [u8]) {
-    let src = src.cast_mut();
-    // SAFETY: the caller guarantees the range, and the casts are to types of the same length whose
-    // alignment `is_aligned` checks.
+    // SAFETY: the caller guarantees `src`.
+    #[cfg(all(target_arch = "x86_64", not(any(kani, miri))))]
     unsafe {
-        match dst.len() {
-            2 if src.cast::<u16>().is_aligned() => {
-                let word = AtomicU16::from_ptr(src.cast()).load(Ordering::Relaxed);
-                dst.copy_from_slice(&word.to_ne_bytes());
-            }
-            4 if src.cast::<u32>().is_aligned() => {
-                let word = AtomicU32::from_ptr(src.cast()).load(Ordering::Relaxed);
-                dst.copy_from_slice(&word.to_ne_bytes());
-            }
-            8 if src.cast::<u64>().is_aligned() => {
-                let word = AtomicU64::from_ptr(src.cast()).load(Ordering::Relaxed);
-                dst.copy_from_slice(&word.to_ne_bytes());
-            }
-            len => {
-                if !copy_string(src, dst.as_mut_ptr(), len) {
-                    for (i, byte) in dst.iter_mut().enumerate() {
-                        *byte = AtomicU8::from_ptr(src.add(i)).load(Ordering::Relaxed);
-                    }
-                }
-            }
-        }
+        copy(src, dst.as_mut_ptr(), dst.len());
+    }
+    #[cfg(any(not(target_arch = "x86_64"), kani, miri))]
+    for (i, byte) in dst.iter_mut().enumerate() {
+        // SAFETY: the caller guarantees `src`.
+        *byte = unsafe { AtomicU8::from_ptr(src.add(i).cast_mut()) }.load(Ordering::Relaxed);
     }
 }
 
@@ -55,30 +38,15 @@ pub unsafe fn read_shared(src: *const u8, dst: &mut [u8]) {
 /// `[dst, dst + src.len())` must be mapped and writable, and must not overlap `src` or memory that
 /// this program has a reference to.
 pub unsafe fn write_shared(dst: *mut u8, src: &[u8]) {
-    // SAFETY: the caller guarantees the range, and the casts are to types of the same length whose
-    // alignment `is_aligned` checks.
+    // SAFETY: the caller guarantees `dst`.
+    #[cfg(all(target_arch = "x86_64", not(any(kani, miri))))]
     unsafe {
-        match *src {
-            [a, b] if dst.cast::<u16>().is_aligned() => {
-                let word = u16::from_ne_bytes([a, b]);
-                AtomicU16::from_ptr(dst.cast()).store(word, Ordering::Relaxed);
-            }
-            [a, b, c, d] if dst.cast::<u32>().is_aligned() => {
-                let word = u32::from_ne_bytes([a, b, c, d]);
-                AtomicU32::from_ptr(dst.cast()).store(word, Ordering::Relaxed);
-            }
-            [a, b, c, d, e, f, g, h] if dst.cast::<u64>().is_aligned() => {
-                let word = u64::from_ne_bytes([a, b, c, d, e, f, g, h]);
-                AtomicU64::from_ptr(dst.cast()).store(word, Ordering::Relaxed);
-            }
-            _ => {
-                if !copy_string(src.as_ptr(), dst, src.len()) {
-                    for (i, &byte) in src.iter().enumerate() {
-                        AtomicU8::from_ptr(dst.add(i)).store(byte, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
+        copy(src.as_ptr(), dst, src.len());
+    }
+    #[cfg(any(not(target_arch = "x86_64"), kani, miri))]
+    for (i, &byte) in src.iter().enumerate() {
+        // SAFETY: the caller guarantees `dst`.
+        unsafe { AtomicU8::from_ptr(dst.add(i)) }.store(byte, Ordering::Relaxed);
     }
 }
 
@@ -90,32 +58,60 @@ pub unsafe fn write_shared(dst: *mut u8, src: &[u8]) {
 /// must not overlap each other, or memory that this program has a reference to.
 pub unsafe fn copy_shared(src: *const u8, dst: *mut u8, len: usize) {
     // SAFETY: the caller guarantees both ranges.
+    #[cfg(all(target_arch = "x86_64", not(any(kani, miri))))]
     unsafe {
-        if copy_string(src, dst, len) {
-            return;
-        }
-        for i in 0..len {
+        copy(src, dst, len);
+    }
+    #[cfg(any(not(target_arch = "x86_64"), kani, miri))]
+    for i in 0..len {
+        // SAFETY: the caller guarantees both ranges.
+        unsafe {
             let byte = AtomicU8::from_ptr(src.add(i).cast_mut()).load(Ordering::Relaxed);
             AtomicU8::from_ptr(dst.add(i)).store(byte, Ordering::Relaxed);
         }
     }
 }
 
-/// Copies `len` bytes with string instructions, or returns `false` if the caller has to copy them.
+/// Copies `len` bytes.
 ///
 /// # Safety
 ///
 /// `[src, src + len)` must be mapped and readable and `[dst, dst + len)` mapped and writable. They
 /// must not overlap. Each can be shared memory, or memory to which the caller has a reference that
 /// allows this.
+#[cfg(all(target_arch = "x86_64", not(any(kani, miri))))]
 #[inline]
-unsafe fn copy_string(src: *const u8, dst: *mut u8, len: usize) -> bool {
-    #[cfg(all(target_arch = "x86_64", not(any(kani, miri))))]
-    if len >= MIN_STRING_LEN {
-        // SAFETY: the caller guarantees both ranges. Rust code always runs with the direction flag
-        // clear, so the copy goes upwards.
-        unsafe {
+unsafe fn copy(src: *const u8, dst: *mut u8, len: usize) {
+    /// String instructions take a while to start.
+    const MIN_STRING_LEN: usize = 32;
+
+    /// Loads one value and stores it. `$format` is the format of the register in `asm`.
+    macro_rules! copy_one {
+        ($src:expr, $dst:expr, $class:ident, $format:literal) => {
             core::arch::asm!(
+                concat!("mov {value", $format, "}, [{src}]"),
+                concat!("mov [{dst}], {value", $format, "}"),
+                src = in(reg) $src,
+                dst = in(reg) $dst,
+                value = out($class) _,
+                options(nostack, preserves_flags)
+            )
+        };
+    }
+
+    // SAFETY: the caller guarantees both ranges. Rust code always runs with the direction flag
+    // clear, so the string instructions go upwards.
+    unsafe {
+        match len {
+            2 => copy_one!(src, dst, reg, ":x"),
+            4 => copy_one!(src, dst, reg, ":e"),
+            8 => copy_one!(src, dst, reg, ":r"),
+            0..MIN_STRING_LEN => {
+                for i in 0..len {
+                    copy_one!(src.add(i), dst.add(i), reg_byte, "");
+                }
+            }
+            MIN_STRING_LEN.. => core::arch::asm!(
                 "rep movsq",
                 "mov ecx, {tail:e}",
                 "rep movsb",
@@ -124,12 +120,9 @@ unsafe fn copy_string(src: *const u8, dst: *mut u8, len: usize) -> bool {
                 inout("rsi") src => _,
                 inout("rdi") dst => _,
                 options(nostack, preserves_flags)
-            );
+            ),
         }
-        return true;
     }
-    let _ = (src, dst, len);
-    false
 }
 
 /// Sets `len` bytes of shared memory at `dst` to 0.
@@ -142,24 +135,22 @@ unsafe fn copy_string(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// `[dst, dst + len)` must be mapped and writable, and must not overlap memory that this program
 /// has a reference to.
 pub unsafe fn zero_shared(dst: *mut u8, len: usize) {
+    // SAFETY: the caller guarantees the range. Rust code always runs with the direction flag
+    // clear, so the instructions go upwards.
     #[cfg(all(target_arch = "x86_64", not(any(kani, miri))))]
-    if len >= MIN_STRING_LEN {
-        // SAFETY: the caller guarantees the range. Rust code always runs with the direction flag
-        // clear, so the instructions go upwards.
-        unsafe {
-            core::arch::asm!(
-                "rep stosq",
-                "mov ecx, {tail:e}",
-                "rep stosb",
-                tail = in(reg) len % 8,
-                inout("rcx") len / 8 => _,
-                inout("rdi") dst => _,
-                in("rax") 0u64,
-                options(nostack, preserves_flags)
-            );
-        }
-        return;
+    unsafe {
+        core::arch::asm!(
+            "rep stosq",
+            "mov ecx, {tail:e}",
+            "rep stosb",
+            tail = in(reg) len % 8,
+            inout("rcx") len / 8 => _,
+            inout("rdi") dst => _,
+            in("rax") 0u64,
+            options(nostack, preserves_flags)
+        );
     }
+    #[cfg(any(not(target_arch = "x86_64"), kani, miri))]
     for i in 0..len {
         // SAFETY: the caller guarantees the range.
         unsafe { AtomicU8::from_ptr(dst.add(i)) }.store(0, Ordering::Relaxed);
