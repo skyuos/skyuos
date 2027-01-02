@@ -116,6 +116,9 @@ impl UserAsids {
     ///
     /// The caller holds the kernel lock, so nobody can enter it in the meantime.
     pub fn stop(&self, asid: u16, mut interrupt: impl FnMut(usize)) {
+        if asid == 0 {
+            return; // That is the kernel, and stands for vCPUs that run no user code.
+        }
         let runs = |state: &AtomicU16| state.load(Ordering::Acquire) == asid;
         for (vcpu, _) in (self.0.iter().enumerate()).filter(|(_, state)| runs(state)) {
             interrupt(vcpu);
@@ -210,6 +213,7 @@ unsafe impl<const SIZE: usize> Sync for VcpuStack<SIZE> {}
 impl<const SIZE: usize> VcpuStack<SIZE> {
     /// An empty stack.
     pub const fn new() -> Self {
+        const { assert!(SIZE >= 16 && SIZE.is_multiple_of(16)) };
         Self(UnsafeCell::new([0; SIZE]))
     }
 
@@ -448,6 +452,7 @@ mod tests {
         assert!(!INTERRUPTS[2].load(Ordering::Relaxed));
         // Nobody is left there.
         ASIDS.stop(5, |vcpu| panic!("vCPU {vcpu} has left"));
+        ASIDS.stop(0, |vcpu| panic!("vCPU {vcpu} runs no user code"));
     }
 
     /// Waits for real interrupts, without a hypervisor.
