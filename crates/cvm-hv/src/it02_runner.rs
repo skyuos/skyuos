@@ -598,23 +598,18 @@ impl DmaArenaReader for DirectDmaOps {
 #[cfg(feature = "lx32-build-guest")]
 mod timing {
     use super::{rdtsc, Slot, UnsafeCell};
-    use cvm_hv::time_split::TimeSplit;
+    use cvm_hv::context_switch::SavedGprs;
+    use cvm_hv::time_split::{phase_name, TimeSplit};
     pub use cvm_hv::time_split::{Bucket, Cause};
-
-    const RUN_PREFIX: &[u8] = b"LX32_RUN ";
 
     struct State {
         split: TimeSplit,
         tsc_khz: u64,
-        line: [u8; 48],
-        line_len: usize,
     }
 
     static STATE: Slot<State> = Slot(UnsafeCell::new(State {
         split: TimeSplit::new(),
         tsc_khz: 1,
-        line: [0; 48],
-        line_len: 0,
     }));
 
     fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -641,33 +636,19 @@ mod timing {
         with(|s| s.split.agent_halts());
     }
 
+    /// Prints the current phase, up to now.
     pub fn print() {
-        with(|s| cvm_hv::serial::write_fmt(format_args!("{}", s.split.report(s.tsc_khz))));
+        with(|s| {
+            s.split.charge_until(rdtsc());
+            cvm_hv::serial::write_fmt(format_args!("{}", s.split.report(s.tsc_khz)));
+        });
     }
 
-    /// Starts a new phase at each `LX32_RUN <command>` line of the guest.
-    pub fn console_byte(byte: u8) {
-        let starts_phase = with(|s| {
-            if byte != b'\n' {
-                if let Some(slot) = s.line.get_mut(s.line_len) {
-                    *slot = byte;
-                    s.line_len += 1;
-                }
-                return false;
-            }
-            let found = s.line[..s.line_len].starts_with(RUN_PREFIX);
-            if !found {
-                s.line_len = 0;
-            }
-            found
-        });
-        if starts_phase {
+    /// Starts a new phase if that is what the system call of user code asks for.
+    pub fn user_syscall(gprs: &SavedGprs) {
+        if let Some(name) = phase_name(gprs.rax, [gprs.rdi, gprs.rsi, gprs.rdx]) {
             print();
-            with(|s| {
-                let label = &s.line[RUN_PREFIX.len()..s.line_len];
-                s.split.restart(label, rdtsc());
-                s.line_len = 0;
-            });
+            with(|s| s.split.restart(&name, rdtsc()));
         }
     }
 }
@@ -681,7 +662,7 @@ mod timing {
     pub fn user_exit(_cause: Cause) {}
     pub fn agent_halts() {}
     pub fn print() {}
-    pub fn console_byte(_byte: u8) {}
+    pub fn user_syscall(_gprs: &cvm_hv::context_switch::SavedGprs) {}
 }
 
 struct It02Tlb {
@@ -800,7 +781,10 @@ impl UserRunBackend for It02UserRun<'_> {
         .expect("IT02: nested execute_user_asid_via_trampoline failed");
         timing::switch_to(timing::Bucket::HvRunUser);
         timing::user_exit(match captured.reason {
-            UserExitReason::Syscall => timing::Cause::Syscall(captured.gprs.rax),
+            UserExitReason::Syscall => {
+                timing::user_syscall(&captured.gprs);
+                timing::Cause::Syscall(captured.gprs.rax)
+            }
             UserExitReason::PageFault => timing::Cause::PageFault,
             _ => timing::Cause::Other,
         });
@@ -912,7 +896,6 @@ impl ConsoleSink for It02SerialConsoleSink {
                 com1.write_byte(b'\r');
             }
             com1.write_byte(b);
-            timing::console_byte(b);
         }
         self.push_and_scan(bytes);
         Ok(())

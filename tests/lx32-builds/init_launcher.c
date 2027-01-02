@@ -24,6 +24,8 @@ typedef unsigned int u32;
 #define SYS_EXIT_GROUP 231
 #define SYS_OPENAT 257
 #define SYS_MKDIRAT 258
+/* Not a Linux call: names the next phase for cvm-hv (PHASE_SYSCALL in time_split.rs). */
+#define SYS_NAME_PHASE 0x4c583332
 
 #define AT_FDCWD (-100)
 #define O_RDONLY 0
@@ -118,6 +120,15 @@ static void cstr_cat(char *dst, u64 cap, const char *a, const char *b, const cha
     dst[p] = 0;
 }
 
+/* Makes cvm-hv report the time of the next command under this label. */
+static void name_phase(const char *label) {
+    i64 name[3] = {0, 0, 0};
+    for (u64 i = 0; i < sizeof(name) && label[i] != 0; i++) {
+        ((char *)name)[i] = label[i];
+    }
+    (void)sys3(SYS_NAME_PHASE, name[0], name[1], name[2]);
+}
+
 static i32 read_port(char *out, u64 cap) {
     i64 fd = sys4(SYS_OPENAT, AT_FDCWD, (i64)"/work/port", O_RDONLY, 0);
     if (fd < 0) {
@@ -146,6 +157,7 @@ static i32 run_child(
     puts_stdout("LX32_RUN ");
     puts_stdout(label);
     puts_stdout("\n");
+    name_phase(label);
 
     i64 pid = sys0(SYS_FORK);
     if (pid < 0) {
