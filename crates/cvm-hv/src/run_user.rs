@@ -663,6 +663,7 @@ pub mod arch {
     use core::arch::global_asm;
     use core::cell::UnsafeCell;
     use core::mem::MaybeUninit;
+    use core::sync::atomic::{AtomicU8, Ordering};
 
     use hv_abi::{HvStatus, UserExitReason};
 
@@ -1126,6 +1127,38 @@ pub mod arch {
         Ok(())
     }
 
+    /// Whether `CR4.PCIDE` is set on a core: [`PCIDE_UNKNOWN`] until its first
+    /// run, then [`PCIDE_OFF`] or [`PCIDE_ON`].
+    static CORE_PCIDE: [AtomicU8; MAX_CORES] = [const { AtomicU8::new(PCIDE_UNKNOWN) }; MAX_CORES];
+    const PCIDE_UNKNOWN: u8 = 0;
+    const PCIDE_OFF: u8 = 1;
+    const PCIDE_ON: u8 = 2;
+
+    /// Returns whether `CR4.PCIDE` is set on this core.
+    ///
+    /// Hypervisors such as KVM intercept every read of `CR4`, and this runs at
+    /// each switch of partitions or user code. So only the first call of a core
+    /// reads it.
+    ///
+    /// # Safety
+    ///
+    /// Must run at CPL0 on core `core_id`, whose `CR4.PCIDE` must not change
+    /// after the first call.
+    #[inline]
+    unsafe fn pcide_enabled(core_id: usize) -> bool {
+        let cached = &CORE_PCIDE[core_id];
+        match cached.load(Ordering::Relaxed) {
+            PCIDE_OFF => false,
+            PCIDE_ON => true,
+            _ => {
+                let enabled = (read_cr4() & CR4_PCIDE) != 0;
+                let state = if enabled { PCIDE_ON } else { PCIDE_OFF };
+                cached.store(state, Ordering::Relaxed);
+                enabled
+            }
+        }
+    }
+
     #[inline]
     unsafe fn read_cr4() -> u64 {
         let cr4: u64;
@@ -1348,6 +1381,7 @@ pub mod arch {
     ///   `HV06`'s `SYSCALL` trampoline & MSRs, `HV07`'s exception stubs, and
     ///   `HV14`'s stub + hooks installed at `RUN_USER_STUB_VA`.
     /// - `CR4.OSXSAVE` must be enabled with `XCR0` covering `xsave_config.xcr0_mask`.
+    /// - `CR4.PCIDE` must not change after the first call on a core.
     /// - `user_root` must link core `c`'s supervisor-only `ENTRY_AREA_VA` at
     ///   `PML4[511]` and map valid CPL3 code/stack pages for `gprs`.
     /// - Interrupts must be masked on entry.
@@ -1397,7 +1431,7 @@ pub mod arch {
         }
 
         let hv_cr3 = read_cr3();
-        let target_cr3 = if (read_cr4() & CR4_PCIDE) != 0 {
+        let target_cr3 = if pcide_enabled(core_id) {
             user_root.cr3_value()
         } else {
             user_root.root_hpa & CR3_ADDR_MASK
