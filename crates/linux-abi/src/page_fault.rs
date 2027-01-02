@@ -112,26 +112,29 @@ pub(crate) fn check_single_mmu_progress(
 pub fn current_error_code(vmas: &VmMapSet, fault_addr: u64, error_code: u64) -> Option<u64> {
     let ec = PageFaultErrorCode::from_raw(error_code);
     let page_va = align_down_page(fault_addr);
-    let Some((vma_prot, _, slot)) = vmas.page_slot(page_va).filter(|_| !ec.is_reserved_bit())
-    else {
+    let vma = vmas.find(page_va).filter(|_| !ec.is_reserved_bit());
+    let Some((vma, slot)) = vma.and_then(|vma| Some((vma, vma.page_slot(page_va)?))) else {
         return Some(error_code);
     };
     let PageSlot::Present { cow, .. } = slot else {
         return Some(error_code & !PF_ERR_PRESENT);
     };
-    let prot = effective_pte_prot(vma_prot, cow).bits();
+    let prot = effective_pte_prot(vma.prot, cow).bits();
     let needed = if ec.is_instr_fetch() {
         ProtFlags::EXEC
     } else if ec.is_write() {
         ProtFlags::WRITE
     } else {
         // Every mapped page can be read.
-        return (vma_prot == ProtFlags::NONE).then_some(error_code);
+        return (vma.prot == ProtFlags::NONE).then_some(error_code);
     };
-    // A page that is both writable and executable has only one of these rights at a time, and the
-    // recorded mode can be wrong after a fork. So it always gets the right that the access needs.
-    // If it already has that, nothing changes.
-    let may_have_other_right = !cow && vma_prot.contains(ProtFlags::WRITE.union(ProtFlags::EXEC));
+    // A page that is both writable and executable has only one of these rights at a time. If it
+    // belongs to a file, `cow` says which one. Otherwise, the recorded mode can be wrong after a
+    // fork. So the page always gets the right that the access needs. If it already has that,
+    // nothing changes.
+    let may_have_other_right = !cow
+        && vma.file_backing.is_none()
+        && vma.prot.contains(ProtFlags::WRITE.union(ProtFlags::EXEC));
     (may_have_other_right || prot & needed.bits() == 0).then_some(error_code | PF_ERR_PRESENT)
 }
 
@@ -1572,5 +1575,44 @@ mod tests {
         assert!(!sets_rights(vm, &mut vmas, ERR_EXEC_P));
         assert!(sets_rights(vm, &mut vmas, ERR_WRITE_P));
         assert!(sets_rights(vm, &mut vmas, ERR_EXEC_P));
+    }
+
+    #[test]
+    fn a_child_keeps_the_code_that_its_parent_changes() {
+        const VA: u64 = 0x4300_0000;
+        // mov $1, %eax; ret
+        const OLD_CODE: [u8; 6] = [0xb8, 1, 0, 0, 0, 0xc3];
+        const NEW_CODE: [u8; 6] = [0xb8, 2, 0, 0, 0, 0xc3];
+        let (mut frame, mut alloc, mut parent) = setup();
+        let vm = frame.user_space_mut();
+        let rwx = RW.union(ProtFlags::EXEC);
+        parent
+            .mmap_demand_zero(vm, &mut alloc, ASID_P, VA, PAGE_SIZE, rwx, ANON_FIXED)
+            .unwrap();
+        let fault = |vm: &mut MockUserSpace, alloc: &mut _, vmas: &mut VmMapSet, error_code| {
+            let error_code = current_error_code(vmas, VA, error_code).unwrap();
+            resolve_page_fault(vm, alloc, vmas, ASID_P, VA, error_code).unwrap()
+        };
+        fault(vm, &mut alloc, &mut parent, ERR_WRITE_NP);
+        vm.copy_to_user(ASID_P, VA, &OLD_CODE).unwrap();
+        fault(vm, &mut alloc, &mut parent, ERR_EXEC_P);
+
+        let mut child = VmMapSet::new();
+        parent
+            .share_cow_into(vm, &mut alloc, ASID_P, ASID_C, &mut child)
+            .unwrap();
+        let copied = fault(vm, &mut alloc, &mut parent, ERR_WRITE_P);
+        assert!(matches!(copied, PageFaultOutcome::CowCopied { .. }));
+        vm.copy_to_user(ASID_P, VA, &NEW_CODE).unwrap();
+        fault(vm, &mut alloc, &mut parent, ERR_EXEC_P);
+        // It can be executed now, so it can't be written.
+        let written = vm.copy_to_user(ASID_P, VA, &OLD_CODE);
+        assert_eq!(written, Err(FrameError::Fault));
+
+        for (asid, expected) in [(ASID_P, NEW_CODE), (ASID_C, OLD_CODE)] {
+            let mut code = [0; 6];
+            vm.copy_from_user(asid, VA, &mut code).unwrap();
+            assert_eq!(code, expected);
+        }
     }
 }
