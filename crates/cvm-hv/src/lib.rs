@@ -5,6 +5,7 @@
 pub mod address_space;
 pub mod bounce_io;
 pub mod context_switch;
+pub mod core_root;
 pub mod dma_notify;
 pub mod elf_loader;
 pub mod entry_area;
@@ -26,6 +27,7 @@ pub mod scheduler;
 pub mod serial;
 #[path = "../../ostd-hv/src/shared_copy.rs"]
 pub mod shared_copy;
+pub mod shootdown;
 pub mod smp;
 #[cfg(feature = "tee")]
 pub mod snp;

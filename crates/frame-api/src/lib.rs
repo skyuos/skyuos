@@ -867,6 +867,7 @@ mod tests {
         assert_eq!(EventMask::VIRTIO_BLK.bits(), EV_VIRTIO_BLK);
         assert_eq!(EventMask::VIRTIO_NET.bits(), EV_VIRTIO_NET);
         assert_eq!(EventMask::SNAP_DOORBELL.bits(), EV_SNAP_DOORBELL);
+        assert_eq!(EventMask::VCPU.bits(), EV_VCPU);
         assert_eq!(EventMask::ALL_VALID.bits(), EV_ALL_VALID);
         assert_eq!(
             EventMask::TIMER

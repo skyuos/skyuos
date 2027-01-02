@@ -2528,6 +2528,65 @@ mod tests {
     }
 
     #[test]
+    fn events_go_to_one_vcpu() {
+        let mut map = test_map_two_agents();
+        map.partitions[1].as_mut().unwrap().vcpu_count = 2;
+        map.validate().unwrap();
+        let states = [const { AtomicVcpuSharedState::new() }; 2];
+        let shared = states.each_ref();
+        let pending = |vcpu: usize| states[vcpu].swap_pending_events(0, Ordering::AcqRel);
+        let active = ActiveUserTracker::new();
+        let mut ipi = MockEventIpi(Vec::new());
+        // vCPU 0 runs user code on core 2, and vCPU 1 waits on core 3.
+        assert!(active.try_enter_user_asid(2, 1, &states[0]).unwrap());
+        active.mark_halted(1, 1);
+
+        // A device event goes to the vCPU that the guest chose, and to vCPU 0 if there is none.
+        for (chosen, vcpu) in [(0, 0), (1, 1), (2, 0), (u32::MAX, 0)] {
+            states[0].set_device_event_vcpu(chosen);
+            let out = handle_inject_agent_event(
+                &map,
+                0,
+                0,
+                1,
+                EV_VIRTIO_BLK,
+                &shared,
+                None,
+                &active,
+                &mut ipi,
+            )
+            .unwrap();
+            assert!(out.ipi_sent);
+            assert_eq!(out.interrupted_user_asid, vcpu == 0);
+            assert_eq!(out.woke_halted, vcpu == 1);
+            assert_eq!(out.target_core_id, 2 + vcpu as u16);
+            assert_eq!(pending(vcpu), EV_VIRTIO_BLK);
+            assert_eq!(pending(1 - vcpu), 0);
+        }
+        assert_eq!(ipi.0, [2, 3, 2, 2]);
+
+        // A vCPU interrupts another one.
+        ipi.0.clear();
+        let mut interrupt = |caller_core, vcpu| {
+            handle_interrupt_vcpu(&map, 1, caller_core, vcpu, &shared, &active, &mut ipi)
+        };
+        assert_eq!(interrupt(2, 1), Ok(()));
+        assert_eq!([pending(0), pending(1)], [0, EV_VCPU]);
+        // It gets no interrupt if it looks at its events anyway, before it runs user code or halts.
+        active.clear_halted(1, 1);
+        assert_eq!(interrupt(2, 1), Ok(()));
+        assert_eq!([pending(0), pending(1)], [0, EV_VCPU]);
+        assert_eq!(interrupt(2, 2), Err(HvStatus::Einval));
+        assert_eq!(ipi.0, [3]);
+
+        // Partition 0 has just one vCPU, and agent 2 can't reach those of agent 1.
+        let status = handle_interrupt_vcpu(&map, 0, 0, 0, &shared, &active, &mut ipi);
+        assert_eq!(status, Err(HvStatus::Eperm));
+        let status = handle_interrupt_vcpu(&map, 2, 3, 1, &shared, &active, &mut ipi);
+        assert_eq!(status, Err(HvStatus::Einval));
+    }
+
+    #[test]
     fn inject_agent_event_interrupts_running_user_asid_cross_and_same_core() {
         let map = test_map_two_agents();
         let a1 = AtomicVcpuSharedState::new();

@@ -1462,6 +1462,33 @@ mod tests {
     }
 
     #[test]
+    fn an_xsave_update_runs_no_user_code() {
+        let tag = RunUserXsaveTag {
+            free_ctx_id: 7,
+            clone_parent_id: 3,
+            clone_child_id: 9,
+            ..RunUserXsaveTag::default()
+        };
+        let (_, r8, r9) = tag.encode_r10_r8_r9();
+        let call = HvCallNumber::RunUserAsid as u64;
+        let r10 = RunUserXsaveTag::UPDATE_R10;
+        let decode = RunUserXsaveTag::decode_update;
+        assert_eq!(decode(call, 0, 0, 0, r10, r8, r9), Ok(Some(tag)));
+        // Anything else that the call could mean is an error, and other calls are not for this.
+        for [rdi, rsi, rdx] in [[1, 0, 0], [0, 0x1000, 0], [0, 0, 1]] {
+            assert_eq!(
+                decode(call, rdi, rsi, rdx, r10, r8, r9),
+                Err(HvStatus::Einval)
+            );
+        }
+        assert_eq!(decode(call, 5, 0x1000, 0, 42, r8, r9), Ok(None));
+        assert_eq!(decode(call + 1, 0, 0, 0, r10, r8, r9), Ok(None));
+        for bit in [RUN_USER_XSAVE_SYNC_READ_BIT, RUN_USER_XSAVE_SYNC_WRITE_BIT] {
+            assert_eq!(decode(call, 0, 0x1000, 0, 42 | bit, 0, 0), Ok(None));
+        }
+    }
+
+    #[test]
     fn run_user_xsave_tag_and_sync_op_round_trips() {
         let tag = RunUserXsaveTag {
             ctx_id: 42,

@@ -1773,7 +1773,8 @@ mod boot {
         }
 
         let map = build_core0_p0_smoke_map();
-        let agent_shared: [&[&AtomicVcpuSharedState]; 2] = [&[], &[&CORE0_SHARED_STATE]];
+        let agent_shared: [&[&cvm_hv::events_timer::AtomicVcpuSharedState]; 2] =
+            [&[], &[&CORE0_SHARED_STATE]];
         let queues = cvm_hv::p0_gate::SnapAckQueueTable::new();
         let mut p0_mem = SmokeP0Mem;
         let mut no_ipi = NoopEventIpi;
@@ -1842,7 +1843,8 @@ mod boot {
         // 1. Verify Partition 0 call gate rejects agent callers uniformly with Eperm
         //    across 0x0100..=0x0107 (including 0x0106 regardless of `test-console`).
         let map = build_core0_p0_smoke_map();
-        let agent_shared: [&[&AtomicVcpuSharedState]; 2] = [&[], &[&CORE0_SHARED_STATE]];
+        let agent_shared: [&[&cvm_hv::events_timer::AtomicVcpuSharedState]; 2] =
+            [&[], &[&CORE0_SHARED_STATE]];
         let queues = SnapAckQueueTable::new();
         let mut p0_mem = SmokeP0Mem;
         let mut ipi = NoopEventIpi;
@@ -3011,7 +3013,8 @@ mod boot {
                 scrub_buf,
             };
             let worker_shared: [&AtomicVcpuSharedState; 1] = [&HV30_P0_SHARED];
-            let agent_shared_slice: [&[&AtomicVcpuSharedState]; 2] = [&[], &[agent_shared]];
+            let agent_shared_slice: [&[&cvm_hv::events_timer::AtomicVcpuSharedState]; 2] =
+                [&[], &[agent_shared]];
             let mut now_ns = base_ns;
             let mut now_fn = || -> u64 {
                 now_ns = now_ns.saturating_add(1_000);

@@ -753,6 +753,43 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_can_have_a_core_for_each_of_its_vcpus() {
+        let check = |partition: u16, core_id, vcpu_count| {
+            let mut map = small_valid_map();
+            map.total_cores = 8;
+            let part = map.partitions[usize::from(partition)].as_mut().unwrap();
+            part.core_id = core_id;
+            part.vcpu_count = vcpu_count;
+            map.validate()
+        };
+        let wrong_count = |partition_id, vcpu_count| {
+            Err(PartitionMapError::InvalidVcpuCount {
+                partition_id,
+                vcpu_count,
+            })
+        };
+        let max = MAX_AGENT_VCPUS as u16;
+        assert_eq!(check(1, 2, max), Ok(()));
+        assert_eq!(check(1, 8 - max, max), Ok(()));
+        assert_eq!(check(1, 2, 0), wrong_count(1, 0));
+        assert_eq!(check(1, 2, max + 1), wrong_count(1, max + 1));
+        assert_eq!(check(0, 0, 2), wrong_count(0, 2));
+        assert_eq!(
+            check(1, 9 - max, max),
+            Err(PartitionMapError::InvalidCoreId {
+                partition_id: 1,
+                core_id: 9 - max,
+            })
+        );
+        // Core 1 belongs to a worker of Partition 0.
+        let shares_core = Err(PartitionMapError::AgentOnP0WorkerCore {
+            partition_id: 1,
+            core_id: 1,
+        });
+        assert_eq!(check(1, 1, 1), shares_core);
+    }
+
+    #[test]
     fn hpa_range_helpers_handle_alignment_overlap_containment_and_overflow() {
         let r = HpaRange::new(LARGE_PAGE_SIZE, 2 * LARGE_PAGE_SIZE);
         assert_eq!(r.end(), Some(3 * LARGE_PAGE_SIZE));
