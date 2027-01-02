@@ -134,9 +134,9 @@ const IT02_P0_DMA_WINDOW_VA: u64 = IT02_P0_RAM_LEN as u64; // 0x0200_0000
 #[cfg(not(feature = "lx31b-large-guest"))]
 const IT02_AGENT_KERNEL_LEN: u64 = 24 * 1024 * 1024; // 24 MiB
 #[cfg(all(feature = "lx31b-large-guest", not(feature = "lx32-build-guest")))]
-const IT02_AGENT_KERNEL_LEN: u64 = 24 * 1024 * 1024; // 24 MiB (8 MiB large-heap + code + stack)
+const IT02_AGENT_KERNEL_LEN: u64 = 28 * 1024 * 1024; // 28 MiB (8 MiB large-heap + code + stacks)
 #[cfg(feature = "lx32-build-guest")]
-const IT02_AGENT_KERNEL_LEN: u64 = 80 * 1024 * 1024; // 80 MiB (64 MiB xl-heap + code + stack)
+const IT02_AGENT_KERNEL_LEN: u64 = 84 * 1024 * 1024; // 84 MiB (64 MiB xl-heap + code + stacks)
 #[cfg(not(feature = "lx31b-large-guest"))]
 const IT02_AGENT_USER_UNTYPED_LEN: u64 = 16 * 1024 * 1024; // 16 MiB
 #[cfg(all(feature = "lx31b-large-guest", not(feature = "lx32-build-guest")))]
@@ -144,7 +144,7 @@ const IT02_AGENT_USER_UNTYPED_LEN: u64 = 216 * 1024 * 1024; // 216 MiB for Pytho
 #[cfg(feature = "lx32-build-guest")]
 const IT02_AGENT_USER_UNTYPED_LEN: u64 = 768 * 1024 * 1024; // 768 MiB for gcc / rustc / cargo / pip / npm
 const IT02_AGENT_RAM_LEN: usize =
-    (IT02_AGENT_KERNEL_LEN + AGENT_DMA_ARENA_SIZE + IT02_AGENT_USER_UNTYPED_LEN) as usize; // 56 MiB default, 256 MiB large, 864 MiB build
+    (IT02_AGENT_KERNEL_LEN + AGENT_DMA_ARENA_SIZE + IT02_AGENT_USER_UNTYPED_LEN) as usize; // 56 MiB default, 260 MiB large, 868 MiB build
 const IT02_AGENT_BOOT_INFO_GPA: u64 = 0x0000_2000;
 const IT02_AGENT_SHARED_GPA: u64 = 0x0000_1000;
 const IT02_AGENT_INITIAL_RSP: u64 = IT02_AGENT_KERNEL_LEN; // top of [KERNEL_TYPED_MEM]
@@ -1231,11 +1231,7 @@ impl DoorbellIpiSender for Ipi<'_> {
 impl EventIpiSender for Ipi<'_> {
     fn send_event_ipi(&mut self, target_core_id: u16) -> Result<(), P0GateError> {
         if self.0.parallel {
-            self.0
-                .send_ipi(target_core_id, EVENT_INJECT_IPI_VECTOR)
-                .map_err(|_| P0GateError::InvalidTargetCore {
-                    core_id: target_core_id,
-                })?;
+            self.0.send_ipi(target_core_id, EVENT_INJECT_IPI_VECTOR)?;
         }
         Ok(())
     }

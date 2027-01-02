@@ -1259,7 +1259,7 @@ pub fn sys_sysinfo<F: VerifiedFrame>(
 
 /// Linux `getcpu(cpu, node, tcache)` (syscall 309).
 ///
-/// SkyuOS agent microVMs run 1 vCPU on NUMA node `0` (design §4.2).
+/// This is for callers on CPU `0`. There is only NUMA node `0` (design §4.2).
 pub fn sys_getcpu<F: VerifiedFrame>(
     frame: &mut F,
     asid: u16,

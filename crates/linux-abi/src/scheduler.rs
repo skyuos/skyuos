@@ -659,6 +659,7 @@ impl Scheduler {
     /// Terminates the current task with `exit_code`, removes it from the scheduler, and returns it.
     pub fn exit_current(&mut self, exit_code: i32) -> Option<Task> {
         let tid = self.take_current()?;
+        self.affinity.remove(&tid);
         self.cancel_sleep(tid);
         self.remove_from_run_queue(tid);
         let mut task = self.tasks.remove(&tid)?;

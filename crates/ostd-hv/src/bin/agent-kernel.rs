@@ -16,7 +16,7 @@ mod kernel_entry {
     use hv_abi::arena::{
         ConsoleRingHeader, CONSOLE_RING, CONSOLE_RING_DATA, CONSOLE_RING_DATA_LEN,
     };
-    use hv_abi::{BootInfo, MAX_AGENT_VCPUS};
+    use hv_abi::BootInfo;
     use linux_abi::agent_kernel::{
         run_cpu, AgentKernel, AgentKernelConfig, AgentKernelError, VirtioBlkBlockIo,
     };
@@ -158,9 +158,8 @@ mod kernel_entry {
     /// Which programs the vCPUs run.
     static USER_ASIDS: UserAsids = UserAsids::new();
 
-    /// The stacks of all vCPUs but the first one, which has that from `cvm-hv`.
-    static STACKS: [VcpuStack<{ 1536 * 1024 }>; MAX_AGENT_VCPUS - 1] =
-        [const { VcpuStack::new() }; MAX_AGENT_VCPUS - 1];
+    /// The size of a vCPU's stack. The tests use up to 1 MiB of it in debug builds.
+    const STACK_SIZE: usize = 1536 * 1024;
 
     struct FullShadowUserSpace {
         inner: OstdUserSpace<'static>,
@@ -669,7 +668,7 @@ mod kernel_entry {
                     if let Some(stack) = net_stack {
                         kernel.attach_net(stack);
                     }
-                    run_on_all_vcpus(kernel, &vcpus)
+                    run_on_all_vcpus(kernel, &vcpus, &boot_info)
                 });
                 if !matches!(result, Ok(Ok(_))) {
                     write_diag(b"agent-kernel: fatal boot or run error\n", Some(127));
@@ -683,15 +682,36 @@ mod kernel_entry {
     }
 
     /// Starts the other vCPUs, and runs the kernel on all of them.
+    ///
+    /// Their stacks are at the end of the kernel's memory, like that of vCPU 0, which `cvm-hv`
+    /// starts there. So a guest needs more memory only if it has more vCPUs.
     fn run_on_all_vcpus(
         kernel: AgentKernel<FullShadowFrame, AgentBlkIo, RdseedRdrandEntropy>,
         vcpus: &VcpuStates<'static>,
+        boot_info: &BootInfo,
     ) -> Result<i32, AgentKernelError> {
+        extern "C" {
+            /// The end of the kernel's image, from `agent-kernel.ld`.
+            static __bss_end: u8;
+        }
+        let on_stack = 0u8;
+        let on_stack = &raw const on_stack as usize;
+        let memory_end = (boot_info.kernel_typed_base + boot_info.kernel_typed_len) as usize;
+        let start_of_stack = |vcpu: usize| memory_end.saturating_sub((vcpu + 1) * STACK_SIZE);
+        if vcpus.count() > 1
+            && (start_of_stack(vcpus.count() - 1) < &raw const __bss_end as usize
+                || !(start_of_stack(0)..memory_end).contains(&on_stack))
+        {
+            return Err(AgentKernelError::Frame(FrameError::NoMemory));
+        }
+
         // SAFETY: the kernel has no data in common with the rest of this program except for memory
         // that is mapped on all vCPUs.
         let kernel: &Kernel = Box::leak(Box::new(unsafe { KernelMutex::new(kernel) }));
-        for (i, stack) in STACKS[..vcpus.count() - 1].iter().enumerate() {
-            let index = i + 1;
+        for index in 1..vcpus.count() {
+            // SAFETY: this is the kernel's memory, between its image and the stack of the vCPU
+            // before, and nothing else is there. Any bytes are a valid `VcpuStack`.
+            let stack = unsafe { &*(start_of_stack(index) as *const VcpuStack<STACK_SIZE>) };
             let vcpu = OstdVcpu::new(index, vcpus, &USER_ASIDS);
             let start: *mut VcpuStart = Box::leak(Box::new(VcpuStart { kernel, vcpu }));
             // SAFETY: this function runs once, so each vCPU has its own stack and `start`. What
