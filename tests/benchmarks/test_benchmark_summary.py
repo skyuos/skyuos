@@ -269,6 +269,33 @@ class FormatBenchmarkSummaryTests(unittest.TestCase):
             self.assertRegex(md, r"gcc-compile +page_fault +548\.4 ms +1730")
             self.assertRegex(md, r"gcc-compile +syscall_89 +42\.[34] ms +1235")
 
+    def test_comparison_shows_the_median_of_each_command(self) -> None:
+        def log(kernel: int) -> str:
+            return (
+                "TIME_SPLIT boot user=1 run_user=1 kernel=1 mmu=1 waiting=1 p0=1 us exits=1"
+                " serial=0.0%\r\n"
+                f"TIME_SPLIT cargo-build user=1000 run_user=100 kernel={kernel} mmu=400 waiting=9"
+                " p0=500 us exits=1 serial=64.6%\r\n"
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            compare = os.path.join(td, "compare")
+            os.mkdir(compare)
+            write(os.path.join(compare, "base.txt"), "main (0123abc)\n")
+            for i, kernel in enumerate((8000, 90000, 7000)):
+                write(os.path.join(compare, f"base-{i}.log"), log(kernel))
+            for i, kernel in enumerate((3000, 1000)):
+                write(os.path.join(compare, f"head-{i}.log"), log(kernel))
+            proc = subprocess.run(
+                [sys.executable, self.script, "--bench-dir", td],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        self.assertIn("### Comparison of the LX32 builds with main (0123abc)", proc.stdout)
+        self.assertIn("| `cargo-build` | 10 | 4 | -60.0% | 3 + 2 |", proc.stdout)
+        self.assertNotIn("`boot`", proc.stdout)
+
     def test_partial_bench_dir_exits_zero(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             write(os.path.join(td, "host-info.txt"), "CPU: Test CPU\n")

@@ -2,8 +2,10 @@
 """Formats SkyuOS benchmark logs into GitHub-Flavored Markdown for $GITHUB_STEP_SUMMARY."""
 
 import argparse
+import glob
 import os
 import re
+import statistics
 import sys
 from typing import Dict, List, Optional, Tuple
 
@@ -246,17 +248,19 @@ def lx32_log_passed(text: str) -> bool:
     return "LX32-runtime-builds QEMU checks passed" in text
 
 
+TIME_SPLIT_RE = re.compile(
+    r"TIME_SPLIT (\S+) user=(\d+) run_user=(\d+) kernel=(\d+) mmu=(\d+) waiting=(\d+)"
+    r" p0=(\d+) us exits=(\d+) serial=(\S+)%"
+)
+
+
 def format_time_split(text: str) -> List[str]:
     """Formats the TIME_SPLIT lines of cvm-hv: one row per command of a build."""
-    split_re = re.compile(
-        r"TIME_SPLIT (\S+) user=(\d+) run_user=(\d+) kernel=(\d+) mmu=(\d+) waiting=(\d+)"
-        r" p0=(\d+) us exits=(\d+) serial=(\S+)%"
-    )
     cause_re = re.compile(r"TIME_SPLIT (\S+) (\S+) us=(\d+) count=(\d+)")
     out: List[str] = []
     causes: List[str] = []
     for line in text.splitlines():
-        m = split_re.search(line)
+        m = TIME_SPLIT_RE.search(line)
         if m:
             label, *times, exits, serial = m.groups()
             cells = [f"{int(t) / 1000:.1f}" for t in times]
@@ -279,6 +283,49 @@ def format_time_split(text: str) -> List[str]:
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     return header + out + ["", "```text", *causes, "```"]
+
+
+def command_times(logs: List[str]) -> Dict[str, Tuple[float, int]]:
+    """Returns the median time in ms of each command in `logs`, and its number of runs."""
+    times: Dict[str, List[int]] = {}
+    for text in logs:
+        for m in TIME_SPLIT_RE.finditer(text):
+            label = m.group(1)
+            if label != "boot":
+                user, run_user, kernel, mmu, _waiting, p0 = (int(t) for t in m.groups()[1:7])
+                times.setdefault(label, []).append(user + run_user + kernel + mmu + p0)
+    return {label: (statistics.median(t) / 1000, len(t)) for label, t in times.items()}
+
+
+def format_comparison(compare_dir: str) -> Optional[str]:
+    """Compares the commands of the LX32 builds in two versions that ran on the same machine."""
+    base = read_text(os.path.join(compare_dir, "base.txt"))
+    if base is None:
+        return None
+    logs = {
+        version: [
+            read_text(path) or ""
+            for path in sorted(glob.glob(os.path.join(compare_dir, f"{version}-*.log")))
+        ]
+        for version in ("base", "head")
+    }
+    before, after = command_times(logs["base"]), command_times(logs["head"])
+    out = [
+        f"### Comparison of the LX32 builds with {base.strip()}",
+        "",
+        "Medians on the same machine. A number of runs below the others means that a build failed.",
+        "",
+        "| Command | Before (ms) | After (ms) | Change | Runs |",
+        "| :--- | ---: | ---: | ---: | ---: |",
+    ]
+    for label, (old, old_runs) in before.items():
+        if label in after:
+            new, new_runs = after[label]
+            change = f"{(new / old - 1) * 100:+.1f}%" if old else "n/a"
+            out.append(
+                f"| `{label}` | {old:.0f} | {new:.0f} | {change} | {old_runs} + {new_runs} |"
+            )
+    return "\n".join(out)
 
 
 def format_lx32(text: str, status_override: Optional[str] = None) -> str:
@@ -423,6 +470,10 @@ def build_summary(
 
     if texts["lx32"] is not None:
         parts.append(format_lx32(texts["lx32"], statuses.get("lx32")))
+
+    comparison = format_comparison(os.path.join(bench_dir, "compare"))
+    if comparison is not None:
+        parts.append(comparison)
 
     for key, platform in (("gvisor_systrap", "systrap"), ("gvisor_kvm", "kvm")):
         if texts[key] is not None:
