@@ -237,6 +237,10 @@ pub trait BlkTransport {
     /// Called only when `EVENT_IDX` reports that a notification is required.
     fn notify(&mut self, dev_queue_mask: u32);
 
+    /// Forgets the events of earlier completions, which would end the next
+    /// [`Self::wait`] at once. [`VirtioBlk`] looks at the used ring after this.
+    fn clear_event(&mut self) {}
+
     /// Waits until a completion may be available in the used ring
     /// (`HvCall::PollOrHalt` in bare-metal guests).
     ///
@@ -715,6 +719,7 @@ impl<D: UntypedSliceOps, T: BlkTransport> VirtioBlk<D, T> {
                 Ok(None) => {}
                 Err(_) => return Err(self.ring_error()),
             }
+            self.transport.clear_event();
             match self.ring.recheck_used_event_before_halt(&self.dma) {
                 Ok(HaltCheck::WorkPending { .. }) => {}
                 Ok(HaltCheck::SafeToHalt) => self.transport.wait(),
@@ -974,6 +979,8 @@ mod tests {
         used_idx: u16,
         notify_count: usize,
         wait_count: usize,
+        /// A request has been completed since the last `BlkTransport::clear_event`.
+        has_event: bool,
         last_notify_mask: u32,
         flushes: usize,
         processed_reads: usize,
@@ -999,6 +1006,7 @@ mod tests {
                 used_idx: 0,
                 notify_count: 0,
                 wait_count: 0,
+                has_event: false,
                 last_notify_mask: 0,
                 flushes: 0,
                 processed_reads: 0,
@@ -1039,6 +1047,7 @@ mod tests {
             self.dma
                 .store_u16_release(self.ring_base + VRING_USED_IDX_OFFSET, self.used_idx)
                 .unwrap();
+            self.has_event = true;
         }
 
         fn process_available(&mut self) {
@@ -1252,8 +1261,13 @@ mod tests {
             }
         }
 
+        fn clear_event(&mut self) {
+            self.dev.borrow_mut().has_event = false;
+        }
+
         fn wait(&mut self) {
             let mut dev = self.dev.borrow_mut();
+            assert!(!dev.has_event, "an old event ends the wait at once");
             dev.wait_count += 1;
             dev.process_available();
         }

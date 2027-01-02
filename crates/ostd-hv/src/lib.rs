@@ -11,6 +11,7 @@ pub mod hypercalls;
 pub mod layout;
 pub mod shared_copy;
 pub mod userspace;
+pub mod vcpus;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use boot::boot_with_entry;
@@ -30,12 +31,15 @@ pub use events_time::{
     scale_tsc_to_ns, AckCommitError, TimeSnapshot, VcpuStateView,
 };
 pub use hypercalls::{
-    hv_dma_notify, hv_mmu_batch, hv_mmu_map, hv_mmu_unmap, hv_poll_or_halt, hv_run_user_asid,
-    hv_set_timer, hv_snap_commit_ack, hv_sync_task_xsave, raw_hypercall, set_next_run_user_ctx,
-    set_next_run_user_ctx_with_clone,
+    hv_dma_notify, hv_interrupt_vcpu, hv_mmu_batch, hv_mmu_map, hv_mmu_unmap, hv_poll_or_halt,
+    hv_run_user_asid, hv_run_user_asid_with_xsave, hv_set_timer, hv_snap_commit_ack, hv_start_vcpu,
+    hv_sync_task_xsave, hv_update_task_xsave, raw_hypercall,
 };
 pub use layout::{FrameBootError, GpaSplit};
 pub use userspace::{OstdUserSpace, USER_SHADOW_MAP_CAPACITY};
+pub use vcpus::{
+    interrupt_vcpu, start_vcpu, KernelMutex, OstdVcpu, UserAsids, VcpuStack, VcpuStates,
+};
 
 #[cfg(test)]
 mod tests {
